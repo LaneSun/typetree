@@ -1,11 +1,7 @@
 import './app.css';
 import { mount } from 'svelte';
-import {
-  createThemeService,
-  registerAllElements,
-  ShowcaseApp,
-} from '@typetree/ui-shell';
-import { createHybridViewportRenderer } from './hybrid-viewport.js';
+import { createThemeService, registerAllElements } from '@typetree/ui-shell';
+import JsonWorkbenchApp from './JsonWorkbenchApp.svelte';
 
 registerAllElements();
 
@@ -18,10 +14,7 @@ if (target === null) {
 
 const theme = createThemeService('dark');
 
-mount(ShowcaseApp, {
+mount(JsonWorkbenchApp, {
   target,
-  props: {
-    theme,
-    viewportRenderer: createHybridViewportRenderer(theme),
-  },
+  props: { theme },
 });

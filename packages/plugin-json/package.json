@@ -1,0 +1,26 @@
+{
+  "name": "@typetree/plugin-json",
+  "version": "2.0.0-alpha.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --noEmit"
+  },
+  "dependencies": {
+    "@typetree/core": "workspace:*",
+    "@typetree/kernel": "workspace:*",
+    "@typetree/layout-renderer": "workspace:*",
+    "@typetree/plugin-sdk": "workspace:*",
+    "@typetree/ui-shell": "workspace:*",
+    "@typetree/worker-engine": "workspace:*",
+    "ajv": "^8.17.1",
+    "jsonc-parser": "^3.3.1"
+  }
+}

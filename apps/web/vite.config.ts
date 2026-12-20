@@ -43,6 +43,10 @@ export default defineConfig({
         find: /^@typetree\/plugin-sdk$/,
         replacement: resolve(repoRoot, 'packages/plugin-sdk/src/index.ts'),
       },
+      {
+        find: /^@typetree\/plugin-json$/,
+        replacement: resolve(repoRoot, 'packages/plugin-json/src/index.ts'),
+      },
     ],
   },
   server: {

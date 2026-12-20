@@ -13,6 +13,7 @@
     "@typetree/core": "workspace:*",
     "@typetree/kernel": "workspace:*",
     "@typetree/layout-renderer": "workspace:*",
+    "@typetree/plugin-json": "workspace:*",
     "@typetree/plugin-sdk": "workspace:*",
     "@typetree/ui-shell": "workspace:*",
     "@typetree/worker-engine": "workspace:*",
