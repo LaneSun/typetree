@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "target": "ES2023",
+    "lib": ["ES2023", "ESNext.Disposable", "WebWorker"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "isolatedModules": true,
+    "noEmitOnError": true,
+    "types": [],
+    "baseUrl": ".",
+    "paths": {
+      "@typetree/kernel": ["./packages/kernel/src/index.ts"],
+      "@typetree/core": ["./packages/core/src/index.ts"],
+      "@typetree/worker-engine": ["./packages/worker-engine/src/index.ts"],
+      "@typetree/plugin-sdk": ["./packages/plugin-sdk/src/index.ts"]
+    }
+  },
+  "include": [
+    "vitest.config.ts",
+    "packages/*/src/**/*.ts",
+    "packages/*/test/**/*.ts"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "lib": ["ES2023", "ESNext.Disposable", "WebWorker"],
+    "rootDir": "./src",
+    "outDir": "./dist"
+  },
+  "references": [
+    { "path": "../kernel" },
+    { "path": "../core" }
+  ],
+  "include": ["src/**/*.ts"]
+}

@@ -1,0 +1,198 @@
+import type { Context, Disposer, PluginScope } from '@typetree/kernel';
+import {
+  NODE_KIND_BUCKETS,
+  type NodeKind,
+} from './tape.js';
+
+export const Prec = {
+  Core: 0,
+  Format: 1,
+  Plugin: 2,
+  UserProfile: 3,
+} as const;
+
+export type Prec = (typeof Prec)[keyof typeof Prec];
+
+export interface Facet<out T = unknown> {
+  readonly id: number;
+  readonly name: string;
+  readonly __facetType?: T;
+}
+
+let nextFacetId = 0;
+
+export function defineFacet<T>(name: string): Facet<T> {
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new Error('Facet name must be a non-empty string');
+  }
+  const id = nextFacetId++;
+  return Object.freeze({ id, name }) as Facet<T>;
+}
+
+export interface FacetRegisterOptions {
+  readonly kinds?: readonly NodeKind[];
+  readonly prec?: Prec;
+  readonly scope?: PluginScope;
+}
+
+interface Contribution {
+  readonly facetId: number;
+  readonly mask: number;
+  readonly prec: Prec;
+  readonly seq: number;
+  readonly value: unknown;
+}
+
+const EMPTY_ARRAY: readonly unknown[] = Object.freeze([]);
+const EMPTY_BY_KIND: readonly (readonly unknown[])[] = Object.freeze(
+  new Array<readonly unknown[]>(NODE_KIND_BUCKETS).fill(EMPTY_ARRAY),
+);
+
+export class FacetRegistry {
+  private readonly _context: Context | undefined;
+  private readonly _contributions: Contribution[] = [];
+  private _table: Array<readonly unknown[] | undefined> = [];
+  private _byFacet: Array<readonly (readonly unknown[])[] | undefined> = [];
+  private _seq = 0;
+  private _compileCount = 0;
+  private _dirty = false;
+
+  constructor(context?: Context) {
+    this._context = context;
+    if (context !== undefined) {
+      context.onBatchFlush(() => {
+        if (this._dirty) this._recompile();
+      });
+    }
+  }
+
+  get compileCount(): number {
+    return this._compileCount;
+  }
+
+  register<T>(
+    facet: Facet<T>,
+    value: NoInfer<T>,
+    options?: FacetRegisterOptions,
+  ): Disposer {
+    const prec = options?.prec ?? Prec.Plugin;
+    let mask = 0xffff;
+    if (options?.kinds !== undefined) {
+      mask = 0;
+      for (const kind of options.kinds) {
+        mask |= 1 << (kind & 0x0f);
+      }
+    }
+    const contribution: Contribution = {
+      facetId: facet.id,
+      mask,
+      prec,
+      seq: this._seq++,
+      value,
+    };
+    this._contributions.push(contribution);
+    this._markOrRecompile();
+
+    let disposed = false;
+    const dispose = (): void => {
+      if (disposed) return;
+      disposed = true;
+      const index = this._contributions.indexOf(contribution);
+      if (index >= 0) this._contributions.splice(index, 1);
+      this._markOrRecompile();
+    };
+    if (options?.scope !== undefined) {
+      return options.scope.effect(dispose);
+    }
+    return dispose;
+  }
+
+  private _markOrRecompile(): void {
+    if (this._context?.isBatching === true) {
+      this._dirty = true;
+    } else {
+      this._recompile();
+    }
+  }
+
+  private _recompile(): void {
+    const contributions = this._contributions;
+    const buckets = new Map<number, Array<{ prec: number; seq: number; value: unknown }>>();
+    let maxFacetId = -1;
+
+    for (let i = 0; i < contributions.length; i++) {
+      const c = contributions[i]!;
+      if (c.facetId > maxFacetId) maxFacetId = c.facetId;
+      const mask = c.mask;
+      for (let kind = 0; kind < NODE_KIND_BUCKETS; kind++) {
+        if ((mask & (1 << kind)) === 0) continue;
+        const key = (c.facetId << 4) | kind;
+        let bucket = buckets.get(key);
+        if (bucket === undefined) {
+          bucket = [];
+          buckets.set(key, bucket);
+        }
+        bucket.push(c);
+      }
+    }
+
+    const tableLength = Math.max(
+      this._table.length,
+      (maxFacetId + 1) * NODE_KIND_BUCKETS,
+    );
+    const table: Array<readonly unknown[] | undefined> = new Array(tableLength);
+    const byFacet: Array<readonly (readonly unknown[])[] | undefined> = new Array(
+      Math.max(this._byFacet.length, maxFacetId + 1),
+    );
+
+    for (const [key, bucket] of buckets) {
+      bucket.sort((a, b) => b.prec - a.prec || a.seq - b.seq);
+      const values = Object.freeze(bucket.map((entry) => entry.value));
+      table[key] = values;
+      const facetId = key >> 4;
+      const kind = key & 0x0f;
+      let byKind = byFacet[facetId];
+      if (byKind === undefined) {
+        const kinds = new Array<readonly unknown[]>(NODE_KIND_BUCKETS);
+        for (let i = 0; i < NODE_KIND_BUCKETS; i++) kinds[i] = EMPTY_ARRAY;
+        byFacet[facetId] = kinds;
+        byKind = kinds;
+      }
+      (byKind as Array<readonly unknown[]>)[kind] = values;
+    }
+    for (let i = 0; i < byFacet.length; i++) {
+      if (byFacet[i] !== undefined) {
+        Object.freeze(byFacet[i]);
+      }
+    }
+
+    this._table = table;
+    this._byFacet = byFacet;
+    this._compileCount++;
+    this._dirty = false;
+  }
+
+  query<T>(facet: Facet<T>, kind: NodeKind): readonly T[] {
+    if (this._dirty) this._recompile();
+    return (
+      (this._table[(facet.id << 4) | (kind & 0x0f)] as
+        | readonly T[]
+        | undefined) ?? (EMPTY_ARRAY as readonly T[])
+    );
+  }
+
+  first<T>(facet: Facet<T>, kind: NodeKind): T | undefined {
+    if (this._dirty) this._recompile();
+    const bucket = this._table[(facet.id << 4) | (kind & 0x0f)];
+    return bucket !== undefined ? (bucket[0] as T | undefined) : undefined;
+  }
+
+  byKind<T>(facet: Facet<T>): readonly (readonly T[])[] {
+    if (this._dirty) this._recompile();
+    return (
+      (this._byFacet[facet.id] as
+        | readonly (readonly T[])[]
+        | undefined) ?? (EMPTY_BY_KIND as readonly (readonly T[])[])
+    );
+  }
+}
