@@ -11,7 +11,12 @@ import type {
   SceneWidgetSlot,
 } from '../contracts.js';
 import type { LayoutArena } from './arena.js';
-import { computeVirtualStickyY } from './containers.js';
+import {
+  TABLE_EXTRA_COL_KEY,
+  computeVirtualStickyY,
+  resolveTableExtraCount,
+  type TableCellLayout,
+} from './containers.js';
 import { CELL_PAD_X } from './measure.js';
 
 export const VIEWPORT_CULL_BUFFER = 200;
@@ -103,7 +108,10 @@ export function compileSceneIR(
     const descriptor = box.descriptor;
 
     // 1. Widget Slot
-    if (descriptor.domSlotId !== undefined) {
+    if (
+      descriptor.domSlotId !== undefined &&
+      extras?.isCollapsed !== true
+    ) {
       widgetSlots.push({
         nodeId: box.nodeId,
         domSlotId: descriptor.domSlotId,
@@ -134,20 +142,23 @@ export function compileSceneIR(
 
     // 3. Frame
     const effectiveSurface =
-      descriptor.surface === 'none' && extras?.isEmptyContainer === true
+      descriptor.surface === 'none' &&
+      (extras?.isEmptyContainer === true || extras?.isCollapsed === true)
         ? 'placeholder'
         : descriptor.surface;
     if (
       descriptor.surface !== 'none' ||
       descriptor.customPainterId !== undefined ||
       descriptor.diagnosticSeverity !== undefined ||
-      extras?.isEmptyContainer === true
+      extras?.isEmptyContainer === true ||
+      extras?.isCollapsed === true
     ) {
       frames.push({
         nodeId: box.nodeId,
         rect: box.rect,
         surface: effectiveSurface,
         hue: descriptor.hue,
+        ...(descriptor.booleanPill === true ? { booleanPill: true } : {}),
         ...(descriptor.diagnosticSeverity !== undefined
           ? { diagnosticSeverity: descriptor.diagnosticSeverity }
           : {}),
@@ -172,6 +183,9 @@ export function compileSceneIR(
           height: extras.kvLabelHeight,
         };
       }
+      if (descriptor.decor === 'fold-chevron') {
+        decorRect = extras?.foldRect ?? decorRect;
+      }
       const quoteEndX =
         descriptor.decor === 'quotes' ? extras?.lastLineEndX : undefined;
       const quoteBaselineY =
@@ -190,14 +204,29 @@ export function compileSceneIR(
         ...(descriptor.decor === 'tag-pill' && descriptor.tagText !== undefined
           ? { label: descriptor.tagText }
           : {}),
+        ...(descriptor.decor === 'fold-chevron'
+          ? { collapsed: descriptor.collapsed === true }
+          : {}),
+      });
+    }
+    if (extras?.foldRect !== undefined && descriptor.decor !== 'fold-chevron') {
+      decors.push({
+        nodeId: box.nodeId,
+        kind: 'fold-chevron',
+        rect: extras.foldRect,
+        hue: descriptor.hue,
+        collapsed: descriptor.collapsed === true,
       });
     }
 
     // 5. Text Run
+    const isCollapsed = extras?.isCollapsed === true;
     if (
-      descriptor.domSlotId === undefined &&
-      descriptor.customPainterId === undefined &&
-      (descriptor.container === undefined || extras?.isEmptyContainer === true)
+      isCollapsed ||
+      (descriptor.domSlotId === undefined &&
+        descriptor.customPainterId === undefined &&
+        (descriptor.container === undefined ||
+          extras?.isEmptyContainer === true))
     ) {
       const text =
         extras?.text ??
@@ -209,6 +238,7 @@ export function compileSceneIR(
         descriptor.surface === 'placeholder' ||
         descriptor.surface === 'error' ||
         extras?.isEmptyContainer === true ||
+        isCollapsed ||
         descriptor.badgeText !== undefined
       ) {
         const baseTextRect = extras?.textRect ?? box.rect;
@@ -255,7 +285,10 @@ export function compileSceneIR(
     }
 
     // 6. DataTable emission
-    if (descriptor.container === 'data-table') {
+    if (
+      descriptor.container === 'data-table' &&
+      extras?.isCollapsed !== true
+    ) {
       const table = arena.getTableRegion(box.nodeId);
       if (table !== undefined && rectsIntersect(table.rect, cullRect)) {
         // Headers
@@ -291,30 +324,28 @@ export function compileSceneIR(
           }
         }
 
-        // Visible rows
+        // Visible rows — arithmetic culling works for virtualized tables too.
         let rStart = 0;
-        {
-          let lo = 0;
-          let hi = table.rowY.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >> 1;
-            const ry = table.rowY[mid];
-            if (ry === undefined) {
-              hi = mid;
-              continue;
-            }
-            if (ry + table.rowHeight <= cullRect.y) {
-              lo = mid + 1;
-            } else {
-              hi = mid;
-            }
+        let rEnd = table.visibleRowCount;
+        if (table.rowStepY > 0) {
+          rStart = Math.max(
+            0,
+            Math.floor((cullRect.y - table.rowsStartY) / table.rowStepY),
+          );
+          if (
+            table.rowsStartY + rStart * table.rowStepY + table.rowHeight <=
+            cullRect.y
+          ) {
+            rStart++;
           }
-          rStart = lo;
+          rEnd = Math.min(
+            table.visibleRowCount,
+            Math.ceil((cullBottom - table.rowsStartY) / table.rowStepY),
+          );
         }
 
-        for (let r = rStart; r < table.rowY.length; r++) {
-          const ry = table.rowY[r];
-          if (ry === undefined) continue;
+        for (let r = rStart; r < rEnd; r++) {
+          const ry = table.rowsStartY + r * table.rowStepY;
           if (ry >= cullBottom) break;
           const rowId = table.rows[r];
           if (rowId === undefined) continue;
@@ -325,8 +356,58 @@ export function compileSceneIR(
             const cw = table.colWidths[c];
             if (cx === undefined || cw === undefined) continue;
             if (cx + cw <= cullRect.x || cx >= cullRight) continue;
-            const cell = table.cellIndex.get(rowId)?.get(col.key);
+
+            let cell: TableCellLayout | undefined;
+            if (!table.virtualized) {
+              cell = table.cellIndex.get(rowId)?.get(col.key);
+            } else {
+              const rect: Rect = {
+                x: cx,
+                y: ry,
+                width: cw,
+                height: table.rowHeight,
+              };
+              if (col.isExtra === true || col.key === TABLE_EXTRA_COL_KEY) {
+                const count = resolveTableExtraCount(table.meta, rowId);
+                cell = {
+                  rowIndex: r,
+                  colIndex: c,
+                  rowId,
+                  colKey: col.key,
+                  text: count > 0 ? `+${count}` : '',
+                  align: col.align ?? 'center',
+                  isGhost: false,
+                  isExtra: true,
+                  ...(count > 0 ? { extraCount: count } : {}),
+                  rect,
+                };
+              } else {
+                const cellNodeId = table.meta.getCellNodeId?.(rowId, col.key);
+                const isGhost =
+                  table.meta.isGhostCell !== undefined
+                    ? table.meta.isGhostCell(rowId, col.key)
+                    : table.meta.getCellNodeId !== undefined
+                      ? cellNodeId === undefined
+                      : false;
+                const text = table.meta.getCellText
+                  ? table.meta.getCellText(rowId, col.key)
+                  : '';
+                cell = {
+                  rowIndex: r,
+                  colIndex: c,
+                  rowId,
+                  colKey: col.key,
+                  ...(cellNodeId !== undefined ? { cellNodeId } : {}),
+                  text,
+                  align: col.align ?? 'left',
+                  isGhost,
+                  isExtra: false,
+                  rect,
+                };
+              }
+            }
             if (cell === undefined) continue;
+
             if (cell.isExtra) {
               if ((cell.extraCount ?? 0) > 0) {
                 frames.push({
@@ -391,6 +472,37 @@ export function compileSceneIR(
           }
         }
 
+        // Footer summary row.
+        if (
+          table.footerRect !== undefined &&
+          table.footerCells !== undefined &&
+          rectsIntersect(table.footerRect, cullRect)
+        ) {
+          for (const fcell of table.footerCells) {
+            if (!rectsIntersect(fcell.rect, cullRect)) continue;
+            const footerHue = fcell.hue ?? descriptor.hue;
+            frames.push({
+              nodeId: table.tableId,
+              rect: fcell.rect,
+              surface: 'bg',
+              hue: footerHue,
+              isFooter: true,
+            });
+            if (fcell.text.length > 0) {
+              textRuns.push({
+                nodeId: table.tableId,
+                rect: paddedRect(fcell.rect),
+                text: fcell.text,
+                hue: footerHue,
+                mono: true,
+                align: fcell.align,
+                multiline: false,
+                colKey: '__footer:' + fcell.colKey,
+              });
+            }
+          }
+        }
+
         // Drill-down bar
         if (
           table.drillDownRect !== undefined &&
@@ -428,52 +540,52 @@ export function compileSceneIR(
           }
         };
 
-        if (table.rowY.length > 0 || table.drillDownRect !== undefined) {
+        if (
+          table.visibleRowCount > 0 ||
+          table.footerRect !== undefined ||
+          table.drillDownRect !== undefined
+        ) {
           addHorizontalLine(table.rect.y + table.headerHeight);
         }
 
         let lineRowStart = 0;
-        {
-          let lo = 0;
-          let hi = table.rowY.length;
-          while (lo < hi) {
-            const mid = (lo + hi) >> 1;
-            const ry = table.rowY[mid];
-            if (ry === undefined) {
-              hi = mid;
-              continue;
-            }
-            if (ry + table.rowHeight < cullRect.y) {
-              lo = mid + 1;
-            } else {
-              hi = mid;
-            }
-          }
-          lineRowStart = lo;
+        let lineRowEnd = 0;
+        if (table.rowStepY > 0) {
+          lineRowStart = Math.max(
+            0,
+            Math.ceil(
+              (cullRect.y - table.rowsStartY - table.rowHeight) /
+                table.rowStepY,
+            ),
+          );
+          const maxRow =
+            Math.floor(
+              (cullBottom - table.rowsStartY - table.rowHeight) /
+                table.rowStepY,
+            ) + 1;
+          lineRowEnd = Math.min(table.visibleRowCount - 1, maxRow);
         }
-        for (
-          let r = lineRowStart;
-          r < table.rowY.length - 1;
-          r++
-        ) {
-          const ry = table.rowY[r];
-          if (ry === undefined) continue;
-          const y = ry + table.rowHeight;
+        for (let r = lineRowStart; r < lineRowEnd; r++) {
+          const y = table.rowsStartY + r * table.rowStepY + table.rowHeight;
           if (y > cullBottom) break;
           addHorizontalLine(y);
         }
 
-        if (table.drillDownRect !== undefined && table.rowY.length > 0) {
+        if (
+          table.drillDownRect !== undefined &&
+          (table.visibleRowCount > 0 || table.footerRect !== undefined)
+        ) {
           addHorizontalLine(table.drillDownRect.y - table.gutterY);
         }
 
-        let dataBottom = table.rect.y + table.headerHeight;
-        if (table.rowY.length > 0) {
-          const lastRowY = table.rowY[table.rowY.length - 1];
-          if (lastRowY !== undefined) {
-            dataBottom = lastRowY + table.rowHeight;
-          }
-        }
+        const dataBottom =
+          table.footerRect !== undefined
+            ? table.footerRect.y + table.footerRect.height
+            : table.visibleRowCount > 0
+              ? table.rowsStartY +
+                (table.visibleRowCount - 1) * table.rowStepY +
+                table.rowHeight
+              : table.rect.y + table.headerHeight;
         for (let c = 0; c < table.colWidths.length - 1; c++) {
           const cx = table.colX[c];
           const cw = table.colWidths[c];

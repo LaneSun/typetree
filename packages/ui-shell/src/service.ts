@@ -4,6 +4,7 @@ import type {
   CommanderItem,
   CommanderOptions,
   ContextMenuRequest,
+  InspectorTabDescriptor,
   ModalRequest,
   SidebarPanel,
   StatusBarItem,
@@ -11,10 +12,14 @@ import type {
   ToastNotice,
   UiShellService,
 } from './contracts.js';
+import { createOverlayPortalManager } from './portal/overlay-portal.js';
 
 export const SIDEBAR_DEFAULT_WIDTH = 220;
 export const SIDEBAR_MIN_WIDTH = 160;
 export const SIDEBAR_MAX_WIDTH = 420;
+export const INSPECTOR_DEFAULT_WIDTH = 264;
+export const INSPECTOR_MIN_WIDTH = 200;
+export const INSPECTOR_MAX_WIDTH = 440;
 export const DEFAULT_TOAST_DURATION_MS = 3200;
 
 const MAX_TOASTS = 5;
@@ -34,6 +39,10 @@ export interface UiShellInternalState {
   readonly modal: ReadonlySignal<ModalRequest | null>;
   readonly toasts: ReadonlySignal<readonly ToastNotice[]>;
   readonly sidebarPanels: ReadonlySignal<readonly SidebarPanel[]>;
+  readonly inspectorOpen: ReadonlySignal<boolean>;
+  readonly inspectorWidth: ReadonlySignal<number>;
+  readonly inspectorActiveTab: ReadonlySignal<string>;
+  readonly inspectorTabs: ReadonlySignal<readonly InspectorTabDescriptor[]>;
   readonly statusItems: ReadonlySignal<readonly StatusBarItem[]>;
   resolveCommander(item: CommanderItem | null): void;
   clearContextMenu(): void;
@@ -62,6 +71,11 @@ function clampSidebarWidth(width: number): number {
   return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, rounded));
 }
 
+export function clampInspectorWidth(width: number): number {
+  const rounded = Math.round(width);
+  return Math.min(INSPECTOR_MAX_WIDTH, Math.max(INSPECTOR_MIN_WIDTH, rounded));
+}
+
 interface OrderedRegistration<T> {
   readonly item: T;
   readonly seq: number;
@@ -84,8 +98,13 @@ export function createUiShellService(
   focusStack: FocusStack,
   theme: ThemeService,
 ): UiShellServiceWithState {
+  const portal = createOverlayPortalManager(focusStack);
   const sidebarOpen = signal(true);
   const sidebarWidth = signal(SIDEBAR_DEFAULT_WIDTH);
+  const inspectorOpen = signal(true);
+  const inspectorWidth = signal(INSPECTOR_DEFAULT_WIDTH);
+  const inspectorActiveTab = signal('inspector');
+  const inspectorTabs = signal<readonly InspectorTabDescriptor[]>([]);
   const commander = signal<ActiveCommanderState | null>(null);
   const contextMenu = signal<ContextMenuRequest | null>(null);
   const modal = signal<ModalRequest | null>(null);
@@ -98,10 +117,12 @@ export function createUiShellService(
   let modalToken = 0;
   let toastSeq = 0;
   let panelSeq = 0;
+  let inspectorTabSeq = 0;
   let statusSeq = 0;
   let disposed = false;
 
   const panelRegistrations: OrderedRegistration<SidebarPanel>[] = [];
+  const inspectorTabRegistrations: OrderedRegistration<InspectorTabDescriptor>[] = [];
   const statusRegistrations: OrderedRegistration<StatusBarItem>[] = [];
   const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
@@ -200,6 +221,31 @@ export function createUiShellService(
     };
   }
 
+  function registerInspectorTab(tab: InspectorTabDescriptor): Disposer {
+    const registration: OrderedRegistration<InspectorTabDescriptor> = {
+      item: tab,
+      seq: ++inspectorTabSeq,
+    };
+    inspectorTabRegistrations.push(registration);
+    inspectorTabs.set(sortedItems(inspectorTabRegistrations));
+    let activeDisposer = true;
+    return () => {
+      if (!activeDisposer) return;
+      activeDisposer = false;
+      const index = inspectorTabRegistrations.indexOf(registration);
+      if (index < 0) return;
+      inspectorTabRegistrations.splice(index, 1);
+      const next = sortedItems(inspectorTabRegistrations);
+      inspectorTabs.set(next);
+      if (
+        inspectorActiveTab.peek() === tab.id &&
+        !next.some((item) => item.id === tab.id)
+      ) {
+        inspectorActiveTab.set(next[0]?.id ?? 'inspector');
+      }
+    };
+  }
+
   function registerStatusItem(item: StatusBarItem): Disposer {
     const registration: OrderedRegistration<StatusBarItem> = {
       item,
@@ -269,11 +315,16 @@ export function createUiShellService(
     resolveCommander(null);
     closeContextMenu();
     closeModal();
+    portal.dispose();
   }
 
   const internal: UiShellInternalState = {
     sidebarOpen,
     sidebarWidth,
+    inspectorOpen,
+    inspectorWidth,
+    inspectorActiveTab,
+    inspectorTabs,
     commander,
     contextMenu,
     modal,
@@ -289,8 +340,12 @@ export function createUiShellService(
   const service: UiShellServiceWithState = {
     focusStack,
     theme,
+    portal,
     sidebarOpen,
     sidebarWidth,
+    inspectorOpen,
+    inspectorWidth,
+    inspectorActiveTab,
     setSidebarOpen(open: boolean): void {
       sidebarOpen.set(open);
     },
@@ -301,12 +356,27 @@ export function createUiShellService(
       if (!Number.isFinite(width)) return;
       sidebarWidth.set(clampSidebarWidth(width));
     },
+    setInspectorOpen(open: boolean): void {
+      inspectorOpen.set(open);
+    },
+    toggleInspector(): void {
+      inspectorOpen.set(!inspectorOpen.peek());
+    },
+    setInspectorWidth(width: number): void {
+      if (!Number.isFinite(width)) return;
+      inspectorWidth.set(clampInspectorWidth(width));
+    },
+    setInspectorActiveTab(tabId: string): void {
+      if (tabId.length === 0) return;
+      inspectorActiveTab.set(tabId);
+    },
     openCommander,
     openContextMenu,
     closeContextMenu,
     openModal,
     closeModal,
     registerSidebarPanel,
+    registerInspectorTab,
     registerStatusItem,
     notify,
     internal,

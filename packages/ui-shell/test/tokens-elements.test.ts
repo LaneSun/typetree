@@ -675,6 +675,23 @@ const REQUIRED_ICON_NAMES = [
   'eye',
   'maximize',
   'minimize',
+  'external-link',
+  'calendar',
+  'clock',
+  'chevron-left',
+  'chevron-up',
+  'chevrons-left',
+  'chevrons-right',
+  'grip-vertical',
+  'plug',
+  'diff',
+  'settings',
+  'help',
+  'download',
+  'upload',
+  'replace',
+  'folder-minus',
+  'folder-plus',
 ] as const;
 
 function assertValidSvgPath(path: string): void {
@@ -686,8 +703,8 @@ function assertValidSvgPath(path: string): void {
 }
 
 describe('icons', () => {
-  it('defines all 40 required icon paths as valid SVG path strings', () => {
-    expect(REQUIRED_ICON_NAMES).toHaveLength(40);
+  it('defines all 57 required icon paths as valid SVG path strings', () => {
+    expect(REQUIRED_ICON_NAMES).toHaveLength(57);
     expect(Object.keys(ICON_PATHS).sort()).toEqual(
       [...REQUIRED_ICON_NAMES].sort(),
     );
@@ -928,6 +945,13 @@ const EXPECTED_TAGS = [
   'tt-badge',
   'tt-chip',
   'tt-popover',
+  'tt-combobox',
+  'tt-toggle',
+  'tt-segmented',
+  'tt-number-input',
+  'tt-color-picker',
+  'tt-datetime-picker',
+  'tt-code-editor',
 ] as const;
 
 function createMockRegistry() {
@@ -948,13 +972,13 @@ function createMockRegistry() {
 }
 
 describe('registerAllElements', () => {
-  it('registers all 7 custom element tags with their constructors', () => {
+  it('registers all 14 custom element tags with their constructors', () => {
     const { registry, entries, define, get } = createMockRegistry();
 
     registerAllElements(registry);
 
-    expect(define).toHaveBeenCalledTimes(7);
-    expect(get).toHaveBeenCalledTimes(7);
+    expect(define).toHaveBeenCalledTimes(14);
+    expect(get).toHaveBeenCalledTimes(14);
     expect([...entries.keys()]).toEqual([...EXPECTED_TAGS]);
     expect(entries.get('tt-icon')).toBe(TtIconElement);
     expect(entries.get('tt-button')).toBe(TtButtonElement);
@@ -972,9 +996,9 @@ describe('registerAllElements', () => {
     registerAllElements(registry);
     registerAllElements(registry);
 
-    expect(define).toHaveBeenCalledTimes(7);
-    expect(get).toHaveBeenCalledTimes(14);
-    expect(entries.size).toBe(7);
+    expect(define).toHaveBeenCalledTimes(14);
+    expect(get).toHaveBeenCalledTimes(28);
+    expect(entries.size).toBe(14);
     expect([...entries.keys()]).toEqual([...EXPECTED_TAGS]);
   });
 

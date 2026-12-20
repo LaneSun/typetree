@@ -1,7 +1,13 @@
 export * from './contracts.js';
 export * from './tokens/theme-service.js';
 export * from './tokens/icons.js';
+export * from './portal/overlay-portal.js';
 export * from './elements/register.js';
+export * from './pickers/color-math.js';
+export * from './pickers/color-popover.js';
+export * from './pickers/datetime-popover.js';
+export * from './editors/highlighters.js';
+export * from './diff/myers-diff.js';
 export * from './overlays/fuzzy.js';
 export * from './overlays/focus-bridge.js';
 export * from './service.js';
@@ -10,9 +16,13 @@ export * from './showcase/demo-scene.js';
 
 export { default as Commander } from './overlays/Commander.svelte';
 export { default as ContextMenu } from './overlays/ContextMenu.svelte';
+export { default as DiffModal } from './overlays/DiffModal.svelte';
 export { default as ModalHost } from './overlays/ModalHost.svelte';
 export { default as ToastHost } from './overlays/ToastHost.svelte';
 export { default as Header } from './workbench/Header.svelte';
+export { default as TabBar } from './workbench/TabBar.svelte';
+export { default as BreadcrumbBar } from './workbench/BreadcrumbBar.svelte';
+export { default as InspectorDock } from './workbench/InspectorDock.svelte';
 export { default as Sidebar } from './workbench/Sidebar.svelte';
 export { default as TimelinePanel } from './workbench/TimelinePanel.svelte';
 export { default as FileMenuPanel } from './workbench/FileMenuPanel.svelte';

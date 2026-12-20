@@ -15,6 +15,13 @@
     onDiagnosticClick?: () => void;
     onToggleTheme?: () => void;
     onToggleLocale?: () => void;
+    zoomPercent?: number;
+    onZoomIn?: () => void;
+    onZoomOut?: () => void;
+    onZoomReset?: () => void;
+    onZoomFit?: () => void;
+    inspectorOpen?: boolean;
+    onToggleInspector?: () => void;
   }
 
   let {
@@ -30,6 +37,13 @@
     onDiagnosticClick,
     onToggleTheme,
     onToggleLocale,
+    zoomPercent = 100,
+    onZoomIn,
+    onZoomOut,
+    onZoomReset,
+    onZoomFit,
+    inspectorOpen,
+    onToggleInspector,
   }: Props = $props();
 
   const leftItems = $derived(items.filter((item) => item.align === 'left'));
@@ -40,6 +54,15 @@
   );
   const frameSlow = $derived(frameMs > 16.6);
   const hasDiagnostics = $derived(diagnosticCount > 0);
+  const showZoomPill = $derived(
+    onZoomIn !== undefined ||
+      onZoomOut !== undefined ||
+      onZoomReset !== undefined ||
+      onZoomFit !== undefined,
+  );
+  const displayZoom = $derived(
+    Math.round(Number.isFinite(zoomPercent) ? zoomPercent : 100),
+  );
 
   function hueStyle(hue: StatusBarItem['hue']): string | undefined {
     if (hue === undefined) return undefined;
@@ -98,6 +121,43 @@
       {@render statusEntry(item)}
     {/each}
 
+    {#if showZoomPill}
+      <div class="tt-zoom-pill" role="group" aria-label="Zoom controls">
+        <button
+          type="button"
+          class="tt-zoom-seg"
+          aria-label="Zoom out"
+          title="Zoom out"
+          disabled={!onZoomOut}
+          onclick={() => onZoomOut?.()}
+        >−</button>
+        <button
+          type="button"
+          class="tt-zoom-seg tt-zoom-seg--value"
+          aria-label="Reset zoom"
+          title="Reset zoom"
+          disabled={!onZoomReset}
+          onclick={() => onZoomReset?.()}
+        >{displayZoom}%</button>
+        <button
+          type="button"
+          class="tt-zoom-seg"
+          aria-label="Zoom in"
+          title="Zoom in"
+          disabled={!onZoomIn}
+          onclick={() => onZoomIn?.()}
+        >+</button>
+        <button
+          type="button"
+          class="tt-zoom-seg"
+          aria-label="Fit to view"
+          title="Fit to view"
+          disabled={!onZoomFit}
+          onclick={() => onZoomFit?.()}
+        >Fit</button>
+      </div>
+    {/if}
+
     <button
       type="button"
       class={`tt-status-item tt-status-item--button tt-status-diag${hasDiagnostics ? ' tt-status-diag--error' : ' tt-status-diag--ok'}`}
@@ -153,6 +213,21 @@
       </span>
       <span class="tt-status-text">{isDark ? 'Dark' : 'Light'}</span>
     </button>
+
+    {#if onToggleInspector !== undefined}
+      <button
+        type="button"
+        class={`tt-status-item tt-status-item--button tt-status-inspector${inspectorOpen === true ? ' tt-status-inspector--active' : ''}`}
+        aria-label="Toggle inspector"
+        aria-pressed={inspectorOpen === true}
+        title="Toggle inspector"
+        onclick={() => onToggleInspector?.()}
+      >
+        <span class="tt-status-icon tt-status-icon--mirror" aria-hidden="true">
+          {@html renderIconSvg('sidebar', 12)}
+        </span>
+      </button>
+    {/if}
   </div>
 </footer>
 
@@ -347,5 +422,79 @@
 
   .tt-status-theme {
     color: var(--tt-fg-muted);
+  }
+
+  .tt-zoom-pill {
+    display: inline-flex;
+    align-items: stretch;
+    flex: 0 0 auto;
+    height: 16px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-sunken);
+    overflow: hidden;
+    box-shadow: none;
+  }
+
+  .tt-zoom-seg {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    min-width: 16px;
+    height: 100%;
+    padding: 0 4px;
+    margin: 0;
+    box-sizing: border-box;
+    border: 0;
+    border-right: 1px solid var(--tt-border);
+    background: transparent;
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-sans, system-ui, sans-serif);
+    font-size: 10px;
+    line-height: 14px;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-zoom-seg:last-child {
+    border-right: 0;
+  }
+
+  .tt-zoom-seg--value {
+    min-width: 34px;
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-variant-numeric: tabular-nums;
+    color: var(--tt-fg);
+  }
+
+  .tt-zoom-seg:hover:not(:disabled) {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-zoom-seg:focus-visible {
+    outline: 1px solid var(--tt-focus-ring);
+    outline-offset: -1px;
+  }
+
+  .tt-zoom-seg:disabled {
+    color: var(--tt-fg-disabled);
+    cursor: default;
+  }
+
+  .tt-status-inspector {
+    color: var(--tt-fg-muted);
+  }
+
+  .tt-status-inspector--active {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-status-icon--mirror {
+    transform: scaleX(-1);
   }
 </style>

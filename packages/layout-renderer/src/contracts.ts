@@ -84,7 +84,8 @@ export type FrameDecorKind =
   | 'abracket'
   | 'quotes'
   | 'arrow'
-  | 'tag-pill';
+  | 'tag-pill'
+  | 'fold-chevron';
 
 export type ContainerKind =
   | 'kv-grid'
@@ -109,6 +110,13 @@ export interface TableColumnDef {
   readonly isExtra?: boolean;
 }
 
+export interface TableFooterCell {
+  readonly text: string;
+  readonly align?: TextAlign;
+  readonly hue?: HueRef;
+  readonly tooltip?: string;
+}
+
 export interface DataTableMeta {
   readonly columns: readonly TableColumnDef[];
   readonly rowIds: readonly NodeId[];
@@ -117,9 +125,12 @@ export interface DataTableMeta {
   readonly sortKey?: string;
   readonly sortDir?: 'asc' | 'desc';
   readonly extraCounts?: ReadonlyMap<NodeId, number>;
+  readonly getExtraCount?: (rowId: NodeId) => number;
   readonly getCellNodeId?: (rowId: NodeId, colKey: string) => NodeId | undefined;
   readonly getCellText?: (rowId: NodeId, colKey: string) => string;
   readonly isGhostCell?: (rowId: NodeId, colKey: string) => boolean;
+  readonly footerSummary?: Readonly<Record<string, TableFooterCell>>;
+  readonly footerHeight?: number;
 }
 
 export interface PrimitiveDescriptor {
@@ -145,6 +156,10 @@ export interface PrimitiveDescriptor {
   readonly domSlotId?: string; // Level C DOM slot hook
   readonly badgeText?: string;
   readonly diagnosticSeverity?: 'error' | 'warning';
+  readonly collapsible?: boolean;
+  readonly collapsed?: boolean;
+  readonly collapsedSummary?: string;
+  readonly booleanPill?: boolean;
 }
 
 export type NodeDescriber = (
@@ -199,6 +214,8 @@ export interface SceneFrameRect {
   readonly hue: HueRef;
   readonly isGhost?: boolean;
   readonly isHeader?: boolean;
+  readonly isFooter?: boolean;
+  readonly booleanPill?: boolean;
   readonly diagnosticSeverity?: 'error' | 'warning';
   readonly customPainterId?: string;
 }
@@ -212,6 +229,7 @@ export interface SceneDecor {
   readonly lastLineEndX?: number;
   readonly lastLineBaselineY?: number;
   readonly label?: string;
+  readonly collapsed?: boolean;
 }
 
 export interface SceneTextRun {
@@ -286,7 +304,19 @@ export type HitTarget =
     }
   | { readonly kind: 'table-header'; readonly tableId: NodeId; readonly colKey: string; readonly rect: Rect }
   | { readonly kind: 'extra-badge'; readonly tableId: NodeId; readonly rowId: NodeId; readonly rect: Rect }
-  | { readonly kind: 'drill-down'; readonly nodeId: NodeId; readonly rect: Rect };
+  | { readonly kind: 'drill-down'; readonly nodeId: NodeId; readonly rect: Rect }
+  | { readonly kind: 'fold-toggle'; readonly nodeId: NodeId; readonly collapsed: boolean; readonly rect: Rect }
+  | {
+      readonly kind: 'table-col-resize';
+      readonly tableId: NodeId;
+      readonly colKey: string;
+      readonly colIndex: number;
+      readonly currentWidth: number;
+      readonly minWidth: number;
+      readonly maxWidth: number;
+      readonly rect: Rect;
+    }
+  | { readonly kind: 'table-summary'; readonly tableId: NodeId; readonly colKey: string; readonly rect: Rect };
 
 export interface LayoutNodeBox {
   readonly nodeId: NodeId;
@@ -335,6 +365,12 @@ export interface OverlayCursorVisual {
   readonly focused: boolean;
 }
 
+export interface ColResizeGuide {
+  readonly x: number;
+  readonly y1: number;
+  readonly y2: number;
+}
+
 export interface OverlayState {
   readonly range: OverlayRangeVisual | null;
   readonly cursor: OverlayCursorVisual | null;
@@ -342,6 +378,23 @@ export interface OverlayState {
   readonly activeHandle: HandleKind | null;
   readonly searchHighlights: readonly Rect[];
   readonly activeSearchHighlight: Rect | null;
+  readonly colResizeGuide?: ColResizeGuide | null;
+}
+
+export interface InlineCompletionItem {
+  readonly label: string;
+  readonly insertText: string;
+  readonly detail?: string;
+  readonly badge?: string;
+  readonly kind?: 'key' | 'value' | 'snippet';
+}
+
+export interface InlineNumericStep {
+  readonly step: number;
+  readonly min?: number;
+  readonly max?: number;
+  readonly integer?: boolean;
+  readonly bigint?: boolean;
 }
 
 export interface InlineEditRequest {
@@ -356,6 +409,11 @@ export interface InlineEditRequest {
   readonly onCommit: (nextText: string) => void;
   readonly onCancel?: () => void;
   readonly onHeightChange?: (nextHeight: number) => void;
+  readonly numericStep?: InlineNumericStep;
+  readonly completions?: (query: string) => readonly InlineCompletionItem[];
+  readonly onAcceptCompletion?: (item: InlineCompletionItem) => void;
+  readonly onTabCommit?: (direction: 1 | -1, nextText: string) => void;
+  readonly portalRoot?: HTMLElement;
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +481,11 @@ export interface ViewportControllerCallbacks {
   onDrillDown?(nodeId: NodeId): void;
   onExtraBadgeClick?(tableId: NodeId, rowId: NodeId, rect: Rect): void;
   onTableHeaderClick?(tableId: NodeId, colKey: string, rect: Rect): void;
+  onFoldToggle?(nodeId: NodeId, collapsed: boolean, recursive?: boolean): void;
+  onTableColumnResize?(tableId: NodeId, colKey: string, previewWidth: number): void;
+  onTableColumnResizeCommit?(tableId: NodeId, colKey: string, finalWidth: number): void;
+  onTableColumnAutoFit?(tableId: NodeId, colKey: string): void;
+  onTableSummaryClick?(tableId: NodeId, colKey: string, rect: Rect): void;
   onFocusStack?: FocusStack;
 }
 

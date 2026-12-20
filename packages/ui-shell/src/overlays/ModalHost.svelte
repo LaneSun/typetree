@@ -10,8 +10,15 @@
   import { untrack } from 'svelte';
   import { FocusLayer } from '@typetree/core';
   import type { FocusKeyEvent, FocusStack } from '@typetree/core';
-  import type { ModalRequest } from '../contracts.js';
+  import type { CommanderItem, ModalRequest } from '../contracts.js';
+  import { TtCodeEditorElement } from '../elements/tt-code-editor.js';
   import { renderIconSvg } from '../tokens/icons.js';
+  import DiffModal from './DiffModal.svelte';
+  import {
+    filterCommanderItems,
+    fuzzyScore,
+    splitHighlightSegments,
+  } from './fuzzy.js';
 
   interface Props {
     request: ModalRequest | null;
@@ -41,29 +48,98 @@
 
   type ShortcutRow =
     | { readonly kind: 'group'; readonly label: string }
-    | { readonly kind: 'entry'; readonly entry: ShortcutEntry };
+    | {
+        readonly kind: 'entry';
+        readonly entry: ShortcutEntry;
+        readonly ranges: readonly [number, number][];
+        readonly keyRanges: readonly [number, number][];
+      };
 
   let pasteText = $state(untrack(() => request?.initialText ?? ''));
+  let codeText = $state(
+    untrack(() =>
+      request?.kind === 'code' ? (request.initialText ?? '') : '',
+    ),
+  );
+  let inputText = $state(
+    untrack(() =>
+      request?.kind === 'input' ? (request.initialText ?? '') : '',
+    ),
+  );
+  let shortcutQuery = $state('');
   let customHostEl: HTMLDivElement | undefined = $state();
   let textareaEl: HTMLTextAreaElement | undefined = $state();
+  let codeHostEl: HTMLDivElement | undefined = $state();
+  let codeEditorEl = $state<TtCodeEditorElement | undefined>();
+  let inputEl: HTMLInputElement | undefined = $state();
+  let shortcutInputEl: HTMLInputElement | undefined = $state();
 
   let settled = false;
 
   const effectiveShortcuts = $derived(shortcuts ?? DEFAULT_SHORTCUTS);
 
+  const shortcutCommanderItems = $derived.by((): readonly CommanderItem[] =>
+    effectiveShortcuts.map((entry, index) => ({
+      id: `shortcut:${index}`,
+      label: entry.description,
+      category: entry.group,
+      keywords: [entry.keys],
+    })),
+  );
+
+  const shortcutEntriesById = $derived.by((): ReadonlyMap<string, ShortcutEntry> => {
+    const map = new Map<string, ShortcutEntry>();
+    for (let index = 0; index < effectiveShortcuts.length; index++) {
+      const entry = effectiveShortcuts[index];
+      if (entry !== undefined) {
+        map.set(`shortcut:${index}`, entry);
+      }
+    }
+    return map;
+  });
+
   const shortcutRows = $derived.by((): ShortcutRow[] => {
+    const matches = filterCommanderItems(shortcutCommanderItems, shortcutQuery);
     const rows: ShortcutRow[] = [];
     let lastGroup: string | undefined;
-    for (const entry of effectiveShortcuts) {
+    const trimmedQuery = shortcutQuery.trim();
+    for (const match of matches) {
+      const entry = shortcutEntriesById.get(match.item.id);
+      if (entry === undefined) continue;
       if (entry.group !== undefined && entry.group !== lastGroup) {
         rows.push({ kind: 'group', label: entry.group });
         lastGroup = entry.group;
       } else if (entry.group === undefined) {
         lastGroup = undefined;
       }
-      rows.push({ kind: 'entry', entry });
+      const keyRanges: readonly [number, number][] =
+        trimmedQuery.length > 0
+          ? fuzzyScore(trimmedQuery, entry.keys).ranges
+          : [];
+      rows.push({
+        kind: 'entry',
+        entry,
+        ranges: match.ranges,
+        keyRanges,
+      });
     }
     return rows;
+  });
+
+  const codeError = $derived.by((): string | null => {
+    const req = request;
+    if (req === null || req.kind !== 'code' || req.validate === undefined) {
+      return null;
+    }
+    return req.validate(codeText);
+  });
+
+  const inputError = $derived.by((): string | null => {
+    const req = request;
+    if (req === null || req.kind !== 'input' || req.validate === undefined) {
+      return null;
+    }
+    return req.validate(inputText);
   });
 
   const showCustomFooter = $derived.by(() => {
@@ -76,6 +152,30 @@
         req.onConfirm ||
         req.onExtra,
     );
+  });
+
+  function defaultModalWidth(kind: ModalRequest['kind']): number {
+    switch (kind) {
+      case 'diff':
+        return 760;
+      case 'code':
+        return 620;
+      case 'shortcuts':
+        return 520;
+      default:
+        return 480;
+    }
+  }
+
+  const dialogStyle = $derived.by(() => {
+    const req = request;
+    if (req === null) return '';
+    const raw = req.width;
+    const width =
+      raw !== undefined && Number.isFinite(raw) && raw > 0
+        ? raw
+        : defaultModalWidth(req.kind);
+    return `width: min(${width}px, calc(100vw - 24px))`;
   });
 
   function settle(action: 'confirm' | 'extra' | 'cancel', payload?: string): void {
@@ -120,11 +220,22 @@
       }
       return false;
     }
-    if (req.kind === 'shortcuts') {
-      if (ev.key === 'Enter') {
-        handleCancel();
+    if (req.kind === 'code') {
+      if ((ev.ctrlKey === true || ev.metaKey === true) && ev.key === 'Enter') {
+        if (codeError === null) handleConfirm(codeText);
+        return true;
       }
-      return true;
+      return false;
+    }
+    if (req.kind === 'input') {
+      if (ev.key === 'Enter') {
+        if (inputError === null) handleConfirm(inputText);
+        return true;
+      }
+      return false;
+    }
+    if (req.kind === 'shortcuts') {
+      return false;
     }
     if (req.kind === 'confirm') {
       if (ev.key === 'Enter') {
@@ -132,7 +243,6 @@
       }
       return true;
     }
-    // custom: let plugin inputs receive their keys normally
     return false;
   }
 
@@ -146,10 +256,16 @@
     settled = false;
     if (req.kind === 'paste') {
       pasteText = req.initialText ?? '';
+    } else if (req.kind === 'code') {
+      codeText = req.initialText ?? '';
+    } else if (req.kind === 'input') {
+      inputText = req.initialText ?? '';
+    } else if (req.kind === 'shortcuts') {
+      shortcutQuery = '';
     }
     const dispose = focusStack.push({
       id: `ui-shell:modal:${req.id}`,
-      layer: FocusLayer.Overlay,
+      layer: FocusLayer.Modal ?? FocusLayer.Overlay,
       onKey: handleKey,
       onCancel: handleCancel,
     });
@@ -158,14 +274,24 @@
     };
   });
 
-  // Auto-focus paste textarea.
+  // Auto-focus paste, input, and shortcut filter fields.
   $effect(() => {
     const req = request;
-    if (req === null || req.kind !== 'paste') return;
-    queueMicrotask(() => {
-      textareaEl?.focus();
-      textareaEl?.select();
-    });
+    if (req === null) return;
+    if (req.kind === 'paste') {
+      queueMicrotask(() => {
+        textareaEl?.focus();
+        textareaEl?.select();
+      });
+    } else if (req.kind === 'input') {
+      queueMicrotask(() => {
+        inputEl?.focus();
+      });
+    } else if (req.kind === 'shortcuts') {
+      queueMicrotask(() => {
+        shortcutInputEl?.focus();
+      });
+    }
   });
 
   // Mount plugin content for custom modals and clean it up on teardown.
@@ -181,6 +307,87 @@
     };
   });
 
+  function ensureCodeEditorRegistered(): boolean {
+    if (typeof customElements === 'undefined') return false;
+    if (customElements.get('tt-code-editor') !== undefined) return true;
+    try {
+      customElements.define('tt-code-editor', TtCodeEditorElement);
+    } catch {
+      // Another registration may have won the race.
+    }
+    return customElements.get('tt-code-editor') !== undefined;
+  }
+
+  // Mount the code editor element into its host container.
+  $effect(() => {
+    const req = request;
+    const host = codeHostEl;
+    if (req === null || req.kind !== 'code' || host === undefined) return;
+    if (typeof document === 'undefined') return;
+    if (!ensureCodeEditorRegistered()) return;
+
+    const editor = document.createElement('tt-code-editor') as TtCodeEditorElement;
+    editor.setAttribute('aria-label', req.title);
+    editor.value = untrack(() => codeText);
+    editor.language = req.language ?? 'plain';
+    editor.placeholder = req.placeholder ?? '';
+    editor.validate = req.validate ?? null;
+    editor.readOnly = false;
+
+    const onInput = (): void => {
+      codeText = editor.value;
+    };
+    const onSubmit = (event: Event): void => {
+      const detail = (event as CustomEvent<{ readonly value?: string }>).detail;
+      const value =
+        detail !== undefined && typeof detail.value === 'string'
+          ? detail.value
+          : editor.value;
+      if (codeText !== value) {
+        codeText = value;
+      }
+      const validation = req.validate ? req.validate(value) : null;
+      if (validation === null) {
+        handleConfirm(value);
+      }
+    };
+
+    editor.addEventListener('input', onInput);
+    editor.addEventListener('tt-submit', onSubmit);
+    host.replaceChildren(editor);
+    codeEditorEl = editor;
+    queueMicrotask(() => {
+      if (editor.isConnected) editor.focus();
+    });
+
+    return () => {
+      editor.removeEventListener('input', onInput);
+      editor.removeEventListener('tt-submit', onSubmit);
+      if (codeEditorEl === editor) {
+        codeEditorEl = undefined;
+      }
+      if (editor.parentElement === host) {
+        host.replaceChildren();
+      }
+    };
+  });
+
+  // Keep the mounted code editor properties in sync with modal state.
+  $effect(() => {
+    const req = request;
+    const editor = codeEditorEl;
+    if (req === null || req.kind !== 'code' || editor === undefined) return;
+    const value = codeText;
+    if (editor.value !== value) {
+      editor.value = value;
+    }
+    editor.language = req.language ?? 'plain';
+    editor.placeholder = req.placeholder ?? '';
+    editor.error = codeError;
+    editor.validate = req.validate ?? null;
+    editor.setAttribute('aria-label', req.title);
+  });
+
   function handleBackdropClick(ev: MouseEvent): void {
     if (ev.target === ev.currentTarget) handleCancel();
   }
@@ -194,7 +401,8 @@
     onclick={handleBackdropClick}
   >
     <div
-      class={`tt-modal-dialog${request.kind === 'shortcuts' ? ' tt-modal-dialog--shortcuts' : ''}`}
+      class="tt-modal-dialog"
+      style={dialogStyle}
       role="dialog"
       tabindex="-1"
       aria-modal="true"
@@ -222,26 +430,115 @@
           {/if}
           <textarea
             class="tt-modal-textarea"
+            data-tt-text-input="true"
             bind:this={textareaEl}
             bind:value={pasteText}
             spellcheck="false"
             aria-label={request.title}
           ></textarea>
         {:else if request.kind === 'shortcuts'}
-          <div class="tt-shortcut-grid" role="list">
-            {#each shortcutRows as row}
-              {#if row.kind === 'group'}
-                <div class="tt-shortcut-group" role="presentation">{row.label}</div>
-              {:else}
-                <div class="tt-shortcut-row" role="listitem">
-                  <span class="tt-shortcut-desc">{row.entry.description}</span>
-                  <kbd class="tt-shortcut-keys">{row.entry.keys}</kbd>
-                </div>
-              {/if}
-            {/each}
+          <div class="tt-shortcut-search">
+            <span class="tt-shortcut-search-icon" aria-hidden="true">
+              {@html renderIconSvg('search', 14)}
+            </span>
+            <input
+              class="tt-shortcut-search-input"
+              type="text"
+              data-tt-text-input="true"
+              bind:this={shortcutInputEl}
+              bind:value={shortcutQuery}
+              spellcheck="false"
+              autocomplete="off"
+              placeholder="Filter shortcuts…"
+              aria-label="Filter shortcuts"
+            />
           </div>
+          {#if shortcutRows.length === 0}
+            <div class="tt-shortcut-empty">No matching shortcuts</div>
+          {:else}
+            <div class="tt-shortcut-grid" role="list">
+              {#each shortcutRows as row}
+                {#if row.kind === 'group'}
+                  <div class="tt-shortcut-group" role="presentation">{row.label}</div>
+                {:else}
+                  <div class="tt-shortcut-row" role="listitem">
+                    <span class="tt-shortcut-desc">
+                      <span class="tt-shortcut-desc-label">
+                        {#each splitHighlightSegments(row.entry.description, row.ranges) as segment}
+                          {#if segment.matched}
+                            <mark class="tt-shortcut-hl">{segment.text}</mark>
+                          {:else}
+                            {segment.text}
+                          {/if}
+                        {/each}
+                      </span>
+                    </span>
+                    <kbd class="tt-shortcut-keys">
+                      <span class="tt-shortcut-keys-label">
+                        {#each splitHighlightSegments(row.entry.keys, row.keyRanges) as segment}
+                          {#if segment.matched}
+                            <mark class="tt-shortcut-hl">{segment.text}</mark>
+                          {:else}
+                            {segment.text}
+                          {/if}
+                        {/each}
+                      </span>
+                    </kbd>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
         {:else if request.kind === 'confirm'}
           <div class="tt-modal-message">{request.message ?? ''}</div>
+        {:else if request.kind === 'code'}
+          {#if request.message}
+            <div class="tt-modal-message tt-modal-message--hint">
+              {request.message}
+            </div>
+          {/if}
+          <div class="tt-modal-code-host" bind:this={codeHostEl}></div>
+        {:else if request.kind === 'input'}
+          {#if request.message}
+            <div class="tt-modal-message tt-modal-message--hint">
+              {request.message}
+            </div>
+          {/if}
+          <input
+            class={`tt-modal-input${inputError !== null ? ' tt-modal-input--invalid' : ''}`}
+            type="text"
+            data-tt-text-input="true"
+            bind:this={inputEl}
+            bind:value={inputText}
+            spellcheck="false"
+            autocomplete="off"
+            placeholder={request.placeholder ?? ''}
+            aria-label={request.title}
+            aria-invalid={inputError !== null ? 'true' : undefined}
+            onkeydown={(ev) => {
+              if (ev.key === 'Enter') {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (inputError === null) handleConfirm(inputText);
+              }
+            }}
+          />
+          {#if inputError !== null}
+            <div class="tt-modal-error" role="alert">{inputError}</div>
+          {/if}
+        {:else if request.kind === 'diff'}
+          <DiffModal
+            before={request.diffBefore ?? ''}
+            after={request.diffAfter ?? ''}
+            fileName={request.diffFileName}
+            summaryTags={request.diffSummaryTags}
+            confirmLabel={request.confirmLabel}
+            revertLabel={request.extraLabel}
+            cancelLabel={request.cancelLabel}
+            onSave={() => handleConfirm(request.diffAfter)}
+            onRevert={request.onExtra ? handleExtra : undefined}
+            onCancel={handleCancel}
+          />
         {:else}
           <div class="tt-modal-custom-host" bind:this={customHostEl}></div>
         {/if}
@@ -302,6 +599,44 @@
             {request.confirmLabel ?? 'Confirm'}
           </button>
         </div>
+      {:else if request.kind === 'code'}
+        <div class="tt-modal-footer">
+          <span class="tt-modal-hint">Ctrl/⌘ + Enter</span>
+          <button
+            type="button"
+            class="tt-modal-btn"
+            onclick={handleCancel}
+          >
+            {request.cancelLabel ?? 'Cancel'}
+          </button>
+          <button
+            type="button"
+            class="tt-modal-btn tt-modal-btn--primary"
+            disabled={codeError !== null}
+            onclick={() => handleConfirm(codeText)}
+          >
+            {request.confirmLabel ?? 'Confirm'}
+          </button>
+        </div>
+      {:else if request.kind === 'input'}
+        <div class="tt-modal-footer">
+          <span class="tt-modal-hint">Enter</span>
+          <button
+            type="button"
+            class="tt-modal-btn"
+            onclick={handleCancel}
+          >
+            {request.cancelLabel ?? 'Cancel'}
+          </button>
+          <button
+            type="button"
+            class="tt-modal-btn tt-modal-btn--primary"
+            disabled={inputError !== null}
+            onclick={() => handleConfirm(inputText)}
+          >
+            {request.confirmLabel ?? 'Confirm'}
+          </button>
+        </div>
       {:else if request.kind === 'custom' && showCustomFooter}
         <div class="tt-modal-footer">
           {#if request.cancelLabel || request.onConfirm}
@@ -357,16 +692,12 @@
     max-height: min(78vh, 560px);
     overflow: hidden;
     box-sizing: border-box;
-    border: 1px solid var(--tt-border-strong, oklch(0.36 0.01 250));
+    border: 1px solid var(--tt-border-strong);
     border-radius: var(--tt-radius, 2px);
-    background: var(--tt-bg-elevated, oklch(0.22 0.008 250));
-    color: var(--tt-fg, oklch(0.82 0.008 250));
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg);
     box-shadow: none;
-    font-family: var(--tt-font-sans, system-ui, sans-serif);
-  }
-
-  .tt-modal-dialog--shortcuts {
-    width: min(520px, calc(100vw - 24px));
+    font-family: var(--tt-font-sans);
   }
 
   .tt-modal-header {
@@ -378,7 +709,7 @@
     height: 28px;
     padding: 0 4px 0 8px;
     box-sizing: border-box;
-    border-bottom: 1px solid var(--tt-border, oklch(0.30 0.01 250));
+    border-bottom: 1px solid var(--tt-border);
     font-size: 12px;
   }
 
@@ -388,7 +719,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font-weight: 600;
-    color: var(--tt-fg-bright, oklch(0.94 0.006 250));
+    color: var(--tt-fg-bright);
   }
 
   .tt-modal-close {
@@ -401,14 +732,14 @@
     border: 0;
     border-radius: var(--tt-radius, 2px);
     background: transparent;
-    color: var(--tt-fg-muted, oklch(0.65 0.006 250));
+    color: var(--tt-fg-muted);
     cursor: pointer;
     box-shadow: none;
   }
 
   .tt-modal-close:hover {
-    background: var(--tt-selection-fill, oklch(0.62 0.16 240 / 0.22));
-    color: var(--tt-fg-bright, oklch(0.94 0.006 250));
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
   }
 
   .tt-modal-close :global(svg) {
@@ -432,11 +763,11 @@
     max-height: 42vh;
     padding: 6px 8px;
     box-sizing: border-box;
-    border: 1px solid var(--tt-border-strong, oklch(0.36 0.01 250));
+    border: 1px solid var(--tt-border-strong);
     border-radius: var(--tt-radius, 2px);
-    background: var(--tt-bg-sunken, oklch(0.19 0.008 250));
-    color: var(--tt-fg-bright, oklch(0.94 0.006 250));
-    font-family: var(--tt-font-mono, monospace);
+    background: var(--tt-bg-sunken);
+    color: var(--tt-fg-bright);
+    font-family: var(--tt-font-mono);
     font-size: 12px;
     line-height: 18px;
     resize: vertical;
@@ -445,7 +776,50 @@
   }
 
   .tt-modal-textarea:focus {
-    border-color: var(--tt-selection, oklch(0.68 0.16 240));
+    border-color: var(--tt-selection);
+  }
+
+  .tt-modal-input {
+    display: block;
+    width: 100%;
+    height: 24px;
+    padding: 0 8px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-sunken);
+    color: var(--tt-fg-bright);
+    font-family: var(--tt-font-mono);
+    font-size: 12px;
+    line-height: 22px;
+    outline: none;
+    box-shadow: none;
+  }
+
+  .tt-modal-input::placeholder {
+    color: var(--tt-fg-muted);
+  }
+
+  .tt-modal-input:focus {
+    border-color: var(--tt-focus-ring, var(--tt-cursor-accent));
+  }
+
+  .tt-modal-input--invalid,
+  .tt-modal-input--invalid:focus {
+    border-color: var(--tt-hue-red-fg);
+  }
+
+  .tt-modal-error {
+    margin-top: 4px;
+    color: var(--tt-hue-red-fg);
+    font-family: var(--tt-font-mono);
+    font-size: 11px;
+    line-height: 14px;
+    box-shadow: none;
+  }
+
+  .tt-modal-code-host {
+    min-height: 160px;
   }
 
   .tt-modal-message {
@@ -453,26 +827,94 @@
     white-space: pre-wrap;
     font-size: 12px;
     line-height: 18px;
-    color: var(--tt-fg, oklch(0.82 0.008 250));
+    color: var(--tt-fg);
   }
 
   .tt-modal-message--hint {
     padding: 0 0 6px;
     font-size: 11px;
     line-height: 16px;
-    color: var(--tt-fg-muted, oklch(0.65 0.006 250));
+    color: var(--tt-fg-muted);
   }
 
   .tt-modal-custom-host {
     min-height: 24px;
   }
 
+  .tt-shortcut-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    margin-bottom: 6px;
+    padding: 0 8px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-sunken);
+    box-shadow: none;
+  }
+
+  .tt-shortcut-search:focus-within {
+    border-color: var(--tt-focus-ring, var(--tt-cursor-accent));
+  }
+
+  .tt-shortcut-search-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    flex: 0 0 14px;
+    color: var(--tt-fg-muted);
+  }
+
+  .tt-shortcut-search-icon :global(svg) {
+    display: block;
+    width: 14px;
+    height: 14px;
+  }
+
+  .tt-shortcut-search-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--tt-fg-bright);
+    font-family: var(--tt-font-sans);
+    font-size: 12px;
+    line-height: 24px;
+    outline: none;
+    box-shadow: none;
+  }
+
+  .tt-shortcut-search-input::placeholder {
+    color: var(--tt-fg-muted);
+  }
+
+  .tt-shortcut-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 30px;
+    border: 1px solid var(--tt-border);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-sunken);
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-sans);
+    font-size: 12px;
+    line-height: 18px;
+    box-shadow: none;
+  }
+
   .tt-shortcut-grid {
     display: flex;
     flex-direction: column;
     gap: 1px;
-    background: var(--tt-border, oklch(0.30 0.01 250));
-    border: 1px solid var(--tt-border, oklch(0.30 0.01 250));
+    background: var(--tt-border);
+    border: 1px solid var(--tt-border);
     border-radius: var(--tt-radius, 2px);
     overflow: hidden;
     box-shadow: none;
@@ -484,8 +926,8 @@
     height: 20px;
     padding: 0 8px;
     box-sizing: border-box;
-    background: var(--tt-bg-sunken, oklch(0.19 0.008 250));
-    color: var(--tt-fg-muted, oklch(0.65 0.006 250));
+    background: var(--tt-bg-sunken);
+    color: var(--tt-fg-muted);
     font-size: 10px;
     font-weight: 600;
     letter-spacing: 0.04em;
@@ -496,7 +938,7 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr) 124px;
     gap: 1px;
-    background: var(--tt-border, oklch(0.30 0.01 250));
+    background: var(--tt-border);
   }
 
   .tt-shortcut-desc {
@@ -506,12 +948,17 @@
     padding: 0 8px;
     box-sizing: border-box;
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    background: var(--tt-bg-elevated, oklch(0.22 0.008 250));
-    color: var(--tt-fg, oklch(0.82 0.008 250));
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg);
     font-size: 12px;
     line-height: 22px;
+  }
+
+  .tt-shortcut-desc-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .tt-shortcut-keys {
@@ -523,12 +970,29 @@
     padding: 0 8px;
     box-sizing: border-box;
     border: 0;
-    background: var(--tt-bg-elevated, oklch(0.22 0.008 250));
-    color: var(--tt-fg-muted, oklch(0.65 0.006 250));
-    font-family: var(--tt-font-mono, monospace);
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono);
     font-size: 11px;
     line-height: 22px;
     white-space: nowrap;
+  }
+
+  .tt-shortcut-keys-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tt-shortcut-hl {
+    margin: 0;
+    padding: 0;
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-search-highlight);
+    color: var(--tt-fg-bright);
+    font-weight: 600;
+    box-shadow: none;
   }
 
   .tt-modal-footer {
@@ -539,13 +1003,13 @@
     gap: 6px;
     padding: 5px 8px;
     box-sizing: border-box;
-    border-top: 1px solid var(--tt-border, oklch(0.30 0.01 250));
+    border-top: 1px solid var(--tt-border);
   }
 
   .tt-modal-hint {
     margin-right: auto;
-    color: var(--tt-fg-muted, oklch(0.65 0.006 250));
-    font-family: var(--tt-font-mono, monospace);
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono);
     font-size: 11px;
     white-space: nowrap;
   }
@@ -554,11 +1018,11 @@
     height: 22px;
     padding: 0 8px;
     box-sizing: border-box;
-    border: 1px solid var(--tt-border-strong, oklch(0.36 0.01 250));
+    border: 1px solid var(--tt-border-strong);
     border-radius: var(--tt-radius, 2px);
-    background: var(--tt-bg-elevated, oklch(0.22 0.008 250));
-    color: var(--tt-fg, oklch(0.82 0.008 250));
-    font-family: var(--tt-font-sans, system-ui, sans-serif);
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg);
+    font-family: var(--tt-font-sans);
     font-size: 12px;
     line-height: 20px;
     cursor: pointer;
@@ -566,14 +1030,19 @@
     box-shadow: none;
   }
 
-  .tt-modal-btn:hover {
-    background: var(--tt-selection-fill, oklch(0.62 0.16 240 / 0.22));
-    color: var(--tt-fg-bright, oklch(0.94 0.006 250));
+  .tt-modal-btn:hover:not(:disabled) {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-modal-btn:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
 
   .tt-modal-btn--primary {
-    border-color: var(--tt-selection, oklch(0.68 0.16 240));
-    background: var(--tt-selection-fill, oklch(0.62 0.16 240 / 0.22));
-    color: var(--tt-fg-bright, oklch(0.94 0.006 250));
+    border-color: var(--tt-selection);
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
   }
 </style>

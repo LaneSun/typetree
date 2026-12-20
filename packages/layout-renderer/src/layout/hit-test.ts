@@ -2,6 +2,16 @@ import { NONE_ID } from '@typetree/core';
 import type { NodeId } from '@typetree/core';
 import type { FrameCamera, HitTarget, Rect } from '../contracts.js';
 import type { LayoutArena } from './arena.js';
+import {
+  TABLE_EXTRA_COL_KEY,
+  TABLE_MANUAL_MAX_COL_WIDTH,
+  TABLE_MIN_COL_WIDTH,
+  resolveTableExtraCount,
+} from './containers.js';
+
+function safeZoom(camera: FrameCamera): number {
+  return camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+}
 
 export function pointInRect(x: number, y: number, rect: Rect): boolean {
   return (
@@ -36,52 +46,66 @@ function findSpanIndex(
   return -1;
 }
 
-function findUniformRowIndex(
-  starts: readonly number[],
-  height: number,
-  coord: number,
-): number {
-  let lo = 0;
-  let hi = starts.length - 1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const start = starts[mid];
-    if (start === undefined) return -1;
-    const end = start + height;
-    if (coord < start) {
-      hi = mid - 1;
-    } else if (coord >= end) {
-      lo = mid + 1;
-    } else {
-      return mid;
-    }
-  }
-  return -1;
-}
-
 export function hitTestLayout(
   arena: LayoutArena,
   worldX: number,
   worldY: number,
   camera: FrameCamera,
 ): HitTarget {
-  void camera;
+  const zoom = safeZoom(camera);
+  const resizeHalfBand = 4 / zoom;
 
   // Priority 1: DataTables (deeper tables win when nested).
   const tables = arena.tableRegions();
   for (let ti = tables.length - 1; ti >= 0; ti--) {
     const table = tables[ti];
     if (table === undefined) continue;
-    if (!pointInRect(worldX, worldY, table.rect)) continue;
 
-    // 1a. Table header
-    if (
-      worldY >= table.rect.y &&
-      worldY < table.rect.y + table.headerHeight
-    ) {
-      const c = findSpanIndex(table.colX, table.colWidths, worldX);
-      if (c >= 0) {
-        const header = table.headers[c];
+    const inHeaderBandY =
+      worldY >= table.rect.y && worldY < table.rect.y + table.headerHeight;
+    const inTableBounds = pointInRect(worldX, worldY, table.rect);
+    const inHeaderResizeX =
+      inHeaderBandY &&
+      worldX >= table.rect.x &&
+      worldX <= table.rect.x + table.rect.width + resizeHalfBand;
+    if (!inTableBounds && !inHeaderResizeX) continue;
+
+    // 1a. Header right-edge resize handles take priority over header hits.
+    if (inHeaderBandY) {
+      for (let c = 0; c < table.columns.length; c++) {
+        const col = table.columns[c];
+        if (col === undefined) continue;
+        if (col.isExtra === true || col.key === TABLE_EXTRA_COL_KEY) continue;
+        const cx = table.colX[c];
+        const cw = table.colWidths[c];
+        if (cx === undefined || cw === undefined) continue;
+        const edgeX = cx + cw;
+        if (Math.abs(worldX - edgeX) <= resizeHalfBand) {
+          const minWidth = col.minWidth ?? TABLE_MIN_COL_WIDTH;
+          return {
+            kind: 'table-col-resize',
+            tableId: table.tableId,
+            colKey: col.key,
+            colIndex: c,
+            currentWidth: cw,
+            minWidth,
+            maxWidth: Math.max(
+              minWidth,
+              col.maxWidth ?? TABLE_MANUAL_MAX_COL_WIDTH,
+            ),
+            rect: {
+              x: edgeX - resizeHalfBand,
+              y: table.rect.y,
+              width: resizeHalfBand * 2,
+              height: table.headerHeight,
+            },
+          };
+        }
+      }
+
+      const headerCol = findSpanIndex(table.colX, table.colWidths, worldX);
+      if (headerCol >= 0) {
+        const header = table.headers[headerCol];
         if (header !== undefined && pointInRect(worldX, worldY, header.rect)) {
           return {
             kind: 'table-header',
@@ -93,7 +117,27 @@ export function hitTestLayout(
       }
     }
 
-    // 1b. Drill-down button
+    // 1b. Footer summary cells.
+    if (
+      table.footerRect !== undefined &&
+      table.footerCells !== undefined &&
+      pointInRect(worldX, worldY, table.footerRect)
+    ) {
+      const footerCol = findSpanIndex(table.colX, table.colWidths, worldX);
+      if (footerCol >= 0) {
+        const fcell = table.footerCells[footerCol];
+        if (fcell !== undefined && pointInRect(worldX, worldY, fcell.rect)) {
+          return {
+            kind: 'table-summary',
+            tableId: table.tableId,
+            colKey: fcell.colKey,
+            rect: fcell.rect,
+          };
+        }
+      }
+    }
+
+    // 1c. Drill-down button
     if (
       table.drillDownRect !== undefined &&
       pointInRect(worldX, worldY, table.drillDownRect)
@@ -105,36 +149,97 @@ export function hitTestLayout(
       };
     }
 
-    // 1c. Data rows (_extra badge before normal cell)
-    const r = findUniformRowIndex(table.rowY, table.rowHeight, worldY);
+    // 1d. Data rows (_extra badge before normal cell), O(1) arithmetic.
+    let r = -1;
+    if (
+      table.visibleRowCount > 0 &&
+      table.rowStepY > 0 &&
+      worldY >= table.rowsStartY
+    ) {
+      const relY = worldY - table.rowsStartY;
+      const cand = Math.floor(relY / table.rowStepY);
+      if (
+        cand >= 0 &&
+        cand < table.visibleRowCount &&
+        relY - cand * table.rowStepY < table.rowHeight
+      ) {
+        r = cand;
+      }
+    }
     const c = findSpanIndex(table.colX, table.colWidths, worldX);
     if (r >= 0 && c >= 0) {
       const rowId = table.rows[r];
       const col = table.columns[c];
       if (rowId !== undefined && col !== undefined) {
-        const cell = table.cellIndex.get(rowId)?.get(col.key);
-        if (cell !== undefined && pointInRect(worldX, worldY, cell.rect)) {
-          if (cell.isExtra) {
-            if ((cell.extraCount ?? 0) > 0) {
+        if (table.cells.length > 0) {
+          const cell = table.cellIndex.get(rowId)?.get(col.key);
+          if (cell !== undefined && pointInRect(worldX, worldY, cell.rect)) {
+            if (cell.isExtra) {
+              if ((cell.extraCount ?? 0) > 0) {
+                return {
+                  kind: 'extra-badge',
+                  tableId: table.tableId,
+                  rowId: cell.rowId,
+                  rect: cell.rect,
+                };
+              }
+            } else {
               return {
-                kind: 'extra-badge',
+                kind: 'cell',
                 tableId: table.tableId,
                 rowId: cell.rowId,
+                colKey: cell.colKey,
+                ...(cell.cellNodeId !== undefined
+                  ? { cellNodeId: cell.cellNodeId }
+                  : {}),
+                isGhost: cell.isGhost,
                 rect: cell.rect,
               };
             }
-          } else {
-            return {
-              kind: 'cell',
-              tableId: table.tableId,
-              rowId: cell.rowId,
-              colKey: cell.colKey,
-              ...(cell.cellNodeId !== undefined
-                ? { cellNodeId: cell.cellNodeId }
-                : {}),
-              isGhost: cell.isGhost,
-              rect: cell.rect,
+          }
+        } else {
+          const cx = table.colX[c];
+          const cw = table.colWidths[c];
+          if (cx !== undefined && cw !== undefined) {
+            const rect: Rect = {
+              x: cx,
+              y: table.rowsStartY + r * table.rowStepY,
+              width: cw,
+              height: table.rowHeight,
             };
+            if (pointInRect(worldX, worldY, rect)) {
+              if (col.isExtra === true || col.key === TABLE_EXTRA_COL_KEY) {
+                const count = resolveTableExtraCount(table.meta, rowId);
+                if (count > 0) {
+                  return {
+                    kind: 'extra-badge',
+                    tableId: table.tableId,
+                    rowId,
+                    rect,
+                  };
+                }
+              } else {
+                const cellNodeId = table.meta.getCellNodeId?.(
+                  rowId,
+                  col.key,
+                );
+                const isGhost =
+                  table.meta.isGhostCell !== undefined
+                    ? table.meta.isGhostCell(rowId, col.key)
+                    : table.meta.getCellNodeId !== undefined
+                      ? cellNodeId === undefined
+                      : false;
+                return {
+                  kind: 'cell',
+                  tableId: table.tableId,
+                  rowId,
+                  colKey: col.key,
+                  ...(cellNodeId !== undefined ? { cellNodeId } : {}),
+                  isGhost,
+                  rect,
+                };
+              }
+            }
           }
         }
       }
@@ -154,6 +259,17 @@ export function hitTestLayout(
 
   while (true) {
     const extras = arena.getExtras(currentId);
+    if (
+      extras?.foldRect !== undefined &&
+      pointInRect(worldX, worldY, extras.foldRect)
+    ) {
+      return {
+        kind: 'fold-toggle',
+        nodeId: box.nodeId,
+        collapsed: box.descriptor.collapsed === true,
+        rect: extras.foldRect,
+      };
+    }
     const customPainter = extras?.customPainter;
     if (customPainter?.hitTest !== undefined) {
       const reader = arena.lastReader;

@@ -1,5 +1,10 @@
 import type { DocReader } from '@typetree/core';
-import { nowMs, type PluginProfiler, type ProfilePhase } from '@typetree/kernel';
+import {
+  nowMs,
+  type Disposer,
+  type PluginProfiler,
+  type ProfilePhase,
+} from '@typetree/kernel';
 import type {
   FrameBudgetSample,
   FrameCamera,
@@ -17,6 +22,20 @@ export interface ComputedFrame {
   readonly overlay: OverlayState;
   readonly palette: ThemePaletteSnapshot;
   readonly reader?: DocReader;
+}
+
+export interface ScrollBounds {
+  readonly scrollX: number;
+  readonly scrollY: number;
+  readonly maxScrollX: number;
+  readonly maxScrollY: number;
+  readonly viewWidth: number;
+  readonly viewHeight: number;
+  readonly contentWidth: number;
+  readonly contentHeight: number;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly zoom: number;
 }
 
 export interface ViewportClockOptions {
@@ -79,6 +98,7 @@ export class ViewportLayoutController {
   private mutateQueue: Array<() => void> = [];
 
   private readonly pluginTimings = new Map<string, number>();
+  private readonly metricsSubscribers = new Set<(bounds: ScrollBounds) => void>();
   private profiler: RenderFrameProfiler | null = null;
 
   private host: HTMLElement | null = null;
@@ -162,6 +182,117 @@ export class ViewportLayoutController {
     };
   }
 
+  getContentSize(): Size {
+    return {
+      width: this.contentSize.width,
+      height: this.contentSize.height,
+    };
+  }
+
+  getScrollBounds(): ScrollBounds {
+    const zoom = this.camera[2] ?? 1;
+    const viewportWidth = this.camera[3] ?? 0;
+    const viewportHeight = this.camera[4] ?? 0;
+    const scrollX = this.camera[0] ?? 0;
+    const scrollY = this.camera[1] ?? 0;
+    const viewWidth = zoom > 0 ? viewportWidth / zoom : viewportWidth;
+    const viewHeight = zoom > 0 ? viewportHeight / zoom : viewportHeight;
+    const contentWidth = this.hasContentSize
+      ? this.contentSize.width + this.overscrollPad
+      : Math.max(viewWidth, scrollX + viewWidth);
+    const contentHeight = this.hasContentSize
+      ? this.contentSize.height + this.overscrollPad
+      : Math.max(viewHeight, scrollY + viewHeight);
+    const maxScrollX = Math.max(0, contentWidth - viewWidth);
+    const maxScrollY = Math.max(0, contentHeight - viewHeight);
+    return {
+      scrollX,
+      scrollY,
+      maxScrollX,
+      maxScrollY,
+      viewWidth,
+      viewHeight,
+      contentWidth,
+      contentHeight,
+      viewportWidth,
+      viewportHeight,
+      zoom,
+    };
+  }
+
+  fitRect(rect: Rect, padPx = 16, maxAutoZoom = 1): void {
+    const viewportW = this.camera[3] ?? 0;
+    const viewportH = this.camera[4] ?? 0;
+    if (viewportW <= 0 || viewportH <= 0) return;
+
+    const safePad = Math.max(0, Number.isFinite(padPx) ? padPx : 0);
+    const availW = Math.max(1, viewportW - safePad * 2);
+    const availH = Math.max(1, viewportH - safePad * 2);
+    const upperZoom = Math.max(
+      this.minZoom,
+      Math.min(
+        this.maxZoom,
+        Number.isFinite(maxAutoZoom) && maxAutoZoom > 0 ? maxAutoZoom : 1,
+      ),
+    );
+    const fitZoom = Math.min(
+      availW / Math.max(1, rect.width),
+      availH / Math.max(1, rect.height),
+    );
+    const nextZoom = Math.max(this.minZoom, Math.min(upperZoom, fitZoom));
+    const worldViewW = viewportW / nextZoom;
+    const worldViewH = viewportH / nextZoom;
+    const rawX =
+      rect.width < worldViewW
+        ? rect.x - (worldViewW - rect.width) / 2
+        : rect.x - safePad / nextZoom;
+    const rawY =
+      rect.height < worldViewH
+        ? rect.y - (worldViewH - rect.height) / 2
+        : rect.y - safePad / nextZoom;
+
+    const clamped = this.clampXY(rawX, rawY, nextZoom);
+    if (
+      clamped.x === (this.camera[0] ?? 0) &&
+      clamped.y === (this.camera[1] ?? 0) &&
+      nextZoom === (this.camera[2] ?? 1)
+    ) {
+      return;
+    }
+    this.camera[2] = nextZoom;
+    this.camera[0] = clamped.x;
+    this.camera[1] = clamped.y;
+    this.notifyCameraChange();
+    this.markDirty();
+  }
+
+  fitContent(padPx = 16): void {
+    if (
+      !this.hasContentSize ||
+      this.contentSize.width <= 0 ||
+      this.contentSize.height <= 0
+    ) {
+      return;
+    }
+    this.fitRect(
+      {
+        x: 0,
+        y: 0,
+        width: this.contentSize.width,
+        height: this.contentSize.height,
+      },
+      padPx,
+      1,
+    );
+  }
+
+  subscribeMetrics(cb: (bounds: ScrollBounds) => void): Disposer {
+    this.metricsSubscribers.add(cb);
+    return (): void => {
+      this.metricsSubscribers.delete(cb);
+    };
+  }
+
   recordPluginTiming(pluginId: string, ms: number): void {
     this.pluginTimings.set(pluginId, (this.pluginTimings.get(pluginId) ?? 0) + ms);
   }
@@ -214,11 +345,18 @@ export class ViewportLayoutController {
       let computed = this.onComputeFrame(this.getCamera());
       layoutMs += this.now() - layoutStart;
 
-      this.contentSize = computed.packet.contentSize;
+      const nextContentSize = computed.packet.contentSize;
+      const phase1SizeChanged =
+        !this.hasContentSize ||
+        nextContentSize.width !== this.contentSize.width ||
+        nextContentSize.height !== this.contentSize.height;
+      this.contentSize = nextContentSize;
       this.hasContentSize = true;
       if (this.clampCamera()) {
         this.notifyCameraChange();
         this.dirty = true;
+      } else if (phase1SizeChanged) {
+        this.notifyMetrics();
       }
 
       // Phase 2 — Read Phase (measure callbacks)
@@ -238,11 +376,18 @@ export class ViewportLayoutController {
         layoutStart = this.now();
         computed = this.onComputeFrame(this.getCamera());
         layoutMs += this.now() - layoutStart;
-        this.contentSize = computed.packet.contentSize;
+        const recomputedSize = computed.packet.contentSize;
+        const recomputeSizeChanged =
+          !this.hasContentSize ||
+          recomputedSize.width !== this.contentSize.width ||
+          recomputedSize.height !== this.contentSize.height;
+        this.contentSize = recomputedSize;
         this.hasContentSize = true;
         if (this.clampCamera()) {
           this.notifyCameraChange();
           this.dirty = true;
+        } else if (recomputeSizeChanged) {
+          this.notifyMetrics();
         }
       }
 
@@ -299,10 +444,16 @@ export class ViewportLayoutController {
   }
 
   setContentSize(size: Size): void {
+    const changed =
+      !this.hasContentSize ||
+      size.width !== this.contentSize.width ||
+      size.height !== this.contentSize.height;
     this.contentSize = size;
     this.hasContentSize = true;
     if (this.clampCamera()) {
       this.notifyCameraChange();
+    } else if (changed) {
+      this.notifyMetrics();
     }
   }
 
@@ -516,6 +667,7 @@ export class ViewportLayoutController {
     this.scheduleToken += 1;
     this.measureQueue = [];
     this.mutateQueue = [];
+    this.metricsSubscribers.clear();
     this.disposed = true;
   }
 
@@ -536,6 +688,15 @@ export class ViewportLayoutController {
 
   private notifyCameraChange(): void {
     this.onCameraChange?.(this.getCamera());
+    this.notifyMetrics();
+  }
+
+  private notifyMetrics(): void {
+    if (this.metricsSubscribers.size === 0) return;
+    const bounds = this.getScrollBounds();
+    for (const cb of [...this.metricsSubscribers]) {
+      cb(bounds);
+    }
   }
 
   private getDpr(): number {

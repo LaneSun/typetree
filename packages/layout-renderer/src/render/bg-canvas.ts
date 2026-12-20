@@ -1,3 +1,4 @@
+import { ScalarSubKind } from '@typetree/core';
 import type { DocReader } from '@typetree/core';
 import type {
   CustomPainter,
@@ -336,6 +337,54 @@ function paintFrame(
     }
   }
 
+  if (frame.booleanPill === true) {
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = colors.stroke;
+    ctx.lineWidth = 1;
+    roundedRectPath(ctx, ix, iy, iw, ih, radius);
+    ctx.stroke();
+
+    const size = Math.max(6, Math.min(10, Math.round(8 * zoom)));
+    const bx = snapFill(sx + 3 * zoom);
+    const by = snapFill(sy + (sh - size) / 2);
+    ctx.fillStyle = colors.fill;
+    ctx.fillRect(bx, by, size, size);
+
+    ctx.strokeStyle = colors.stroke;
+    ctx.lineWidth = 1;
+    roundedRectPath(
+      ctx,
+      bx + 0.5,
+      by + 0.5,
+      Math.max(0, size - 1),
+      Math.max(0, size - 1),
+      Math.min(1, radius),
+    );
+    ctx.stroke();
+
+    if (
+      reader !== undefined &&
+      typeof reader.exists === 'function' &&
+      typeof reader.subKind === 'function' &&
+      reader.exists(frame.nodeId) &&
+      reader.subKind(frame.nodeId) === ScalarSubKind.BoolTrue
+    ) {
+      ctx.fillStyle = colors.fg;
+      ctx.fillRect(
+        bx + 2,
+        by + 2,
+        Math.max(2, size - 4),
+        Math.max(2, size - 4),
+      );
+    }
+  } else if (frame.surface === 'fill' && frame.hue === 'blue') {
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = colors.stroke;
+    ctx.lineWidth = 1;
+    roundedRectPath(ctx, ix, iy, iw, ih, radius);
+    ctx.stroke();
+  }
+
   if (frame.isHeader) {
     ctx.globalAlpha = 1;
     ctx.fillStyle = palette.bgElevated;
@@ -343,6 +392,24 @@ function paintFrame(
     ctx.fill();
     if (fw > 0 && fh > 0) {
       const lineY = fy + fh - 0.5;
+      const lineX1 = fx + 0.5;
+      const lineX2 = Math.max(lineX1, fx + fw - 0.5);
+      ctx.strokeStyle = palette.borderStrong;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(lineX1, lineY);
+      ctx.lineTo(lineX2, lineY);
+      ctx.stroke();
+    }
+  }
+
+  if (frame.isFooter) {
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = palette.bgElevated;
+    roundedRectPath(ctx, fx, fy, fw, fh, radius);
+    ctx.fill();
+    if (fw > 0 && fh > 0) {
+      const lineY = fy + 0.5;
       const lineX1 = fx + 0.5;
       const lineX2 = Math.max(lineX1, fx + fw - 0.5);
       ctx.strokeStyle = palette.borderStrong;
@@ -723,6 +790,27 @@ function paintDecor(
           ctx.fillText(label, px + pillW / 2, py + ph / 2);
         }
       }
+      break;
+    }
+    case 'fold-chevron': {
+      const cx = Math.round(sx + sw / 2);
+      const cy = Math.round(sy + sh / 2);
+      const r = Math.max(3, Math.min(5, Math.round(3.5 * zoom)));
+      ctx.globalAlpha = 0.85;
+      ctx.fillStyle = colors.fg;
+      ctx.beginPath();
+      if (decor.collapsed === true) {
+        ctx.moveTo(Math.round(cx - r * 0.5), Math.round(cy - r));
+        ctx.lineTo(Math.round(cx + r * 0.85), Math.round(cy));
+        ctx.lineTo(Math.round(cx - r * 0.5), Math.round(cy + r));
+      } else {
+        ctx.moveTo(Math.round(cx - r), Math.round(cy - r * 0.5));
+        ctx.lineTo(Math.round(cx + r), Math.round(cy - r * 0.5));
+        ctx.lineTo(Math.round(cx), Math.round(cy + r * 0.85));
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.globalAlpha = 1;
       break;
     }
   }

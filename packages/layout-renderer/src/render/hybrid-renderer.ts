@@ -1,5 +1,6 @@
 import type { DocReader } from '@typetree/core';
 import type {
+  ColResizeGuide,
   CustomPainter,
   DomSlotDescriptor,
   FrameCamera,
@@ -39,6 +40,12 @@ export interface OverlayPainterHooks {
     camera: FrameCamera,
     highlights: readonly Rect[],
     activeHighlight: Rect | null,
+    palette: ThemePaletteSnapshot,
+  ): void;
+  paintColResizeGuide?(
+    ctx: CanvasRenderingContext2D,
+    camera: FrameCamera,
+    guide: ColResizeGuide,
     palette: ThemePaletteSnapshot,
   ): void;
 }
@@ -275,6 +282,41 @@ export class HybridRenderer implements IRenderer {
           overlay.cursor,
           palette,
         );
+      }
+      if (
+        overlay.colResizeGuide !== undefined &&
+        overlay.colResizeGuide !== null
+      ) {
+        const guide = overlay.colResizeGuide;
+        if (this.overlayHooks.paintColResizeGuide !== undefined) {
+          this.overlayHooks.paintColResizeGuide(
+            this.overlayCtx,
+            camera,
+            guide,
+            palette,
+          );
+        } else {
+          const zoom =
+            camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+          const ctx = this.overlayCtx;
+          const x = Math.round((guide.x - camera.x) * zoom) + 0.5;
+          const y1 = Math.round((guide.y1 - camera.y) * zoom);
+          const y2 = Math.round((guide.y2 - camera.y) * zoom);
+          ctx.save();
+          try {
+            ctx.globalAlpha = 1;
+            ctx.strokeStyle = palette.selection;
+            ctx.lineWidth = 1;
+            ctx.setLineDash?.([3, 2]);
+            ctx.beginPath();
+            ctx.moveTo(x, y1);
+            ctx.lineTo(x, y2);
+            ctx.stroke();
+          } finally {
+            ctx.setLineDash?.([]);
+            ctx.restore();
+          }
+        }
       }
     }
   }

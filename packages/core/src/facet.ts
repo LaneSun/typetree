@@ -1,4 +1,5 @@
 import type { Context, Disposer, PluginScope } from '@typetree/kernel';
+import { signal, type ReadonlySignal } from './signals.js';
 import {
   NODE_KIND_BUCKETS,
   type NodeKind,
@@ -19,13 +20,43 @@ export interface Facet<out T = unknown> {
   readonly __facetType?: T;
 }
 
-let nextFacetId = 0;
+const FACET_ID_STORE_KEY = Symbol.for('typetree.facetIds.v1');
+
+interface FacetIdStore {
+  readonly ids: Map<string, number>;
+  nextId: number;
+}
+
+function getFacetIdStore(): FacetIdStore {
+  const host = globalThis as Record<PropertyKey, unknown>;
+  const existing = host[FACET_ID_STORE_KEY];
+  if (
+    existing !== null &&
+    typeof existing === 'object' &&
+    'ids' in existing &&
+    (existing as FacetIdStore).ids instanceof Map &&
+    typeof (existing as FacetIdStore).nextId === 'number'
+  ) {
+    return existing as FacetIdStore;
+  }
+  const store: FacetIdStore = {
+    ids: new Map<string, number>(),
+    nextId: 0,
+  };
+  host[FACET_ID_STORE_KEY] = store;
+  return store;
+}
 
 export function defineFacet<T>(name: string): Facet<T> {
   if (typeof name !== 'string' || name.length === 0) {
     throw new Error('Facet name must be a non-empty string');
   }
-  const id = nextFacetId++;
+  const store = getFacetIdStore();
+  let id = store.ids.get(name);
+  if (id === undefined) {
+    id = store.nextId++;
+    store.ids.set(name, id);
+  }
   return Object.freeze({ id, name }) as Facet<T>;
 }
 
@@ -56,6 +87,7 @@ export class FacetRegistry {
   private _seq = 0;
   private _compileCount = 0;
   private _dirty = false;
+  private readonly _version = signal(0);
 
   constructor(context?: Context) {
     this._context = context;
@@ -68,6 +100,10 @@ export class FacetRegistry {
 
   get compileCount(): number {
     return this._compileCount;
+  }
+
+  get version(): ReadonlySignal<number> {
+    return this._version;
   }
 
   register<T>(
@@ -170,6 +206,7 @@ export class FacetRegistry {
     this._byFacet = byFacet;
     this._compileCount++;
     this._dirty = false;
+    this._version.set(this._version.peek() + 1);
   }
 
   query<T>(facet: Facet<T>, kind: NodeKind): readonly T[] {

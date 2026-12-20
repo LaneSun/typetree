@@ -28,6 +28,7 @@ import {
 import { hitTestLayout } from './hit-test.js';
 import {
   CELL_PAD_X,
+  DECOR_FOLD_GUTTER,
   DEFAULT_LINE_HEIGHT,
   MIN_PLACEHOLDER_HEIGHT,
   MIN_PLACEHOLDER_WIDTH,
@@ -77,6 +78,8 @@ export interface LayoutNodeExtras {
   readonly decorInsets: DecorInsets;
   readonly customPainter?: CustomPainter;
   readonly matrixMeta?: MatrixLayoutMeta;
+  readonly foldRect?: Rect;
+  readonly isCollapsed?: boolean;
 }
 
 type NodeLayoutKind =
@@ -88,7 +91,8 @@ type NodeLayoutKind =
   | 'matrix'
   | 'table'
   | 'flow'
-  | 'stack';
+  | 'stack'
+  | 'collapsed';
 
 interface ContainerPlacement {
   readonly index: number;
@@ -113,6 +117,8 @@ interface MeasureNode {
   readonly text?: string;
   readonly textMetrics?: TextMetrics;
   readonly isEmptyContainer?: boolean;
+  readonly isCollapsed?: boolean;
+  readonly isCollapsible?: boolean;
   readonly isCycle?: boolean;
   readonly customPainter?: CustomPainter;
   readonly childIds?: readonly NodeId[];
@@ -233,11 +239,14 @@ export class LayoutArena implements LayoutReader {
       visiting.add(nodeId);
       try {
         const descriptor = describer(reader, nodeId, store);
+        const isCollapsible =
+          descriptor.collapsible === true || descriptor.collapsed === true;
         const decorInsets = getDecorInsets(
           descriptor.decor,
           descriptor.showArrow === true,
           descriptor.tagText,
           measurer,
+          isCollapsible,
         );
         const base = {
           nodeId,
@@ -246,7 +255,56 @@ export class LayoutArena implements LayoutReader {
           padLeft: 0,
           padRight: 0,
           badgeExtraW: 0,
+          ...(isCollapsible ? { isCollapsible: true } : {}),
         } as const;
+
+        // 0. Collapsed node: short-circuit before measuring children/slots/etc.
+        if (descriptor.collapsed === true) {
+          const text =
+            descriptor.collapsedSummary ??
+            descriptor.text ??
+            descriptor.placeholderText ??
+            '…';
+          const mono = descriptor.mono ?? true;
+          const padLeft =
+            decorInsets.left > 0 ? decorInsets.left : CELL_PAD_X;
+          const padRight =
+            decorInsets.right > 0 ? decorInsets.right : CELL_PAD_X;
+          const badgeExtraW =
+            descriptor.badgeText !== undefined &&
+            descriptor.badgeText.length > 0
+              ? Math.ceil(measurer.measureLineWidth(descriptor.badgeText, true)) +
+                CELL_PAD_X * 2 +
+                4
+              : 0;
+          const availW =
+            maxW !== undefined
+              ? Math.max(1, maxW - padLeft - padRight - badgeExtraW)
+              : undefined;
+          const textMetrics = measurer.measure(text, mono, availW);
+          const size: Size = {
+            width: Math.max(
+              MIN_PLACEHOLDER_WIDTH,
+              textMetrics.width + padLeft + padRight + badgeExtraW,
+            ),
+            height: Math.max(
+              MIN_PLACEHOLDER_HEIGHT,
+              textMetrics.height + decorInsets.top + decorInsets.bottom,
+            ),
+          };
+          return {
+            ...base,
+            size,
+            layout: 'collapsed',
+            padLeft,
+            padRight,
+            badgeExtraW,
+            text,
+            textMetrics,
+            isCollapsed: true,
+            isCollapsible: true,
+          };
+        }
 
         // 1. DOM slot
         const slot =
@@ -505,7 +563,11 @@ export class LayoutArena implements LayoutReader {
           : (descriptor.text ?? reader.rawText(nodeId));
         const mono = descriptor.mono ?? true;
         const padLeft =
-          decorInsets.left > 0 ? decorInsets.left : CELL_PAD_X;
+          descriptor.booleanPill === true
+            ? (decorInsets.left > 0 ? decorInsets.left : 0) + 14
+            : decorInsets.left > 0
+              ? decorInsets.left
+              : CELL_PAD_X;
         const padRight =
           decorInsets.right > 0 ? decorInsets.right : CELL_PAD_X;
         const badgeExtraW =
@@ -593,6 +655,21 @@ export class LayoutArena implements LayoutReader {
           ? { customPainter: m.customPainter }
           : {}),
       };
+
+      if (m.isCollapsible === true) {
+        extras = {
+          ...extras,
+          foldRect: {
+            x: worldX,
+            y: worldY,
+            width: DECOR_FOLD_GUTTER,
+            height: Math.min(rect.height, DEFAULT_LINE_HEIGHT),
+          },
+        };
+      }
+      if (m.isCollapsed === true) {
+        extras = { ...extras, isCollapsed: true };
+      }
 
       const textMetrics = m.textMetrics;
       if (textMetrics !== undefined) {
@@ -871,7 +948,7 @@ export class LayoutArena implements LayoutReader {
     rowId: NodeId,
     colKey: string,
   ): Rect | undefined {
-    return this._tables.get(tableId)?.cellRects.get(rowId)?.get(colKey);
+    return this._tables.get(tableId)?.getCellRect(rowId, colKey);
   }
 
   getTableRegion(tableId: NodeId): DataTableLayoutResult | undefined {

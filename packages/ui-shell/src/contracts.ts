@@ -1,9 +1,15 @@
-import type { FocusStack, ReadonlySignal } from '@typetree/core';
+import type {
+  FocusKeyEvent,
+  FocusStack,
+  ReadonlySignal,
+} from '@typetree/core';
 import type { Disposer } from '@typetree/kernel';
 import { createServiceKey } from '@typetree/kernel';
 import type {
   BuiltinHueName,
   ColorSpec,
+  FrameCamera,
+  Rect,
   ResolvedHueColors,
   ThemePaletteSnapshot,
 } from '@typetree/layout-renderer';
@@ -63,12 +69,22 @@ export interface ContextMenuRequest {
   readonly onClose?: () => void;
 }
 
+export type CodeLanguage = 'plain' | 'jsonc' | 'js' | (string & {});
+
 export interface ModalRequest {
   readonly id: string;
   readonly title: string;
-  readonly kind: 'paste' | 'shortcuts' | 'confirm' | 'custom';
+  readonly kind: 'paste' | 'shortcuts' | 'confirm' | 'custom' | 'code' | 'input' | 'diff';
   readonly message?: string;
   readonly initialText?: string;
+  readonly placeholder?: string;
+  readonly language?: CodeLanguage;
+  readonly width?: number;
+  readonly validate?: (text: string) => string | null;
+  readonly diffBefore?: string;
+  readonly diffAfter?: string;
+  readonly diffFileName?: string;
+  readonly diffSummaryTags?: readonly string[];
   readonly confirmLabel?: string;
   readonly cancelLabel?: string;
   readonly extraLabel?: string;
@@ -85,6 +101,16 @@ export interface SidebarPanel {
   readonly grow?: boolean;
   readonly order?: number;
   readonly mount?: (el: HTMLElement) => void | Disposer;
+}
+
+export interface InspectorTabDescriptor {
+  readonly id: string;
+  readonly title: string;
+  readonly icon?: string;
+  readonly badge?: string | number;
+  readonly badgeHue?: BuiltinHueName;
+  readonly order?: number;
+  readonly mount: (el: HTMLElement) => void | Disposer;
 }
 
 export interface StatusBarItem {
@@ -124,14 +150,142 @@ export interface ToastNotice {
   readonly onAction?: () => void;
 }
 
+// ---------------------------------------------------------------------------
+// Portal / Floating Popover Infrastructure (Escapes FlatDomPool contain/overflow)
+// ---------------------------------------------------------------------------
+
+export type PortalLayer =
+  | 'inline-error'
+  | 'completion'
+  | 'popover'
+  | 'modal-popover';
+
+export type PortalCloseReason =
+  | 'escape'
+  | 'outside'
+  | 'scroll'
+  | 'anchor-lost'
+  | 'unmount'
+  | 'programmatic'
+  | 'commit';
+
+export type PortalAnchor =
+  | { readonly kind: 'dom'; readonly el: HTMLElement }
+  | { readonly kind: 'rect'; readonly rect: AnchorRect }
+  | {
+      readonly kind: 'world';
+      readonly getWorldRect: () => Rect | null;
+      readonly host: HTMLElement;
+      readonly getCamera: () => FrameCamera;
+    };
+
+export interface PortalOpenOptions {
+  readonly id: string;
+  readonly anchor: PortalAnchor;
+  readonly layer?: PortalLayer;
+  readonly preferredPlacement?:
+    | 'bottom-start'
+    | 'bottom-end'
+    | 'top-start'
+    | 'top-end'
+    | 'right-start'
+    | 'left-start';
+  readonly offset?: number;
+  readonly matchAnchorWidth?: boolean;
+  readonly minWidth?: number;
+  readonly maxWidth?: number;
+  readonly maxHeight?: number;
+  readonly scrollBehavior?: 'dismiss' | 'reposition' | 'none';
+  readonly outsideClick?: 'swallow' | 'passthrough' | 'none';
+  readonly parentPortalId?: string;
+  readonly clipBoundaryEl?: HTMLElement | null;
+  readonly restoreFocusEl?: HTMLElement | null;
+  readonly subscribeCamera?: (cb: () => void) => Disposer;
+  readonly focusLayer?: 'popover' | 'none';
+  readonly onKey?: (ev: FocusKeyEvent) => boolean;
+  readonly onClose?: (reason: PortalCloseReason) => void;
+  readonly render: (
+    panelEl: HTMLElement,
+    close: (reason?: PortalCloseReason) => void,
+  ) => void | Disposer;
+}
+
+export interface PortalHandle {
+  readonly id: string;
+  readonly panelEl: HTMLElement;
+  readonly isOpen: boolean;
+  reposition(): void;
+  close(reason?: PortalCloseReason): void;
+  dispose(): void;
+}
+
+export interface OverlayPortalManager {
+  readonly rootEl: HTMLElement | null;
+  open(options: PortalOpenOptions): PortalHandle;
+  closeAll(reason?: PortalCloseReason): void;
+  containsOwnedNode(target: EventTarget | null, ownerId?: string): boolean;
+  dispose(): void;
+}
+
+// ---------------------------------------------------------------------------
+// Custom Combobox / Multi-Tab / Breadcrumb View Contracts
+// ---------------------------------------------------------------------------
+
+export interface ComboboxOption<T = string> {
+  readonly id: string;
+  readonly value: T;
+  readonly label: string;
+  readonly detail?: string;
+  readonly badge?: string;
+  readonly badgeHue?: BuiltinHueName;
+  readonly group?: string;
+  readonly icon?: string;
+  readonly dotColor?: string;
+  readonly keywords?: readonly string[];
+  readonly disabled?: boolean;
+  readonly invalidCurrent?: boolean;
+}
+
+export interface WorkbenchTabView {
+  readonly id: string;
+  readonly title: string;
+  readonly dirty: boolean;
+  readonly formatBadge?: string; // e.g. '{}', '[]', 'CSV'
+  readonly isActive: boolean;
+  readonly diagnosticCount?: number;
+}
+
+export interface WorkbenchTabPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly detail?: string;
+  readonly icon?: string;
+}
+
+export interface BreadcrumbSegmentView {
+  readonly id: string;
+  readonly label: string;
+  readonly kind?: 'object' | 'array' | 'scalar' | 'error';
+  readonly isDrillRoot?: boolean;
+  readonly childCount?: number;
+}
+
 export interface UiShellService {
   readonly focusStack: FocusStack;
   readonly theme: ThemeService;
+  readonly portal: OverlayPortalManager;
   readonly sidebarOpen: ReadonlySignal<boolean>;
   readonly sidebarWidth: ReadonlySignal<number>;
+  readonly inspectorOpen: ReadonlySignal<boolean>;
+  readonly inspectorWidth: ReadonlySignal<number>;
+  readonly inspectorActiveTab: ReadonlySignal<string>;
   setSidebarOpen(open: boolean): void;
   toggleSidebar(): void;
   setSidebarWidth(width: number): void;
+  setInspectorOpen(open: boolean): void;
+  toggleInspector(): void;
+  setInspectorWidth(width: number): void;
+  setInspectorActiveTab(tabId: string): void;
   openCommander(
     items: readonly CommanderItem[],
     options?: CommanderOptions,
@@ -141,6 +295,7 @@ export interface UiShellService {
   openModal(req: ModalRequest): Disposer;
   closeModal(): void;
   registerSidebarPanel(panel: SidebarPanel): Disposer;
+  registerInspectorTab(tab: InspectorTabDescriptor): Disposer;
   registerStatusItem(item: StatusBarItem): Disposer;
   notify(message: string, opts?: Omit<ToastNotice, 'id' | 'message'>): void;
 }

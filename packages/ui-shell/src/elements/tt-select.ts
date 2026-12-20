@@ -1,4 +1,12 @@
+import { FocusStack } from '@typetree/core';
+import type {
+  ComboboxOption,
+  OverlayPortalManager,
+  PortalHandle,
+} from '../contracts.js';
+import { createOverlayPortalManager } from '../portal/overlay-portal.js';
 import { ICON_PATHS } from '../tokens/icons.js';
+import { openComboboxPopover } from './tt-combobox.js';
 
 export interface TtSelectOption {
   readonly value: string;
@@ -21,55 +29,62 @@ const SELECT_CSS = `
 :host([hidden]) {
   display: none;
 }
-.wrap {
-  position: relative;
-  display: inline-flex;
+.trigger {
+  display: flex;
   align-items: center;
+  gap: 4px;
   width: 100%;
   min-width: 0;
-  box-sizing: border-box;
-}
-select {
-  appearance: none;
-  -webkit-appearance: none;
   height: 22px;
-  width: 100%;
+  margin: 0;
+  padding: 0 4px 0 6px;
   box-sizing: border-box;
-  padding: 0 20px 0 6px;
+  border: 1px solid var(--tt-border);
+  border-radius: var(--tt-radius, 2px);
+  background: var(--tt-bg-elevated);
+  color: var(--tt-fg);
   font-family: inherit;
   font-size: 12px;
   line-height: 20px;
-  background: var(--tt-bg-elevated);
-  color: var(--tt-fg);
-  border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
   box-shadow: none;
   outline: none;
-  cursor: pointer;
+  user-select: none;
 }
-select:hover:not(:disabled) {
+.trigger:hover:not(:disabled) {
   border-color: var(--tt-border-strong);
 }
-select:disabled {
+.trigger[aria-expanded="true"] {
+  border-color: var(--tt-border-strong);
+}
+.trigger:disabled {
   color: var(--tt-fg-disabled);
   cursor: default;
 }
-.chevron {
-  position: absolute;
-  right: 4px;
-  top: 50%;
-  transform: translateY(-50%);
-  display: block;
-  pointer-events: none;
-  color: var(--tt-fg-muted);
-}
-select:focus-visible {
-  outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
-  outline-offset: -1px;
-}
+.trigger:focus-visible,
 :focus-visible {
   outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
   outline-offset: -1px;
+}
+.label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.label.placeholder {
+  color: var(--tt-fg-muted);
+}
+.chevron {
+  display: block;
+  width: 10px;
+  height: 10px;
+  flex: 0 0 10px;
+  color: var(--tt-fg-muted);
+  pointer-events: none;
 }
 `;
 
@@ -93,9 +108,33 @@ function attachSelectStyles(root: ShadowRoot): void {
       // Fall through to the <style> element fallback.
     }
   }
-  const style = document.createElement('style');
+  const doc =
+    root.ownerDocument ??
+    (globalThis as { document?: Document }).document ??
+    document;
+  const style = doc.createElement('style');
   style.textContent = SELECT_CSS;
   root.appendChild(style);
+}
+
+function createChevronIcon(doc: Document): SVGSVGElement {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = doc.createElementNS(ns, 'svg') as SVGSVGElement;
+  svg.setAttribute('class', 'chevron');
+  svg.setAttribute('xmlns', ns);
+  svg.setAttribute('width', '10');
+  svg.setAttribute('height', '10');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = doc.createElementNS(ns, 'path') as SVGPathElement;
+  path.setAttribute('d', ICON_PATHS['chevron-down']);
+  svg.appendChild(path);
+  return svg;
 }
 
 interface TtSelectDetail {
@@ -103,77 +142,84 @@ interface TtSelectDetail {
 }
 
 export class TtSelectElement extends BaseHTMLElement {
-  static readonly observedAttributes = ['value', 'disabled', 'aria-label'] as const;
+  static readonly observedAttributes = [
+    'value',
+    'disabled',
+    'placeholder',
+    'aria-label',
+  ] as const;
 
   private readonly _root: ShadowRoot;
-  private readonly _select: HTMLSelectElement;
+  private readonly _trigger: HTMLButtonElement;
+  private readonly _label: HTMLSpanElement;
   private _observer: MutationObserver | null = null;
   private _options: TtSelectOption[] = [];
   private _imperative = false;
+  private _portal: OverlayPortalManager | null = null;
+  private _lazyPortal: OverlayPortalManager | null = null;
+  private _popover: PortalHandle | null = null;
 
-  private readonly _onSelectChange = (): void => {
-    const value = this._select.value;
-    if (this.getAttribute('value') !== value) {
-      this.setAttribute('value', value);
+  private readonly _onTriggerClick = (): void => {
+    if (this.disabled) return;
+    if (this.isOpen) {
+      this.close();
+    } else {
+      this.open();
     }
-    this.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-    this.dispatchEvent(
-      new CustomEvent<TtSelectDetail>('tt-change', {
-        bubbles: true,
-        composed: true,
-        detail: { value },
-      }),
-    );
+  };
+
+  private readonly _onTriggerKeyDown = (event: KeyboardEvent): void => {
+    if (this.disabled) return;
+    if (
+      event.key === 'Enter' ||
+      event.key === ' ' ||
+      event.key === 'Spacebar' ||
+      event.key === 'ArrowDown' ||
+      event.key === 'ArrowUp'
+    ) {
+      event.preventDefault();
+      this.open();
+      return;
+    }
+    if (event.key === 'Escape' && this.isOpen) {
+      event.preventDefault();
+      this.close();
+    }
   };
 
   constructor() {
     super();
     this._root = this.attachShadow({ mode: 'open', delegatesFocus: true });
     attachSelectStyles(this._root);
-
-    const wrap = document.createElement('div');
-    wrap.className = 'wrap';
-
-    const select = document.createElement('select');
-    select.setAttribute('part', 'select');
-    select.addEventListener('change', this._onSelectChange);
-
-    const chevron = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    chevron.setAttribute('class', 'chevron');
-    chevron.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-    chevron.setAttribute('width', '10');
-    chevron.setAttribute('height', '10');
-    chevron.setAttribute('viewBox', '0 0 24 24');
-    chevron.setAttribute('fill', 'none');
-    chevron.setAttribute('stroke', 'currentColor');
-    chevron.setAttribute('stroke-width', '2');
-    chevron.setAttribute('stroke-linecap', 'round');
-    chevron.setAttribute('stroke-linejoin', 'round');
-    chevron.setAttribute('aria-hidden', 'true');
-    const chevronPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    chevronPath.setAttribute('d', ICON_PATHS['chevron-down']);
-    chevron.appendChild(chevronPath);
-
-    wrap.append(select, chevron);
-    this._root.appendChild(wrap);
-    this._select = select;
+    const doc = this.ownerDocument ?? document;
+    const trigger = doc.createElement('button');
+    trigger.type = 'button';
+    trigger.setAttribute('type', 'button');
+    trigger.setAttribute('part', 'trigger');
+    trigger.setAttribute('role', 'combobox');
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.className = 'trigger';
+    const label = doc.createElement('span');
+    label.className = 'label';
+    trigger.append(label, createChevronIcon(doc));
+    trigger.addEventListener('click', this._onTriggerClick);
+    trigger.addEventListener('keydown', this._onTriggerKeyDown);
+    this._root.appendChild(trigger);
+    this._trigger = trigger;
+    this._label = label;
     this.sync();
   }
 
   get value(): string {
-    const attr = this.getAttribute('value');
-    if (this._select.options.length === 0) {
-      return attr ?? '';
-    }
-    return this._select.value;
+    return this.getAttribute('value') ?? '';
   }
 
   set value(value: string) {
     if (this.getAttribute('value') !== value) {
       this.setAttribute('value', value);
     }
-    if (this._select.options.length === 0) return;
-    this._select.value = value;
+    this.sync();
   }
 
   get disabled(): boolean {
@@ -186,6 +232,20 @@ export class TtSelectElement extends BaseHTMLElement {
     } else {
       this.removeAttribute('disabled');
     }
+    this.sync();
+  }
+
+  get placeholder(): string {
+    return this.getAttribute('placeholder') ?? '';
+  }
+
+  set placeholder(value: string) {
+    if (value.length > 0) {
+      this.setAttribute('placeholder', value);
+    } else {
+      this.removeAttribute('placeholder');
+    }
+    this.sync();
   }
 
   get options(): TtSelectOption[] {
@@ -195,10 +255,78 @@ export class TtSelectElement extends BaseHTMLElement {
   set options(value: readonly TtSelectOption[]) {
     this._imperative = true;
     this._options = value.map((option) => ({ ...option }));
-    this.renderOptions();
+    this.sync();
   }
 
-  attributeChangedCallback(): void {
+  get portal(): OverlayPortalManager | null {
+    return this._portal;
+  }
+
+  set portal(value: OverlayPortalManager | null) {
+    this._portal = value;
+  }
+
+  get isOpen(): boolean {
+    return this._popover !== null && this._popover.isOpen;
+  }
+
+  open(): void {
+    if (this.disabled || this.isOpen) return;
+    const portal = this._ensurePortal();
+    const options: ComboboxOption<string>[] = this._options.map((option, index) => ({
+      id: `${option.value}:${index}`,
+      value: option.value,
+      label: option.label,
+      disabled: option.disabled,
+    }));
+    const placeholder = this.placeholder;
+    const handle = openComboboxPopover(portal, {
+      anchor: { kind: 'dom', el: this._trigger },
+      options,
+      value: this.value,
+      placeholder: placeholder.length > 0 ? placeholder : undefined,
+      matchAnchorWidth: true,
+      restoreFocusEl: this._trigger,
+      onSelect: (option) => {
+        const value = option.value;
+        this._popover = null;
+        if (this.getAttribute('value') !== value) {
+          this.setAttribute('value', value);
+        }
+        this.sync();
+        this.dispatchEvent(
+          new Event('change', { bubbles: true, composed: true }),
+        );
+        this.dispatchEvent(
+          new CustomEvent<TtSelectDetail>('tt-change', {
+            bubbles: true,
+            composed: true,
+            detail: { value },
+          }),
+        );
+      },
+      onCancel: () => {
+        this._popover = null;
+        this.sync();
+      },
+    });
+    this._popover = handle;
+    this.sync();
+  }
+
+  close(): void {
+    const handle = this._popover;
+    this._popover = null;
+    if (handle !== null && handle.isOpen) {
+      handle.close('programmatic');
+    }
+    this.sync();
+  }
+
+  attributeChangedCallback(name: string): void {
+    if (name === 'disabled' && this.disabled && this.isOpen) {
+      this.close();
+    }
     this.sync();
   }
 
@@ -207,7 +335,8 @@ export class TtSelectElement extends BaseHTMLElement {
       this._observer = new MutationObserver((mutations) => {
         if (this._imperative) return;
         const relevant = mutations.some(
-          (mutation) => !(mutation.type === 'attributes' && mutation.target === this),
+          (mutation) =>
+            !(mutation.type === 'attributes' && mutation.target === this),
         );
         if (relevant) this.mirrorLightOptions();
       });
@@ -222,14 +351,29 @@ export class TtSelectElement extends BaseHTMLElement {
     }
     if (!this._imperative) {
       this.mirrorLightOptions();
-    } else {
-      this.renderOptions();
     }
     this.sync();
   }
 
   disconnectedCallback(): void {
     this._observer?.disconnect();
+    this.close();
+    if (this._lazyPortal !== null) {
+      this._lazyPortal.dispose();
+      this._lazyPortal = null;
+    }
+  }
+
+  private _ensurePortal(): OverlayPortalManager {
+    if (this._portal !== null) return this._portal;
+    if (this._lazyPortal === null) {
+      const ownerDoc = this.ownerDocument;
+      this._lazyPortal = createOverlayPortalManager(
+        new FocusStack(),
+        ownerDoc ?? undefined,
+      );
+    }
+    return this._lazyPortal;
   }
 
   private mirrorLightOptions(): void {
@@ -241,68 +385,51 @@ export class TtSelectElement extends BaseHTMLElement {
       const label = child.textContent ?? '';
       const value = child.getAttribute('value') ?? label;
       const disabled = child.hasAttribute('disabled');
-      options.push(disabled ? { value, label, disabled: true } : { value, label });
+      options.push(
+        disabled ? { value, label, disabled: true } : { value, label },
+      );
       if (selectedValue === null && child.hasAttribute('selected')) {
         selectedValue = value;
       }
     }
 
     this._options = options;
-    this.renderOptions();
+    this.sync();
 
     if (this.getAttribute('value') === null && selectedValue !== null) {
-      const hasOption = Array.from(this._select.options).some(
+      const hasOption = this._options.some(
         (option) => option.value === selectedValue,
       );
-      if (hasOption) this._select.value = selectedValue;
+      if (hasOption) this.setAttribute('value', selectedValue);
     }
-  }
-
-  private renderOptions(): void {
-    const select = this._select;
-    if (!select) return;
-    const desired = this.getAttribute('value');
-
-    while (select.firstChild !== null) {
-      select.removeChild(select.firstChild);
-    }
-
-    for (const option of this._options) {
-      const el = document.createElement('option');
-      el.value = option.value;
-      el.textContent = option.label;
-      if (option.disabled === true) el.disabled = true;
-      select.appendChild(el);
-    }
-
-    if (desired !== null) {
-      const hasOption = Array.from(select.options).some((option) => option.value === desired);
-      if (hasOption) select.value = desired;
-    }
+    this.sync();
   }
 
   private sync(): void {
-    const select = this._select;
-    if (!select) return;
+    const trigger = this._trigger;
+    const label = this._label;
+    if (!trigger || !label) return;
 
-    select.disabled = this.disabled;
+    const value = this.value;
+    const selected = this._options.find((option) => option.value === value);
+    const hasLabel = selected !== undefined && selected.label.length > 0;
+
+    label.textContent = hasLabel ? selected.label : this.placeholder;
+    label.className = hasLabel ? 'label' : 'label placeholder';
+
+    trigger.disabled = this.disabled;
     if (this.disabled) {
-      select.setAttribute('aria-disabled', 'true');
+      trigger.setAttribute('aria-disabled', 'true');
     } else {
-      select.removeAttribute('aria-disabled');
+      trigger.removeAttribute('aria-disabled');
     }
+    trigger.setAttribute('aria-expanded', this.isOpen ? 'true' : 'false');
 
     const ariaLabel = this.getAttribute('aria-label');
     if (ariaLabel !== null) {
-      select.setAttribute('aria-label', ariaLabel);
+      trigger.setAttribute('aria-label', ariaLabel);
     } else {
-      select.removeAttribute('aria-label');
-    }
-
-    const desired = this.getAttribute('value');
-    if (desired !== null && select.options.length > 0) {
-      const hasOption = Array.from(select.options).some((option) => option.value === desired);
-      if (hasOption) select.value = desired;
+      trigger.removeAttribute('aria-label');
     }
   }
 }

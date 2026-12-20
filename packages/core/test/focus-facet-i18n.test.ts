@@ -3,6 +3,7 @@ import { Context, PluginScope } from '@typetree/kernel';
 import {
   computed,
   defineFacet,
+  effect,
   FacetRegistry,
   FocusLayer,
   FocusStack,
@@ -187,6 +188,151 @@ describe('FocusStack', () => {
     expect(stack.activeLayer()).toBeNull();
     expect(stack.escape()).toBe(false);
   });
+
+  it('supports 5-tier FocusLayer hierarchy (Modal=3, Popover=4) with strict nested unwinding', () => {
+    expect(FocusLayer.CanvasNav).toBe(0);
+    expect(FocusLayer.EdgeInsert).toBe(1);
+    expect(FocusLayer.InlineEdit).toBe(2);
+    expect(FocusLayer.Overlay).toBe(3);
+    expect(FocusLayer.Modal).toBe(3);
+    expect(FocusLayer.Popover).toBe(4);
+
+    // 1. CanvasNav(0) -> InlineEdit(2) -> Popover(4)
+    const stack1 = new FocusStack();
+    const cancels1: string[] = [];
+    const keys1: string[] = [];
+    const make = (id: string, layer: FocusLayerType): FocusFrame => ({
+      id,
+      layer,
+      onKey: (ev) => {
+        keys1.push(`${id}:${ev.key}`);
+        return true;
+      },
+      onCancel: () => cancels1.push(id),
+    });
+
+    stack1.push(make('canvas', FocusLayer.CanvasNav));
+    stack1.push(make('inline', FocusLayer.InlineEdit));
+    stack1.push(make('popover', FocusLayer.Popover));
+
+    expect(stack1.frames.map((f) => [f.id, f.layer])).toEqual([
+      ['canvas', 0],
+      ['inline', 2],
+      ['popover', 4],
+    ]);
+    expect(stack1.activeLayer()).toBe(FocusLayer.Popover);
+    expect(stack1.dispatchKey({ key: 'ArrowDown' })).toBe(true);
+    expect(keys1).toEqual(['popover:ArrowDown']);
+
+    expect(stack1.escape()).toBe(true);
+    expect(stack1.activeLayer()).toBe(FocusLayer.InlineEdit);
+    expect(stack1.top()?.id).toBe('inline');
+
+    expect(stack1.escape()).toBe(true);
+    expect(stack1.activeLayer()).toBe(FocusLayer.CanvasNav);
+    expect(stack1.top()?.id).toBe('canvas');
+
+    expect(stack1.escape()).toBe(true);
+    expect(stack1.activeLayer()).toBeNull();
+    expect(cancels1).toEqual(['popover', 'inline', 'canvas']);
+
+    // 2. CanvasNav(0) -> Modal(3) -> Popover(4), including out-of-order push & equal-layer LIFO.
+    const stack2 = new FocusStack();
+    const cancels2: string[] = [];
+    stack2.push({
+      id: 'canvas',
+      layer: FocusLayer.CanvasNav,
+      onCancel: () => cancels2.push('canvas'),
+    });
+    stack2.push({
+      id: 'popover-1',
+      layer: FocusLayer.Popover,
+      onCancel: () => cancels2.push('popover-1'),
+    });
+    // Modal pushed while Popover is active still inserts beneath Popover.
+    stack2.push({
+      id: 'modal',
+      layer: FocusLayer.Modal,
+      onCancel: () => cancels2.push('modal'),
+    });
+    // Second Popover stacks LIFO above first Popover.
+    stack2.push({
+      id: 'popover-2',
+      layer: FocusLayer.Popover,
+      onCancel: () => cancels2.push('popover-2'),
+    });
+
+    expect(stack2.frames.map((f) => f.id)).toEqual([
+      'canvas',
+      'modal',
+      'popover-1',
+      'popover-2',
+    ]);
+    expect(stack2.escape()).toBe(true);
+    expect(stack2.top()?.id).toBe('popover-1');
+    expect(stack2.escape()).toBe(true);
+    expect(stack2.top()?.id).toBe('modal');
+    expect(stack2.activeLayer()).toBe(FocusLayer.Modal);
+    expect(stack2.escape()).toBe(true);
+    expect(stack2.top()?.id).toBe('canvas');
+    expect(stack2.escape()).toBe(true);
+    expect(cancels2).toEqual(['popover-2', 'popover-1', 'modal', 'canvas']);
+  });
+
+  it('marks popped disposer as consumed in escape() and clear() so late cleanups are safe no-ops', () => {
+    const stack = new FocusStack();
+    const canvasFrame: FocusFrame = { id: 'canvas', layer: FocusLayer.CanvasNav };
+    const modalFrame: FocusFrame = { id: 'modal', layer: FocusLayer.Modal };
+    stack.push(canvasFrame);
+    stack.push(modalFrame);
+
+    let disposePopover: (() => void) | undefined;
+    const popoverFrame: FocusFrame = {
+      id: 'popover',
+      layer: FocusLayer.Popover,
+      onCancel() {
+        // Simulate Svelte $effect cleanup running synchronously during onCancel.
+        disposePopover?.();
+      },
+    };
+    disposePopover = stack.push(popoverFrame);
+
+    let topUpdates = 0;
+    const stopWatch = effect(() => {
+      stack.top();
+      topUpdates++;
+    });
+    topUpdates = 0;
+
+    expect(stack.escape()).toBe(true);
+    expect(stack.top()).toBe(modalFrame);
+    expect(stack.size).toBe(2);
+    expect(topUpdates).toBe(1);
+
+    // Re-pushing the exact same frame object and calling the old consumed disposer
+    // must NEVER pop the newly pushed frame or trigger signal updates.
+    const disposeRePushed = stack.push(popoverFrame);
+    expect(stack.top()).toBe(popoverFrame);
+    expect(stack.size).toBe(3);
+    topUpdates = 0;
+
+    disposePopover();
+    disposePopover();
+    expect(stack.top()).toBe(popoverFrame);
+    expect(stack.size).toBe(3);
+    expect(topUpdates).toBe(0);
+
+    // clear() also marks active disposers as consumed.
+    stack.clear();
+    expect(stack.size).toBe(0);
+    const freshFrame: FocusFrame = { id: 'fresh', layer: FocusLayer.Popover };
+    stack.push(freshFrame);
+    disposeRePushed();
+    expect(stack.top()).toBe(freshFrame);
+    expect(stack.size).toBe(1);
+
+    stopWatch();
+  });
 });
 
 describe('FacetRegistry', () => {
@@ -322,6 +468,86 @@ describe('FacetRegistry', () => {
       expect(registry.compileCount).toBe(compiledBeforeSecond + 1);
     });
     expect(registry.compileCount).toBe(compiledBeforeSecond + 1);
+  });
+
+  it('produces cross-bundle idempotent Facet IDs via globalThis symbol registry', () => {
+    const first = defineFacet<string>('typetree.cross-bundle.test');
+    const second = defineFacet<string>('typetree.cross-bundle.test');
+    expect(second.id).toBe(first.id);
+    expect(second.name).toBe('typetree.cross-bundle.test');
+
+    // Verify backing store lives on globalThis[Symbol.for('typetree.facetIds.v1')].
+    const storeSym = Symbol.for('typetree.facetIds.v1');
+    const store = (
+      globalThis as Record<PropertyKey, unknown>
+    )[storeSym] as { ids: Map<string, number>; nextId: number };
+    expect(store).toBeDefined();
+    expect(store.ids).toBeInstanceOf(Map);
+    expect(store.ids.get('typetree.cross-bundle.test')).toBe(first.id);
+
+    // Next fresh facet advances strictly by 1 without gaps from duplicate lookups.
+    const nextBefore = store.nextId;
+    const third = defineFacet<string>('typetree.cross-bundle.test');
+    expect(third.id).toBe(first.id);
+    expect(store.nextId).toBe(nextBefore);
+
+    const fresh = defineFacet<number>('typetree.cross-bundle.fresh');
+    expect(fresh.id).toBe(nextBefore);
+    expect(store.nextId).toBe(nextBefore + 1);
+
+    // Two independent Facet objects with the same name share buckets in FacetRegistry.
+    const registry = new FacetRegistry();
+    const off = registry.register(first, 'from-bundle-a', {
+      kinds: [NodeKind.Scalar],
+    });
+    expect(registry.query(second, NodeKind.Scalar)).toEqual(['from-bundle-a']);
+    off();
+    expect(registry.query(second, NodeKind.Scalar)).toEqual([]);
+  });
+
+  it('exposes reactive version signal incremented on recompile and coalesced across batches', () => {
+    const ctx = new Context('root');
+    const registry = new FacetRegistry(ctx);
+    const facet = defineFacet<string>('typetree.reactive.version');
+
+    expect(registry.version()).toBe(0);
+    expect(registry.version.value).toBe(0);
+
+    const observed: number[] = [];
+    const latestScalarValues = computed(() => {
+      registry.version();
+      return registry.query(facet, NodeKind.Scalar);
+    });
+    const stop = effect(() => {
+      observed.push(registry.version());
+    });
+
+    expect(observed).toEqual([0]);
+    expect(latestScalarValues()).toEqual([]);
+
+    const offA = registry.register(facet, 'alpha', { kinds: [NodeKind.Scalar] });
+    expect(registry.version()).toBe(1);
+    expect(observed).toEqual([0, 1]);
+    expect(latestScalarValues()).toEqual(['alpha']);
+
+    // Batch 5 registrations -> single version bump!
+    ctx.batch(() => {
+      for (let i = 0; i < 5; i++) {
+        registry.register(facet, `batched-${i}`, { kinds: [NodeKind.Scalar] });
+      }
+      expect(registry.version.peek()).toBe(1);
+    });
+    expect(registry.version()).toBe(2);
+    expect(observed).toEqual([0, 1, 2]);
+    expect(latestScalarValues()).toHaveLength(6);
+
+    // Hot-unload bumps version and updates computed subscribers.
+    offA();
+    expect(registry.version()).toBe(3);
+    expect(observed).toEqual([0, 1, 2, 3]);
+    expect(latestScalarValues()).toHaveLength(5);
+
+    stop();
   });
 });
 

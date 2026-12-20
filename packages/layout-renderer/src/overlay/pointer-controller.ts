@@ -8,6 +8,8 @@ import type {
 } from '@typetree/core';
 import { NONE_ID, selectionEquals } from '@typetree/core';
 import type {
+  ColResizeGuide,
+  DataTableMeta,
   FrameCamera,
   HandleKind,
   HitTarget,
@@ -16,6 +18,7 @@ import type {
   OverlayRangeVisual,
   Point,
   Rect,
+  TableColumnDef,
   ViewportControllerCallbacks,
 } from '../contracts.js';
 import {
@@ -28,18 +31,21 @@ export type PointerMode =
   | 'idle'
   | 'pressing'
   | 'dragging-select'
-  | 'dragging-scaler';
+  | 'dragging-scaler'
+  | 'dragging-col-resize';
 
 export interface PointerOverlaySnapshot {
   readonly hoveredHandle: HandleKind | null;
   readonly activeHandle: HandleKind | null;
   readonly scalerBadge?: string;
+  readonly colResizeGuide?: ColResizeGuide | null;
 }
 
 export interface PointerControllerCallbacks extends ViewportControllerCallbacks {
   onHoverHandleChange?(handle: HandleKind | null): void;
   onActiveHandleChange?(handle: HandleKind | null): void;
   onScalerBadgeChange?(badge: string | undefined): void;
+  onColResizeGuideChange?(guide: ColResizeGuide | null): void;
   onOverlayChange?(snapshot: PointerOverlaySnapshot): void;
 }
 
@@ -56,7 +62,14 @@ export interface PointerControllerOptions {
   readonly doubleClickMs?: number;
 }
 
-type PressKind = 'scaler' | 'edge' | 'action' | 'node' | 'cell' | 'none';
+type PressKind =
+  | 'scaler'
+  | 'edge'
+  | 'action'
+  | 'node'
+  | 'cell'
+  | 'col-resize'
+  | 'none';
 type CellHitTarget = Extract<HitTarget, { readonly kind: 'cell' }>;
 
 interface LastClickRecord {
@@ -64,6 +77,32 @@ interface LastClickRecord {
   readonly x: number;
   readonly y: number;
   readonly target: HitTarget;
+}
+
+interface ColResizeState {
+  readonly tableId: NodeId;
+  readonly colKey: string;
+  readonly colIndex: number;
+  readonly startWidth: number;
+  readonly minWidth: number;
+  readonly maxWidth: number;
+  previewWidth: number;
+  readonly startEdgeX: number;
+  readonly guideY1: number;
+  readonly guideY2: number;
+}
+
+interface TableRegionLike {
+  readonly visibleRowCount: number;
+  readonly rowsStartY: number;
+  readonly rowStepY: number;
+  readonly rows: readonly NodeId[];
+  readonly columns: readonly TableColumnDef[];
+  readonly colX: readonly number[];
+  readonly colWidths: readonly number[];
+  readonly meta?: DataTableMeta;
+  readonly rowY?: readonly number[];
+  readonly rowHeight?: number;
 }
 
 const MAX_ANCESTOR_DEPTH = 256;
@@ -206,6 +245,21 @@ function hitTargetsSame(a: HitTarget, b: HitTarget): boolean {
       const other = b as Extract<HitTarget, { readonly kind: 'drill-down' }>;
       return a.nodeId === other.nodeId;
     }
+    case 'fold-toggle': {
+      const other = b as Extract<HitTarget, { readonly kind: 'fold-toggle' }>;
+      return a.nodeId === other.nodeId;
+    }
+    case 'table-col-resize': {
+      const other = b as Extract<
+        HitTarget,
+        { readonly kind: 'table-col-resize' }
+      >;
+      return a.tableId === other.tableId && a.colKey === other.colKey;
+    }
+    case 'table-summary': {
+      const other = b as Extract<HitTarget, { readonly kind: 'table-summary' }>;
+      return a.tableId === other.tableId && a.colKey === other.colKey;
+    }
   }
 }
 
@@ -217,6 +271,77 @@ function pointToRectDistanceSq(rect: Rect, x: number, y: number): number {
   if (y < rect.y) dy = rect.y - y;
   else if (y > rect.y + rect.height) dy = y - (rect.y + rect.height);
   return dx * dx + dy * dy;
+}
+
+function isExtraColumn(col: TableColumnDef): boolean {
+  return col.isExtra === true || col.key === '_extra';
+}
+
+function findNearestColumnIndexLinear(
+  colX: readonly number[],
+  colWidths: readonly number[],
+  count: number,
+  worldX: number,
+): number {
+  let bestIndex = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < count; i++) {
+    const x = colX[i];
+    const width = colWidths[i];
+    if (x === undefined || width === undefined) continue;
+    let dist = 0;
+    if (worldX < x) dist = x - worldX;
+    else if (worldX > x + width) dist = worldX - (x + width);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
+}
+
+function findNearestColumnIndexByEdges(
+  colX: readonly number[],
+  colWidths: readonly number[],
+  count: number,
+  worldX: number,
+): number {
+  if (count <= 0) return 0;
+  let lo = 0;
+  let hi = count - 1;
+  let rightMost = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const x = colX[mid];
+    const width = colWidths[mid];
+    if (x === undefined || width === undefined) {
+      return findNearestColumnIndexLinear(colX, colWidths, count, worldX);
+    }
+    if (x <= worldX) {
+      rightMost = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (rightMost < 0) return 0;
+  if (rightMost >= count - 1) return count - 1;
+  const curX = colX[rightMost];
+  const curWidth = colWidths[rightMost];
+  const nextX = colX[rightMost + 1];
+  if (curX === undefined || curWidth === undefined || nextX === undefined) {
+    return findNearestColumnIndexLinear(colX, colWidths, count, worldX);
+  }
+  if (nextX < curX) {
+    return findNearestColumnIndexLinear(colX, colWidths, count, worldX);
+  }
+  if (worldX <= curX + curWidth) return rightMost;
+  if (nextX <= worldX) {
+    return findNearestColumnIndexLinear(colX, colWidths, count, worldX);
+  }
+  const distToCurrent = worldX - (curX + curWidth);
+  const distToNext = nextX - worldX;
+  return distToNext < distToCurrent ? rightMost + 1 : rightMost;
 }
 
 export class PointerController {
@@ -240,6 +365,9 @@ export class PointerController {
   private _pressKind: PressKind | null = null;
   private _pressStartX = 0;
   private _pressStartY = 0;
+
+  private _colResizeState: ColResizeState | null = null;
+  private _colResizeGuide: ColResizeGuide | null = null;
 
   private _scalableIds: NodeId[] = [];
   private _baseCols = 1;
@@ -269,6 +397,10 @@ export class PointerController {
     const dy = e.clientY - this._pressStartY;
     if (this._pressKind === 'scaler') {
       this._handleScalerMove(dx, dy);
+      return;
+    }
+    if (this._pressKind === 'col-resize') {
+      this._handleColResizeMove(dx, dy);
       return;
     }
     if (this._pressKind === 'node' || this._pressKind === 'cell') {
@@ -337,9 +469,34 @@ export class PointerController {
 
     const target = layout.hitTest(world.x, world.y, camera);
     switch (target.kind) {
+      case 'table-col-resize': {
+        const tableBox = layout.getBox(target.tableId);
+        const guideRect = tableBox?.rect ?? target.rect;
+        this._mode = 'pressing';
+        this._pressKind = 'col-resize';
+        this._pressTarget = target;
+        this._colResizeState = {
+          tableId: target.tableId,
+          colKey: target.colKey,
+          colIndex: target.colIndex,
+          startWidth: target.currentWidth,
+          minWidth: target.minWidth,
+          maxWidth: target.maxWidth,
+          previewWidth: target.currentWidth,
+          startEdgeX: target.rect.x + target.rect.width / 2,
+          guideY1: guideRect.y,
+          guideY2: guideRect.y + guideRect.height,
+        };
+        this._host.style.cursor = 'col-resize';
+        this._capturePointer(e.pointerId);
+        e.preventDefault?.();
+        return;
+      }
       case 'table-header':
       case 'extra-badge':
-      case 'drill-down': {
+      case 'drill-down':
+      case 'fold-toggle':
+      case 'table-summary': {
         this._mode = 'pressing';
         this._pressKind = 'action';
         this._actionTarget = target;
@@ -426,6 +583,16 @@ export class PointerController {
         this._scalableIds,
         this._lastPreviewCols,
       );
+    } else if (modeAtUp === 'dragging-col-resize') {
+      const state = this._colResizeState;
+      if (state !== null) {
+        this._callbacks.onTableColumnResizeCommit?.(
+          state.tableId,
+          state.colKey,
+          state.previewWidth,
+        );
+      }
+      this._setColResizeGuide(null);
     } else if (modeAtUp === 'pressing') {
       switch (this._pressKind) {
         case 'edge': {
@@ -434,6 +601,35 @@ export class PointerController {
               this._edgeHandle,
               this._edgeNodeIds,
             );
+          }
+          break;
+        }
+        case 'col-resize': {
+          const target = this._pressTarget;
+          if (target !== null && target.kind === 'table-col-resize') {
+            const now = Date.now();
+            const last = this._lastClick;
+            if (
+              last !== null &&
+              now - last.time <= this._doubleClickMs &&
+              Math.hypot(e.clientX - last.x, e.clientY - last.y) <=
+                DOUBLE_CLICK_DISTANCE_PX &&
+              hitTargetsSame(last.target, target)
+            ) {
+              this._lastClick = null;
+              this._lastDblClickHandledAt = now;
+              this._callbacks.onTableColumnAutoFit?.(
+                target.tableId,
+                target.colKey,
+              );
+            } else {
+              this._lastClick = {
+                time: now,
+                x: e.clientX,
+                y: e.clientY,
+                target,
+              };
+            }
           }
           break;
         }
@@ -454,6 +650,25 @@ export class PointerController {
               );
             } else if (action.kind === 'drill-down') {
               this._callbacks.onDrillDown?.(action.nodeId);
+            } else if (action.kind === 'fold-toggle') {
+              const withinTolerance =
+                Math.hypot(
+                  e.clientX - this._pressStartX,
+                  e.clientY - this._pressStartY,
+                ) <= this._dragThresholdPx;
+              if (withinTolerance) {
+                this._callbacks.onFoldToggle?.(
+                  action.nodeId,
+                  !action.collapsed,
+                  Boolean(e.altKey),
+                );
+              }
+            } else if (action.kind === 'table-summary') {
+              this._callbacks.onTableSummaryClick?.(
+                action.tableId,
+                action.colKey,
+                action.rect,
+              );
             }
           }
           break;
@@ -521,6 +736,9 @@ export class PointerController {
     if (target.kind === 'node' || target.kind === 'cell') {
       this._lastDblClickHandledAt = now;
       this._callbacks.onDoubleClick?.(target);
+    } else if (target.kind === 'table-col-resize') {
+      this._lastDblClickHandledAt = now;
+      this._callbacks.onTableColumnAutoFit?.(target.tableId, target.colKey);
     }
   };
 
@@ -615,6 +833,10 @@ export class PointerController {
     return this._scalerBadge;
   }
 
+  get colResizeGuide(): ColResizeGuide | null {
+    return this._colResizeGuide;
+  }
+
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
@@ -661,10 +883,14 @@ export class PointerController {
       worldY,
       this._getCamera(),
     );
-    if (
+    if (target.kind === 'table-col-resize') {
+      this._host.style.cursor = 'col-resize';
+    } else if (
       target.kind === 'table-header' ||
       target.kind === 'extra-badge' ||
-      target.kind === 'drill-down'
+      target.kind === 'drill-down' ||
+      target.kind === 'fold-toggle' ||
+      target.kind === 'table-summary'
     ) {
       this._host.style.cursor = 'pointer';
     } else {
@@ -693,12 +919,32 @@ export class PointerController {
     this._emitOverlayChange();
   }
 
+  private _setColResizeGuide(next: ColResizeGuide | null): void {
+    const current = this._colResizeGuide;
+    if (current === next) return;
+    if (
+      current !== null &&
+      next !== null &&
+      current.x === next.x &&
+      current.y1 === next.y1 &&
+      current.y2 === next.y2
+    ) {
+      return;
+    }
+    this._colResizeGuide = next;
+    this._callbacks.onColResizeGuideChange?.(next);
+    this._emitOverlayChange();
+  }
+
   private _emitOverlayChange(): void {
     const snapshot: PointerOverlaySnapshot = {
       hoveredHandle: this._hoveredHandle,
       activeHandle: this._activeHandle,
       ...(this._scalerBadge !== undefined
         ? { scalerBadge: this._scalerBadge }
+        : {}),
+      ...(this._colResizeGuide !== null
+        ? { colResizeGuide: this._colResizeGuide }
         : {}),
     };
     this._callbacks.onOverlayChange?.(snapshot);
@@ -799,6 +1045,38 @@ export class PointerController {
     }
   }
 
+  private _handleColResizeMove(dx: number, dy: number): void {
+    const state = this._colResizeState;
+    if (state === null) return;
+    if (
+      this._mode === 'pressing' &&
+      Math.hypot(dx, dy) >= this._dragThresholdPx
+    ) {
+      this._mode = 'dragging-col-resize';
+    }
+    if (this._mode !== 'dragging-col-resize') return;
+
+    const dxWorld = dx / safeZoom(this._getCamera());
+    const previewWidth = Math.max(
+      state.minWidth,
+      Math.min(state.maxWidth, Math.round(state.startWidth + dxWorld)),
+    );
+    const guideX = state.startEdgeX + (previewWidth - state.startWidth);
+    this._setColResizeGuide({
+      x: guideX,
+      y1: state.guideY1,
+      y2: state.guideY2,
+    });
+    if (previewWidth !== state.previewWidth) {
+      state.previewWidth = previewWidth;
+      this._callbacks.onTableColumnResize?.(
+        state.tableId,
+        state.colKey,
+        previewWidth,
+      );
+    }
+  }
+
   private _handleSelectionDragMove(
     e: PointerEvent,
     dx: number,
@@ -865,27 +1143,317 @@ export class PointerController {
     const layout = this._getLayout();
     const tableBox = layout.getBox(tableId);
     const tableMeta = tableBox?.descriptor.tableMeta;
-    if (tableMeta === undefined) return null;
 
-    let bestCoord: CellCoord | null = null;
-    let bestDistance = Infinity;
-    for (const rowId of tableMeta.rowIds) {
-      for (const col of tableMeta.columns) {
-        const rect = layout.getCellRect(tableId, rowId, col.key);
-        if (rect === undefined) continue;
-        const distance = pointToRectDistanceSq(rect, worldX, worldY);
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          const cellNodeId = tableMeta.getCellNodeId?.(rowId, col.key);
-          bestCoord = {
-            rowId,
-            colKey: col.key,
-            ...(cellNodeId !== undefined ? { cellNodeId } : {}),
-          };
+    // Fast path for LayoutArena (or compatible readers) exposing table regions.
+    let region: TableRegionLike | undefined;
+    const candidate = layout as unknown as { getTableRegion?: unknown };
+    if (
+      typeof candidate === 'object' &&
+      candidate !== null &&
+      typeof candidate.getTableRegion === 'function'
+    ) {
+      try {
+        const raw = (
+          candidate.getTableRegion as (id: NodeId) => unknown
+        ).call(layout, tableId);
+        if (raw !== null && typeof raw === 'object') {
+          const maybe = raw as Partial<TableRegionLike>;
+          if (
+            typeof maybe.visibleRowCount === 'number' &&
+            Array.isArray(maybe.rows) &&
+            Array.isArray(maybe.columns) &&
+            Array.isArray(maybe.colX) &&
+            Array.isArray(maybe.colWidths)
+          ) {
+            region = raw as TableRegionLike;
+          }
+        }
+      } catch {
+        region = undefined;
+      }
+    }
+
+    if (
+      region !== undefined &&
+      region.visibleRowCount > 0 &&
+      region.columns.length > 0
+    ) {
+      let normalCount = region.columns.length;
+      while (normalCount > 0) {
+        const col = region.columns[normalCount - 1];
+        if (col !== undefined && isExtraColumn(col)) {
+          normalCount -= 1;
+        } else {
+          break;
+        }
+      }
+      if (normalCount <= 0) return null;
+
+      const rowsStartY = Number.isFinite(region.rowsStartY)
+        ? region.rowsStartY
+        : (region.rowY?.[0] ?? 0);
+      let rowStepY =
+        Number.isFinite(region.rowStepY) && region.rowStepY > 0
+          ? region.rowStepY
+          : 0;
+      if (rowStepY <= 0) {
+        const rowY0 = region.rowY?.[0];
+        const rowY1 = region.rowY?.[1];
+        if (rowY0 !== undefined && rowY1 !== undefined && rowY1 > rowY0) {
+          rowStepY = rowY1 - rowY0;
+        } else if (
+          typeof region.rowHeight === 'number' &&
+          region.rowHeight > 0
+        ) {
+          rowStepY = region.rowHeight;
+        }
+      }
+      const rawR =
+        rowStepY > 0 ? Math.floor((worldY - rowsStartY) / rowStepY) : 0;
+      const r = Math.max(
+        0,
+        Math.min(region.visibleRowCount - 1, rawR),
+      );
+      const rowId = region.rows[r];
+      if (rowId === undefined) return null;
+
+      const bestColIndex = findNearestColumnIndexByEdges(
+        region.colX,
+        region.colWidths,
+        normalCount,
+        worldX,
+      );
+      const col = region.columns[bestColIndex];
+      if (col === undefined) return null;
+      const cellNodeId = (region.meta ?? tableMeta)?.getCellNodeId?.(
+        rowId,
+        col.key,
+      );
+      return {
+        rowId,
+        colKey: col.key,
+        ...(cellNodeId !== undefined ? { cellNodeId } : {}),
+      };
+    }
+
+    if (tableMeta === undefined) return null;
+    const columns = tableMeta.columns;
+    const rowIds = tableMeta.rowIds;
+    if (columns.length === 0 || rowIds.length === 0) return null;
+    const firstCol = columns[0];
+    if (firstCol === undefined) return null;
+    const firstColKey = firstCol.key;
+
+    let fallbackToLinear = false;
+    let rowIndex = -1;
+
+    // O(log R) binary search over the first column's vertical cell rects.
+    let lo = 0;
+    let hi = rowIds.length - 1;
+    let rowCandidate = -1;
+    let rowCandidateRect: Rect | undefined;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const midRowId = rowIds[mid];
+      if (midRowId === undefined) {
+        fallbackToLinear = true;
+        break;
+      }
+      const rect = layout.getCellRect(tableId, midRowId, firstColKey);
+      if (rect === undefined) {
+        fallbackToLinear = true;
+        break;
+      }
+      const prevRowId = mid > 0 ? rowIds[mid - 1] : undefined;
+      if (prevRowId !== undefined) {
+        const prevRect = layout.getCellRect(tableId, prevRowId, firstColKey);
+        if (prevRect !== undefined && prevRect.y > rect.y + 0.5) {
+          fallbackToLinear = true;
+          break;
+        }
+      }
+      const nextRowId =
+        mid < rowIds.length - 1 ? rowIds[mid + 1] : undefined;
+      if (nextRowId !== undefined) {
+        const nextRect = layout.getCellRect(tableId, nextRowId, firstColKey);
+        if (nextRect !== undefined && nextRect.y < rect.y - 0.5) {
+          fallbackToLinear = true;
+          break;
+        }
+      }
+      if (rect.y <= worldY) {
+        rowCandidate = mid;
+        rowCandidateRect = rect;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    if (!fallbackToLinear) {
+      if (rowCandidate < 0) {
+        const firstRowId = rowIds[0];
+        const firstRect =
+          firstRowId !== undefined
+            ? layout.getCellRect(tableId, firstRowId, firstColKey)
+            : undefined;
+        if (firstRect === undefined) {
+          fallbackToLinear = true;
+        } else {
+          rowIndex = 0;
+        }
+      } else if (rowCandidateRect === undefined) {
+        fallbackToLinear = true;
+      } else if (worldY <= rowCandidateRect.y + rowCandidateRect.height) {
+        rowIndex = rowCandidate;
+      } else {
+        const nextIdx = rowCandidate + 1;
+        if (nextIdx < rowIds.length) {
+          const nextRowId = rowIds[nextIdx];
+          const nextRect =
+            nextRowId !== undefined
+              ? layout.getCellRect(tableId, nextRowId, firstColKey)
+              : undefined;
+          if (nextRect === undefined || nextRect.y < rowCandidateRect.y) {
+            fallbackToLinear = true;
+          } else {
+            const distToCurrent =
+              worldY - (rowCandidateRect.y + rowCandidateRect.height);
+            const distToNext = nextRect.y - worldY;
+            rowIndex = distToNext < distToCurrent ? nextIdx : rowCandidate;
+          }
+        } else {
+          rowIndex = rowCandidate;
         }
       }
     }
-    return bestCoord;
+
+    let colIndex = -1;
+    const bestRowId = rowIndex >= 0 ? rowIds[rowIndex] : undefined;
+    if (!fallbackToLinear && bestRowId !== undefined) {
+      // O(log C) binary search over the chosen row's horizontal cell rects.
+      let clo = 0;
+      let chi = columns.length - 1;
+      let colCandidate = -1;
+      let colCandidateRect: Rect | undefined;
+      while (clo <= chi) {
+        const mid = (clo + chi) >> 1;
+        const midCol = columns[mid];
+        if (midCol === undefined) {
+          fallbackToLinear = true;
+          break;
+        }
+        const rect = layout.getCellRect(tableId, bestRowId, midCol.key);
+        if (rect === undefined) {
+          fallbackToLinear = true;
+          break;
+        }
+        const prevCol = mid > 0 ? columns[mid - 1] : undefined;
+        if (prevCol !== undefined) {
+          const prevRect = layout.getCellRect(tableId, bestRowId, prevCol.key);
+          if (prevRect !== undefined && prevRect.x > rect.x + 0.5) {
+            fallbackToLinear = true;
+            break;
+          }
+        }
+        const nextCol =
+          mid < columns.length - 1 ? columns[mid + 1] : undefined;
+        if (nextCol !== undefined) {
+          const nextRect = layout.getCellRect(
+            tableId,
+            bestRowId,
+            nextCol.key,
+          );
+          if (nextRect !== undefined && nextRect.x < rect.x - 0.5) {
+            fallbackToLinear = true;
+            break;
+          }
+        }
+        if (rect.x <= worldX) {
+          colCandidate = mid;
+          colCandidateRect = rect;
+          clo = mid + 1;
+        } else {
+          chi = mid - 1;
+        }
+      }
+
+      if (!fallbackToLinear) {
+        if (colCandidate < 0) {
+          const firstCellCol = columns[0];
+          const firstRect =
+            firstCellCol !== undefined
+              ? layout.getCellRect(tableId, bestRowId, firstCellCol.key)
+              : undefined;
+          if (firstRect === undefined) {
+            fallbackToLinear = true;
+          } else {
+            colIndex = 0;
+          }
+        } else if (colCandidateRect === undefined) {
+          fallbackToLinear = true;
+        } else if (worldX <= colCandidateRect.x + colCandidateRect.width) {
+          colIndex = colCandidate;
+        } else {
+          const nextIdx = colCandidate + 1;
+          if (nextIdx < columns.length) {
+            const nextCol = columns[nextIdx];
+            const nextRect =
+              nextCol !== undefined
+                ? layout.getCellRect(tableId, bestRowId, nextCol.key)
+                : undefined;
+            if (
+              nextRect === undefined ||
+              nextRect.x < colCandidateRect.x
+            ) {
+              fallbackToLinear = true;
+            } else {
+              const distToCurrent =
+                worldX - (colCandidateRect.x + colCandidateRect.width);
+              const distToNext = nextRect.x - worldX;
+              colIndex =
+                distToNext < distToCurrent ? nextIdx : colCandidate;
+            }
+          } else {
+            colIndex = colCandidate;
+          }
+        }
+      }
+    } else if (!fallbackToLinear) {
+      fallbackToLinear = true;
+    }
+
+    if (fallbackToLinear || rowIndex < 0 || colIndex < 0) {
+      let bestCoord: CellCoord | null = null;
+      let bestDistance = Infinity;
+      for (const rowId of rowIds) {
+        for (const col of columns) {
+          const rect = layout.getCellRect(tableId, rowId, col.key);
+          if (rect === undefined) continue;
+          const distance = pointToRectDistanceSq(rect, worldX, worldY);
+          if (distance < bestDistance) {
+            bestDistance = distance;
+            const cellNodeId = tableMeta.getCellNodeId?.(rowId, col.key);
+            bestCoord = {
+              rowId,
+              colKey: col.key,
+              ...(cellNodeId !== undefined ? { cellNodeId } : {}),
+            };
+          }
+        }
+      }
+      return bestCoord;
+    }
+
+    const bestCol = columns[colIndex];
+    const finalRowId = rowIds[rowIndex];
+    if (bestCol === undefined || finalRowId === undefined) return null;
+    const cellNodeId = tableMeta.getCellNodeId?.(finalRowId, bestCol.key);
+    return {
+      rowId: finalRowId,
+      colKey: bestCol.key,
+      ...(cellNodeId !== undefined ? { cellNodeId } : {}),
+    };
   }
 
   private _handlePressReleaseClick(e: PointerEvent): void {
@@ -989,6 +1557,8 @@ export class PointerController {
   }
 
   private _clearPressState(): void {
+    this._setColResizeGuide(null);
+    this._colResizeState = null;
     this._scalableIds = [];
     this._baseCols = 1;
     this._lastDeltaCols = 0;

@@ -6,6 +6,7 @@ export * from './layout/hit-test.js';
 export * from './layout/scene-compiler.js';
 export * from './theme/palette.js';
 export * from './viewport/clock.js';
+export * from './viewport/scrollbars.js';
 export * from './render/bg-canvas.js';
 export * from './render/dom-pool.js';
 export * from './render/hybrid-renderer.js';

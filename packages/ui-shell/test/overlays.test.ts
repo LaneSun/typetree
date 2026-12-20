@@ -6,7 +6,11 @@ import {
   fuzzyScore,
   splitHighlightSegments,
 } from '../src/overlays/fuzzy.js';
-import { bindGlobalKeyboardToFocusStack } from '../src/overlays/focus-bridge.js';
+import {
+  bindGlobalKeyboardToFocusStack,
+  isEditableEventTarget,
+  isTextInputFocused,
+} from '../src/overlays/focus-bridge.js';
 
 function assertValidRanges(
   text: string,
@@ -362,12 +366,93 @@ function createKeyboardEvent(init: SyntheticKeyInit): SyntheticKeyEvent {
   return { event, preventDefault, stopPropagation };
 }
 
+interface MockShadowRoot {
+  readonly activeElement?: MockDomNode | null;
+}
+
+interface MockDomNode {
+  readonly tagName?: string;
+  readonly type?: string;
+  readonly isContentEditable?: boolean;
+  readonly shadowRoot?: MockShadowRoot | null;
+  readonly parentNode?: MockDomNode | null;
+  readonly host?: MockDomNode | null;
+  getAttribute(name: string): string | null;
+}
+
+interface MockDomNodeOptions {
+  readonly tagName?: string;
+  readonly type?: string;
+  readonly attributes?: Readonly<Record<string, string>>;
+  readonly isContentEditable?: boolean;
+  readonly shadowRoot?: MockShadowRoot | null;
+  readonly parentNode?: MockDomNode | null;
+  readonly host?: MockDomNode | null;
+}
+
+function createMockDomNode(options: MockDomNodeOptions = {}): MockDomNode {
+  const attributes = options.attributes ?? {};
+  return {
+    tagName: options.tagName?.toUpperCase(),
+    type: options.type,
+    isContentEditable: options.isContentEditable,
+    shadowRoot: options.shadowRoot ?? null,
+    parentNode: options.parentNode ?? null,
+    host: options.host ?? null,
+    getAttribute(name: string): string | null {
+      return Object.prototype.hasOwnProperty.call(attributes, name)
+        ? attributes[name]!
+        : null;
+    },
+  };
+}
+
+function createKeyboardEventForTarget(
+  init: SyntheticKeyInit,
+  target?: unknown,
+  composedPath?: readonly unknown[],
+): SyntheticKeyEvent {
+  const result = createKeyboardEvent(init);
+  if (target !== undefined) {
+    Object.defineProperty(result.event, 'target', {
+      value: target,
+      configurable: true,
+    });
+  }
+  if (composedPath !== undefined) {
+    Object.defineProperty(result.event, 'composedPath', {
+      value: () => [...composedPath],
+      configurable: true,
+    });
+  }
+  return result;
+}
+
+const FIREWALLED_KEYS: readonly SyntheticKeyInit[] = [
+  { key: 'Backspace', code: 'Backspace' },
+  { key: 'a', code: 'KeyA', ctrlKey: true },
+  { key: 'w', code: 'KeyW' },
+  { key: 'a', code: 'KeyA' },
+  { key: 's', code: 'KeyS' },
+  { key: 'd', code: 'KeyD' },
+  { key: 'Escape', code: 'Escape' },
+];
+
+const ESCAPE_FOCUS_EVENT = {
+  key: 'Escape',
+  code: 'Escape',
+  ctrlKey: false,
+  metaKey: false,
+  shiftKey: false,
+  altKey: false,
+};
+
 describe('bindGlobalKeyboardToFocusStack', () => {
   it('pops only the Overlay frame on Escape above CanvasNav and stops event flow', () => {
     const stack = new FocusStack();
     const canvasKey = vi.fn(() => false);
     const canvasCancel = vi.fn();
-    const overlayKey = vi.fn(() => true);
+    const overlayKey = vi.fn((_event: FocusKeyEvent) => false);
     const overlayCancel = vi.fn();
 
     stack.push({
@@ -397,13 +482,114 @@ describe('bindGlobalKeyboardToFocusStack', () => {
 
     expect(stack.size).toBe(1);
     expect(stack.activeLayer.peek()).toBe(FocusLayer.CanvasNav);
+    expect(overlayKey).toHaveBeenCalledTimes(1);
+    expect(overlayKey).toHaveBeenCalledWith(ESCAPE_FOCUS_EVENT);
+    expect(overlayKey.mock.results[0]?.value).toBe(false);
     expect(overlayCancel).toHaveBeenCalledTimes(1);
-    expect(overlayKey).not.toHaveBeenCalled();
     expect(canvasCancel).not.toHaveBeenCalled();
     expect(canvasKey).not.toHaveBeenCalled();
     expect(preventDefault).toHaveBeenCalledTimes(1);
     expect(stopPropagation).toHaveBeenCalledTimes(1);
     expect(subsequentListener).not.toHaveBeenCalled();
+
+    dispose();
+  });
+
+  it('lets top.onKey intercept Escape and stops propagation without popping the stack', () => {
+    const stack = new FocusStack();
+    const overlayKey = vi.fn((_event: FocusKeyEvent) => true);
+    const overlayCancel = vi.fn();
+    const canvasKey = vi.fn(() => false);
+
+    stack.push({
+      id: 'canvas',
+      layer: FocusLayer.CanvasNav,
+      onKey: canvasKey,
+    });
+    stack.push({
+      id: 'overlay',
+      layer: FocusLayer.Overlay,
+      onKey: overlayKey,
+      onCancel: overlayCancel,
+    });
+
+    const target = new EventTarget();
+    const dispose = bindGlobalKeyboardToFocusStack(stack, target);
+    const subsequentListener = vi.fn();
+    target.addEventListener('keydown', subsequentListener, { capture: true });
+
+    const { event, preventDefault, stopPropagation } = createKeyboardEvent({
+      key: 'Escape',
+      code: 'Escape',
+    });
+    target.dispatchEvent(event);
+
+    expect(overlayKey).toHaveBeenCalledTimes(1);
+    expect(overlayKey).toHaveBeenCalledWith(ESCAPE_FOCUS_EVENT);
+    expect(overlayKey.mock.results[0]?.value).toBe(true);
+    expect(overlayCancel).not.toHaveBeenCalled();
+    expect(canvasKey).not.toHaveBeenCalled();
+    expect(stack.size).toBe(2);
+    expect(stack.activeLayer.peek()).toBe(FocusLayer.Overlay);
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
+    expect(subsequentListener).not.toHaveBeenCalled();
+
+    dispose();
+  });
+
+  it('unwinds Popover before Modal on sequential Escape presses', () => {
+    const stack = new FocusStack();
+    const canvasKey = vi.fn(() => false);
+    const modalKey = vi.fn((_event: FocusKeyEvent) => false);
+    const modalCancel = vi.fn();
+    const popoverKey = vi.fn((_event: FocusKeyEvent) => false);
+    const popoverCancel = vi.fn();
+
+    stack.push({
+      id: 'canvas',
+      layer: FocusLayer.CanvasNav,
+      onKey: canvasKey,
+    });
+    stack.push({
+      id: 'modal',
+      layer: FocusLayer.Modal,
+      onKey: modalKey,
+      onCancel: modalCancel,
+    });
+    stack.push({
+      id: 'popover',
+      layer: FocusLayer.Popover,
+      onKey: popoverKey,
+      onCancel: popoverCancel,
+    });
+    expect(stack.activeLayer.peek()).toBe(FocusLayer.Popover);
+
+    const target = new EventTarget();
+    const dispose = bindGlobalKeyboardToFocusStack(stack, target);
+
+    const first = createKeyboardEvent({ key: 'Escape', code: 'Escape' });
+    target.dispatchEvent(first.event);
+
+    expect(popoverKey).toHaveBeenCalledTimes(1);
+    expect(popoverCancel).toHaveBeenCalledTimes(1);
+    expect(modalKey).not.toHaveBeenCalled();
+    expect(modalCancel).not.toHaveBeenCalled();
+    expect(stack.size).toBe(2);
+    expect(stack.activeLayer.peek()).toBe(FocusLayer.Modal);
+    expect(first.preventDefault).toHaveBeenCalledTimes(1);
+    expect(first.stopPropagation).toHaveBeenCalledTimes(1);
+
+    const second = createKeyboardEvent({ key: 'Escape', code: 'Escape' });
+    target.dispatchEvent(second.event);
+
+    expect(modalKey).toHaveBeenCalledTimes(1);
+    expect(modalCancel).toHaveBeenCalledTimes(1);
+    expect(canvasKey).not.toHaveBeenCalled();
+    expect(stack.size).toBe(1);
+    expect(stack.activeLayer.peek()).toBe(FocusLayer.CanvasNav);
+    expect(second.preventDefault).toHaveBeenCalledTimes(1);
+    expect(second.stopPropagation).toHaveBeenCalledTimes(1);
 
     dispose();
   });
@@ -439,8 +625,10 @@ describe('bindGlobalKeyboardToFocusStack', () => {
 
     expect(stack.size).toBe(1);
     expect(stack.activeLayer.peek()).toBe(FocusLayer.CanvasNav);
+    expect(inlineKey).toHaveBeenCalledTimes(1);
+    expect(inlineKey).toHaveBeenCalledWith(ESCAPE_FOCUS_EVENT);
+    expect(inlineKey.mock.results[0]?.value).toBe(false);
     expect(inlineCancel).toHaveBeenCalledTimes(1);
-    expect(inlineKey).not.toHaveBeenCalled();
     expect(canvasCancel).not.toHaveBeenCalled();
     expect(canvasKey).not.toHaveBeenCalled();
     expect(preventDefault).toHaveBeenCalledTimes(1);
@@ -633,4 +821,262 @@ describe('bindGlobalKeyboardToFocusStack', () => {
     expect(preventDefault).not.toHaveBeenCalled();
     expect(stopPropagation).not.toHaveBeenCalled();
   });
+
+  it('identifies native, custom, contenteditable, and ARIA editable targets', () => {
+    for (const [, editableTarget] of createEditableTargets()) {
+      const { event } = createKeyboardEventForTarget(
+        { key: 'a', code: 'KeyA' },
+        editableTarget,
+        [editableTarget],
+      );
+      expect(isEditableEventTarget(event)).toBe(true);
+    }
+  });
+
+  it('blocks Backspace, Ctrl+A, typing, and Escape from editable targets for CanvasNav and EdgeInsert (E4 zero-leak firewall)', () => {
+    for (const [label, editableTarget] of createEditableTargets()) {
+      for (const layer of [FocusLayer.CanvasNav, FocusLayer.EdgeInsert]) {
+        const stack = new FocusStack();
+        const onKey = vi.fn((_event: FocusKeyEvent) => true);
+        const onCancel = vi.fn();
+        stack.push({
+          id: `${label}-${layer}`,
+          layer,
+          onKey,
+          onCancel,
+        });
+
+        const target = new EventTarget();
+        const dispose = bindGlobalKeyboardToFocusStack(stack, target);
+        const subsequentListener = vi.fn();
+        target.addEventListener('keydown', subsequentListener, {
+          capture: true,
+        });
+
+        for (const init of FIREWALLED_KEYS) {
+          const { event, preventDefault, stopPropagation } =
+            createKeyboardEventForTarget(init, editableTarget, [
+              editableTarget,
+            ]);
+          target.dispatchEvent(event);
+          expect(onKey).not.toHaveBeenCalled();
+          expect(onCancel).not.toHaveBeenCalled();
+          expect(preventDefault).not.toHaveBeenCalled();
+          expect(stopPropagation).not.toHaveBeenCalled();
+        }
+
+        expect(stack.size).toBe(1);
+        expect(stack.activeLayer.peek()).toBe(layer);
+        expect(subsequentListener).toHaveBeenCalledTimes(
+          FIREWALLED_KEYS.length,
+        );
+        dispose();
+      }
+    }
+  });
+
+  it('detects shadow DOM nested editable targets via composedPath and recursive activeElement descent', () => {
+    const deepInput = createMockDomNode({ tagName: 'input', type: 'text' });
+    const middleHost = createMockDomNode({
+      tagName: 'div',
+      shadowRoot: { activeElement: deepInput },
+    });
+    const outerHost = createMockDomNode({
+      tagName: 'div',
+      shadowRoot: { activeElement: middleHost },
+    });
+    const plainTarget = createMockDomNode({ tagName: 'div' });
+
+    const pathEvent = createKeyboardEventForTarget(
+      { key: 'a', code: 'KeyA' },
+      plainTarget,
+      [plainTarget, outerHost, deepInput],
+    );
+    expect(isEditableEventTarget(pathEvent.event)).toBe(true);
+
+    const descentEvent = createKeyboardEventForTarget(
+      { key: 'a', code: 'KeyA' },
+      outerHost,
+      [outerHost],
+    );
+    expect(isEditableEventTarget(descentEvent.event)).toBe(true);
+
+    const stack = new FocusStack();
+    const onKey = vi.fn((_event: FocusKeyEvent) => true);
+    stack.push({
+      id: 'canvas',
+      layer: FocusLayer.CanvasNav,
+      onKey,
+    });
+    const target = new EventTarget();
+    const dispose = bindGlobalKeyboardToFocusStack(stack, target);
+    const { event, preventDefault, stopPropagation } =
+      createKeyboardEventForTarget(
+        { key: 'Escape', code: 'Escape' },
+        outerHost,
+        [outerHost],
+      );
+    target.dispatchEvent(event);
+    expect(onKey).not.toHaveBeenCalled();
+    expect(preventDefault).not.toHaveBeenCalled();
+    expect(stopPropagation).not.toHaveBeenCalled();
+    dispose();
+  });
+
+  it('treats non-text input types as non-editable and lets their key events reach the focus stack', () => {
+    for (const type of [
+      'button',
+      'submit',
+      'reset',
+      'checkbox',
+      'radio',
+    ] as const) {
+      const input = createMockDomNode({ tagName: 'input', type });
+      const detection = createKeyboardEventForTarget(
+        { key: 'a', code: 'KeyA' },
+        input,
+        [input],
+      );
+      expect(isEditableEventTarget(detection.event)).toBe(false);
+
+      const stack = new FocusStack();
+      const onKey = vi.fn((_event: FocusKeyEvent) => false);
+      stack.push({
+        id: `canvas-${type}`,
+        layer: FocusLayer.CanvasNav,
+        onKey,
+      });
+      const target = new EventTarget();
+      const dispose = bindGlobalKeyboardToFocusStack(stack, target);
+
+      for (const init of FIREWALLED_KEYS) {
+        const { event, preventDefault, stopPropagation } =
+          createKeyboardEventForTarget(init, input, [input]);
+        target.dispatchEvent(event);
+        expect(preventDefault).not.toHaveBeenCalled();
+        expect(stopPropagation).not.toHaveBeenCalled();
+      }
+      expect(onKey).toHaveBeenCalledTimes(FIREWALLED_KEYS.length);
+      dispose();
+    }
+  });
+
+  it('detects focused text inputs through document.activeElement and nested shadow roots', () => {
+    const input = createMockDomNode({ tagName: 'input', type: 'text' });
+    expect(
+      isTextInputFocused({ activeElement: input } as unknown as Document),
+    ).toBe(true);
+
+    const deepInput = createMockDomNode({ tagName: 'textarea' });
+    const middleHost = createMockDomNode({
+      tagName: 'div',
+      shadowRoot: { activeElement: deepInput },
+    });
+    const outerHost = createMockDomNode({
+      tagName: 'div',
+      shadowRoot: { activeElement: middleHost },
+    });
+    expect(
+      isTextInputFocused({ activeElement: outerHost } as unknown as Document),
+    ).toBe(true);
+
+    const button = createMockDomNode({ tagName: 'input', type: 'button' });
+    expect(
+      isTextInputFocused({ activeElement: button } as unknown as Document),
+    ).toBe(false);
+    expect(
+      isTextInputFocused({ activeElement: null } as unknown as Document),
+    ).toBe(false);
+  });
+
+  it('does not let editable targets block Escape handling at InlineEdit and above', () => {
+    const textarea = createMockDomNode({ tagName: 'textarea' });
+    for (const layer of [
+      FocusLayer.InlineEdit,
+      FocusLayer.Modal,
+      FocusLayer.Popover,
+    ]) {
+      for (const handled of [true, false]) {
+        const stack = new FocusStack();
+        const onKey = vi.fn((_event: FocusKeyEvent) => handled);
+        const onCancel = vi.fn();
+        stack.push({
+          id: `frame-${layer}-${handled}`,
+          layer,
+          onKey,
+          onCancel,
+        });
+        const target = new EventTarget();
+        const dispose = bindGlobalKeyboardToFocusStack(stack, target);
+
+        const { event, preventDefault, stopPropagation } =
+          createKeyboardEventForTarget(
+            { key: 'Escape', code: 'Escape' },
+            textarea,
+            [textarea],
+          );
+        target.dispatchEvent(event);
+
+        expect(onKey).toHaveBeenCalledTimes(1);
+        expect(onKey).toHaveBeenCalledWith(ESCAPE_FOCUS_EVENT);
+        expect(onCancel).toHaveBeenCalledTimes(handled ? 0 : 1);
+        expect(stack.size).toBe(handled ? 1 : 0);
+        expect(stack.activeLayer.peek()).toBe(handled ? layer : null);
+        expect(preventDefault).toHaveBeenCalledTimes(1);
+        expect(stopPropagation).toHaveBeenCalledTimes(1);
+        dispose();
+      }
+    }
+  });
 });
+
+function createEditableTargets(): Array<readonly [string, MockDomNode]> {
+  return [
+    ['native textarea', createMockDomNode({ tagName: 'textarea' })],
+    ['native select', createMockDomNode({ tagName: 'select' })],
+    [
+      'input type=text',
+      createMockDomNode({ tagName: 'input', type: 'text' }),
+    ],
+    [
+      'input type=search',
+      createMockDomNode({ tagName: 'input', type: 'search' }),
+    ],
+    [
+      'contenteditable=true',
+      createMockDomNode({
+        tagName: 'div',
+        attributes: { contenteditable: 'true' },
+      }),
+    ],
+    [
+      'data-tt-text-input=true',
+      createMockDomNode({
+        tagName: 'div',
+        attributes: { 'data-tt-text-input': 'true' },
+      }),
+    ],
+    [
+      'role=textbox',
+      createMockDomNode({ tagName: 'div', attributes: { role: 'textbox' } }),
+    ],
+    [
+      'role=combobox',
+      createMockDomNode({ tagName: 'div', attributes: { role: 'combobox' } }),
+    ],
+    [
+      'role=searchbox',
+      createMockDomNode({
+        tagName: 'div',
+        attributes: { role: 'searchbox' },
+      }),
+    ],
+    [
+      'role=spinbutton',
+      createMockDomNode({
+        tagName: 'div',
+        attributes: { role: 'spinbutton' },
+      }),
+    ],
+  ];
+}

@@ -3,9 +3,12 @@
   import type { Disposer } from '@typetree/kernel';
   import type {
     AnchorRect,
+    BreadcrumbSegmentView,
     FileMenuAction,
     TimelineItemView,
     UiShellService,
+    WorkbenchTabPreset,
+    WorkbenchTabView,
   } from '../contracts.js';
   import { getUiShellInternalState } from '../service.js';
   import { bindGlobalKeyboardToFocusStack } from '../overlays/focus-bridge.js';
@@ -17,6 +20,9 @@
   import { fromSignal } from './signal-bridge.svelte.js';
   import Header from './Header.svelte';
   import Sidebar from './Sidebar.svelte';
+  import TabBar from './TabBar.svelte';
+  import BreadcrumbBar from './BreadcrumbBar.svelte';
+  import InspectorDock from './InspectorDock.svelte';
   import StatusBar from './StatusBar.svelte';
 
   interface Props {
@@ -41,6 +47,25 @@
     onToggleLocale?: () => void;
     headerLeftActions?: Snippet;
     headerRightActions?: Snippet;
+    tabs?: readonly WorkbenchTabView[];
+    tabPresets?: readonly WorkbenchTabPreset[];
+    onSelectTab?: (tabId: string) => void;
+    onCloseTab?: (tabId: string) => void;
+    onNewTab?: () => void;
+    onSelectPreset?: (presetId: string) => void;
+    onClickTabDirty?: (tabId: string) => void;
+    breadcrumbs?: readonly BreadcrumbSegmentView[];
+    drillLabel?: string | null;
+    onSelectBreadcrumb?: (id: string) => void;
+    onExitDrill?: () => void;
+    onCopyBreadcrumbPath?: () => void;
+    breadcrumbRightActions?: Snippet;
+    tableToolbar?: Snippet;
+    zoomPercent?: number;
+    onZoomIn?: () => void;
+    onZoomOut?: () => void;
+    onZoomReset?: () => void;
+    onZoomFit?: () => void;
   }
 
   let {
@@ -65,12 +90,35 @@
     onToggleLocale,
     headerLeftActions,
     headerRightActions,
+    tabs,
+    tabPresets,
+    onSelectTab,
+    onCloseTab,
+    onNewTab,
+    onSelectPreset,
+    onClickTabDirty,
+    breadcrumbs,
+    drillLabel,
+    onSelectBreadcrumb,
+    onExitDrill,
+    onCopyBreadcrumbPath,
+    breadcrumbRightActions,
+    tableToolbar,
+    zoomPercent,
+    onZoomIn,
+    onZoomOut,
+    onZoomReset,
+    onZoomFit,
   }: Props = $props();
 
   const internal = untrack(() => getUiShellInternalState(service));
 
   const sidebarOpen = fromSignal(internal.sidebarOpen);
   const sidebarWidth = fromSignal(internal.sidebarWidth);
+  const inspectorOpen = fromSignal(internal.inspectorOpen);
+  const inspectorWidth = fromSignal(internal.inspectorWidth);
+  const inspectorActiveTab = fromSignal(internal.inspectorActiveTab);
+  const inspectorTabs = fromSignal(internal.inspectorTabs);
   const resolvedTheme = fromSignal(untrack(() => service.theme.resolvedMode));
   const commander = fromSignal(internal.commander);
   const contextMenu = fromSignal(internal.contextMenu);
@@ -117,6 +165,20 @@
     rightActions={headerRightActions}
   />
 
+  {#if tabs && tabs.length > 0}
+    <TabBar
+      {tabs}
+      presets={tabPresets}
+      {locale}
+      focusStack={service.focusStack}
+      {onSelectTab}
+      {onCloseTab}
+      {onNewTab}
+      {onSelectPreset}
+      onClickDirty={onClickTabDirty}
+    />
+  {/if}
+
   <div class="tt-wb-body">
     <Sidebar
       open={sidebarOpen()}
@@ -130,11 +192,42 @@
       {onJumpHistory}
     />
 
-    <main
-      class="tt-wb-viewport"
-      bind:this={viewportEl}
-      aria-label="Viewport"
-    ></main>
+    <div class="tt-wb-center">
+      {#if (breadcrumbs && breadcrumbs.length > 0) || (drillLabel !== undefined && drillLabel !== null && drillLabel !== '')}
+        <BreadcrumbBar
+          segments={breadcrumbs ?? []}
+          {drillLabel}
+          {locale}
+          onSelectSegment={onSelectBreadcrumb}
+          {onExitDrill}
+          onCopyPath={onCopyBreadcrumbPath}
+          rightActions={breadcrumbRightActions}
+        />
+      {/if}
+
+      {#if tableToolbar}
+        {@render tableToolbar()}
+      {/if}
+
+      <main
+        class="tt-wb-viewport"
+        bind:this={viewportEl}
+        aria-label="Viewport"
+      ></main>
+    </div>
+
+    {#if inspectorTabs().length > 0}
+      <InspectorDock
+        open={inspectorOpen()}
+        width={inspectorWidth()}
+        tabs={inspectorTabs()}
+        activeTabId={inspectorActiveTab()}
+        {locale}
+        onWidthChange={(w) => service.setInspectorWidth(w)}
+        onSelectTab={(id) => service.setInspectorActiveTab(id)}
+        onClose={() => service.setInspectorOpen(false)}
+      />
+    {/if}
   </div>
 
   <StatusBar
@@ -150,6 +243,13 @@
     {onDiagnosticClick}
     onToggleTheme={() => service.theme.toggleMode()}
     {onToggleLocale}
+    {zoomPercent}
+    {onZoomIn}
+    {onZoomOut}
+    {onZoomReset}
+    {onZoomFit}
+    inspectorOpen={inspectorOpen()}
+    onToggleInspector={inspectorTabs().length > 0 ? () => service.toggleInspector() : undefined}
   />
 
   <Commander
@@ -198,6 +298,15 @@
 
   .tt-wb-body {
     display: flex;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .tt-wb-center {
+    display: flex;
+    flex-direction: column;
     flex: 1 1 auto;
     min-width: 0;
     min-height: 0;

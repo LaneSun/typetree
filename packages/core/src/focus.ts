@@ -10,6 +10,8 @@ export const FocusLayer = {
   EdgeInsert: 1,
   InlineEdit: 2,
   Overlay: 3,
+  Modal: 3,
+  Popover: 4,
 } as const;
 
 export type FocusLayer = (typeof FocusLayer)[keyof typeof FocusLayer];
@@ -32,6 +34,7 @@ export interface FocusFrame {
 
 interface FocusEntry {
   readonly frame: FocusFrame;
+  disposed: boolean;
 }
 
 export class FocusStack {
@@ -66,7 +69,7 @@ export class FocusStack {
   }
 
   push(frame: FocusFrame): Disposer {
-    const entry: FocusEntry = { frame };
+    const entry: FocusEntry = { frame, disposed: false };
     let index = this._entries.length;
     while (
       index > 0 &&
@@ -77,10 +80,9 @@ export class FocusStack {
     this._entries.splice(index, 0, entry);
     this._syncSignals();
 
-    let disposed = false;
     return () => {
-      if (disposed) return;
-      disposed = true;
+      if (entry.disposed) return;
+      entry.disposed = true;
       const current = this._entries.indexOf(entry);
       if (current < 0) return;
       this._entries.splice(current, 1);
@@ -98,6 +100,7 @@ export class FocusStack {
   escape(): boolean {
     const topEntry = this._entries.pop();
     if (topEntry === undefined) return false;
+    topEntry.disposed = true;
     this._syncSignals();
     topEntry.frame.onCancel?.();
     return true;
@@ -105,6 +108,9 @@ export class FocusStack {
 
   clear(): void {
     if (this._entries.length === 0) return;
+    for (let i = 0; i < this._entries.length; i++) {
+      this._entries[i]!.disposed = true;
+    }
     this._entries.length = 0;
     this._syncSignals();
   }

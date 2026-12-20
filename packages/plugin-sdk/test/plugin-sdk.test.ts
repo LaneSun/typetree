@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   CodecFacet,
   CodecServiceKey,
@@ -24,16 +24,27 @@ import {
   SchemaServiceKey,
   TapeBuilder,
   TransformFacet,
+  WorkbenchServiceKey,
   createServiceKey,
   defineExtension,
   defineFacet,
+  extensionSdkHelpers,
+  signal,
   type CodecPlugin,
   type CommandDefinition,
   type ExtensionAPI,
+  type ExtensionNotifyOptions,
+  type ExtensionSdkHelpers,
+  type ExtensionSidebarPanel,
+  type ExtensionStatusBarItem,
   type KeymapBinding,
   type LensPlugin,
+  type PluginProfiler,
+  type ProfilePhase,
   type SchemaProvider,
+  type SemanticSelection,
   type TransformPlugin,
+  type WorkbenchService,
 } from '@typetree/plugin-sdk';
 
 function createHost() {
@@ -429,5 +440,419 @@ describe('defineExtension', () => {
     expect(facets.query(LensFacet, NodeKind.Scalar)).toHaveLength(1);
     mounted.dispose();
     expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
+  });
+
+  it('supports mountAsync success, sdk helper injection, real profiling, and clean disposal', async () => {
+    const { rootCtx, facets, i18n } = createHost();
+    const profileEvents: Array<{
+      pluginId: string;
+      phase: ProfilePhase;
+      ms: number;
+      meta?: Record<string, unknown>;
+    }> = [];
+    const profiler: PluginProfiler = {
+      onPhase(pluginId, phase, ms, meta) {
+        profileEvents.push({ pluginId, phase, ms, meta });
+      },
+    };
+    rootCtx.setProfiler(profiler);
+
+    let receivedSdk: ExtensionSdkHelpers | undefined;
+    let cleanupCalled = 0;
+
+    const asyncExt = defineExtension({
+      id: 'async.success',
+      version: '2.0.0',
+      async activate(api, sdk) {
+        receivedSdk = sdk;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        api.registerCodec(makeCodec('async-codec'));
+        api.registerLens(makeLens('async-lens'));
+        api.registerCommand(makeCommand('async-cmd'));
+        api.registerI18n('en-US', { hello: 'Async Hello' }, 'async');
+        return () => {
+          cleanupCalled++;
+        };
+      },
+    });
+
+    const mounted = await asyncExt.mountAsync(rootCtx);
+    expect(mounted.id).toBe('async.success');
+    expect(mounted.version).toBe('2.0.0');
+    expect(mounted.mountMs).toBeGreaterThanOrEqual(10);
+    expect(receivedSdk).toBe(extensionSdkHelpers);
+    expect(receivedSdk?.NodeKind).toBe(NodeKind);
+    expect(receivedSdk?.FocusLayer).toBe(FocusLayer);
+    expect(receivedSdk?.WorkbenchServiceKey).toBe(WorkbenchServiceKey);
+
+    expect(mounted.capabilities).toEqual({
+      codecs: 1,
+      lenses: 1,
+      commands: 1,
+      panels: 0,
+      statusItems: 0,
+    });
+    expect(facets.query(CodecFacet, NodeKind.Scalar)).toHaveLength(1);
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toHaveLength(1);
+    expect(facets.query(CommandFacet, NodeKind.Scalar)).toHaveLength(1);
+    expect(i18n.t('async.hello')).toBe('Async Hello');
+
+    const asyncProfileEvent = profileEvents.find(
+      (ev) =>
+        ev.pluginId === 'async.success' &&
+        ev.phase === 'mount' &&
+        ev.meta?.stage === 'activate-async',
+    );
+    expect(asyncProfileEvent).toBeDefined();
+    expect(asyncProfileEvent?.meta?.ok).toBe(true);
+    expect(Number(asyncProfileEvent?.meta?.durationMs)).toBeGreaterThanOrEqual(10);
+
+    mounted.dispose();
+    expect(cleanupCalled).toBe(1);
+    expect(mounted.capabilities).toEqual({
+      codecs: 0,
+      lenses: 0,
+      commands: 0,
+      panels: 0,
+      statusItems: 0,
+    });
+    expect(facets.query(CodecFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.query(CommandFacet, NodeKind.Scalar)).toEqual([]);
+    expect(i18n.t('async.hello')).toBe('async.hello');
+  });
+
+  it('rejects sync mount() when activate returns a Promise and cleans up late disposers', async () => {
+    const { rootCtx, facets } = createHost();
+    let lateDisposerCalled = 0;
+
+    const asyncOnly = defineExtension({
+      id: 'async.only',
+      async activate(api) {
+        api.registerLens(makeLens('pre-await-lens'));
+        await Promise.resolve();
+        return () => {
+          lateDisposerCalled++;
+        };
+      },
+    });
+
+    expect(() => asyncOnly.mount(rootCtx)).toThrow(/mountAsync/);
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
+
+    // Allow microtasks to drain so late disposer runs safely with no unhandled rejection.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(lateDisposerCalled).toBe(1);
+  });
+
+  it('rolls back partial registrations completely when mountAsync rejects or throws synchronously', async () => {
+    const { rootCtx, facets, i18n } = createHost();
+    const uiKey = createServiceKey<{
+      registerSidebarPanel(panel: ExtensionSidebarPanel): () => void;
+      registerStatusItem(item: ExtensionStatusBarItem): () => void;
+    }>('typetree.ui');
+    const mountedPanels = new Set<string>();
+    const mountedStatusItems = new Set<string>();
+    rootCtx.provideService(uiKey, {
+      registerSidebarPanel(panel) {
+        mountedPanels.add(panel.id);
+        return () => mountedPanels.delete(panel.id);
+      },
+      registerStatusItem(item) {
+        mountedStatusItems.add(item.id);
+        return () => mountedStatusItems.delete(item.id);
+      },
+    });
+
+    const effectCleanups: string[] = [];
+    let capturedScope: Context['scope'] | undefined;
+
+    const rejectingExt = defineExtension({
+      id: 'async.reject',
+      async activate(api) {
+        capturedScope = api.scope;
+        api.registerLens(makeLens('reject-lens'));
+        api.registerCommand(makeCommand('reject-cmd'));
+        api.registerI18n('en-US', { k: 'v' }, 'rej');
+        api.registerSidebarPanel({ id: 'rej-panel', title: 'Reject Panel' });
+        api.registerStatusItem({ id: 'rej-status', align: 'right', text: 'Rej' });
+        api.effect(() => effectCleanups.push('rolled-back'));
+        await Promise.resolve();
+        throw new Error('async activation failure');
+      },
+    });
+
+    await expect(rejectingExt.mountAsync(rootCtx)).rejects.toThrow(
+      'async activation failure',
+    );
+    expect(capturedScope?.disposed).toBe(true);
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.query(CommandFacet, NodeKind.Scalar)).toEqual([]);
+    expect(i18n.t('rej.k')).toBe('rej.k');
+    expect(mountedPanels.size).toBe(0);
+    expect(mountedStatusItems.size).toBe(0);
+    expect(effectCleanups).toEqual(['rolled-back']);
+
+    // Sync throw inside mountAsync also rolls back cleanly.
+    const syncThrowExt = defineExtension({
+      id: 'async.sync-throw',
+      activate(api) {
+        api.registerCodec(makeCodec('sync-throw-codec'));
+        throw new Error('sync boom');
+      },
+    });
+    await expect(syncThrowExt.mountAsync(rootCtx)).rejects.toThrow('sync boom');
+    expect(facets.query(CodecFacet, NodeKind.Scalar)).toEqual([]);
+  });
+
+  it('handles mid-boot disposal race during mountAsync with zero leaks', async () => {
+    const { rootCtx, facets } = createHost();
+    const uiKey = createServiceKey<{
+      registerSidebarPanel(panel: ExtensionSidebarPanel): () => void;
+      registerStatusItem(item: ExtensionStatusBarItem): () => void;
+    }>('typetree.ui');
+    const activePanels = new Set<string>();
+    const activeStatus = new Set<string>();
+    rootCtx.provideService(uiKey, {
+      registerSidebarPanel(panel) {
+        activePanels.add(panel.id);
+        return () => activePanels.delete(panel.id);
+      },
+      registerStatusItem(item) {
+        activeStatus.add(item.id);
+        return () => activeStatus.delete(item.id);
+      },
+    });
+
+    let releaseBoot!: () => void;
+    const bootGate = new Promise<void>((resolve) => {
+      releaseBoot = resolve;
+    });
+
+    let returnedDisposerCalls = 0;
+    let bootScope: Context['scope'] | undefined;
+
+    const slowExt = defineExtension({
+      id: 'slow.mid-boot-dispose',
+      async activate(api) {
+        bootScope = api.scope;
+        api.registerLens(makeLens('pre-dispose-lens'));
+        api.registerSidebarPanel({ id: 'pre-panel', title: 'Pre Panel' });
+        await bootGate;
+        // Late registrations after scope was already disposed must be harmless no-ops.
+        api.registerLens(makeLens('post-dispose-lens'));
+        api.registerSidebarPanel({ id: 'post-panel', title: 'Post Panel' });
+        api.registerStatusItem({ id: 'post-status', align: 'left', text: 'Post' });
+        return () => {
+          returnedDisposerCalls++;
+        };
+      },
+    });
+
+    const mountPromise = slowExt.mountAsync(rootCtx);
+
+    // Wait a tick for activate() to reach bootGate.
+    await Promise.resolve();
+    expect(bootScope).toBeDefined();
+    expect(activePanels.has('pre-panel')).toBe(true);
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toHaveLength(1);
+
+    // Simulate disabling the plugin or entering Safe Mode mid-boot.
+    bootScope!.dispose();
+    expect(activePanels.size).toBe(0);
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
+
+    // Now let activate() resolve; mountAsync must invoke the returned disposer and reject.
+    releaseBoot();
+    await expect(mountPromise).rejects.toThrow(/disposed during activation/i);
+
+    expect(returnedDisposerCalls).toBe(1);
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
+    expect(activePanels.size).toBe(0);
+    expect(activeStatus.size).toBe(0);
+  });
+
+  it('provides WorkbenchServiceKey typed in ServiceMap', () => {
+    const { rootCtx } = createHost();
+    const storeSig = signal(new DocStore());
+    const revSig = signal(0);
+    const selSig = signal<SemanticSelection | null>(null);
+    const fileNameSig = signal('sample.json');
+    const activeCodecSig = signal('json');
+    const jumped: number[] = [];
+    const viewModes: string[] = [];
+
+    const workbench: WorkbenchService = {
+      store: storeSig,
+      rev: revSig,
+      selection: selSig,
+      fileName: fileNameSig,
+      activeCodecId: activeCodecSig,
+      loadDocumentBytes(_bytes, fileName, codecId) {
+        if (fileName !== undefined) fileNameSig.set(fileName);
+        if (codecId !== undefined) activeCodecSig.set(codecId);
+        revSig.set(revSig.peek() + 1);
+      },
+      exportDocumentBytes: () => new Uint8Array([123, 125]),
+      jumpToNode: (nodeId) => {
+        jumped.push(nodeId);
+      },
+      setViewMode: (mode) => {
+        viewModes.push(mode);
+      },
+    };
+
+    rootCtx.provideService(WorkbenchServiceKey, workbench);
+    expect(WorkbenchServiceKey.id).toBe('typetree.workbench');
+    expect(rootCtx.getService(WorkbenchServiceKey)).toBe(workbench);
+    // Typed ServiceMap lookup by string literal key.
+    const byString = rootCtx.getService('typetree.workbench');
+    expect(byString).toBe(workbench);
+
+    byString?.loadDocumentBytes(new Uint8Array([1]), 'data.csv', 'csv');
+    byString?.jumpToNode(42);
+    byString?.setViewMode?.('table');
+    expect(fileNameSig()).toBe('data.csv');
+    expect(activeCodecSig()).toBe('csv');
+    expect(revSig()).toBe(1);
+    expect(jumped).toEqual([42]);
+    expect(viewModes).toEqual(['table']);
+  });
+
+  it('auto-cleans scope-bound UI panels & status items and tracks live capabilities', () => {
+    const { rootCtx } = createHost();
+    const uiKey = createServiceKey<{
+      registerSidebarPanel(panel: ExtensionSidebarPanel): () => void;
+      registerStatusItem(item: ExtensionStatusBarItem): () => void;
+      notify(message: string, opts?: ExtensionNotifyOptions): void;
+    }>('typetree.ui');
+
+    const panels = new Map<string, ExtensionSidebarPanel>();
+    const statusItems = new Map<string, ExtensionStatusBarItem>();
+    const notifySpy = vi.fn<
+      (message: string, opts?: ExtensionNotifyOptions) => void
+    >();
+
+    rootCtx.provideService(uiKey, {
+      registerSidebarPanel(panel) {
+        panels.set(panel.id, panel);
+        return () => {
+          panels.delete(panel.id);
+        };
+      },
+      registerStatusItem(item) {
+        statusItems.set(item.id, item);
+        return () => {
+          statusItems.delete(item.id);
+        };
+      },
+      notify: notifySpy,
+    });
+
+    let disposeOnePanel!: () => void;
+    let disposeOneLens!: () => void;
+    const ext = defineExtension({
+      id: 'ui.capabilities.ext',
+      activate(api) {
+        api.registerCodec(makeCodec('ui-codec'));
+        api.registerLens(makeLens('ui-lens-1'));
+        disposeOneLens = api.registerLens(makeLens('ui-lens-2'));
+        api.registerCommand(makeCommand('ui-cmd-1'));
+        api.registerCommand(makeCommand('ui-cmd-2'));
+        api.registerSidebarPanel({
+          id: 'panel-a',
+          title: 'Panel A',
+          order: 10,
+        });
+        disposeOnePanel = api.registerSidebarPanel({
+          id: 'panel-b',
+          title: 'Panel B',
+          order: 20,
+        });
+        api.registerStatusItem({
+          id: 'status-a',
+          align: 'right',
+          text: 'OK',
+          hue: 'green',
+        });
+        api.notify('Extension ready', { hue: 'green', actionLabel: 'Open' });
+        api.notify('Plain notice');
+        expect(api.capabilities).toEqual({
+          codecs: 1,
+          lenses: 2,
+          commands: 2,
+          panels: 2,
+          statusItems: 1,
+        });
+      },
+    });
+
+    const mounted = ext.mount(rootCtx);
+    expect(Object.isFrozen(mounted.capabilities)).toBe(true);
+    expect(mounted.capabilities).toEqual({
+      codecs: 1,
+      lenses: 2,
+      commands: 2,
+      panels: 2,
+      statusItems: 1,
+    });
+    expect([...panels.keys()]).toEqual(['panel-a', 'panel-b']);
+    expect([...statusItems.keys()]).toEqual(['status-a']);
+    expect(notifySpy).toHaveBeenNthCalledWith(1, 'Extension ready', {
+      hue: 'green',
+      actionLabel: 'Open',
+    });
+    expect(notifySpy).toHaveBeenNthCalledWith(2, 'Plain notice');
+
+    // Individual early disposal updates live capabilities & removes UI item.
+    disposeOnePanel();
+    disposeOnePanel();
+    disposeOneLens();
+    expect([...panels.keys()]).toEqual(['panel-a']);
+    expect(mounted.capabilities).toEqual({
+      codecs: 1,
+      lenses: 1,
+      commands: 2,
+      panels: 1,
+      statusItems: 1,
+    });
+
+    // Plugin disposal automatically tears down all remaining UI items & zeros capabilities.
+    mounted.dispose();
+    expect(panels.size).toBe(0);
+    expect(statusItems.size).toBe(0);
+    expect(mounted.capabilities).toEqual({
+      codecs: 0,
+      lenses: 0,
+      commands: 0,
+      panels: 0,
+      statusItems: 0,
+    });
+
+    // Headless host without 'typetree.ui' gracefully no-ops.
+    const headlessHost = createHost();
+    const headlessExt = defineExtension({
+      id: 'headless.ui.ext',
+      activate(api) {
+        const offPanel = api.registerSidebarPanel({ id: 'p', title: 'P' });
+        const offStatus = api.registerStatusItem({
+          id: 's',
+          align: 'left',
+          text: 'S',
+        });
+        api.notify('Ignored in headless');
+        offPanel();
+        offStatus();
+      },
+    });
+    const mountedHeadless = headlessExt.mount(headlessHost.rootCtx);
+    expect(mountedHeadless.capabilities).toEqual({
+      codecs: 0,
+      lenses: 0,
+      commands: 0,
+      panels: 0,
+      statusItems: 0,
+    });
+    mountedHeadless.dispose();
   });
 });
