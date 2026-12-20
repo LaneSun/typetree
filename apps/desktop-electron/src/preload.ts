@@ -1,0 +1,304 @@
+import { createRequire } from 'node:module';
+import type {
+  AtomicChunk,
+  FileFingerprint,
+  FileFingerprintEvent,
+  WatchFileOptions,
+  WriteAtomicOptions,
+  WriteAtomicResult,
+} from '@typetree/node-host';
+
+const ELECTRON_MODULE = 'electron';
+
+const FS_READ_BYTES_CHANNEL = 'typetree:fs:readBytes';
+const FS_WRITE_ATOMIC_CHANNEL = 'typetree:fs:writeAtomic';
+const FS_STAT_FINGERPRINT_CHANNEL = 'typetree:fs:statFingerprint';
+const FS_OPEN_DIALOG_CHANNEL = 'typetree:fs:openDialog';
+const FS_SAVE_DIALOG_CHANNEL = 'typetree:fs:saveDialog';
+const SHELL_OPEN_EXTERNAL_CHANNEL = 'typetree:shell:openExternal';
+const SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL = 'typetree:shell:showItemInFolder';
+const WATCHER_WATCH_CHANNEL = 'typetree:watcher:watch';
+const WATCHER_UNWATCH_CHANNEL = 'typetree:watcher:unwatch';
+const WATCHER_CHANGE_CHANNEL = 'typetree:watcher:change';
+const WINDOW_MINIMIZE_CHANNEL = 'typetree:window:minimize';
+const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'typetree:window:toggleMaximize';
+const WINDOW_CLOSE_CHANNEL = 'typetree:window:close';
+const WINDOW_SET_TITLE_CHANNEL = 'typetree:window:setTitle';
+const WINDOW_SET_DOCUMENT_EDITED_CHANNEL = 'typetree:window:setDocumentEdited';
+
+export interface ElectronIpcRendererEvent {
+  readonly sender: unknown;
+}
+
+export interface ElectronIpcRenderer {
+  invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+  on(
+    channel: string,
+    listener: (event: ElectronIpcRendererEvent, ...args: unknown[]) => void,
+  ): this;
+  removeListener(
+    channel: string,
+    listener: (event: ElectronIpcRendererEvent, ...args: unknown[]) => void,
+  ): this;
+}
+
+export interface ElectronContextBridge {
+  exposeInMainWorld(apiKey: string, api: unknown): void;
+}
+
+export interface ElectronPreloadRuntime {
+  readonly contextBridge: ElectronContextBridge;
+  readonly ipcRenderer: ElectronIpcRenderer;
+}
+
+export interface DialogFilter {
+  readonly name: string;
+  readonly extensions: readonly string[];
+}
+
+export interface OpenDialogOptions {
+  readonly title?: string;
+  readonly defaultPath?: string;
+  readonly buttonLabel?: string;
+  readonly filters?: readonly DialogFilter[];
+  readonly properties?: readonly string[];
+  readonly message?: string;
+  readonly securityScopedBookmarks?: boolean;
+}
+
+export interface SaveDialogOptions {
+  readonly title?: string;
+  readonly defaultPath?: string;
+  readonly buttonLabel?: string;
+  readonly filters?: readonly DialogFilter[];
+  readonly message?: string;
+  readonly nameFieldLabel?: string;
+  readonly showsTagField?: boolean;
+  readonly properties?: readonly string[];
+}
+
+export type UnwatchFile = () => Promise<void>;
+
+export interface HostFsBridge {
+  readBytes(filePath: string): Promise<Uint8Array>;
+  writeAtomic(
+    filePath: string,
+    chunks: AtomicChunk | Iterable<AtomicChunk> | AsyncIterable<AtomicChunk>,
+    options?: WriteAtomicOptions,
+  ): Promise<WriteAtomicResult>;
+  statFingerprint(filePath: string): Promise<FileFingerprint>;
+  openDialog(options?: OpenDialogOptions): Promise<string[]>;
+  saveDialog(options?: SaveDialogOptions): Promise<string | null>;
+}
+
+export interface HostShellBridge {
+  openExternal(url: string): Promise<void>;
+  showItemInFolder(filePath: string): Promise<void>;
+}
+
+export interface HostWatcherBridge {
+  watch(
+    filePath: string,
+    onChange: (event: FileFingerprintEvent) => void,
+    options?: WatchFileOptions,
+  ): Promise<UnwatchFile>;
+}
+
+export interface HostWindowBridge {
+  minimize(): Promise<void>;
+  toggleMaximize(): Promise<void>;
+  close(): Promise<void>;
+  setTitle(title: string): Promise<void>;
+  setDocumentEdited(edited: boolean): Promise<void>;
+}
+
+export interface TypeTreeHostBridge {
+  readonly fs: HostFsBridge;
+  readonly shell: HostShellBridge;
+  readonly watcher: HostWatcherBridge;
+  readonly window: HostWindowBridge;
+  readonly platform: NodeJS.Platform;
+}
+
+interface WatcherChangePayload {
+  readonly watchId: string;
+  readonly event: FileFingerprintEvent;
+}
+
+function isWatcherChangePayload(value: unknown): value is WatcherChangePayload {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return typeof record.watchId === 'string' && 'event' in record;
+}
+
+export function createHostBridge(ipcRenderer: ElectronIpcRenderer): TypeTreeHostBridge {
+  const watchListeners = new Map<string, (event: FileFingerprintEvent) => void>();
+  let changeListenerAttached = false;
+
+  const handleWatcherChange = (
+    _event: ElectronIpcRendererEvent,
+    ...args: unknown[]
+  ): void => {
+    const payload = args[0];
+    if (!isWatcherChangePayload(payload)) return;
+    const listener = watchListeners.get(payload.watchId);
+    if (listener !== undefined) {
+      listener(payload.event);
+    }
+  };
+
+  const invokeVoid = async (channel: string, ...args: unknown[]): Promise<void> => {
+    await ipcRenderer.invoke(channel, ...args);
+  };
+
+  const fs: HostFsBridge = {
+    async readBytes(filePath: string): Promise<Uint8Array> {
+      const result = await ipcRenderer.invoke(FS_READ_BYTES_CHANNEL, filePath);
+      if (result instanceof Uint8Array) return result;
+      if (result instanceof ArrayBuffer) return new Uint8Array(result);
+      throw new TypeError('Invalid byte payload returned from host');
+    },
+
+    async writeAtomic(
+      filePath: string,
+      chunks: AtomicChunk | Iterable<AtomicChunk> | AsyncIterable<AtomicChunk>,
+      options?: WriteAtomicOptions,
+    ): Promise<WriteAtomicResult> {
+      let serializedChunks: AtomicChunk | AtomicChunk[];
+      if (typeof chunks === 'string' || chunks instanceof Uint8Array) {
+        serializedChunks = chunks;
+      } else if (Array.isArray(chunks)) {
+        serializedChunks = chunks;
+      } else {
+        const collected: AtomicChunk[] = [];
+        for await (const chunk of chunks) {
+          collected.push(chunk);
+        }
+        serializedChunks = collected;
+      }
+      const result = await ipcRenderer.invoke(
+        FS_WRITE_ATOMIC_CHANNEL,
+        filePath,
+        serializedChunks,
+        options,
+      );
+      return result as WriteAtomicResult;
+    },
+
+    async statFingerprint(filePath: string): Promise<FileFingerprint> {
+      const result = await ipcRenderer.invoke(FS_STAT_FINGERPRINT_CHANNEL, filePath);
+      return result as FileFingerprint;
+    },
+
+    async openDialog(options?: OpenDialogOptions): Promise<string[]> {
+      const result = await ipcRenderer.invoke(FS_OPEN_DIALOG_CHANNEL, options);
+      if (!Array.isArray(result)) {
+        throw new TypeError('Invalid open dialog result returned from host');
+      }
+      return result.filter((entry): entry is string => typeof entry === 'string');
+    },
+
+    async saveDialog(options?: SaveDialogOptions): Promise<string | null> {
+      const result = await ipcRenderer.invoke(FS_SAVE_DIALOG_CHANNEL, options);
+      if (result === null || result === undefined) return null;
+      if (typeof result !== 'string') {
+        throw new TypeError('Invalid save dialog result returned from host');
+      }
+      return result;
+    },
+  };
+
+  const shell: HostShellBridge = {
+    async openExternal(url: string): Promise<void> {
+      await invokeVoid(SHELL_OPEN_EXTERNAL_CHANNEL, url);
+    },
+
+    async showItemInFolder(filePath: string): Promise<void> {
+      await invokeVoid(SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL, filePath);
+    },
+  };
+
+  const watcher: HostWatcherBridge = {
+    async watch(
+      filePath: string,
+      onChange: (event: FileFingerprintEvent) => void,
+      options?: WatchFileOptions,
+    ): Promise<UnwatchFile> {
+      const watchId = await ipcRenderer.invoke(
+        WATCHER_WATCH_CHANNEL,
+        filePath,
+        options,
+      );
+      if (typeof watchId !== 'string' || watchId.length === 0) {
+        throw new TypeError('Invalid watch identifier returned from host');
+      }
+
+      watchListeners.set(watchId, onChange);
+      if (!changeListenerAttached) {
+        ipcRenderer.on(WATCHER_CHANGE_CHANNEL, handleWatcherChange);
+        changeListenerAttached = true;
+      }
+
+      let unwatched = false;
+      return async (): Promise<void> => {
+        if (unwatched) return;
+        unwatched = true;
+
+        watchListeners.delete(watchId);
+        if (watchListeners.size === 0 && changeListenerAttached) {
+          ipcRenderer.removeListener(WATCHER_CHANGE_CHANNEL, handleWatcherChange);
+          changeListenerAttached = false;
+        }
+
+        await ipcRenderer.invoke(WATCHER_UNWATCH_CHANNEL, watchId);
+      };
+    },
+  };
+
+  const windowBridge: HostWindowBridge = {
+    minimize(): Promise<void> {
+      return invokeVoid(WINDOW_MINIMIZE_CHANNEL);
+    },
+
+    toggleMaximize(): Promise<void> {
+      return invokeVoid(WINDOW_TOGGLE_MAXIMIZE_CHANNEL);
+    },
+
+    close(): Promise<void> {
+      return invokeVoid(WINDOW_CLOSE_CHANNEL);
+    },
+
+    setTitle(title: string): Promise<void> {
+      return invokeVoid(WINDOW_SET_TITLE_CHANNEL, title);
+    },
+
+    setDocumentEdited(edited: boolean): Promise<void> {
+      return invokeVoid(WINDOW_SET_DOCUMENT_EDITED_CHANNEL, edited);
+    },
+  };
+
+  return {
+    fs,
+    shell,
+    watcher,
+    window: windowBridge,
+    platform: process.platform,
+  };
+}
+
+function loadElectronPreloadRuntime(): ElectronPreloadRuntime {
+  const electronRequire = createRequire(import.meta.url);
+  const loaded: unknown = electronRequire(ELECTRON_MODULE);
+  if (typeof loaded !== 'object' || loaded === null) {
+    throw new Error('Failed to load the Electron preload runtime');
+  }
+  return loaded as ElectronPreloadRuntime;
+}
+
+if (process.versions.electron !== undefined) {
+  const electron = loadElectronPreloadRuntime();
+  electron.contextBridge.exposeInMainWorld(
+    'typetreeHost',
+    createHostBridge(electron.ipcRenderer),
+  );
+}

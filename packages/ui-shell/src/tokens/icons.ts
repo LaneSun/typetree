@@ -1,0 +1,68 @@
+export const ICON_PATHS = {
+  sidebar: 'M3 4h18v16H3z M9 4v16',
+  history:
+    'M3 12a9 9 0 1 0 3-6.7L3 8 M3 3v5h5 M12 7v5l3 2',
+  menu: 'M4 6h16 M4 12h16 M4 18h16',
+  'file-plus':
+    'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M12 18v-6 M9 15h6',
+  'folder-open':
+    'M2 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v1 M2 9h20l-2 9a2 2 0 0 1-2 1.5H4A2 2 0 0 1 2 17.5z',
+  save: 'M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z M17 21v-8H7v8 M7 3v5h8',
+  copy: 'M8 8h12v12H8z M4 16V4h12',
+  clipboard:
+    'M9 2h6v4H9z M9 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-3',
+  search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16z M21 21l-4.3-4.3',
+  terminal: 'M4 17l6-6-6-6 M12 19h8',
+  table: 'M3 4h18v16H3z M3 10h18 M3 15h18 M9 4v16 M15 4v16',
+  grid: 'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
+  code: 'M16 18l6-6-6-6 M8 6l-6 6 6 6',
+  blocks: 'M4 13h7v7H4z M11 13h9v7h-9z M4 4h7v9H4z M14 4h6v6h-6z',
+  plus: 'M12 5v14 M5 12h14',
+  trash:
+    'M3 6h18 M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2 M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6 M10 11v6 M14 11v6',
+  switch: 'M7 4v12 M3 8l4-4 4 4 M17 20V8 M13 16l4 4 4-4',
+  check: 'M20 6L9 17l-5-5',
+  x: 'M18 6L6 18 M6 6l12 12',
+  'chevron-right': 'M9 18l6-6-6-6',
+  'chevron-down': 'M6 9l6 6 6-6',
+  'arrow-back': 'M19 12H5 M12 19l-7-7 7-7',
+  'arrow-forward': 'M5 12h14 M12 5l7 7-7 7',
+  sun: 'M12 17a5 5 0 1 0 0-10 5 5 0 0 0 0 10z M12 1v2 M12 21v2 M4.2 4.2l1.4 1.4 M18.4 18.4l1.4 1.4 M1 12h2 M21 12h2 M4.2 19.8l1.4-1.4 M18.4 5.6l1.4-1.4',
+  moon: 'M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z',
+  alert:
+    'M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z M12 9v4 M12 17h.01',
+  info: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20z M12 16v-4 M12 8h.01',
+  sliders:
+    'M4 21v-7 M4 10V3 M12 21v-9 M12 8V3 M20 21v-5 M20 12V3 M2 14h4 M10 8h4 M18 16h4',
+  sparkles:
+    'M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z M19 15l.9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9z',
+  'columns-plus':
+    'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z M12 4v16 M17 9v6 M14 12h6',
+  'columns-minus':
+    'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z M12 4v16 M14 12h6',
+  brackets:
+    'M8 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3 M16 3h3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-3',
+  dots: 'M5 12h.01 M12 12h.01 M19 12h.01',
+  toggle:
+    'M8 5h8a7 7 0 0 1 0 14H8a7 7 0 0 1 0-14z M16 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
+  filter: 'M22 3H2l8 9.5V19l4 2v-8.5z',
+  'sort-asc': 'M6 19V5 M3 8l3-3 3 3 M12 7h3 M12 12h6 M12 17h9',
+  'sort-desc': 'M6 5v14 M3 16l3 3 3-3 M12 7h9 M12 12h6 M12 17h3',
+  eye: 'M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
+  maximize:
+    'M8 3H5a2 2 0 0 0-2 2v3 M21 8V5a2 2 0 0 0-2-2h-3 M3 16v3a2 2 0 0 0 2 2h3 M16 21h3a2 2 0 0 0 2-2v-3',
+  minimize:
+    'M8 3v3a2 2 0 0 1-2 2H3 M21 8h-3a2 2 0 0 1-2-2V3 M3 16h3a2 2 0 0 1 2 2v3 M16 21v-3a2 2 0 0 1 2-2h3',
+} as const satisfies Record<string, string>;
+
+export type IconName = keyof typeof ICON_PATHS;
+
+export function isIconName(name: string): name is IconName {
+  return Object.prototype.hasOwnProperty.call(ICON_PATHS, name);
+}
+
+export function renderIconSvg(name: IconName | string, size = 14): string {
+  const safeSize = Number.isFinite(size) && size > 0 ? size : 14;
+  const d = isIconName(name) ? ICON_PATHS[name] : '';
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${safeSize}" height="${safeSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d ? `<path d="${d}"/>` : ''}</svg>`;
+}

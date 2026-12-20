@@ -1,0 +1,182 @@
+:root,
+.tt-viewport-host {
+  --tt-radius: 2px;
+  --border-radius: var(--tt-radius);
+  --tt-micro-gutter: 1px;
+  --tt-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --tt-font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --tt-font-size: 13px;
+  --tt-line-height: 20px;
+
+  /* Dark mode (default) */
+  --c-bg: oklch(0.22 0 0);
+  --tt-bg: oklch(0.22 0 0);
+  --tt-bg-sunken: oklch(0.19 0 0);
+  --tt-bg-elevated: oklch(0.25 0 0);
+  --tt-border: oklch(0.30 0 0);
+  --tt-border-strong: oklch(0.38 0 0);
+  --c-b: oklch(0.30 0 0);
+  --c-fg: oklch(0.78 0 0);
+  --tt-fg: oklch(0.78 0 0);
+  --tt-fg-bright: oklch(0.92 0 0);
+  --tt-fg-muted: oklch(0.56 0 0);
+  --tt-selection: oklch(0.68 0.16 240);
+  --tt-selection-fill: oklch(0.62 0.16 240 / 0.22);
+  --tt-cursor-accent: oklch(0.74 0.20 240);
+  --tt-search-highlight: oklch(0.78 0.15 85 / 0.28);
+  --tt-search-active: oklch(0.80 0.19 75 / 0.55);
+}
+
+@media (prefers-color-scheme: light) {
+  :root,
+  .tt-viewport-host {
+    /* Light mode */
+    --c-bg: oklch(0.97 0 0);
+    --tt-bg: oklch(0.97 0 0);
+    --tt-bg-sunken: oklch(1 0 0);
+    --tt-bg-elevated: oklch(0.95 0 0);
+    --tt-border: oklch(0.88 0 0);
+    --tt-border-strong: oklch(0.76 0 0);
+    --c-b: oklch(0.88 0 0);
+    --c-fg: oklch(0.32 0 0);
+    --tt-fg: oklch(0.32 0 0);
+    --tt-fg-bright: oklch(0.18 0 0);
+    --tt-fg-muted: oklch(0.52 0 0);
+    --tt-selection: oklch(0.52 0.18 240);
+    --tt-selection-fill: oklch(0.56 0.18 240 / 0.18);
+    --tt-cursor-accent: oklch(0.48 0.22 240);
+    --tt-search-highlight: oklch(0.82 0.16 85 / 0.35);
+    --tt-search-active: oklch(0.74 0.20 75 / 0.55);
+  }
+}
+
+:root[data-theme='dark'],
+.tt-viewport-host[data-theme='dark'],
+[data-theme='dark'] .tt-viewport-host {
+  /* Explicit dark mode override */
+  --c-bg: oklch(0.22 0 0);
+  --tt-bg: oklch(0.22 0 0);
+  --tt-bg-sunken: oklch(0.19 0 0);
+  --tt-bg-elevated: oklch(0.25 0 0);
+  --tt-border: oklch(0.30 0 0);
+  --tt-border-strong: oklch(0.38 0 0);
+  --c-b: oklch(0.30 0 0);
+  --c-fg: oklch(0.78 0 0);
+  --tt-fg: oklch(0.78 0 0);
+  --tt-fg-bright: oklch(0.92 0 0);
+  --tt-fg-muted: oklch(0.56 0 0);
+  --tt-selection: oklch(0.68 0.16 240);
+  --tt-selection-fill: oklch(0.62 0.16 240 / 0.22);
+  --tt-cursor-accent: oklch(0.74 0.20 240);
+  --tt-search-highlight: oklch(0.78 0.15 85 / 0.28);
+  --tt-search-active: oklch(0.80 0.19 75 / 0.55);
+}
+
+:root[data-theme='light'],
+.tt-viewport-host[data-theme='light'],
+[data-theme='light'] .tt-viewport-host {
+  /* Explicit light mode override */
+  --c-bg: oklch(0.97 0 0);
+  --tt-bg: oklch(0.97 0 0);
+  --tt-bg-sunken: oklch(1 0 0);
+  --tt-bg-elevated: oklch(0.95 0 0);
+  --tt-border: oklch(0.88 0 0);
+  --tt-border-strong: oklch(0.76 0 0);
+  --c-b: oklch(0.88 0 0);
+  --c-fg: oklch(0.32 0 0);
+  --tt-fg: oklch(0.32 0 0);
+  --tt-fg-bright: oklch(0.18 0 0);
+  --tt-fg-muted: oklch(0.52 0 0);
+  --tt-selection: oklch(0.52 0.18 240);
+  --tt-selection-fill: oklch(0.56 0.18 240 / 0.18);
+  --tt-cursor-accent: oklch(0.48 0.22 240);
+  --tt-search-highlight: oklch(0.82 0.16 85 / 0.35);
+  --tt-search-active: oklch(0.74 0.20 75 / 0.55);
+}
+
+.tt-viewport-host {
+  overflow: hidden;
+  touch-action: none;
+  position: relative;
+  user-select: none;
+  -webkit-user-select: none;
+  background: var(--c-bg);
+  color: var(--c-fg);
+  font-family: var(--tt-font-mono);
+  font-size: var(--tt-font-size);
+  line-height: var(--tt-line-height);
+  border-radius: var(--tt-radius);
+  box-shadow: none;
+  outline: none;
+}
+
+.tt-bg-canvas,
+.tt-overlay-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.tt-dom-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  contain: layout style paint;
+}
+
+.tt-dom-leaf {
+  position: absolute;
+  top: 0;
+  left: 0;
+  contain: layout style paint;
+  white-space: pre;
+  pointer-events: none;
+  will-change: transform;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--tt-radius);
+  box-shadow: none;
+  font-family: var(--tt-font-mono);
+  font-size: var(--tt-font-size);
+  line-height: var(--tt-line-height);
+  transform-origin: 0 0;
+}
+
+.tt-dom-leaf.tt-mono {
+  font-family: var(--tt-font-mono);
+}
+
+.tt-dom-leaf.tt-sans {
+  font-family: var(--tt-font-sans);
+}
+
+.tt-dom-leaf.tt-placeholder {
+  color: var(--tt-fg-muted);
+}
+
+.tt-dom-leaf.tt-ghost {
+  color: var(--tt-fg-muted);
+  opacity: 0.45;
+}
+
+.tt-dom-leaf.tt-error {
+  color: oklch(0.68 0.19 25);
+}
+
+.tt-dom-slot {
+  position: absolute;
+  top: 0;
+  left: 0;
+  contain: layout style paint;
+  pointer-events: auto;
+  will-change: transform;
+  box-sizing: border-box;
+  border-radius: var(--tt-radius);
+  box-shadow: none;
+}

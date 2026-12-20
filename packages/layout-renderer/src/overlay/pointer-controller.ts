@@ -1,0 +1,1004 @@
+import type {
+  CellCoord,
+  CellSelection,
+  DocReader,
+  NodeId,
+  NodeSelection,
+  SemanticSelection,
+} from '@typetree/core';
+import { NONE_ID, selectionEquals } from '@typetree/core';
+import type {
+  FrameCamera,
+  HandleKind,
+  HitTarget,
+  LayoutNodeBox,
+  LayoutReader,
+  OverlayRangeVisual,
+  Point,
+  Rect,
+  ViewportControllerCallbacks,
+} from '../contracts.js';
+import {
+  collectScalableNodeIds,
+  hitTestHandles,
+  isEdgeHandle,
+} from './range-painter.js';
+
+export type PointerMode =
+  | 'idle'
+  | 'pressing'
+  | 'dragging-select'
+  | 'dragging-scaler';
+
+export interface PointerOverlaySnapshot {
+  readonly hoveredHandle: HandleKind | null;
+  readonly activeHandle: HandleKind | null;
+  readonly scalerBadge?: string;
+}
+
+export interface PointerControllerCallbacks extends ViewportControllerCallbacks {
+  onHoverHandleChange?(handle: HandleKind | null): void;
+  onActiveHandleChange?(handle: HandleKind | null): void;
+  onScalerBadgeChange?(badge: string | undefined): void;
+  onOverlayChange?(snapshot: PointerOverlaySnapshot): void;
+}
+
+export interface PointerControllerOptions {
+  readonly host: HTMLElement;
+  readonly getCamera: () => FrameCamera;
+  readonly getLayout: () => LayoutReader;
+  readonly getReader: () => DocReader;
+  readonly getSelection: () => SemanticSelection | null;
+  readonly getRangeVisual: () => OverlayRangeVisual | null;
+  readonly callbacks: PointerControllerCallbacks;
+  readonly dragThresholdPx?: number;
+  readonly defaultColumnStepPx?: number;
+  readonly doubleClickMs?: number;
+}
+
+type PressKind = 'scaler' | 'edge' | 'action' | 'node' | 'cell' | 'none';
+type CellHitTarget = Extract<HitTarget, { readonly kind: 'cell' }>;
+
+interface LastClickRecord {
+  readonly time: number;
+  readonly x: number;
+  readonly y: number;
+  readonly target: HitTarget;
+}
+
+const MAX_ANCESTOR_DEPTH = 256;
+const DEFAULT_DRAG_THRESHOLD_PX = 4;
+const DEFAULT_COLUMN_STEP_PX = 44;
+const DEFAULT_DOUBLE_CLICK_MS = 350;
+const DOUBLE_CLICK_DISTANCE_PX = 6;
+const NATIVE_DBLCLICK_ECHO_MS = 50;
+
+function safeZoom(camera: FrameCamera): number {
+  return camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+}
+
+function buildAncestorChain(reader: DocReader, startId: NodeId): NodeId[] {
+  const chain: NodeId[] = [];
+  let current = startId;
+  for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth++) {
+    if (current === NONE_ID) break;
+    chain.push(current);
+    const parent = reader.parent(current);
+    if (parent === NONE_ID) break;
+    current = parent;
+  }
+  return chain;
+}
+
+function singleNodeSelection(nodeId: NodeId): NodeSelection {
+  return { type: 'nodes', anchorId: nodeId, focusId: nodeId, nodeIds: [nodeId] };
+}
+
+export function computeCommonAncestorNodeSelection(
+  reader: DocReader,
+  anchorId: NodeId,
+  focusId: NodeId,
+): NodeSelection {
+  if (anchorId === focusId) {
+    return singleNodeSelection(anchorId);
+  }
+
+  const anchorChain = buildAncestorChain(reader, anchorId);
+  const focusChain = buildAncestorChain(reader, focusId);
+
+  // focus is a descendant of anchor -> select only anchor.
+  if (focusChain.includes(anchorId)) {
+    return singleNodeSelection(anchorId);
+  }
+  // anchor is a descendant of focus -> select only focus.
+  if (anchorChain.includes(focusId)) {
+    return singleNodeSelection(focusId);
+  }
+
+  const anchorPath = [...anchorChain].reverse();
+  const focusPath = [...focusChain].reverse();
+
+  let commonPrefix = 0;
+  while (
+    commonPrefix < anchorPath.length &&
+    commonPrefix < focusPath.length &&
+    anchorPath[commonPrefix] === focusPath[commonPrefix]
+  ) {
+    commonPrefix++;
+  }
+
+  if (
+    commonPrefix === 0 ||
+    commonPrefix >= anchorPath.length ||
+    commonPrefix >= focusPath.length
+  ) {
+    // No common ancestor found (or malformed ancestry): fall back to focus.
+    return singleNodeSelection(focusId);
+  }
+
+  const lca = anchorPath[commonPrefix - 1];
+  const branchA = anchorPath[commonPrefix];
+  const branchB = focusPath[commonPrefix];
+  if (lca === undefined || branchA === undefined || branchB === undefined) {
+    return singleNodeSelection(focusId);
+  }
+
+  const children = [...reader.childrenOf(lca)];
+  const idxA = children.indexOf(branchA);
+  const idxB = children.indexOf(branchB);
+  if (idxA < 0 || idxB < 0) {
+    return singleNodeSelection(focusId);
+  }
+
+  const start = Math.min(idxA, idxB);
+  const end = Math.max(idxA, idxB);
+  return {
+    type: 'nodes',
+    anchorId: branchA,
+    focusId: branchB,
+    nodeIds: children.slice(start, end + 1),
+  };
+}
+
+function cellCoordFromTarget(target: CellHitTarget): CellCoord {
+  return {
+    rowId: target.rowId,
+    colKey: target.colKey,
+    ...(target.cellNodeId !== undefined ? { cellNodeId: target.cellNodeId } : {}),
+  };
+}
+
+function hitTargetsSame(a: HitTarget, b: HitTarget): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case 'none':
+      return true;
+    case 'handle': {
+      const other = b as Extract<HitTarget, { readonly kind: 'handle' }>;
+      if (a.handle !== other.handle) return false;
+      if (a.nodeIds.length !== other.nodeIds.length) return false;
+      for (let i = 0; i < a.nodeIds.length; i++) {
+        if (a.nodeIds[i] !== other.nodeIds[i]) return false;
+      }
+      return true;
+    }
+    case 'node': {
+      const other = b as Extract<HitTarget, { readonly kind: 'node' }>;
+      return a.nodeId === other.nodeId;
+    }
+    case 'cell': {
+      const other = b as Extract<HitTarget, { readonly kind: 'cell' }>;
+      return (
+        a.tableId === other.tableId &&
+        a.rowId === other.rowId &&
+        a.colKey === other.colKey
+      );
+    }
+    case 'table-header': {
+      const other = b as Extract<HitTarget, { readonly kind: 'table-header' }>;
+      return a.tableId === other.tableId && a.colKey === other.colKey;
+    }
+    case 'extra-badge': {
+      const other = b as Extract<HitTarget, { readonly kind: 'extra-badge' }>;
+      return a.tableId === other.tableId && a.rowId === other.rowId;
+    }
+    case 'drill-down': {
+      const other = b as Extract<HitTarget, { readonly kind: 'drill-down' }>;
+      return a.nodeId === other.nodeId;
+    }
+  }
+}
+
+function pointToRectDistanceSq(rect: Rect, x: number, y: number): number {
+  let dx = 0;
+  if (x < rect.x) dx = rect.x - x;
+  else if (x > rect.x + rect.width) dx = x - (rect.x + rect.width);
+  let dy = 0;
+  if (y < rect.y) dy = rect.y - y;
+  else if (y > rect.y + rect.height) dy = y - (rect.y + rect.height);
+  return dx * dx + dy * dy;
+}
+
+export class PointerController {
+  private readonly _host: HTMLElement;
+  private readonly _getCamera: () => FrameCamera;
+  private readonly _getLayout: () => LayoutReader;
+  private readonly _getReader: () => DocReader;
+  private readonly _getSelection: () => SemanticSelection | null;
+  private readonly _getRangeVisual: () => OverlayRangeVisual | null;
+  private readonly _callbacks: PointerControllerCallbacks;
+  private readonly _dragThresholdPx: number;
+  private readonly _defaultColumnStepPx: number;
+  private readonly _doubleClickMs: number;
+
+  private _mode: PointerMode = 'idle';
+  private _hoveredHandle: HandleKind | null = null;
+  private _activeHandle: HandleKind | null = null;
+  private _scalerBadge: string | undefined = undefined;
+  private _disposed = false;
+
+  private _pressKind: PressKind | null = null;
+  private _pressStartX = 0;
+  private _pressStartY = 0;
+
+  private _scalableIds: NodeId[] = [];
+  private _baseCols = 1;
+  private _scalerStepPx = DEFAULT_COLUMN_STEP_PX;
+  private _lastDeltaCols = 0;
+  private _lastPreviewCols = 1;
+
+  private _edgeHandle: HandleKind | null = null;
+  private _edgeNodeIds: NodeId[] = [];
+
+  private _actionTarget: HitTarget | null = null;
+  private _anchorNodeId: NodeId | null = null;
+  private _anchorTableId: NodeId | null = null;
+  private _anchorCell: CellCoord | null = null;
+  private _pressTarget: HitTarget | null = null;
+
+  private _lastClick: LastClickRecord | null = null;
+  private _lastDblClickHandledAt = -Infinity;
+
+  private readonly _onPointerMove = (e: PointerEvent): void => {
+    if (this._mode === 'idle') {
+      const world = this.clientToWorld(e.clientX, e.clientY);
+      this._updateHover(world.x, world.y);
+      return;
+    }
+    const dx = e.clientX - this._pressStartX;
+    const dy = e.clientY - this._pressStartY;
+    if (this._pressKind === 'scaler') {
+      this._handleScalerMove(dx, dy);
+      return;
+    }
+    if (this._pressKind === 'node' || this._pressKind === 'cell') {
+      this._handleSelectionDragMove(e, dx, dy);
+    }
+  };
+
+  private readonly _onPointerDown = (e: PointerEvent): void => {
+    if (this._mode !== 'idle') return;
+    if (e.button !== 0) return;
+
+    const world = this.clientToWorld(e.clientX, e.clientY);
+    this._pressStartX = e.clientX;
+    this._pressStartY = e.clientY;
+
+    const range = this._getRangeVisual();
+    const layout = this._getLayout();
+    const camera = this._getCamera();
+
+    const handleHit = hitTestHandles(world.x, world.y, range);
+    if (handleHit !== null) {
+      if (handleHit.kind === 'scaler-right') {
+        const scalableIds = collectScalableNodeIds(range, layout);
+        if (scalableIds.length > 0) {
+          const firstId = scalableIds[0];
+          const firstBox =
+            firstId !== undefined ? layout.getBox(firstId) : undefined;
+          if (firstBox !== undefined) {
+            const baseCols = Math.max(
+              1,
+              firstBox.columns ?? firstBox.descriptor.columns ?? 1,
+            );
+            const stepPx = this._computeScalerStepPx(
+              firstBox,
+              baseCols,
+              safeZoom(camera),
+            );
+
+            this._mode = 'pressing';
+            this._pressKind = 'scaler';
+            this._scalableIds = scalableIds;
+            this._baseCols = baseCols;
+            this._scalerStepPx = stepPx;
+            this._lastDeltaCols = 0;
+            this._lastPreviewCols = baseCols;
+            this._setActiveHandle('scaler-right');
+            this._host.style.cursor = 'ew-resize';
+            this._capturePointer(e.pointerId);
+            e.preventDefault?.();
+            return;
+          }
+        }
+      } else if (isEdgeHandle(handleHit.kind)) {
+        this._mode = 'pressing';
+        this._pressKind = 'edge';
+        this._edgeHandle = handleHit.kind;
+        this._edgeNodeIds = range !== null ? range.nodeIds.slice() : [];
+        this._setActiveHandle(handleHit.kind);
+        this._host.style.cursor = 'pointer';
+        this._capturePointer(e.pointerId);
+        e.preventDefault?.();
+        return;
+      }
+      // Corner handles fall through to layout hit-testing.
+    }
+
+    const target = layout.hitTest(world.x, world.y, camera);
+    switch (target.kind) {
+      case 'table-header':
+      case 'extra-badge':
+      case 'drill-down': {
+        this._mode = 'pressing';
+        this._pressKind = 'action';
+        this._actionTarget = target;
+        return;
+      }
+      case 'node': {
+        const currentSel = this._getSelection();
+        let nextSel: NodeSelection;
+        if (
+          e.shiftKey &&
+          currentSel !== null &&
+          currentSel.type === 'nodes'
+        ) {
+          nextSel = computeCommonAncestorNodeSelection(
+            this._getReader(),
+            currentSel.anchorId,
+            target.nodeId,
+          );
+        } else {
+          nextSel = singleNodeSelection(target.nodeId);
+        }
+        this._emitSelection(nextSel);
+        this._mode = 'pressing';
+        this._pressKind = 'node';
+        this._anchorNodeId = nextSel.anchorId;
+        this._pressTarget = target;
+        this._capturePointer(e.pointerId);
+        return;
+      }
+      case 'cell': {
+        const focusCoord = cellCoordFromTarget(target);
+        const currentSel = this._getSelection();
+        let nextSel: CellSelection;
+        if (
+          e.shiftKey &&
+          currentSel !== null &&
+          currentSel.type === 'cells' &&
+          currentSel.containerId === target.tableId
+        ) {
+          nextSel = {
+            type: 'cells',
+            containerId: target.tableId,
+            anchor: currentSel.anchor,
+            focus: focusCoord,
+          };
+        } else {
+          nextSel = {
+            type: 'cells',
+            containerId: target.tableId,
+            anchor: focusCoord,
+            focus: focusCoord,
+          };
+        }
+        this._emitSelection(nextSel);
+        this._mode = 'pressing';
+        this._pressKind = 'cell';
+        this._anchorTableId = target.tableId;
+        this._anchorCell = nextSel.anchor;
+        this._pressTarget = target;
+        this._capturePointer(e.pointerId);
+        return;
+      }
+      case 'none': {
+        const currentSel = this._getSelection();
+        if (currentSel !== null) {
+          this._emitSelection(null);
+        }
+        this._mode = 'pressing';
+        this._pressKind = 'none';
+        return;
+      }
+      default:
+        return;
+    }
+  };
+
+  private readonly _onPointerUp = (e: PointerEvent): void => {
+    if (this._mode === 'idle') return;
+    this._releasePointer(e.pointerId);
+
+    const modeAtUp = this._mode;
+    if (modeAtUp === 'dragging-scaler') {
+      this._callbacks.onColumnScaleCommit?.(
+        this._scalableIds,
+        this._lastPreviewCols,
+      );
+    } else if (modeAtUp === 'pressing') {
+      switch (this._pressKind) {
+        case 'edge': {
+          if (this._edgeHandle !== null) {
+            this._callbacks.onEdgeCollapse?.(
+              this._edgeHandle,
+              this._edgeNodeIds,
+            );
+          }
+          break;
+        }
+        case 'action': {
+          const action = this._actionTarget;
+          if (action !== null) {
+            if (action.kind === 'table-header') {
+              this._callbacks.onTableHeaderClick?.(
+                action.tableId,
+                action.colKey,
+                action.rect,
+              );
+            } else if (action.kind === 'extra-badge') {
+              this._callbacks.onExtraBadgeClick?.(
+                action.tableId,
+                action.rowId,
+                action.rect,
+              );
+            } else if (action.kind === 'drill-down') {
+              this._callbacks.onDrillDown?.(action.nodeId);
+            }
+          }
+          break;
+        }
+        case 'node':
+        case 'cell': {
+          this._handlePressReleaseClick(e);
+          break;
+        }
+        case 'scaler':
+        case 'none':
+        case null:
+          break;
+      }
+    }
+
+    this._mode = 'idle';
+    this._pressKind = null;
+    this._setActiveHandle(null);
+    this._setScalerBadge(undefined);
+    this._clearPressState();
+
+    const world = this.clientToWorld(e.clientX, e.clientY);
+    this._updateHover(world.x, world.y);
+  };
+
+  private readonly _onPointerCancel = (e: PointerEvent): void => {
+    this._releasePointer(e.pointerId);
+
+    this._mode = 'idle';
+    this._pressKind = null;
+    this._setActiveHandle(null);
+    this._setScalerBadge(undefined);
+    this._clearPressState();
+    this._host.style.cursor = 'default';
+  };
+
+  private readonly _onPointerLeave = (): void => {
+    if (this._mode !== 'idle') return;
+    this._setHoveredHandle(null);
+    this._host.style.cursor = 'default';
+  };
+
+  private readonly _onDblClick = (e: MouseEvent): void => {
+    const now = Date.now();
+    if (now - this._lastDblClickHandledAt < NATIVE_DBLCLICK_ECHO_MS) {
+      return;
+    }
+
+    const world = this.clientToWorld(e.clientX, e.clientY);
+    const range = this._getRangeVisual();
+    const handleHit = hitTestHandles(world.x, world.y, range);
+    if (
+      handleHit !== null &&
+      (isEdgeHandle(handleHit.kind) || handleHit.kind === 'scaler-right')
+    ) {
+      return;
+    }
+
+    const target = this._getLayout().hitTest(
+      world.x,
+      world.y,
+      this._getCamera(),
+    );
+    if (target.kind === 'node' || target.kind === 'cell') {
+      this._lastDblClickHandledAt = now;
+      this._callbacks.onDoubleClick?.(target);
+    }
+  };
+
+  private readonly _onContextMenu = (e: MouseEvent): void => {
+    e.preventDefault?.();
+
+    const world = this.clientToWorld(e.clientX, e.clientY);
+    const range = this._getRangeVisual();
+    const handleHit = hitTestHandles(world.x, world.y, range);
+    if (handleHit !== null) {
+      const nodeIds = range !== null ? range.nodeIds : [];
+      this._callbacks.onContextMenu?.(e.clientX, e.clientY, {
+        kind: 'handle',
+        handle: handleHit.kind,
+        nodeIds,
+      });
+      return;
+    }
+
+    const layout = this._getLayout();
+    const target = layout.hitTest(world.x, world.y, this._getCamera());
+    const currentSel = this._getSelection();
+
+    if (target.kind === 'node') {
+      const inside =
+        currentSel !== null &&
+        ((currentSel.type === 'nodes' &&
+          (currentSel.nodeIds.includes(target.nodeId) ||
+            currentSel.anchorId === target.nodeId ||
+            currentSel.focusId === target.nodeId)) ||
+          (currentSel.type === 'text' && currentSel.nodeId === target.nodeId));
+      if (!inside) {
+        this._emitSelection(singleNodeSelection(target.nodeId));
+      }
+    } else if (target.kind === 'cell') {
+      const inside = this._isCellInsideSelection(
+        target.tableId,
+        target.rowId,
+        target.colKey,
+        currentSel,
+      );
+      if (!inside) {
+        const coord = cellCoordFromTarget(target);
+        this._emitSelection({
+          type: 'cells',
+          containerId: target.tableId,
+          anchor: coord,
+          focus: coord,
+        });
+      }
+    }
+
+    this._callbacks.onContextMenu?.(e.clientX, e.clientY, target);
+  };
+
+  constructor(options: PointerControllerOptions) {
+    this._host = options.host;
+    this._getCamera = options.getCamera;
+    this._getLayout = options.getLayout;
+    this._getReader = options.getReader;
+    this._getSelection = options.getSelection;
+    this._getRangeVisual = options.getRangeVisual;
+    this._callbacks = options.callbacks;
+    this._dragThresholdPx =
+      options.dragThresholdPx ?? DEFAULT_DRAG_THRESHOLD_PX;
+    this._defaultColumnStepPx =
+      options.defaultColumnStepPx ?? DEFAULT_COLUMN_STEP_PX;
+    this._doubleClickMs = options.doubleClickMs ?? DEFAULT_DOUBLE_CLICK_MS;
+
+    this._host.addEventListener('pointermove', this._onPointerMove);
+    this._host.addEventListener('pointerdown', this._onPointerDown);
+    this._host.addEventListener('pointerup', this._onPointerUp);
+    this._host.addEventListener('pointercancel', this._onPointerCancel);
+    this._host.addEventListener('pointerleave', this._onPointerLeave);
+    this._host.addEventListener('dblclick', this._onDblClick);
+    this._host.addEventListener('contextmenu', this._onContextMenu);
+  }
+
+  get mode(): PointerMode {
+    return this._mode;
+  }
+
+  get hoveredHandle(): HandleKind | null {
+    return this._hoveredHandle;
+  }
+
+  get activeHandle(): HandleKind | null {
+    return this._activeHandle;
+  }
+
+  get scalerBadge(): string | undefined {
+    return this._scalerBadge;
+  }
+
+  dispose(): void {
+    if (this._disposed) return;
+    this._disposed = true;
+
+    this._host.removeEventListener('pointermove', this._onPointerMove);
+    this._host.removeEventListener('pointerdown', this._onPointerDown);
+    this._host.removeEventListener('pointerup', this._onPointerUp);
+    this._host.removeEventListener('pointercancel', this._onPointerCancel);
+    this._host.removeEventListener('pointerleave', this._onPointerLeave);
+    this._host.removeEventListener('dblclick', this._onDblClick);
+    this._host.removeEventListener('contextmenu', this._onContextMenu);
+
+    this._mode = 'idle';
+    this._pressKind = null;
+    this._hoveredHandle = null;
+    this._activeHandle = null;
+    this._scalerBadge = undefined;
+    this._clearPressState();
+    this._host.style.cursor = 'default';
+  }
+
+  clientToWorld(clientX: number, clientY: number): Point {
+    const camera = this._getCamera();
+    const zoom = safeZoom(camera);
+    const rect = this._host.getBoundingClientRect();
+    const x = camera.x + (clientX - rect.left) / zoom;
+    const y = camera.y + (clientY - rect.top) / zoom;
+    return { x, y };
+  }
+
+  private _updateHover(worldX: number, worldY: number): void {
+    const range = this._getRangeVisual();
+    const handleHit = hitTestHandles(worldX, worldY, range);
+
+    if (handleHit !== null) {
+      this._setHoveredHandle(handleHit.kind);
+      this._host.style.cursor = handleHit.cursor;
+      return;
+    }
+
+    this._setHoveredHandle(null);
+    const target = this._getLayout().hitTest(
+      worldX,
+      worldY,
+      this._getCamera(),
+    );
+    if (
+      target.kind === 'table-header' ||
+      target.kind === 'extra-badge' ||
+      target.kind === 'drill-down'
+    ) {
+      this._host.style.cursor = 'pointer';
+    } else {
+      this._host.style.cursor = 'default';
+    }
+  }
+
+  private _setHoveredHandle(next: HandleKind | null): void {
+    if (this._hoveredHandle === next) return;
+    this._hoveredHandle = next;
+    this._callbacks.onHoverHandleChange?.(next);
+    this._emitOverlayChange();
+  }
+
+  private _setActiveHandle(next: HandleKind | null): void {
+    if (this._activeHandle === next) return;
+    this._activeHandle = next;
+    this._callbacks.onActiveHandleChange?.(next);
+    this._emitOverlayChange();
+  }
+
+  private _setScalerBadge(next: string | undefined): void {
+    if (this._scalerBadge === next) return;
+    this._scalerBadge = next;
+    this._callbacks.onScalerBadgeChange?.(next);
+    this._emitOverlayChange();
+  }
+
+  private _emitOverlayChange(): void {
+    const snapshot: PointerOverlaySnapshot = {
+      hoveredHandle: this._hoveredHandle,
+      activeHandle: this._activeHandle,
+      ...(this._scalerBadge !== undefined
+        ? { scalerBadge: this._scalerBadge }
+        : {}),
+    };
+    this._callbacks.onOverlayChange?.(snapshot);
+  }
+
+  private _emitSelection(next: SemanticSelection | null): void {
+    const current = this._getSelection();
+    if (selectionEquals(current, next)) return;
+    this._callbacks.onSelectionChange?.(next);
+  }
+
+  private _computeScalerStepPx(
+    firstBox: LayoutNodeBox,
+    baseCols: number,
+    zoom: number,
+  ): number {
+    const fallback =
+      this._defaultColumnStepPx > 0 &&
+      Number.isFinite(this._defaultColumnStepPx)
+        ? this._defaultColumnStepPx
+        : DEFAULT_COLUMN_STEP_PX;
+    const layout = this._getLayout();
+    const descriptorChildren = firstBox.descriptor.children;
+    const childIds: readonly NodeId[] =
+      descriptorChildren !== undefined && descriptorChildren.length > 0
+        ? descriptorChildren
+        : [...this._getReader().childrenOf(firstBox.nodeId)];
+
+    const boxes: Array<{ readonly x: number; readonly y: number; readonly width: number }> = [];
+    const limit = Math.min(baseCols, childIds.length);
+    for (let i = 0; i < limit; i++) {
+      const childId = childIds[i];
+      if (childId === undefined) continue;
+      const box = layout.getBox(childId);
+      if (box !== undefined) {
+        boxes.push({
+          x: box.rect.x,
+          y: box.rect.y,
+          width: box.rect.width,
+        });
+      }
+    }
+
+    if (boxes.length === 0) return fallback;
+    const first = boxes[0];
+    if (first === undefined) return fallback;
+    const firstRow = boxes.filter((box) => Math.abs(box.y - first.y) <= 2);
+
+    let avgWorld = 0;
+    if (firstRow.length >= 2) {
+      const last = firstRow[firstRow.length - 1];
+      if (last !== undefined) {
+        avgWorld = (last.x + last.width - first.x) / firstRow.length;
+      }
+    } else if (firstRow.length === 1) {
+      avgWorld = first.width;
+    }
+
+    if (avgWorld > 0 && Number.isFinite(avgWorld)) {
+      const computed = Math.max(16, avgWorld * zoom);
+      if (Number.isFinite(computed) && computed > 0) {
+        return computed;
+      }
+    }
+    return fallback;
+  }
+
+  private _handleScalerMove(dx: number, dy: number): void {
+    if (
+      this._mode === 'pressing' &&
+      Math.hypot(dx, dy) >= this._dragThresholdPx
+    ) {
+      this._mode = 'dragging-scaler';
+      this._setScalerBadge('×' + String(this._baseCols));
+    }
+
+    if (this._mode !== 'dragging-scaler') return;
+
+    const stepPx =
+      this._scalerStepPx > 0 && Number.isFinite(this._scalerStepPx)
+        ? this._scalerStepPx
+        : DEFAULT_COLUMN_STEP_PX;
+    const rawDelta = Math.trunc(dx / stepPx);
+    const previewCols = Math.max(1, this._baseCols + rawDelta);
+    const effectiveDelta = previewCols - this._baseCols;
+    this._setScalerBadge('×' + String(previewCols));
+
+    if (effectiveDelta !== this._lastDeltaCols) {
+      this._lastDeltaCols = effectiveDelta;
+      this._lastPreviewCols = previewCols;
+      this._callbacks.onColumnScale?.(
+        this._scalableIds,
+        effectiveDelta,
+        previewCols,
+      );
+    } else {
+      this._lastPreviewCols = previewCols;
+    }
+  }
+
+  private _handleSelectionDragMove(
+    e: PointerEvent,
+    dx: number,
+    dy: number,
+  ): void {
+    if (
+      this._mode === 'pressing' &&
+      Math.hypot(dx, dy) >= this._dragThresholdPx
+    ) {
+      this._mode = 'dragging-select';
+    }
+    if (this._mode !== 'dragging-select') return;
+
+    const world = this.clientToWorld(e.clientX, e.clientY);
+    const layout = this._getLayout();
+    const camera = this._getCamera();
+
+    if (this._pressKind === 'node' && this._anchorNodeId !== null) {
+      const cur = layout.hitTest(world.x, world.y, camera);
+      if (cur.kind === 'node') {
+        const nextSel = computeCommonAncestorNodeSelection(
+          this._getReader(),
+          this._anchorNodeId,
+          cur.nodeId,
+        );
+        this._emitSelection(nextSel);
+      }
+      return;
+    }
+
+    if (
+      this._pressKind === 'cell' &&
+      this._anchorTableId !== null &&
+      this._anchorCell !== null
+    ) {
+      const cur = layout.hitTest(world.x, world.y, camera);
+      let focusCoord: CellCoord | null = null;
+      if (cur.kind === 'cell' && cur.tableId === this._anchorTableId) {
+        focusCoord = cellCoordFromTarget(cur);
+      } else {
+        focusCoord = this._findNearestCell(
+          this._anchorTableId,
+          world.x,
+          world.y,
+        );
+      }
+      if (focusCoord !== null) {
+        const nextSel: CellSelection = {
+          type: 'cells',
+          containerId: this._anchorTableId,
+          anchor: this._anchorCell,
+          focus: focusCoord,
+        };
+        this._emitSelection(nextSel);
+      }
+    }
+  }
+
+  private _findNearestCell(
+    tableId: NodeId,
+    worldX: number,
+    worldY: number,
+  ): CellCoord | null {
+    const layout = this._getLayout();
+    const tableBox = layout.getBox(tableId);
+    const tableMeta = tableBox?.descriptor.tableMeta;
+    if (tableMeta === undefined) return null;
+
+    let bestCoord: CellCoord | null = null;
+    let bestDistance = Infinity;
+    for (const rowId of tableMeta.rowIds) {
+      for (const col of tableMeta.columns) {
+        const rect = layout.getCellRect(tableId, rowId, col.key);
+        if (rect === undefined) continue;
+        const distance = pointToRectDistanceSq(rect, worldX, worldY);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          const cellNodeId = tableMeta.getCellNodeId?.(rowId, col.key);
+          bestCoord = {
+            rowId,
+            colKey: col.key,
+            ...(cellNodeId !== undefined ? { cellNodeId } : {}),
+          };
+        }
+      }
+    }
+    return bestCoord;
+  }
+
+  private _handlePressReleaseClick(e: PointerEvent): void {
+    const target = this._pressTarget;
+    if (target === null) return;
+
+    const now = Date.now();
+    const last = this._lastClick;
+    if (
+      last !== null &&
+      now - last.time <= this._doubleClickMs &&
+      Math.hypot(e.clientX - last.x, e.clientY - last.y) <=
+        DOUBLE_CLICK_DISTANCE_PX &&
+      hitTargetsSame(last.target, target)
+    ) {
+      this._lastClick = null;
+      this._lastDblClickHandledAt = now;
+      this._callbacks.onDoubleClick?.(target);
+      return;
+    }
+
+    this._lastClick = {
+      time: now,
+      x: e.clientX,
+      y: e.clientY,
+      target,
+    };
+  }
+
+  private _isCellInsideSelection(
+    tableId: NodeId,
+    rowId: NodeId,
+    colKey: string,
+    selection: SemanticSelection | null,
+  ): boolean {
+    if (
+      selection === null ||
+      selection.type !== 'cells' ||
+      selection.containerId !== tableId
+    ) {
+      return false;
+    }
+
+    const matchesDirect = (coord: CellCoord): boolean =>
+      coord.rowId === rowId && coord.colKey === colKey;
+
+    const meta = this._getLayout().getBox(tableId)?.descriptor.tableMeta;
+    if (meta === undefined) {
+      return (
+        matchesDirect(selection.anchor) || matchesDirect(selection.focus)
+      );
+    }
+
+    const anchorRow = meta.rowIds.indexOf(selection.anchor.rowId);
+    const focusRow = meta.rowIds.indexOf(selection.focus.rowId);
+    const anchorCol = meta.columns.findIndex(
+      (col) => col.key === selection.anchor.colKey,
+    );
+    const focusCol = meta.columns.findIndex(
+      (col) => col.key === selection.focus.colKey,
+    );
+    const targetRow = meta.rowIds.indexOf(rowId);
+    const targetCol = meta.columns.findIndex((col) => col.key === colKey);
+    if (
+      anchorRow < 0 ||
+      focusRow < 0 ||
+      anchorCol < 0 ||
+      focusCol < 0 ||
+      targetRow < 0 ||
+      targetCol < 0
+    ) {
+      return (
+        matchesDirect(selection.anchor) || matchesDirect(selection.focus)
+      );
+    }
+
+    return (
+      targetRow >= Math.min(anchorRow, focusRow) &&
+      targetRow <= Math.max(anchorRow, focusRow) &&
+      targetCol >= Math.min(anchorCol, focusCol) &&
+      targetCol <= Math.max(anchorCol, focusCol)
+    );
+  }
+
+  private _capturePointer(pointerId: number): void {
+    try {
+      this._host.setPointerCapture?.(pointerId);
+    } catch {
+      // Pointer capture is best-effort.
+    }
+  }
+
+  private _releasePointer(pointerId: number): void {
+    try {
+      if (this._host.hasPointerCapture?.(pointerId)) {
+        this._host.releasePointerCapture?.(pointerId);
+      }
+    } catch {
+      // Pointer capture is best-effort.
+    }
+  }
+
+  private _clearPressState(): void {
+    this._scalableIds = [];
+    this._baseCols = 1;
+    this._lastDeltaCols = 0;
+    this._lastPreviewCols = 1;
+    this._edgeHandle = null;
+    this._edgeNodeIds = [];
+    this._actionTarget = null;
+    this._anchorNodeId = null;
+    this._anchorTableId = null;
+    this._anchorCell = null;
+    this._pressTarget = null;
+  }
+}

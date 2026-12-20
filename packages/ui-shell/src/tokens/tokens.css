@@ -1,0 +1,204 @@
+@import "tailwindcss";
+
+@theme {
+  --radius-*: initial;
+  --radius-xs: 2px;
+  --radius-sm: 2px;
+  --radius-md: 2px;
+  --radius-lg: 2px;
+  --radius-xl: 2px;
+  --radius-2xl: 2px;
+  --radius-3xl: 2px;
+  --radius-4xl: 2px;
+
+  --shadow-*: initial;
+  --shadow-2xs: none;
+  --shadow-xs: none;
+  --shadow-sm: none;
+  --shadow-md: none;
+  --shadow-lg: none;
+  --shadow-xl: none;
+  --shadow-2xl: none;
+  --shadow-inner: none;
+
+  --inset-shadow-*: initial;
+  --drop-shadow-*: initial;
+
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --font-sans: system-ui, -apple-system, sans-serif;
+}
+
+:root {
+  --tt-radius: 2px;
+  --tt-gutter: 1px;
+  --tt-header-h: 26px;
+  --tt-status-h: 22px;
+  --tt-item-h: 21px;
+
+  --tt-font-size: 12px;
+  --tt-font-size-xs: 11px;
+  --tt-line-height: 18px;
+
+  --tt-font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --tt-font-sans: system-ui, -apple-system, sans-serif;
+}
+
+:root,
+[data-theme="dark"] {
+  --tt-l-base: 0.22;
+  --tt-l-dir: 1;
+  --tt-l-fbase: 0.78;
+  --tt-l-fdir: 1;
+
+  --tt-hue-l-fg: 0.76;
+  --tt-hue-l-bg: 0.72;
+  --tt-hue-l-stroke: 0.68;
+  --tt-hue-l-fill: 0.72;
+  --tt-hue-c-fg: 0.105;
+  --tt-hue-c-bg: 0.10;
+  --tt-hue-c-stroke: 0.11;
+  --tt-hue-c-fill: 0.11;
+  --tt-hue-a-bg: 0.12;
+  --tt-hue-a-stroke: 0.45;
+  --tt-hue-a-fill: 0.22;
+
+  color-scheme: dark;
+}
+
+[data-theme="light"] {
+  --tt-l-base: 0.97;
+  --tt-l-dir: -1;
+  --tt-l-fbase: 0.32;
+  --tt-l-fdir: -1;
+
+  --tt-hue-l-fg: 0.44;
+  --tt-hue-l-bg: 0.56;
+  --tt-hue-l-stroke: 0.52;
+  --tt-hue-l-fill: 0.56;
+  --tt-hue-c-fg: 0.115;
+  --tt-hue-c-bg: 0.10;
+  --tt-hue-c-stroke: 0.11;
+  --tt-hue-c-fill: 0.11;
+  --tt-hue-a-bg: 0.11;
+  --tt-hue-a-stroke: 0.42;
+  --tt-hue-a-fill: 0.18;
+
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    --tt-l-base: 0.97;
+    --tt-l-dir: -1;
+    --tt-l-fbase: 0.32;
+    --tt-l-fdir: -1;
+
+    --tt-hue-l-fg: 0.44;
+    --tt-hue-l-bg: 0.56;
+    --tt-hue-l-stroke: 0.52;
+    --tt-hue-l-fill: 0.56;
+    --tt-hue-c-fg: 0.115;
+    --tt-hue-c-bg: 0.10;
+    --tt-hue-c-stroke: 0.11;
+    --tt-hue-c-fill: 0.11;
+    --tt-hue-a-bg: 0.11;
+    --tt-hue-a-stroke: 0.42;
+    --tt-hue-a-fill: 0.18;
+
+    color-scheme: light;
+  }
+}
+
+:root,
+[data-theme="dark"],
+[data-theme="light"] {
+  --tt-bg-sunken: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * -0.03) 0 0);
+  --tt-bg: oklch(var(--tt-l-base) 0 0);
+  --tt-bg-elevated: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.03) 0 0);
+  --tt-bg-hover: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.05) 0 0);
+  --tt-bg-active: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.09) 0 0);
+  --tt-border: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.06) 0 0);
+  --tt-border-strong: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.15) 0 0);
+  --tt-fg: oklch(var(--tt-l-fbase) 0 0);
+  --tt-fg-bright: oklch(calc(var(--tt-l-fbase) + var(--tt-l-fdir) * 0.17) 0 0);
+  --tt-fg-muted: oklch(calc(var(--tt-l-fbase) + var(--tt-l-fdir) * -0.24) 0 0);
+  --tt-fg-disabled: oklch(calc(var(--tt-l-fbase) + var(--tt-l-fdir) * -0.40) 0 0);
+  --tt-selection: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.36) 0.14 240);
+  --tt-selection-fill: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.36) 0.14 240 / 0.22);
+  --tt-cursor-accent: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.44) 0.18 240);
+  --tt-search-highlight: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.46) 0.14 82 / 0.28);
+  --tt-search-active: oklch(calc(var(--tt-l-base) + var(--tt-l-dir) * 0.50) 0.17 82 / 0.52);
+  --tt-focus-ring: var(--tt-cursor-accent);
+
+  --tt-hue-neutral-fg: oklch(calc(var(--tt-hue-l-fg) * 1) calc(var(--tt-hue-c-fg) * 0) 0);
+  --tt-hue-neutral-bg: oklch(calc(var(--tt-hue-l-bg) * 1) calc(var(--tt-hue-c-bg) * 0) 0 / var(--tt-hue-a-bg));
+  --tt-hue-neutral-stroke: oklch(calc(var(--tt-hue-l-stroke) * 1) calc(var(--tt-hue-c-stroke) * 0) 0 / var(--tt-hue-a-stroke));
+  --tt-hue-neutral-fill: oklch(calc(var(--tt-hue-l-fill) * 1) calc(var(--tt-hue-c-fill) * 0) 0 / var(--tt-hue-a-fill));
+
+  --tt-hue-cyan-fg: oklch(calc(var(--tt-hue-l-fg) * 1) calc(var(--tt-hue-c-fg) * 1) 195);
+  --tt-hue-cyan-bg: oklch(calc(var(--tt-hue-l-bg) * 1) calc(var(--tt-hue-c-bg) * 1) 195 / var(--tt-hue-a-bg));
+  --tt-hue-cyan-stroke: oklch(calc(var(--tt-hue-l-stroke) * 1) calc(var(--tt-hue-c-stroke) * 1) 195 / var(--tt-hue-a-stroke));
+  --tt-hue-cyan-fill: oklch(calc(var(--tt-hue-l-fill) * 1) calc(var(--tt-hue-c-fill) * 1) 195 / var(--tt-hue-a-fill));
+
+  --tt-hue-blue-fg: oklch(calc(var(--tt-hue-l-fg) * 1) calc(var(--tt-hue-c-fg) * 1) 240);
+  --tt-hue-blue-bg: oklch(calc(var(--tt-hue-l-bg) * 1) calc(var(--tt-hue-c-bg) * 1) 240 / var(--tt-hue-a-bg));
+  --tt-hue-blue-stroke: oklch(calc(var(--tt-hue-l-stroke) * 1) calc(var(--tt-hue-c-stroke) * 1) 240 / var(--tt-hue-a-stroke));
+  --tt-hue-blue-fill: oklch(calc(var(--tt-hue-l-fill) * 1) calc(var(--tt-hue-c-fill) * 1) 240 / var(--tt-hue-a-fill));
+
+  --tt-hue-green-fg: oklch(calc(var(--tt-hue-l-fg) * 1) calc(var(--tt-hue-c-fg) * 1) 148);
+  --tt-hue-green-bg: oklch(calc(var(--tt-hue-l-bg) * 1) calc(var(--tt-hue-c-bg) * 1) 148 / var(--tt-hue-a-bg));
+  --tt-hue-green-stroke: oklch(calc(var(--tt-hue-l-stroke) * 1) calc(var(--tt-hue-c-stroke) * 1) 148 / var(--tt-hue-a-stroke));
+  --tt-hue-green-fill: oklch(calc(var(--tt-hue-l-fill) * 1) calc(var(--tt-hue-c-fill) * 1) 148 / var(--tt-hue-a-fill));
+
+  --tt-hue-amber-fg: oklch(calc(var(--tt-hue-l-fg) * 1) calc(var(--tt-hue-c-fg) * 1) 82);
+  --tt-hue-amber-bg: oklch(calc(var(--tt-hue-l-bg) * 1) calc(var(--tt-hue-c-bg) * 1) 82 / var(--tt-hue-a-bg));
+  --tt-hue-amber-stroke: oklch(calc(var(--tt-hue-l-stroke) * 1) calc(var(--tt-hue-c-stroke) * 1) 82 / var(--tt-hue-a-stroke));
+  --tt-hue-amber-fill: oklch(calc(var(--tt-hue-l-fill) * 1) calc(var(--tt-hue-c-fill) * 1) 82 / var(--tt-hue-a-fill));
+
+  --tt-hue-purple-fg: oklch(calc(var(--tt-hue-l-fg) * 1) calc(var(--tt-hue-c-fg) * 1) 305);
+  --tt-hue-purple-bg: oklch(calc(var(--tt-hue-l-bg) * 1) calc(var(--tt-hue-c-bg) * 1) 305 / var(--tt-hue-a-bg));
+  --tt-hue-purple-stroke: oklch(calc(var(--tt-hue-l-stroke) * 1) calc(var(--tt-hue-c-stroke) * 1) 305 / var(--tt-hue-a-stroke));
+  --tt-hue-purple-fill: oklch(calc(var(--tt-hue-l-fill) * 1) calc(var(--tt-hue-c-fill) * 1) 305 / var(--tt-hue-a-fill));
+
+  --tt-hue-red-fg: oklch(calc(var(--tt-hue-l-fg) * 1) calc(var(--tt-hue-c-fg) * 1) 25);
+  --tt-hue-red-bg: oklch(calc(var(--tt-hue-l-bg) * 1) calc(var(--tt-hue-c-bg) * 1) 25 / var(--tt-hue-a-bg));
+  --tt-hue-red-stroke: oklch(calc(var(--tt-hue-l-stroke) * 1) calc(var(--tt-hue-c-stroke) * 1) 25 / var(--tt-hue-a-stroke));
+  --tt-hue-red-fill: oklch(calc(var(--tt-hue-l-fill) * 1) calc(var(--tt-hue-c-fill) * 1) 25 / var(--tt-hue-a-fill));
+}
+
+@property --tt-scrollbar-alpha {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+.tt-scrollbar {
+  --tt-scrollbar-alpha: 0;
+  scrollbar-width: thin;
+  scrollbar-color: oklch(calc(var(--tt-l-fbase) + var(--tt-l-fdir) * -0.24) 0 0 / var(--tt-scrollbar-alpha)) transparent;
+  transition: --tt-scrollbar-alpha 1800ms ease-in, scrollbar-color 1800ms ease-in;
+}
+
+.tt-scrollbar:hover,
+.tt-scrollbar:focus-within {
+  --tt-scrollbar-alpha: 0.85;
+  transition: --tt-scrollbar-alpha 150ms ease-out, scrollbar-color 150ms ease-out;
+}
+
+.tt-scrollbar::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.tt-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tt-scrollbar::-webkit-scrollbar-thumb {
+  background: oklch(calc(var(--tt-l-fbase) + var(--tt-l-fdir) * -0.24) 0 0 / var(--tt-scrollbar-alpha));
+  border-radius: var(--tt-radius);
+}
+
+.tt-scrollbar::-webkit-scrollbar-corner {
+  background: transparent;
+}

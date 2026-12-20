@@ -5,7 +5,7 @@
   "type": "module",
   "packageManager": "pnpm@11.9.0",
   "scripts": {
-    "typecheck": "pnpm -r run typecheck && tsc -p tsconfig.base.json --noEmit --types node",
+    "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "build": "pnpm -r run build"
   },

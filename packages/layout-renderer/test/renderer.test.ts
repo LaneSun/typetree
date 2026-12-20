@@ -1,0 +1,1939 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { DocReader } from '@typetree/core';
+import type {
+  BuiltinHueName,
+  ColorSpec,
+  CustomPainter,
+  DomSlotDescriptor,
+  FrameBudgetSample,
+  FrameCamera,
+  FrameDecorKind,
+  FrameSurface,
+  IRenderer,
+  OverlayCursorVisual,
+  OverlayRangeVisual,
+  OverlayState,
+  Rect,
+  SceneFrameRect,
+  SceneIRPacket,
+  SceneTextRun,
+  Size,
+  ThemePaletteSnapshot,
+} from '../src/contracts.js';
+import { BUILTIN_HUE_SPECS, createThemePalette } from '../src/theme/palette.js';
+import { ViewportLayoutController, type ComputedFrame } from '../src/viewport/clock.js';
+import {
+  CIRCUIT_BREAKER_THRESHOLD,
+  isPainterCircuitBroken,
+  paintBackgroundCanvas,
+  resetPainterCircuitBreaker,
+} from '../src/render/bg-canvas.js';
+import { FlatDomPool, MAX_ACTIVE_DOM } from '../src/render/dom-pool.js';
+import {
+  HybridRenderer,
+  type OverlayPainterHooks,
+} from '../src/render/hybrid-renderer.js';
+
+// ---------------------------------------------------------------------------
+// Lightweight In-File DOM, Canvas2D & Event Mocks (no external DOM library)
+// ---------------------------------------------------------------------------
+
+interface MockPathCommand {
+  readonly op: string;
+  readonly args: readonly number[];
+}
+
+interface MockCall {
+  readonly op: string;
+  readonly args: readonly unknown[];
+  readonly fillStyle: unknown;
+  readonly strokeStyle: unknown;
+  readonly lineWidth: number;
+  readonly globalAlpha: number;
+  readonly font: string;
+  readonly textAlign: string;
+  readonly textBaseline: string;
+  readonly path?: readonly MockPathCommand[];
+}
+
+class RecordingContext {
+  calls: MockCall[] = [];
+  saveCount = 0;
+  restoreCount = 0;
+  depth = 0;
+  clipCount = 0;
+
+  fillStyle: unknown = '';
+  strokeStyle: unknown = '';
+  lineWidth = 1;
+  globalAlpha = 1;
+  font = '';
+  textAlign: string = 'left';
+  textBaseline: string = 'alphabetic';
+  shadowBlur = 0;
+  shadowColor = '';
+  shadowOffsetX = 0;
+  shadowOffsetY = 0;
+
+  private currentPath: MockPathCommand[] = [];
+
+  private push(
+    op: string,
+    args: readonly unknown[],
+    path?: readonly MockPathCommand[],
+  ): void {
+    const call: MockCall = {
+      op,
+      args,
+      fillStyle: this.fillStyle,
+      strokeStyle: this.strokeStyle,
+      lineWidth: this.lineWidth,
+      globalAlpha: this.globalAlpha,
+      font: this.font,
+      textAlign: this.textAlign,
+      textBaseline: this.textBaseline,
+      ...(path !== undefined ? { path } : {}),
+    };
+    this.calls.push(call);
+  }
+
+  save(): void {
+    this.saveCount += 1;
+    this.depth += 1;
+    this.push('save', []);
+  }
+
+  restore(): void {
+    this.restoreCount += 1;
+    this.depth = Math.max(0, this.depth - 1);
+    this.push('restore', []);
+  }
+
+  beginPath(): void {
+    this.currentPath = [];
+    this.push('beginPath', []);
+  }
+
+  closePath(): void {
+    this.currentPath.push({ op: 'closePath', args: [] });
+    this.push('closePath', []);
+  }
+
+  moveTo(x: number, y: number): void {
+    this.currentPath.push({ op: 'moveTo', args: [x, y] });
+    this.push('moveTo', [x, y]);
+  }
+
+  lineTo(x: number, y: number): void {
+    this.currentPath.push({ op: 'lineTo', args: [x, y] });
+    this.push('lineTo', [x, y]);
+  }
+
+  arcTo(x1: number, y1: number, x2: number, y2: number, radius: number): void {
+    this.currentPath.push({ op: 'arcTo', args: [x1, y1, x2, y2, radius] });
+    this.push('arcTo', [x1, y1, x2, y2, radius]);
+  }
+
+  quadraticCurveTo(cpx: number, cpy: number, x: number, y: number): void {
+    this.currentPath.push({ op: 'quadraticCurveTo', args: [cpx, cpy, x, y] });
+    this.push('quadraticCurveTo', [cpx, cpy, x, y]);
+  }
+
+  rect(x: number, y: number, width: number, height: number): void {
+    this.currentPath.push({ op: 'rect', args: [x, y, width, height] });
+    this.push('rect', [x, y, width, height]);
+  }
+
+  clip(): void {
+    this.clipCount += 1;
+    this.push('clip', []);
+  }
+
+  fill(): void {
+    this.push('fill', [], this.currentPath.slice());
+  }
+
+  stroke(): void {
+    this.push('stroke', [], this.currentPath.slice());
+  }
+
+  fillRect(x: number, y: number, width: number, height: number): void {
+    this.push('fillRect', [x, y, width, height]);
+  }
+
+  clearRect(x: number, y: number, width: number, height: number): void {
+    this.push('clearRect', [x, y, width, height]);
+  }
+
+  fillText(text: string, x: number, y: number): void {
+    this.push('fillText', [text, x, y]);
+  }
+
+  measureText(text: string): TextMetrics {
+    return { width: text.length * 7 } as unknown as TextMetrics;
+  }
+
+  setTransform(
+    a: number,
+    b: number,
+    c: number,
+    d: number,
+    e: number,
+    f: number,
+  ): void {
+    this.push('setTransform', [a, b, c, d, e, f]);
+  }
+
+  setLineDash(segments: readonly number[]): void {
+    this.push('setLineDash', [segments]);
+  }
+}
+
+interface MockRecorder {
+  readonly rec: RecordingContext;
+  readonly ctx: CanvasRenderingContext2D;
+}
+
+function createMockRecorder(): MockRecorder {
+  const rec = new RecordingContext();
+  return { rec, ctx: rec as unknown as CanvasRenderingContext2D };
+}
+
+class MockDocument {
+  adoptedStyleSheets: CSSStyleSheet[] = [];
+
+  createElement(tagName: string): MockElement {
+    if (tagName.toLowerCase() === 'canvas') {
+      return new MockCanvasElement(tagName, this);
+    }
+    return new MockElement(tagName, this);
+  }
+}
+
+class MockElement {
+  readonly tagName: string;
+  readonly ownerDocument: MockDocument | null;
+  className = '';
+  readonly style: Record<string, string> = {};
+  readonly classes = new Set<string>();
+  readonly classList: { add(name: string): void };
+  children: MockElement[] = [];
+  parentNode: MockElement | null = null;
+  textContent = '';
+  clientWidth = 0;
+  clientHeight = 0;
+  readonly listeners = new Map<string, Set<(event: unknown) => void>>();
+  readonly capturedPointers = new Set<number>();
+  rect = { left: 0, top: 0, width: 0, height: 0 };
+  replaceChildrenCalls = 0;
+
+  constructor(tagName: string, ownerDocument: MockDocument | null) {
+    this.tagName = tagName.toUpperCase();
+    this.ownerDocument = ownerDocument;
+    this.classList = {
+      add: (name: string): void => {
+        this.classes.add(name);
+      },
+    };
+  }
+
+  appendChild<T extends MockElement>(child: T): T {
+    if (child.parentNode !== null) {
+      const index = child.parentNode.children.indexOf(child);
+      if (index >= 0) child.parentNode.children.splice(index, 1);
+    }
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  removeChild(child: MockElement): MockElement {
+    const index = this.children.indexOf(child);
+    if (index < 0) throw new Error('Child not found');
+    this.children.splice(index, 1);
+    child.parentNode = null;
+    return child;
+  }
+
+  replaceChildren(...nodes: MockElement[]): void {
+    this.replaceChildrenCalls += 1;
+    for (const child of this.children) child.parentNode = null;
+    this.children = [];
+    for (const node of nodes) this.appendChild(node);
+  }
+
+  remove(): void {
+    const parent = this.parentNode;
+    if (parent !== null) parent.removeChild(this);
+  }
+
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (set === undefined) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+
+  dispatch(type: string, event: unknown): void {
+    for (const listener of [...(this.listeners.get(type) ?? [])]) {
+      listener(event);
+    }
+  }
+
+  getRootNode(): unknown {
+    return this.ownerDocument;
+  }
+
+  getBoundingClientRect(): unknown {
+    return {
+      left: this.rect.left,
+      top: this.rect.top,
+      width: this.rect.width,
+      height: this.rect.height,
+      right: this.rect.left + this.rect.width,
+      bottom: this.rect.top + this.rect.height,
+      x: this.rect.left,
+      y: this.rect.top,
+      toJSON: (): Record<string, number> => ({ ...this.rect }),
+    };
+  }
+
+  setPointerCapture(pointerId: number): void {
+    this.capturedPointers.add(pointerId);
+  }
+
+  releasePointerCapture(pointerId: number): void {
+    this.capturedPointers.delete(pointerId);
+  }
+}
+
+class MockCanvasElement extends MockElement {
+  readonly recorder: RecordingContext;
+  readonly ctx: CanvasRenderingContext2D;
+  width = 0;
+  height = 0;
+
+  constructor(tagName: string, ownerDocument: MockDocument | null) {
+    super(tagName, ownerDocument);
+    const recorder = createMockRecorder();
+    this.recorder = recorder.rec;
+    this.ctx = recorder.ctx;
+  }
+
+  getContext(contextId: string): CanvasRenderingContext2D | null {
+    return contextId === '2d' ? this.ctx : null;
+  }
+}
+
+function asElement(el: MockElement): HTMLElement {
+  return el as unknown as HTMLElement;
+}
+
+function createHost(
+  width = 400,
+  height = 300,
+): { doc: MockDocument; host: MockElement } {
+  const doc = new MockDocument();
+  const host = doc.createElement('div');
+  host.clientWidth = width;
+  host.clientHeight = height;
+  host.rect = { left: 0, top: 0, width, height };
+  return { doc, host };
+}
+
+const defaultPalette: ThemePaletteSnapshot = createThemePalette('dark');
+const lightPalette: ThemePaletteSnapshot = createThemePalette('light');
+const emptyReader = {} as unknown as DocReader;
+
+function createPacket(overrides: Partial<SceneIRPacket> = {}): SceneIRPacket {
+  return {
+    rev: 1,
+    contentSize: { width: 1000, height: 1000 },
+    frames: [],
+    decors: [],
+    textRuns: [],
+    widgetSlots: [],
+    gridLines: [],
+    ...overrides,
+  };
+}
+
+function createEmptyOverlay(): OverlayState {
+  return {
+    range: null,
+    cursor: null,
+    hoveredHandle: null,
+    activeHandle: null,
+    searchHighlights: [],
+    activeSearchHighlight: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 1. OKLCH Palette
+// ---------------------------------------------------------------------------
+
+describe('OKLCH palette', () => {
+  it('exposes all 7 frozen builtin hue specs with expected hues', () => {
+    const expected: Record<BuiltinHueName, { hue: number; sat: number }> = {
+      neutral: { hue: 0, sat: 0 },
+      cyan: { hue: 195, sat: 1 },
+      blue: { hue: 240, sat: 1 },
+      green: { hue: 148, sat: 1 },
+      amber: { hue: 82, sat: 1 },
+      purple: { hue: 305, sat: 1 },
+      red: { hue: 25, sat: 1 },
+    };
+
+    expect(Object.isFrozen(BUILTIN_HUE_SPECS)).toBe(true);
+    expect(Object.keys(BUILTIN_HUE_SPECS).sort()).toEqual(
+      Object.keys(expected).sort(),
+    );
+
+    for (const name of Object.keys(expected) as BuiltinHueName[]) {
+      const spec = BUILTIN_HUE_SPECS[name];
+      expect(spec.hue).toBe(expected[name].hue);
+      expect(spec.sat).toBe(expected[name].sat);
+      expect(Object.isFrozen(spec)).toBe(true);
+    }
+  });
+
+  it('uses exact dark and light OKLCH lightness ladders with radius 2', () => {
+    const dark = createThemePalette('dark');
+    expect(Object.isFrozen(dark)).toBe(true);
+    expect(dark.mode).toBe('dark');
+    expect(dark.bg).toBe('oklch(0.22 0 0)');
+    expect(dark.bgSunken).toBe('oklch(0.19 0 0)');
+    expect(dark.bgElevated).toBe('oklch(0.25 0 0)');
+    expect(dark.fg).toBe('oklch(0.78 0 0)');
+    expect(dark.radius).toBe(2);
+
+    const light = createThemePalette('light');
+    expect(Object.isFrozen(light)).toBe(true);
+    expect(light.mode).toBe('light');
+    expect(light.bg).toBe('oklch(0.97 0 0)');
+    expect(light.bgSunken).toBe('oklch(1 0 0)');
+    expect(light.bgElevated).toBe('oklch(0.95 0 0)');
+    expect(light.fg).toBe('oklch(0.32 0 0)');
+    expect(light.radius).toBe(2);
+  });
+
+  it('resolveHue returns valid memoized frozen OKLCH colors and keeps neutral chroma 0', () => {
+    for (const palette of [defaultPalette, lightPalette]) {
+      for (const hue of ['neutral', 'cyan', 'blue', 'green', 'amber', 'purple', 'red']) {
+        const colors = palette.resolveHue(hue);
+        expect(colors.fg).toMatch(/^oklch\(/);
+        expect(colors.bg).toMatch(/^oklch\(/);
+        expect(colors.stroke).toMatch(/^oklch\(/);
+        expect(colors.fill).toMatch(/^oklch\(/);
+        expect(Object.isFrozen(colors)).toBe(true);
+
+        const again = palette.resolveHue(hue);
+        expect(again).toBe(colors);
+      }
+
+      const neutral = palette.resolveHue('neutral');
+      expect(neutral.fg).toContain(' 0 0');
+      expect(neutral.bg).toContain(' 0 0');
+      expect(neutral.stroke).toContain(' 0 0');
+      expect(neutral.fill).toContain(' 0 0');
+    }
+  });
+
+  it('supports custom hue registration, overrides, snapshot isolation and safe fallbacks', () => {
+    const customHues = new Map<string, ColorSpec>([
+      ['plasma', { hue: 310, sat: 1.4, lum: 1.1 }],
+      ['blue', { hue: 120, sat: 0 }],
+    ]);
+    const palette = createThemePalette('dark', customHues);
+    const plasma = palette.resolveHue('plasma');
+    const overriddenBlue = palette.resolveHue('blue');
+    const defaultPaletteBlue = defaultPalette.resolveHue('blue');
+    expect(plasma).not.toEqual(palette.resolveHue('neutral'));
+    expect(overriddenBlue).not.toEqual(defaultPaletteBlue);
+    expect(overriddenBlue.fg).toContain(' 0 0');
+
+    // Mutating the caller's map after snapshot creation must not leak in.
+    customHues.set('late-hue', { hue: 10, sat: 1, lum: 1 });
+    customHues.set('plasma', { hue: 10, sat: 1, lum: 1 });
+    expect(palette.resolveHue('plasma')).toBe(plasma);
+    expect(palette.resolveHue('late-hue')).toEqual(palette.resolveHue('neutral'));
+
+    // Unknown hues and prototype keys fall back to neutral without throwing.
+    const neutral = palette.resolveHue('neutral');
+    for (const key of [
+      'does-not-exist',
+      '__proto__',
+      'constructor',
+      'toString',
+      'prototype',
+    ]) {
+      expect(palette.resolveHue(key)).toEqual(neutral);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. ViewportLayoutController
+// ---------------------------------------------------------------------------
+
+interface ClockRendererMock {
+  readonly renderer: IRenderer & { getDomPoolActiveCount(): number };
+  readonly resizes: Array<[number, number, number]>;
+  readonly commits: Array<{
+    readonly camera: FrameCamera;
+    readonly packet: SceneIRPacket;
+    readonly overlay: OverlayState;
+    readonly palette: ThemePaletteSnapshot;
+    readonly reader: DocReader | undefined;
+  }>;
+}
+
+function createClockRenderer(
+  activeCount = 0,
+  onCommit?: (packet: SceneIRPacket) => void,
+): ClockRendererMock {
+  const resizes: Array<[number, number, number]> = [];
+  const commits: ClockRendererMock['commits'] = [];
+  const renderer: IRenderer & { getDomPoolActiveCount(): number } = {
+    id: 'mock-clock-renderer',
+    attach: (): void => {},
+    resize: (width: number, height: number, dpr: number): void => {
+      resizes.push([width, height, dpr]);
+    },
+    commitFrame: (
+      camera: FrameCamera,
+      packet: SceneIRPacket,
+      overlay: OverlayState,
+      palette: ThemePaletteSnapshot,
+      reader?: DocReader,
+    ): void => {
+      commits.push({ camera, packet, overlay, palette, reader });
+      onCommit?.(packet);
+    },
+    detach: (): void => {},
+    getDomPoolActiveCount: (): number => activeCount,
+  };
+  return { renderer, resizes, commits };
+}
+
+function createScrollController(
+  initialCamera: Partial<FrameCamera>,
+  contentSize: Size,
+): { controller: ViewportLayoutController; getCameraChanges(): number } {
+  const { renderer } = createClockRenderer();
+  let cameraChanges = 0;
+  const controller = new ViewportLayoutController({
+    renderer,
+    initialCamera,
+    requestFrame: (): number => 0,
+    cancelFrame: (): void => {},
+    onComputeFrame: (): ComputedFrame => ({
+      packet: createPacket({
+        contentSize,
+      }),
+      overlay: createEmptyOverlay(),
+      palette: defaultPalette,
+    }),
+    onCameraChange: (): void => {
+      cameraChanges += 1;
+    },
+  });
+  controller.setContentSize(contentSize);
+  return { controller, getCameraChanges: () => cameraChanges };
+}
+
+describe('ViewportLayoutController', () => {
+  it('executes the three-phase single-clock pipeline in-order with zero frame lag', () => {
+    const trace: string[] = [];
+    let computeCalls = 0;
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const { renderer, commits } = createClockRenderer(0, () => {
+      trace.push('commit');
+    });
+
+    let controller!: ViewportLayoutController;
+    controller = new ViewportLayoutController({
+      renderer,
+      initialCamera: { viewportWidth: 400, viewportHeight: 300 },
+      requestFrame: (cb: FrameRequestCallback): number => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      },
+      cancelFrame: (): void => {},
+      onComputeFrame: (): ComputedFrame => {
+        computeCalls += 1;
+        trace.push(`compute:${computeCalls}`);
+        if (computeCalls === 1) {
+          controller.scheduleMeasure((): void => {
+            trace.push('measure');
+            controller.markDirty();
+          });
+          controller.scheduleMutate((): void => {
+            trace.push('mutate');
+          });
+        }
+        return {
+          packet: createPacket({ rev: computeCalls }),
+          overlay: createEmptyOverlay(),
+          palette: defaultPalette,
+        };
+      },
+    });
+
+    controller.markDirty();
+    expect(rafCallbacks).toHaveLength(1);
+    const flush = rafCallbacks.shift();
+    expect(flush).toBeDefined();
+    if (flush === undefined) throw new Error('Missing animation frame callback');
+    flush(0);
+
+    expect(trace).toEqual([
+      'compute:1',
+      'measure',
+      'compute:2',
+      'mutate',
+      'commit',
+    ]);
+    expect(computeCalls).toBe(2);
+    expect(commits).toHaveLength(1);
+    expect(commits[0]?.packet.rev).toBe(2);
+    expect(rafCallbacks).toHaveLength(0);
+  });
+
+  it('ensureVisible handles no-ops, padded scrolling, clamping, oversized rects and zoom', () => {
+    // Already visible: no camera change.
+    {
+      const { controller, getCameraChanges } = createScrollController(
+        { x: 0, y: 0, zoom: 1, viewportWidth: 400, viewportHeight: 300 },
+        { width: 1000, height: 1000 },
+      );
+      controller.ensureVisible({ x: 100, y: 100, width: 100, height: 50 }, 16);
+      expect(controller.getCamera()).toMatchObject({ x: 0, y: 0 });
+      expect(getCameraChanges()).toBe(0);
+    }
+
+    // Scrolls down/right with padding.
+    {
+      const { controller } = createScrollController(
+        { x: 0, y: 0, zoom: 1, viewportWidth: 400, viewportHeight: 300 },
+        { width: 1000, height: 1000 },
+      );
+      controller.ensureVisible({ x: 700, y: 750, width: 60, height: 30 }, 16);
+      expect(controller.getCamera()).toMatchObject({ x: 376, y: 496 });
+    }
+
+    // Clamps to contentSize - viewport / zoom.
+    {
+      const { controller } = createScrollController(
+        { x: 0, y: 0, zoom: 1, viewportWidth: 400, viewportHeight: 300 },
+        { width: 1000, height: 1000 },
+      );
+      controller.ensureVisible({ x: 980, y: 990, width: 100, height: 100 }, 16);
+      expect(controller.getCamera()).toMatchObject({ x: 600, y: 700 });
+    }
+
+    // Scrolls up/left and clamps to >= 0.
+    {
+      const { controller } = createScrollController(
+        { x: 300, y: 400, zoom: 1, viewportWidth: 400, viewportHeight: 300 },
+        { width: 1000, height: 1000 },
+      );
+      controller.ensureVisible({ x: 5, y: 5, width: 40, height: 20 }, 16);
+      expect(controller.getCamera()).toMatchObject({ x: 0, y: 0 });
+    }
+
+    // Oversized rect aligns start edge with padding.
+    {
+      const { controller } = createScrollController(
+        { x: 0, y: 0, zoom: 1, viewportWidth: 400, viewportHeight: 300 },
+        { width: 1000, height: 1000 },
+      );
+      controller.ensureVisible({ x: 120, y: 110, width: 500, height: 400 }, 16);
+      expect(controller.getCamera()).toMatchObject({ x: 104, y: 94 });
+    }
+
+    // Works under zoom = 2 (world viewport is 200 x 150).
+    {
+      const { controller } = createScrollController(
+        { x: 0, y: 0, zoom: 2, viewportWidth: 400, viewportHeight: 300 },
+        { width: 1000, height: 1000 },
+      );
+      controller.ensureVisible({ x: 180, y: 130, width: 30, height: 20 }, 16);
+      expect(controller.getCamera()).toMatchObject({ x: 26, y: 16, zoom: 2 });
+    }
+  });
+
+  it('handles native wheel scrolling, shift horizontal scroll, ctrl pinch zoom and middle-button pan', () => {
+    const { host } = createHost(400, 300);
+    host.rect = { left: 10, top: 20, width: 400, height: 300 };
+    host.style.cursor = '';
+    const { renderer } = createClockRenderer();
+    const controller = new ViewportLayoutController({
+      renderer,
+      initialCamera: { x: 0, y: 0, zoom: 1, viewportWidth: 400, viewportHeight: 300 },
+      requestFrame: (): number => 0,
+      cancelFrame: (): void => {},
+      onComputeFrame: (): ComputedFrame => ({
+        packet: createPacket({ contentSize: { width: 2000, height: 2000 } }),
+        overlay: createEmptyOverlay(),
+        palette: defaultPalette,
+      }),
+    });
+
+    controller.attach(asElement(host));
+
+    // Normal wheel scroll.
+    const preventNormal = vi.fn();
+    host.dispatch('wheel', {
+      deltaX: 10,
+      deltaY: 40,
+      deltaMode: 0,
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      clientX: 0,
+      clientY: 0,
+      preventDefault: preventNormal,
+    });
+    expect(controller.getCamera()).toMatchObject({ x: 10, y: 40 });
+    expect(preventNormal).toHaveBeenCalledTimes(1);
+
+    // Shift wheel horizontal scroll.
+    controller.scrollTo(0, 0);
+    const preventShift = vi.fn();
+    host.dispatch('wheel', {
+      deltaX: 0,
+      deltaY: 30,
+      deltaMode: 0,
+      shiftKey: true,
+      ctrlKey: false,
+      metaKey: false,
+      clientX: 0,
+      clientY: 0,
+      preventDefault: preventShift,
+    });
+    expect(controller.getCamera()).toMatchObject({ x: 30, y: 0 });
+    expect(preventShift).toHaveBeenCalledTimes(1);
+
+    // Middle-button drag panning (button === 1).
+    controller.scrollTo(0, 0);
+    const preventDown = vi.fn();
+    host.dispatch('pointerdown', {
+      button: 1,
+      pointerId: 7,
+      clientX: 200,
+      clientY: 150,
+      preventDefault: preventDown,
+    });
+    expect(host.style.cursor).toBe('grabbing');
+    expect(host.capturedPointers.has(7)).toBe(true);
+    host.dispatch('pointermove', {
+      pointerId: 7,
+      clientX: 170,
+      clientY: 120,
+    });
+    expect(controller.getCamera()).toMatchObject({ x: 30, y: 30 });
+    host.dispatch('pointerup', { pointerId: 7 });
+    expect(host.style.cursor).toBe('');
+    expect(host.capturedPointers.has(7)).toBe(false);
+    expect(preventDown).toHaveBeenCalledTimes(1);
+
+    // Ctrl pinch-zoom anchored under the cursor.
+    controller.scrollTo(0, 0);
+    const preventZoom = vi.fn();
+    host.dispatch('wheel', {
+      deltaX: 0,
+      deltaY: -100,
+      deltaMode: 0,
+      shiftKey: false,
+      ctrlKey: true,
+      metaKey: false,
+      clientX: 110,
+      clientY: 70,
+      preventDefault: preventZoom,
+    });
+    const expectedZoom = Math.exp(100 * 0.0015);
+    const zoomed = controller.getCamera();
+    expect(zoomed.zoom).toBeCloseTo(expectedZoom, 6);
+    expect(zoomed.x).toBeCloseTo(100 - 100 / expectedZoom, 6);
+    expect(zoomed.y).toBeCloseTo(50 - 50 / expectedZoom, 6);
+    expect(preventZoom).toHaveBeenCalledTimes(1);
+
+    controller.detach();
+  });
+
+  it('ResizeObserver updates viewport camera, calls renderer.resize and flushes immediately', (): void => {
+    class MockResizeObserver {
+      static instances: MockResizeObserver[] = [];
+      readonly observed: MockElement[] = [];
+      disconnected = false;
+      private readonly callback: (entries: unknown[]) => void;
+
+      constructor(callback: (entries: unknown[]) => void) {
+        this.callback = callback;
+        MockResizeObserver.instances.push(this);
+      }
+
+      observe(target: MockElement): void {
+        this.observed.push(target);
+      }
+
+      disconnect(): void {
+        this.disconnected = true;
+      }
+
+      trigger(width: number, height: number): void {
+        this.callback([{ contentRect: { width, height } }]);
+      }
+    }
+
+    const globalScope = globalThis as unknown as { ResizeObserver?: unknown };
+    const previous = globalScope.ResizeObserver;
+    MockResizeObserver.instances = [];
+    globalScope.ResizeObserver = MockResizeObserver;
+
+    try {
+      const { host } = createHost(400, 300);
+      const { renderer, resizes, commits } = createClockRenderer();
+      const controller = new ViewportLayoutController({
+        renderer,
+        initialCamera: { viewportWidth: 400, viewportHeight: 300 },
+        requestFrame: (): number => 0,
+        cancelFrame: (): void => {},
+        onComputeFrame: (): ComputedFrame => ({
+          packet: createPacket({ contentSize: { width: 1200, height: 1200 } }),
+          overlay: createEmptyOverlay(),
+          palette: defaultPalette,
+        }),
+      });
+
+      controller.attach(asElement(host));
+      const observer = MockResizeObserver.instances[0];
+      expect(observer).toBeDefined();
+      if (observer === undefined) throw new Error('ResizeObserver was not created');
+      expect(observer.observed[0]).toBe(host);
+
+      resizes.length = 0;
+      commits.length = 0;
+
+      observer.trigger(640, 480);
+
+      expect(controller.getCamera().viewportWidth).toBe(640);
+      expect(controller.getCamera().viewportHeight).toBe(480);
+      expect(resizes).toEqual([[640, 480, 1]]);
+      expect(commits).toHaveLength(1);
+
+      controller.detach();
+      expect(observer.disconnected).toBe(true);
+    } finally {
+      if (previous === undefined) {
+        delete globalScope.ResizeObserver;
+      } else {
+        globalScope.ResizeObserver = previous;
+      }
+    }
+  });
+
+  it('aggregates plugin timings and reports FrameBudgetSample to the profiler', () => {
+    const samples: FrameBudgetSample[] = [];
+    const { renderer } = createClockRenderer(42);
+    const controller = new ViewportLayoutController({
+      renderer,
+      initialCamera: { viewportWidth: 400, viewportHeight: 300 },
+      requestFrame: (): number => 0,
+      cancelFrame: (): void => {},
+      onComputeFrame: (): ComputedFrame => ({
+        packet: createPacket(),
+        overlay: createEmptyOverlay(),
+        palette: defaultPalette,
+      }),
+    });
+    controller.setProfiler({
+      onFrame: (sample: FrameBudgetSample): void => {
+        samples.push(sample);
+      },
+    });
+
+    controller.pluginProfiler.onPhase('plugin-a', 'dispatch', 3.5);
+    controller.pluginProfiler.onPhase('plugin-b', 'dispatch', 2);
+    controller.pluginProfiler.onPhase('plugin-a', 'recompose', 1.5);
+
+    controller.flushNow();
+
+    expect(samples).toHaveLength(1);
+    const sample = samples[0];
+    expect(sample).toBeDefined();
+    if (sample === undefined) throw new Error('Missing frame sample');
+    expect(sample.domPoolActive).toBe(42);
+    expect(sample.slowPluginId).toBe('plugin-a');
+    expect(sample.slowPluginMs).toBe(5);
+    expect(sample.frameMs).toBeGreaterThanOrEqual(0);
+    expect(sample.layoutMs).toBeGreaterThanOrEqual(0);
+    expect(sample.paintMs).toBeGreaterThanOrEqual(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. paintBackgroundCanvas
+// ---------------------------------------------------------------------------
+
+function isHalfPixel(value: number): boolean {
+  return Math.abs(value - Math.floor(value) - 0.5) < 1e-6;
+}
+
+describe('paintBackgroundCanvas', () => {
+  it('paints all FrameSurface kinds plus header and ghost layers with snapped strokes and shadowBlur 0', () => {
+    const surfaces: readonly FrameSurface[] = [
+      'inline',
+      'fill',
+      'bg',
+      'code',
+      'badge',
+      'placeholder',
+      'error',
+    ];
+    const frames: SceneFrameRect[] = surfaces.map((surface, index) => ({
+      nodeId: index + 1,
+      rect: { x: 10, y: 10 + index * 50, width: 120, height: 40 },
+      surface,
+      hue: index % 2 === 0 ? 'blue' : 'green',
+      ...(surface === 'error' ? { diagnosticSeverity: 'error' as const } : {}),
+    }));
+    frames.push(
+      {
+        nodeId: 100,
+        rect: { x: 10, y: 400, width: 160, height: 30 },
+        surface: 'bg',
+        hue: 'neutral',
+        isHeader: true,
+      },
+      {
+        nodeId: 101,
+        rect: { x: 10, y: 440, width: 160, height: 30 },
+        surface: 'bg',
+        hue: 'neutral',
+        isGhost: true,
+      },
+    );
+
+    const packet = createPacket({ frames });
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 500,
+      viewportHeight: 520,
+    };
+    const { rec, ctx } = createMockRecorder();
+
+    paintBackgroundCanvas(ctx, camera, packet, defaultPalette);
+
+    expect(rec.shadowBlur).toBe(0);
+    expect(rec.depth).toBe(0);
+    expect(rec.saveCount).toBe(rec.restoreCount);
+
+    // Base background clear + draws for each surface.
+    expect(
+      rec.calls.some(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === defaultPalette.bg &&
+          call.args[0] === 0 &&
+          call.args[1] === 0,
+      ),
+    ).toBe(true);
+    expect(rec.calls.filter((call) => call.op === 'fill').length).toBeGreaterThanOrEqual(
+      surfaces.length,
+    );
+    expect(rec.calls.filter((call) => call.op === 'stroke').length).toBeGreaterThanOrEqual(5);
+
+    // Header uses elevated fill.
+    expect(
+      rec.calls.some(
+        (call) => call.op === 'fill' && call.fillStyle === defaultPalette.bgElevated,
+      ),
+    ).toBe(true);
+
+    // Ghost uses sunken fillRect + diagonal hatch strokes clipped to the rect.
+    expect(
+      rec.calls.some(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === defaultPalette.bgSunken &&
+          call.globalAlpha === 0.55,
+      ),
+    ).toBe(true);
+    const hatchStroke = rec.calls.find(
+      (call) =>
+        call.op === 'stroke' &&
+        call.strokeStyle === defaultPalette.border &&
+        (call.path?.length ?? 0) > 4 &&
+        call.path?.some((cmd) => cmd.op === 'moveTo') === true,
+    );
+    expect(hatchStroke).toBeDefined();
+
+    // Every stroked frame path is pixel-snapped by 0.5px.
+    const strokeCalls = rec.calls.filter((call) => call.op === 'stroke');
+    for (const call of strokeCalls) {
+      const path = call.path;
+      expect(path).toBeDefined();
+      if (path === undefined) continue;
+      for (const cmd of path) {
+        const coordinates =
+          cmd.op === 'arcTo' ? cmd.args.slice(0, 4) : cmd.args;
+        if (
+          cmd.op === 'moveTo' ||
+          cmd.op === 'lineTo' ||
+          cmd.op === 'arcTo' ||
+          cmd.op === 'quadraticCurveTo' ||
+          cmd.op === 'rect'
+        ) {
+          for (const value of coordinates) {
+            expect(isHalfPixel(value)).toBe(true);
+          }
+        }
+      }
+    }
+  });
+
+  it('paints all 8 FrameDecorKind variants', () => {
+    const decorKinds: readonly Exclude<FrameDecorKind, 'none'>[] = [
+      'hint-bar',
+      'sbracket',
+      'cbracket',
+      'pbracket',
+      'abracket',
+      'quotes',
+      'arrow',
+      'tag-pill',
+    ];
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+
+    for (const kind of decorKinds) {
+      const { rec, ctx } = createMockRecorder();
+      const packet = createPacket({
+        decors: [
+          {
+            nodeId: 1,
+            kind,
+            rect: { x: 20, y: 30, width: 100, height: 30 },
+            hue: 'blue',
+            label: kind === 'arrow' ? '→' : kind === 'tag-pill' ? 'key' : undefined,
+            lastLineEndX: 90,
+            lastLineBaselineY: 55,
+          },
+        ],
+      });
+
+      paintBackgroundCanvas(ctx, camera, packet, defaultPalette);
+
+      const extraDraws = rec.calls.filter(
+        (call) =>
+          call.op === 'fill' ||
+          call.op === 'stroke' ||
+          call.op === 'fillText' ||
+          (call.op === 'fillRect' &&
+            !(
+              call.fillStyle === defaultPalette.bg &&
+              call.args[0] === 0 &&
+              call.args[1] === 0
+            )),
+      );
+      expect(extraDraws.length, `decor ${kind} should draw`).toBeGreaterThan(0);
+      expect(rec.depth).toBe(0);
+    }
+  });
+
+  it('places multiline quotes at the first baseline and transformed last-line coordinates with alpha 0.6', () => {
+    const camera: FrameCamera = {
+      x: 5,
+      y: 10,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+    const packet = createPacket({
+      decors: [
+        {
+          nodeId: 9,
+          kind: 'quotes',
+          rect: { x: 15, y: 20, width: 200, height: 60 },
+          hue: 'purple',
+          lastLineEndX: 125,
+          lastLineBaselineY: 85,
+        },
+      ],
+    });
+    const { rec, ctx } = createMockRecorder();
+
+    paintBackgroundCanvas(ctx, camera, packet, defaultPalette);
+
+    const quoteCalls = rec.calls.filter(
+      (call) => call.op === 'fillText' && call.args[0] === '"',
+    );
+    expect(quoteCalls).toHaveLength(2);
+
+    const opening = quoteCalls[0];
+    const closing = quoteCalls[1];
+    expect(opening).toBeDefined();
+    expect(closing).toBeDefined();
+    if (opening === undefined || closing === undefined) return;
+
+    const firstBaselineY =
+      10 + Math.round(defaultPalette.lineHeightPx * 0.78);
+    expect(opening.args[1]).toBe(12);
+    expect(opening.args[2]).toBe(firstBaselineY);
+    expect(opening.globalAlpha).toBe(0.6);
+
+    expect(closing.args[1]).toBe(125 - 5);
+    expect(closing.args[2]).toBe(85 - 10);
+    expect(closing.globalAlpha).toBe(0.6);
+  });
+
+  it('keeps save/restore and clip balanced when a custom painter throws', () => {
+    const painter: CustomPainter = {
+      id: 'throwing-painter',
+      measure: () => ({ width: 20, height: 20 }),
+      paint: () => {
+        throw new Error('paint failed');
+      },
+    };
+    const packet = createPacket({
+      frames: [
+        {
+          nodeId: 1,
+          rect: { x: 10, y: 10, width: 120, height: 40 },
+          surface: 'bg',
+          hue: 'blue',
+          customPainterId: painter.id,
+        },
+      ],
+    });
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+    const { rec, ctx } = createMockRecorder();
+
+    paintBackgroundCanvas(
+      ctx,
+      camera,
+      packet,
+      defaultPalette,
+      new Map([[painter.id, painter]]),
+      emptyReader,
+    );
+
+    expect(rec.saveCount).toBe(rec.restoreCount);
+    expect(rec.depth).toBe(0);
+    expect(rec.clipCount).toBeGreaterThan(0);
+    expect(rec.shadowBlur).toBe(0);
+  });
+
+  it('trips the 3-frame circuit breaker and skips painter.paint on subsequent frames with red fallback', () => {
+    expect(CIRCUIT_BREAKER_THRESHOLD).toBe(3);
+    let paintCalls = 0;
+    const painter: CustomPainter = {
+      id: 'exploding-painter',
+      measure: () => ({ width: 20, height: 20 }),
+      paint: () => {
+        paintCalls += 1;
+        throw new Error(`boom-${paintCalls}`);
+      },
+    };
+    const packet = createPacket({
+      frames: [
+        {
+          nodeId: 1,
+          rect: { x: 10, y: 10, width: 120, height: 40 },
+          surface: 'bg',
+          hue: 'blue',
+          customPainterId: painter.id,
+        },
+      ],
+    });
+    const painters = new Map([[painter.id, painter]]);
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+    const errors: Array<{ id: string; error: unknown; broken: boolean }> = [];
+
+    for (let frame = 1; frame <= 5; frame += 1) {
+      const { rec, ctx } = createMockRecorder();
+      paintBackgroundCanvas(
+        ctx,
+        camera,
+        packet,
+        defaultPalette,
+        painters,
+        emptyReader,
+        (id, error, broken) => {
+          errors.push({ id, error, broken });
+        },
+      );
+
+      if (frame === 1) {
+        expect(paintCalls).toBe(1);
+        expect(errors).toHaveLength(1);
+        expect(errors[0]?.broken).toBe(false);
+        expect(isPainterCircuitBroken(painter)).toBe(false);
+      } else if (frame === 2) {
+        expect(paintCalls).toBe(2);
+        expect(errors).toHaveLength(2);
+        expect(errors[1]?.broken).toBe(false);
+        expect(isPainterCircuitBroken(painter)).toBe(false);
+      } else if (frame === 3) {
+        expect(paintCalls).toBe(3);
+        expect(errors).toHaveLength(3);
+        expect(errors[2]?.broken).toBe(true);
+        expect(isPainterCircuitBroken(painter)).toBe(true);
+      } else {
+        // Circuit is broken: painter is skipped and only fallback is drawn.
+        expect(paintCalls).toBe(3);
+        expect(errors).toHaveLength(3);
+        expect(isPainterCircuitBroken(painter)).toBe(true);
+      }
+
+      if (frame >= 3) {
+        expect(
+          rec.calls.some(
+            (call) =>
+              call.op === 'fill' &&
+              call.fillStyle === defaultPalette.resolveHue('red').bg,
+          ),
+        ).toBe(true);
+        expect(
+          rec.calls.some(
+            (call) =>
+              call.op === 'fillText' &&
+              call.args[0] === `! ${painter.id}`,
+          ),
+        ).toBe(true);
+      }
+    }
+
+    expect(errors.every((entry) => entry.error instanceof Error)).toBe(true);
+    expect(errors.every((entry) => entry.id === painter.id)).toBe(true);
+  });
+
+  it('resets consecutive failure streak on success and recovers a broken painter after reset', () => {
+    const plan = [true, false, true, true];
+    let calls = 0;
+    const painter: CustomPainter = {
+      id: 'flaky-painter',
+      measure: () => ({ width: 20, height: 20 }),
+      paint: () => {
+        const shouldThrow = plan[calls] ?? false;
+        calls += 1;
+        if (shouldThrow) throw new Error(`flaky-${calls}`);
+      },
+    };
+    const packet = createPacket({
+      frames: [
+        {
+          nodeId: 1,
+          rect: { x: 10, y: 10, width: 120, height: 40 },
+          surface: 'bg',
+          hue: 'blue',
+          customPainterId: painter.id,
+        },
+      ],
+    });
+    const painters = new Map([[painter.id, painter]]);
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+    const errors: Array<{ broken: boolean }> = [];
+
+    for (let frame = 0; frame < 4; frame += 1) {
+      const { ctx } = createMockRecorder();
+      paintBackgroundCanvas(
+        ctx,
+        camera,
+        packet,
+        defaultPalette,
+        painters,
+        emptyReader,
+        (_id, _error, broken) => {
+          errors.push({ broken });
+        },
+      );
+      expect(calls).toBe(frame + 1);
+      expect(isPainterCircuitBroken(painter)).toBe(false);
+    }
+    expect(errors.map((entry) => entry.broken)).toEqual([false, false, false]);
+    expect(isPainterCircuitBroken(painter)).toBe(false);
+
+    let alwaysFailCalls = 0;
+    const alwaysFail: CustomPainter = {
+      id: 'recoverable-painter',
+      measure: () => ({ width: 20, height: 20 }),
+      paint: () => {
+        alwaysFailCalls += 1;
+        throw new Error('always-fail');
+      },
+    };
+    const recoverPacket = createPacket({
+      frames: [
+        {
+          nodeId: 1,
+          rect: { x: 10, y: 10, width: 120, height: 40 },
+          surface: 'bg',
+          hue: 'blue',
+          customPainterId: alwaysFail.id,
+        },
+      ],
+    });
+    const recoverPainters = new Map([[alwaysFail.id, alwaysFail]]);
+    const recoverErrors: Array<{ broken: boolean }> = [];
+
+    for (let frame = 0; frame < 3; frame += 1) {
+      const { ctx } = createMockRecorder();
+      paintBackgroundCanvas(
+        ctx,
+        camera,
+        recoverPacket,
+        defaultPalette,
+        recoverPainters,
+        emptyReader,
+        (_id, _error, broken) => {
+          recoverErrors.push({ broken });
+        },
+      );
+    }
+    expect(alwaysFailCalls).toBe(3);
+    expect(isPainterCircuitBroken(alwaysFail)).toBe(true);
+    expect(recoverErrors[2]?.broken).toBe(true);
+
+    resetPainterCircuitBreaker(alwaysFail);
+    expect(isPainterCircuitBroken(alwaysFail)).toBe(false);
+
+    const { ctx } = createMockRecorder();
+    paintBackgroundCanvas(
+      ctx,
+      camera,
+      recoverPacket,
+      defaultPalette,
+      recoverPainters,
+      emptyReader,
+      (_id, _error, broken) => {
+        recoverErrors.push({ broken });
+      },
+    );
+    expect(alwaysFailCalls).toBe(4);
+    expect(isPainterCircuitBroken(alwaysFail)).toBe(false);
+    expect(recoverErrors[3]?.broken).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. FlatDomPool
+// ---------------------------------------------------------------------------
+
+describe('FlatDomPool', () => {
+  it('enforces the hard MAX_ACTIVE_DOM = 600 ceiling and reports overflow runs', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const pool = new FlatDomPool(asElement(container), { maxActiveDom: 5000 });
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 10000,
+      viewportHeight: 10000,
+    };
+    const runs: SceneTextRun[] = Array.from({ length: 850 }, (_, index) => ({
+      nodeId: index + 1,
+      rect: { x: 10, y: index * 10, width: 100, height: 10 },
+      text: `run-${index}`,
+      hue: 'blue',
+      mono: index % 2 === 0,
+      align: 'left',
+      multiline: false,
+    }));
+
+    const result = pool.sync(
+      camera,
+      { textRuns: runs, widgetSlots: [] },
+      defaultPalette,
+    );
+
+    expect(MAX_ACTIVE_DOM).toBe(600);
+    expect(result.activeTextCount).toBe(600);
+    expect(result.activeTotal).toBe(600);
+    expect(result.overflowTextRuns).toHaveLength(250);
+    expect(result.overflowTextRuns[0]?.nodeId).toBe(601);
+    expect(pool.getActiveCount()).toBe(600);
+    expect(pool.getTotalDomNodeCount()).toBeLessThanOrEqual(600);
+    expect(pool.getTotalDomNodeCount()).toBe(600);
+    expect(container.children.length).toBeLessThanOrEqual(600);
+    expect(container.children.length).toBe(600);
+    expect(
+      container.children.every(
+        (child) => child.tagName === 'SPAN' && child.className === 'tt-dom-leaf',
+      ),
+    ).toBe(true);
+  });
+
+  it('reuses pooled span.tt-dom-leaf nodes across frames and updates styles/text', () => {
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const pool = new FlatDomPool(asElement(container));
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+    const runs1: SceneTextRun[] = [
+      {
+        nodeId: 1,
+        rect: { x: 10, y: 20, width: 100, height: 20 },
+        text: 'Hello',
+        hue: 'blue',
+        mono: true,
+        align: 'left',
+        multiline: false,
+      },
+      {
+        nodeId: 2,
+        rect: { x: 10, y: 50, width: 80, height: 20 },
+        text: 'World',
+        hue: 'green',
+        mono: false,
+        align: 'center',
+        multiline: false,
+      },
+    ];
+
+    const first = pool.sync(
+      camera,
+      { textRuns: runs1, widgetSlots: [] },
+      defaultPalette,
+    );
+    expect(first.activeTextCount).toBe(2);
+    expect(pool.getTotalDomNodeCount()).toBe(2);
+    expect(container.children).toHaveLength(2);
+
+    const firstSpan = container.children[0];
+    const secondSpan = container.children[1];
+    if (firstSpan === undefined || secondSpan === undefined) {
+      throw new Error('Missing pooled spans');
+    }
+    expect(firstSpan.tagName).toBe('SPAN');
+    expect(firstSpan.className).toBe('tt-dom-leaf');
+    expect(firstSpan.style.display).toBe('');
+    expect(firstSpan.style.transform).toBe('translate3d(10px, 20px, 0)');
+    expect(firstSpan.style.width).toBe('100px');
+    expect(firstSpan.style.height).toBe('20px');
+    expect(firstSpan.textContent).toBe('Hello');
+    expect(firstSpan.style.color).toBe(defaultPalette.resolveHue('blue').fg);
+    expect(firstSpan.style.textAlign).toBe('left');
+    expect(firstSpan.style.font).toBe(`13px/20px ${defaultPalette.fontMono}`);
+
+    const runs2: SceneTextRun[] = [
+      {
+        nodeId: 1,
+        rect: { x: 30, y: 40, width: 120, height: 25 },
+        text: 'Updated',
+        hue: 'red',
+        mono: false,
+        align: 'right',
+        multiline: false,
+      },
+      runs1[1] as SceneTextRun,
+    ];
+    const second = pool.sync(
+      camera,
+      { textRuns: runs2, widgetSlots: [] },
+      defaultPalette,
+    );
+    expect(second.activeTextCount).toBe(2);
+    expect(pool.getTotalDomNodeCount()).toBe(2);
+    expect(container.children).toHaveLength(2);
+    expect(container.children[0]).toBe(firstSpan);
+    expect(container.children[1]).toBe(secondSpan);
+    expect(firstSpan.style.transform).toBe('translate3d(30px, 40px, 0)');
+    expect(firstSpan.style.width).toBe('120px');
+    expect(firstSpan.style.height).toBe('25px');
+    expect(firstSpan.textContent).toBe('Updated');
+    expect(firstSpan.style.color).toBe(defaultPalette.resolveHue('red').fg);
+    expect(firstSpan.style.textAlign).toBe('right');
+    expect(firstSpan.style.font).toBe(`13px/20px ${defaultPalette.fontSans}`);
+
+    // Completely different node ids still recycle existing DOM elements.
+    const runs3: SceneTextRun[] = Array.from({ length: 2 }, (_, index) => ({
+      nodeId: 100 + index,
+      rect: { x: 15, y: 15 + index * 30, width: 70, height: 18 },
+      text: `recycled-${index}`,
+      hue: 'amber',
+      mono: false,
+      align: 'left',
+      multiline: false,
+    }));
+    const third = pool.sync(
+      camera,
+      { textRuns: runs3, widgetSlots: [] },
+      defaultPalette,
+    );
+    expect(third.activeTextCount).toBe(2);
+    expect(pool.getTotalDomNodeCount()).toBe(2);
+    expect(container.children).toHaveLength(2);
+    expect(
+      container.children.every(
+        (child) => child === firstSpan || child === secondSpan,
+      ),
+    ).toBe(true);
+    expect(firstSpan.textContent).toBe('recycled-1');
+    expect(secondSpan.textContent).toBe('recycled-0');
+  });
+
+  it('mounts/updates/unmounts Level C DOM slots, clears children and dedupes adopted styleSheets', () => {
+    type SlotStyleSheet = NonNullable<DomSlotDescriptor['styleSheet']>;
+    const doc = new MockDocument();
+    const container = doc.createElement('div');
+    const pool = new FlatDomPool(asElement(container));
+    const events: string[] = [];
+    const styleSheet = {} as SlotStyleSheet;
+    const descriptor: DomSlotDescriptor = {
+      poolKey: 'editor-widget',
+      fastScrollFallback: 'live',
+      styleSheet,
+      measure: () => ({ width: 80, height: 24 }),
+      mount: (el, nodeId) => {
+        events.push(`mount:${nodeId}`);
+        const child = doc.createElement('span');
+        child.textContent = `mounted-${nodeId}`;
+        el.appendChild(child as unknown as Node);
+      },
+      update: (_el, nodeId) => {
+        events.push(`update:${nodeId}`);
+      },
+      unmount: () => {
+        events.push('unmount');
+      },
+    };
+    const descriptors = new Map<string, DomSlotDescriptor>([
+      [descriptor.poolKey, descriptor],
+    ]);
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+
+    const frame1 = pool.sync(
+      camera,
+      {
+        textRuns: [],
+        widgetSlots: [
+          {
+            nodeId: 7,
+            domSlotId: 'editor-widget',
+            rect: { x: 10, y: 20, width: 80, height: 24 },
+          },
+        ],
+      },
+      defaultPalette,
+      descriptors,
+    );
+    expect(frame1.activeWidgetCount).toBe(1);
+    expect(frame1.activeTextCount).toBe(0);
+    expect(events).toEqual(['mount:7']);
+    expect(container.children).toHaveLength(1);
+    const slotEl = container.children[0];
+    if (slotEl === undefined) throw new Error('Missing widget slot element');
+    expect(slotEl.className).toBe('tt-dom-slot');
+    expect(slotEl.style.display).toBe('');
+    expect(slotEl.style.transform).toBe('translate3d(10px, 20px, 0)');
+    expect(slotEl.style.width).toBe('80px');
+    expect(slotEl.style.height).toBe('24px');
+    expect(slotEl.children).toHaveLength(1);
+    expect(slotEl.children[0]?.textContent).toBe('mounted-7');
+    expect(doc.adoptedStyleSheets).toHaveLength(1);
+    expect(doc.adoptedStyleSheets[0]).toBe(styleSheet);
+
+    const frame2 = pool.sync(
+      camera,
+      {
+        textRuns: [],
+        widgetSlots: [
+          {
+            nodeId: 7,
+            domSlotId: 'editor-widget',
+            rect: { x: 30, y: 20, width: 80, height: 24 },
+          },
+        ],
+      },
+      defaultPalette,
+      descriptors,
+    );
+    expect(frame2.activeWidgetCount).toBe(1);
+    expect(events).toEqual(['mount:7', 'update:7']);
+    expect(container.children[0]).toBe(slotEl);
+    expect(slotEl.style.transform).toBe('translate3d(30px, 20px, 0)');
+    expect(doc.adoptedStyleSheets).toHaveLength(1);
+    expect(doc.adoptedStyleSheets[0]).toBe(styleSheet);
+
+    const frame3 = pool.sync(
+      camera,
+      {
+        textRuns: [],
+        widgetSlots: [
+          {
+            nodeId: 7,
+            domSlotId: 'editor-widget',
+            rect: { x: 5000, y: 5000, width: 80, height: 24 },
+          },
+        ],
+      },
+      defaultPalette,
+      descriptors,
+    );
+    expect(frame3.activeWidgetCount).toBe(0);
+    expect(events).toEqual(['mount:7', 'update:7', 'unmount']);
+    expect(pool.getActiveCount()).toBe(0);
+    expect(slotEl.style.display).toBe('none');
+    expect(slotEl.replaceChildrenCalls).toBe(1);
+    expect(slotEl.children).toHaveLength(0);
+    expect(doc.adoptedStyleSheets).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. HybridRenderer
+// ---------------------------------------------------------------------------
+
+describe('HybridRenderer', () => {
+  it('assembles the exact 3-layer stack in host and exposes all four layer references', () => {
+    const { host } = createHost(400, 300);
+    const hostEl = asElement(host);
+    const renderer = new HybridRenderer();
+    expect(renderer.id).toBe('typetree.hybrid-renderer');
+
+    renderer.attach(hostEl);
+
+    expect(host.classes.has('tt-viewport-host')).toBe(true);
+    expect(host.children).toHaveLength(3);
+    const [bgCanvas, domLayer, overlayCanvas] = host.children;
+    if (
+      bgCanvas === undefined ||
+      domLayer === undefined ||
+      overlayCanvas === undefined
+    ) {
+      throw new Error('Missing hybrid layers');
+    }
+    expect(bgCanvas).toBeInstanceOf(MockCanvasElement);
+    expect(overlayCanvas).toBeInstanceOf(MockCanvasElement);
+    expect(bgCanvas.tagName).toBe('CANVAS');
+    expect(domLayer.tagName).toBe('DIV');
+    expect(overlayCanvas.tagName).toBe('CANVAS');
+
+    const bgMock = bgCanvas as MockCanvasElement;
+    const overlayMock = overlayCanvas as MockCanvasElement;
+    expect(bgMock.className).toBe('tt-bg-canvas');
+    expect(domLayer.className).toBe('tt-dom-layer');
+    expect(overlayMock.className).toBe('tt-overlay-canvas');
+
+    expect(bgMock.style.position).toBe('absolute');
+    expect(bgMock.style.inset).toBe('0');
+    expect(bgMock.style.pointerEvents).toBe('none');
+    expect(bgMock.style.display).toBe('block');
+    expect(domLayer.style.position).toBe('absolute');
+    expect(domLayer.style.inset).toBe('0');
+    expect(domLayer.style.overflow).toBe('hidden');
+    expect(domLayer.style.pointerEvents).toBe('none');
+    expect(overlayMock.style.position).toBe('absolute');
+    expect(overlayMock.style.inset).toBe('0');
+    expect(overlayMock.style.pointerEvents).toBe('none');
+    expect(overlayMock.style.display).toBe('block');
+
+    const layers = renderer.getLayers();
+    expect(layers).not.toBeNull();
+    if (layers === null) throw new Error('Missing layers');
+    expect(layers.host).toBe(hostEl);
+    expect(layers.bgCanvas).toBe(bgMock);
+    expect(layers.domLayer).toBe(domLayer);
+    expect(layers.overlayCanvas).toBe(overlayMock);
+
+    expect(bgMock.width).toBe(400);
+    expect(bgMock.height).toBe(300);
+    expect(bgMock.style.width).toBe('400px');
+    expect(bgMock.style.height).toBe('300px');
+    expect(overlayMock.width).toBe(400);
+    expect(overlayMock.height).toBe(300);
+    expect(overlayMock.style.width).toBe('400px');
+    expect(overlayMock.style.height).toBe('300px');
+
+    expect(renderer.getDomPoolActiveCount()).toBe(0);
+    expect(renderer.getLastOverflowCount()).toBe(0);
+  });
+
+  it('synchronously commits bgCanvas, pooled DOM, overflow text and overlay hooks in one frame', () => {
+    const { host } = createHost(400, 300);
+    const hookEvents: string[] = [];
+    const hookCtxs: CanvasRenderingContext2D[] = [];
+    const searchArgs: Array<{
+      camera: FrameCamera;
+      highlights: readonly Rect[];
+      activeHighlight: Rect | null;
+      palette: ThemePaletteSnapshot;
+    }> = [];
+    const rangeArgs: Array<{
+      camera: FrameCamera;
+      range: OverlayRangeVisual;
+      hoveredHandle: string | null;
+      activeHandle: string | null;
+      palette: ThemePaletteSnapshot;
+    }> = [];
+    const cursorArgs: Array<{
+      camera: FrameCamera;
+      cursor: OverlayCursorVisual;
+      palette: ThemePaletteSnapshot;
+    }> = [];
+
+    const hooks: OverlayPainterHooks = {
+      paintSearch(ctx, camera, highlights, activeHighlight, palette) {
+        hookEvents.push('search');
+        hookCtxs.push(ctx);
+        searchArgs.push({ camera, highlights, activeHighlight, palette });
+        ctx.fillRect(1, 1, 2, 2);
+      },
+      paintRange(ctx, camera, range, palette, hoveredHandle = null, activeHandle = null) {
+        hookEvents.push('range');
+        hookCtxs.push(ctx);
+        rangeArgs.push({
+          camera,
+          range,
+          hoveredHandle,
+          activeHandle,
+          palette,
+        });
+        ctx.fillRect(2, 2, 2, 2);
+      },
+      paintCursor(ctx, camera, cursor, palette) {
+        hookEvents.push('cursor');
+        hookCtxs.push(ctx);
+        cursorArgs.push({ camera, cursor, palette });
+        ctx.fillRect(3, 3, 2, 2);
+      },
+    };
+
+    const renderer = new HybridRenderer({ overlayHooks: hooks });
+    renderer.attach(asElement(host));
+    const layers = renderer.getLayers();
+    if (layers === null) throw new Error('Missing layers');
+    const bgMock = layers.bgCanvas as unknown as MockCanvasElement;
+    const overlayMock = layers.overlayCanvas as unknown as MockCanvasElement;
+    const domLayerEl = layers.domLayer as unknown as MockElement;
+
+    const textRuns: SceneTextRun[] = Array.from({ length: 850 }, (_, index) => {
+      const col = index % 40;
+      const row = Math.floor(index / 40);
+      return {
+        nodeId: index + 1,
+        rect: { x: col * 9, y: row * 12, width: 6, height: 6 },
+        text: `overflow-${index}`,
+        hue: 'blue',
+        mono: false,
+        align: 'left',
+        multiline: false,
+      };
+    });
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+    const searchRect: Rect = { x: 20, y: 30, width: 40, height: 12 };
+    const activeSearchRect: Rect = { x: 120, y: 130, width: 50, height: 14 };
+    const range: OverlayRangeVisual = {
+      bounds: { x: 10, y: 20, width: 100, height: 40 },
+      nodeRects: [{ x: 10, y: 20, width: 100, height: 40 }],
+      nodeIds: [1],
+      showBoxes: true,
+      handles: [],
+      focused: true,
+    };
+    const cursor: OverlayCursorVisual = {
+      orientation: 'vertical',
+      x: 50,
+      y: 60,
+      length: 18,
+      focused: true,
+    };
+    const overlay: OverlayState = {
+      range,
+      cursor,
+      hoveredHandle: 'edge-top',
+      activeHandle: 'edge-bottom',
+      searchHighlights: [searchRect],
+      activeSearchHighlight: activeSearchRect,
+    };
+    const packet = createPacket({ textRuns });
+
+    renderer.commitFrame(camera, packet, overlay, defaultPalette);
+
+    // Layer 1: bg canvas painted background + overflow text runs.
+    expect(bgMock.recorder.calls[0]).toMatchObject({
+      op: 'setTransform',
+      args: [1, 0, 0, 1, 0, 0],
+    });
+    expect(
+      bgMock.recorder.calls.some(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === defaultPalette.bg &&
+          call.args[0] === 0 &&
+          call.args[1] === 0 &&
+          call.args[2] === 400 &&
+          call.args[3] === 300,
+      ),
+    ).toBe(true);
+    const bgTexts = bgMock.recorder.calls
+      .filter((call) => call.op === 'fillText')
+      .map((call) => call.args[0]);
+    expect(bgTexts).toContain('overflow-600');
+    expect(bgTexts).toContain('overflow-849');
+    expect(bgTexts).not.toContain('overflow-0');
+    expect(bgMock.recorder.shadowBlur).toBe(0);
+
+    // Layer 2: FlatDomPool capped at 600 leaves and reported 250 overflow runs.
+    expect(renderer.getDomPoolActiveCount()).toBe(600);
+    expect(renderer.getLastOverflowCount()).toBe(250);
+    expect(domLayerEl.children).toHaveLength(600);
+    expect(domLayerEl.children.every((child) => child.className === 'tt-dom-leaf')).toBe(
+      true,
+    );
+
+    // Layer 3: overlay cleared and hooks invoked in search -> range -> cursor order.
+    expect(
+      overlayMock.recorder.calls.some(
+        (call) =>
+          call.op === 'setTransform' && call.args.join(',') === '1,0,0,1,0,0',
+      ),
+    ).toBe(true);
+    expect(
+      overlayMock.recorder.calls.some(
+        (call) =>
+          call.op === 'clearRect' &&
+          call.args[0] === 0 &&
+          call.args[1] === 0 &&
+          call.args[2] === 400 &&
+          call.args[3] === 300,
+      ),
+    ).toBe(true);
+    expect(overlayMock.recorder.shadowBlur).toBe(0);
+    expect(hookEvents).toEqual(['search', 'range', 'cursor']);
+    expect(hookCtxs).toHaveLength(3);
+    expect(hookCtxs.every((ctx) => ctx === overlayMock.ctx)).toBe(true);
+    expect(searchArgs[0]).toEqual({
+      camera,
+      highlights: [searchRect],
+      activeHighlight: activeSearchRect,
+      palette: defaultPalette,
+    });
+    expect(rangeArgs[0]).toEqual({
+      camera,
+      range,
+      hoveredHandle: 'edge-top',
+      activeHandle: 'edge-bottom',
+      palette: defaultPalette,
+    });
+    expect(cursorArgs[0]).toEqual({ camera, cursor, palette: defaultPalette });
+    expect(
+      overlayMock.recorder.calls.filter((call) => call.op === 'fillRect').length,
+    ).toBeGreaterThanOrEqual(3);
+  });
+
+  it('detach() disposes the DOM pool, unmounts Level C widgets and removes all layers', () => {
+    const { host } = createHost(400, 300);
+    const events: string[] = [];
+    const descriptor: DomSlotDescriptor = {
+      poolKey: 'hybrid-editor',
+      measure: () => ({ width: 120, height: 32 }),
+      mount: (_el, nodeId) => {
+        events.push(`mount:${nodeId}`);
+      },
+      update: (_el, nodeId) => {
+        events.push(`update:${nodeId}`);
+      },
+      unmount: () => {
+        events.push('unmount');
+      },
+    };
+    const domSlots = new Map<string, DomSlotDescriptor>([
+      [descriptor.poolKey, descriptor],
+    ]);
+    const renderer = new HybridRenderer({ domSlots });
+    renderer.attach(asElement(host));
+
+    const layers = renderer.getLayers();
+    if (layers === null) throw new Error('Missing layers');
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+    renderer.commitFrame(
+      camera,
+      createPacket({
+        widgetSlots: [
+          {
+            nodeId: 5,
+            domSlotId: 'hybrid-editor',
+            rect: { x: 10, y: 20, width: 120, height: 32 },
+          },
+        ],
+      }),
+      createEmptyOverlay(),
+      defaultPalette,
+    );
+    expect(events).toEqual(['mount:5']);
+    expect(renderer.getDomPoolActiveCount()).toBe(1);
+    expect((layers.domLayer as unknown as MockElement).children).toHaveLength(1);
+
+    renderer.detach();
+
+    expect(events).toEqual(['mount:5', 'unmount']);
+    expect(renderer.getLayers()).toBeNull();
+    expect(renderer.getDomPoolActiveCount()).toBe(0);
+    expect(renderer.getLastOverflowCount()).toBe(0);
+    expect(host.children).toHaveLength(0);
+
+    expect(() => {
+      renderer.commitFrame(camera, createPacket(), createEmptyOverlay(), defaultPalette);
+    }).not.toThrow();
+  });
+});
