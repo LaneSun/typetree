@@ -28,6 +28,7 @@ import {
   materializeJsonValue,
   type EvaluatedJsonType,
   type JsonSchemaHint,
+  type SchemaVariantInfo,
 } from '../contracts.js';
 import {
   escapeJsonPointerToken,
@@ -87,6 +88,115 @@ function copySchemaOmit(source: SchemaRecord, omitKey: string): SchemaRecord {
     defineSafe(out, key, source[key]);
   }
   return out;
+}
+
+const WIDGET_FORMATS = new Set([
+  'color',
+  'hex-color',
+  'date-time',
+  'date',
+  'uri',
+  'url',
+]);
+const SINGLE_SUBSCHEMA_KEYS = [
+  'items',
+  'additionalProperties',
+  'additionalItems',
+  'unevaluatedItems',
+  'unevaluatedProperties',
+  'contains',
+  'propertyNames',
+  'if',
+  'then',
+  'else',
+  'not',
+  'contentSchema',
+] as const;
+const ARRAY_SUBSCHEMA_KEYS = [
+  'allOf',
+  'anyOf',
+  'oneOf',
+  'prefixItems',
+  'items',
+] as const;
+const DICT_SUBSCHEMA_KEYS = [
+  'properties',
+  'patternProperties',
+  '$defs',
+  'definitions',
+  'dependentSchemas',
+  'dependencies',
+] as const;
+const schemaHasWidgetsCache = new WeakMap<SchemaRecord, boolean>();
+
+export function schemaHasWidgets(
+  schema: Record<string, unknown> | null,
+): boolean {
+  if (schema === null || !isSchemaObject(schema)) return false;
+  const cached = schemaHasWidgetsCache.get(schema);
+  if (cached !== undefined) return cached;
+
+  const visited = new Set<object>();
+  const visit = (node: SchemaRecord): boolean => {
+    if (visited.has(node)) return false;
+    visited.add(node);
+
+    const enumValues = node['enum'];
+    if (Array.isArray(enumValues) && enumValues.length > 0) return true;
+
+    const format = node['format'];
+    if (typeof format === 'string' && WIDGET_FORMATS.has(format.toLowerCase())) {
+      return true;
+    }
+
+    const hint = node['x-typetree'];
+    const widget = isSchemaObject(hint) ? hint['widget'] : undefined;
+    if (
+      typeof widget === 'string' &&
+      VALID_WIDGET_HINTS.has(widget)
+    ) {
+      return true;
+    }
+
+    const minimum = node['minimum'];
+    const maximum = node['maximum'];
+    if (
+      typeof minimum === 'number' &&
+      typeof maximum === 'number' &&
+      Number.isFinite(minimum) &&
+      Number.isFinite(maximum) &&
+      maximum > minimum &&
+      maximum - minimum <= 10_000
+    ) {
+      return true;
+    }
+
+    for (const key of SINGLE_SUBSCHEMA_KEYS) {
+      const child = node[key];
+      if (isSchemaObject(child) && visit(child)) return true;
+    }
+    for (const key of ARRAY_SUBSCHEMA_KEYS) {
+      const value = node[key];
+      if (!Array.isArray(value)) continue;
+      for (const item of value) {
+        if (isSchemaObject(item) && visit(item)) return true;
+      }
+    }
+    for (const key of DICT_SUBSCHEMA_KEYS) {
+      const value = node[key];
+      if (!isSchemaObject(value)) continue;
+      for (const childKey of Object.keys(value)) {
+        const child = value[childKey];
+        if (isSchemaObject(child) && visit(child)) return true;
+      }
+    }
+
+    return false;
+  };
+
+  const result = visit(schema);
+  schemaHasWidgetsCache.set(schema, result);
+  return result;
 }
 
 function deepEqual(a: unknown, b: unknown, depth = 0): boolean {
@@ -533,6 +643,41 @@ function matchesSchemaCondition(
       ) {
         return false;
       }
+    }
+  }
+
+  if (isSchemaObject(value) && schema['additionalProperties'] === false) {
+    const props = schema['properties'];
+    const patterns = schema['patternProperties'];
+    const propObj = isSchemaObject(props) ? props : undefined;
+    const patternObj = isSchemaObject(patterns) ? patterns : undefined;
+    for (const key of Object.keys(value)) {
+      if (propObj !== undefined && hasOwn(propObj, key)) continue;
+      let matched = false;
+      if (patternObj !== undefined) {
+        for (const pattern of Object.keys(patternObj)) {
+          try {
+            if (new RegExp(pattern).test(key)) {
+              matched = true;
+              break;
+            }
+          } catch {
+            // Invalid patterns are ignored during lightweight matching.
+          }
+        }
+      }
+      if (!matched) return false;
+    }
+  }
+
+  if (Array.isArray(value)) {
+    const minItems = schema['minItems'];
+    if (typeof minItems === 'number' && value.length < minItems) {
+      return false;
+    }
+    const maxItems = schema['maxItems'];
+    if (typeof maxItems === 'number' && value.length > maxItems) {
+      return false;
     }
   }
 
@@ -1007,6 +1152,236 @@ function walkSchemaNode(
   return { schema: targetBase };
 }
 
+interface MappingIndex {
+  readonly childToKey: Map<NodeId, string>;
+  readonly keyIdToValueId: Map<NodeId, NodeId>;
+}
+
+export interface SchemaResolutionCache {
+  readonly rootSchema: Record<string, unknown>;
+  resolveAtNode(reader: DocReader, nodeId: NodeId): EvaluatedJsonType | null;
+  clear(): void;
+}
+
+export function createSchemaResolutionCache(
+  rootSchema: Record<string, unknown>,
+): SchemaResolutionCache {
+  let cachedReader: DocReader | null = null;
+  let cachedRev = -1;
+
+  const mergeCache = new WeakMap<SchemaRecord, SchemaRecord>();
+  const evaluatedCache = new Map<NodeId, EvaluatedJsonType | null>();
+  const rawSchemaByNode = new Map<NodeId, SchemaRecord | null>();
+  const pointerCache = new Map<NodeId, string>();
+  const mappingIndexCache = new Map<NodeId, MappingIndex>();
+  const arrayIndexCache = new Map<NodeId, Map<NodeId, number>>();
+  const materializedCache = new Map<NodeId, unknown>();
+  const parentVariantCache = new Map<string, SchemaRecord>();
+
+  const clear = (): void => {
+    evaluatedCache.clear();
+    rawSchemaByNode.clear();
+    pointerCache.clear();
+    mappingIndexCache.clear();
+    arrayIndexCache.clear();
+    materializedCache.clear();
+    parentVariantCache.clear();
+  };
+
+  const mergeAllOfCached = (schema: SchemaRecord): SchemaRecord => {
+    const cached = mergeCache.get(schema);
+    if (cached !== undefined) return cached;
+    const merged = mergeAllOfShallow(schema, rootSchema, new Set());
+    mergeCache.set(schema, merged);
+    return merged;
+  };
+
+  const getMappingIndex = (reader: DocReader, parentId: NodeId): MappingIndex => {
+    const existing = mappingIndexCache.get(parentId);
+    if (existing !== undefined) return existing;
+    const childToKey = new Map<NodeId, string>();
+    const keyIdToValueId = new Map<NodeId, NodeId>();
+    for (const pair of mappingPairsOf(reader, parentId)) {
+      childToKey.set(pair.valueId, pair.key);
+      childToKey.set(pair.keyId, pair.key);
+      keyIdToValueId.set(pair.keyId, pair.valueId);
+    }
+    const index: MappingIndex = { childToKey, keyIdToValueId };
+    mappingIndexCache.set(parentId, index);
+    return index;
+  };
+
+  const getArrayIndex = (
+    reader: DocReader,
+    parentId: NodeId,
+  ): Map<NodeId, number> => {
+    const existing = arrayIndexCache.get(parentId);
+    if (existing !== undefined) return existing;
+    const indexMap = new Map<NodeId, number>();
+    const children = childIdsOf(reader, parentId);
+    for (let i = 0; i < children.length; i += 1) {
+      const childId = children[i];
+      if (childId !== undefined) indexMap.set(childId, i);
+    }
+    arrayIndexCache.set(parentId, indexMap);
+    return indexMap;
+  };
+
+  const getMaterialized = (reader: DocReader, id: NodeId): unknown => {
+    if (materializedCache.has(id)) {
+      return materializedCache.get(id);
+    }
+    let targetId = id;
+    if ((reader.flags(id) & FLAG_IS_KEY) !== 0) {
+      const parentId = reader.parent(id);
+      if (parentId !== NONE_ID && isJsonObject(reader, parentId)) {
+        const valueId = getMappingIndex(reader, parentId).keyIdToValueId.get(id);
+        if (valueId !== undefined) targetId = valueId;
+      }
+    }
+    const value = materializeJsonValue(reader, targetId);
+    materializedCache.set(id, value);
+    return value;
+  };
+
+  const resolveParentVariant = (
+    reader: DocReader,
+    parentId: NodeId,
+    active: SchemaRecord,
+    nextKey: string | undefined,
+  ): SchemaRecord => {
+    const cacheKey = `${parentId}\u0000${nextKey ?? ''}`;
+    const cached = parentVariantCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const selected = applyConditionalAndVariants(
+      active,
+      rootSchema,
+      getMaterialized(reader, parentId),
+      true,
+      nextKey,
+    ).schema;
+    parentVariantCache.set(cacheKey, selected);
+    return selected;
+  };
+
+  const resolveAtNode = (
+    reader: DocReader,
+    nodeId: NodeId,
+  ): EvaluatedJsonType | null => {
+    if (cachedReader !== reader || cachedRev !== reader.rev) {
+      clear();
+      cachedReader = reader;
+      cachedRev = reader.rev;
+    }
+
+    if (nodeId === NONE_ID || !reader.exists(nodeId)) return null;
+    if (evaluatedCache.has(nodeId)) {
+      return evaluatedCache.get(nodeId) ?? null;
+    }
+
+    if (!rawSchemaByNode.has(reader.rootId)) {
+      rawSchemaByNode.set(reader.rootId, rootSchema);
+    }
+    if (!pointerCache.has(reader.rootId)) {
+      pointerCache.set(reader.rootId, '');
+    }
+
+    const chain: NodeId[] = [];
+    let cur = nodeId;
+    let guard = 0;
+    let foundAncestor = false;
+    while (true) {
+      if (rawSchemaByNode.has(cur)) {
+        foundAncestor = true;
+        break;
+      }
+      if (guard >= 100_000) break;
+      const parentId = reader.parent(cur);
+      if (parentId === NONE_ID || parentId === cur) break;
+      chain.push(cur);
+      cur = parentId;
+      guard += 1;
+    }
+    if (!foundAncestor) {
+      evaluatedCache.set(nodeId, null);
+      return null;
+    }
+    chain.reverse();
+
+    let parentId = cur;
+    for (const childId of chain) {
+      const parentRaw = rawSchemaByNode.get(parentId);
+      if (parentRaw === null || parentRaw === undefined) {
+        rawSchemaByNode.set(childId, null);
+        break;
+      }
+      const active = mergeAllOfCached(parentRaw);
+      const parentPointer = pointerCache.get(parentId) ?? '';
+      if (isJsonObject(reader, parentId)) {
+        const key = getMappingIndex(reader, parentId).childToKey.get(childId);
+        if (key === undefined) {
+          rawSchemaByNode.set(childId, null);
+          break;
+        }
+        pointerCache.set(
+          childId,
+          `${parentPointer}/${escapeJsonPointerToken(key)}`,
+        );
+        const effective = needsConditionalOrVariant(active)
+          ? resolveParentVariant(reader, parentId, active, key)
+          : active;
+        const childSchema = selectPropertySchema(effective, key);
+        rawSchemaByNode.set(childId, childSchema);
+        parentId = childId;
+      } else if (isJsonArray(reader, parentId)) {
+        const index = getArrayIndex(reader, parentId).get(childId);
+        if (index === undefined) {
+          rawSchemaByNode.set(childId, null);
+          break;
+        }
+        pointerCache.set(childId, `${parentPointer}/${index}`);
+        const effective = needsConditionalOrVariant(active)
+          ? resolveParentVariant(reader, parentId, active, undefined)
+          : active;
+        const childSchema = selectArrayItemSchema(effective, index);
+        rawSchemaByNode.set(childId, childSchema);
+        parentId = childId;
+      } else {
+        rawSchemaByNode.set(childId, null);
+        break;
+      }
+    }
+
+    const targetRaw = rawSchemaByNode.get(nodeId) ?? null;
+    if (targetRaw === null) {
+      evaluatedCache.set(nodeId, null);
+      return null;
+    }
+
+    const targetBase = mergeAllOfCached(targetRaw);
+    const result = needsConditionalOrVariant(targetBase)
+      ? applyConditionalAndVariants(
+          targetBase,
+          rootSchema,
+          getMaterialized(reader, nodeId),
+          true,
+          undefined,
+        )
+      : { schema: targetBase };
+    const pointer =
+      pointerCache.get(nodeId) ?? computeJsonPointer(reader, nodeId);
+    const evaluated = buildEvaluatedType(rootSchema, pointer, result);
+    evaluatedCache.set(nodeId, evaluated);
+    return evaluated;
+  };
+
+  return {
+    rootSchema,
+    resolveAtNode,
+    clear,
+  };
+}
+
 function inferTypesFromSchemaRecord(
   schema: SchemaRecord,
   rootSchema: SchemaRecord,
@@ -1206,6 +1581,109 @@ export function resolveSchemaAtNode(
     computeJsonPointer(reader, nodeId),
     result,
   );
+}
+
+function extractDiscriminatorHint(
+  branch: SchemaRecord,
+  rootSchema: SchemaRecord,
+): string | undefined {
+  const properties = branch['properties'];
+  if (!isSchemaObject(properties)) return undefined;
+
+  const priorityKeys = [
+    'kind',
+    'type',
+    'strategy',
+    'mode',
+    'variant',
+    'tag',
+    'format',
+  ];
+  const orderedKeys: string[] = [];
+  for (const key of priorityKeys) {
+    if (hasOwn(properties, key)) orderedKeys.push(key);
+  }
+  for (const key of Object.keys(properties)) {
+    if (!orderedKeys.includes(key)) orderedKeys.push(key);
+  }
+
+  for (const key of orderedKeys) {
+    const rawProp = properties[key];
+    if (!isSchemaObject(rawProp)) continue;
+    const prop = mergeAllOfShallow(rawProp, rootSchema, new Set());
+    if (hasOwn(prop, 'const')) {
+      return `${key}: ${rawJsonValue(prop['const'])}`;
+    }
+    const enumValues = prop['enum'];
+    if (Array.isArray(enumValues) && enumValues.length === 1) {
+      return `${key}: ${rawJsonValue(enumValues[0])}`;
+    }
+  }
+  return undefined;
+}
+
+export function describeSchemaVariants(
+  reader: DocReader,
+  rootSchema: Record<string, unknown>,
+  nodeId: NodeId,
+): readonly SchemaVariantInfo[] {
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return [];
+  const walked = walkSchemaNode(reader, rootSchema, nodeId, true);
+  if (walked === null) return [];
+  const currentValue = materializeNodeForMatching(reader, nodeId);
+  const variants: SchemaVariantInfo[] = [];
+
+  for (const kind of ['oneOf', 'anyOf'] as const) {
+    const branches = kind === 'oneOf' ? walked.oneOf : walked.anyOf;
+    if (branches === undefined || branches.length === 0) continue;
+    for (let index = 0; index < branches.length; index += 1) {
+      const branch = branches[index]!;
+      const discriminatorHint = extractDiscriminatorHint(branch, rootSchema);
+
+      let title: string;
+      const rawTitle = branch['title'];
+      if (typeof rawTitle === 'string' && rawTitle.trim().length > 0) {
+        title = rawTitle.trim();
+      } else if (discriminatorHint !== undefined) {
+        title = discriminatorHint;
+      } else if (hasOwn(branch, 'const')) {
+        title = rawJsonValue(branch['const']);
+      } else if (Array.isArray(branch['enum']) && branch['enum'].length > 0) {
+        const enumValues = branch['enum'] as unknown[];
+        const preview = enumValues
+          .slice(0, 3)
+          .map((value) => rawJsonValue(value))
+          .join(' | ');
+        title = enumValues.length > 3 ? `${preview} | ...` : preview;
+      } else {
+        const types = inferTypesFromSchemaRecord(branch, rootSchema);
+        title =
+          types.length > 0 ? types.join(' | ') : `Variant ${index + 1}`;
+      }
+
+      const rawDescription = branch['description'];
+      const description =
+        typeof rawDescription === 'string' && rawDescription.trim().length > 0
+          ? rawDescription.trim()
+          : undefined;
+
+      variants.push({
+        index,
+        kind,
+        title,
+        ...(description !== undefined ? { description } : {}),
+        ...(discriminatorHint !== undefined ? { discriminatorHint } : {}),
+        matchesCurrent: matchesSchemaCondition(
+          currentValue,
+          branch,
+          rootSchema,
+        ),
+        schema: branch,
+      });
+    }
+  }
+
+  return variants;
 }
 
 // ---------------------------------------------------------------------------
@@ -1474,20 +1952,16 @@ export function buildDefaultSkeletonFromSchema(
 // Switch variant transaction (in-place node replacement)
 // ---------------------------------------------------------------------------
 
-export function buildSwitchVariantTransaction(
+export interface BuildVariantSwitchOptions {
+  readonly preserveCompatibleFields?: boolean;
+}
+
+function buildReplacementVariantTransaction(
   store: DocStore,
   nodeId: NodeId,
-  variantSchema: SchemaRecord,
-  rootSchema: SchemaRecord,
+  nextSubtree: SerializedSubtree,
+  label: string,
 ): Transaction | null {
-  if (
-    nodeId === NONE_ID ||
-    !store.reader.exists(nodeId) ||
-    (store.reader.flags(nodeId) & FLAG_IS_KEY) !== 0
-  ) {
-    return null;
-  }
-
   const parentId = store.reader.parent(nodeId);
   let childIndex = -1;
   if (parentId !== NONE_ID) {
@@ -1496,19 +1970,6 @@ export function buildSwitchVariantTransaction(
   } else if (nodeId !== store.reader.rootId) {
     return null;
   }
-
-  const nextSubtree = buildDefaultSkeletonFromSchema(
-    store,
-    variantSchema,
-    rootSchema,
-    0,
-  );
-  const resolvedVariant = mergeAllOfShallow(variantSchema, rootSchema, new Set());
-  const rawTitle = resolvedVariant['title'];
-  const label =
-    typeof rawTitle === 'string' && rawTitle.trim().length > 0
-      ? `Switch variant to ${rawTitle}`
-      : 'Switch variant';
 
   if (parentId !== NONE_ID) {
     const step: SpliceChildrenStep = {
@@ -1580,6 +2041,151 @@ export function buildSwitchVariantTransaction(
   }
 
   return null;
+}
+
+export function buildSwitchVariantTransaction(
+  store: DocStore,
+  nodeId: NodeId,
+  variantSchema: SchemaRecord,
+  rootSchema: SchemaRecord,
+): Transaction | null {
+  if (
+    nodeId === NONE_ID ||
+    !store.reader.exists(nodeId) ||
+    (store.reader.flags(nodeId) & FLAG_IS_KEY) !== 0
+  ) {
+    return null;
+  }
+
+  const nextSubtree = buildDefaultSkeletonFromSchema(
+    store,
+    variantSchema,
+    rootSchema,
+    0,
+  );
+  const resolvedVariant = mergeAllOfShallow(variantSchema, rootSchema, new Set());
+  const rawTitle = resolvedVariant['title'];
+  const label =
+    typeof rawTitle === 'string' && rawTitle.trim().length > 0
+      ? `Switch variant to ${rawTitle}`
+      : 'Switch variant';
+  return buildReplacementVariantTransaction(
+    store,
+    nodeId,
+    nextSubtree,
+    label,
+  );
+}
+
+export function buildVariantSwitchTransaction(
+  store: DocStore,
+  nodeId: NodeId,
+  variantSchema: SchemaRecord,
+  rootSchema: SchemaRecord,
+  options?: BuildVariantSwitchOptions,
+): Transaction | null {
+  if (
+    nodeId === NONE_ID ||
+    !store.reader.exists(nodeId) ||
+    (store.reader.flags(nodeId) & FLAG_IS_KEY) !== 0
+  ) {
+    return null;
+  }
+
+  const preserveCompatibleFields = options?.preserveCompatibleFields ?? true;
+  if (!preserveCompatibleFields) {
+    return buildSwitchVariantTransaction(
+      store,
+      nodeId,
+      variantSchema,
+      rootSchema,
+    );
+  }
+
+  const resolvedVariant = mergeAllOfShallow(variantSchema, rootSchema, new Set());
+  if (
+    isJsonObject(store.reader, nodeId) &&
+    pickSkeletonType(resolvedVariant) === 'object'
+  ) {
+    const currentValue = materializeJsonValue(store.reader, nodeId);
+    const skeleton = buildDefaultJsonValueFromSchema(
+      resolvedVariant,
+      rootSchema,
+      0,
+    );
+    if (isSchemaObject(currentValue) && isSchemaObject(skeleton)) {
+      const properties = resolvedVariant['properties'];
+      const discriminatorKeys = new Set<string>();
+      if (isSchemaObject(properties)) {
+        for (const key of Object.keys(properties)) {
+          const rawProp = properties[key];
+          if (!isSchemaObject(rawProp)) continue;
+          const prop = mergeAllOfShallow(rawProp, rootSchema, new Set());
+          if (hasOwn(prop, 'const')) {
+            discriminatorKeys.add(key);
+          } else if (
+            Array.isArray(prop['enum']) &&
+            prop['enum'].length === 1
+          ) {
+            discriminatorKeys.add(key);
+          }
+        }
+      }
+
+      const preserved: SchemaRecord = {};
+      for (const key of Object.keys(currentValue)) {
+        if (discriminatorKeys.has(key)) continue;
+        const propSchema = selectPropertySchema(resolvedVariant, key);
+        if (propSchema !== null) {
+          if (
+            matchesSchemaCondition(currentValue[key], propSchema, rootSchema)
+          ) {
+            defineSafe(preserved, key, currentValue[key]);
+          }
+        } else if (
+          !isSchemaObject(resolvedVariant['properties']) &&
+          !isSchemaObject(resolvedVariant['patternProperties']) &&
+          resolvedVariant['additionalProperties'] !== false
+        ) {
+          defineSafe(preserved, key, currentValue[key]);
+        }
+      }
+
+      const mergedObj: SchemaRecord = {};
+      for (const key of Object.keys(skeleton)) {
+        if (!discriminatorKeys.has(key) && hasOwn(preserved, key)) {
+          defineSafe(mergedObj, key, preserved[key]);
+        } else {
+          defineSafe(mergedObj, key, skeleton[key]);
+        }
+      }
+      for (const key of Object.keys(preserved)) {
+        if (!hasOwn(mergedObj, key)) {
+          defineSafe(mergedObj, key, preserved[key]);
+        }
+      }
+
+      const nextSubtree = buildJsonSubtreeFromValue(store, mergedObj);
+      const rawTitle = resolvedVariant['title'];
+      const label =
+        typeof rawTitle === 'string' && rawTitle.trim().length > 0
+          ? `Switch variant to ${rawTitle}`
+          : 'Switch variant';
+      return buildReplacementVariantTransaction(
+        store,
+        nodeId,
+        nextSubtree,
+        label,
+      );
+    }
+  }
+
+  return buildSwitchVariantTransaction(
+    store,
+    nodeId,
+    variantSchema,
+    rootSchema,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1744,10 +2350,16 @@ function completionLabel(value: unknown): string {
   return rawJsonValue(value);
 }
 
+type NodeSchemaResolver = (
+  reader: DocReader,
+  nodeId: NodeId,
+) => EvaluatedJsonType | null;
+
 function keyCompletionItemsAtMapping(
   reader: DocReader,
   rootSchema: SchemaRecord,
   mappingNodeId: NodeId,
+  resolve?: NodeSchemaResolver,
 ): SchemaCompletionItem[] {
   if (
     mappingNodeId === NONE_ID ||
@@ -1757,7 +2369,10 @@ function keyCompletionItemsAtMapping(
     return [];
   }
 
-  const evaluated = resolveSchemaAtNode(reader, rootSchema, mappingNodeId);
+  const evaluated =
+    resolve !== undefined
+      ? resolve(reader, mappingNodeId)
+      : resolveSchemaAtNode(reader, rootSchema, mappingNodeId);
   if (evaluated === null) return [];
 
   const existing = new Set<string>();
@@ -1895,8 +2510,12 @@ function completeValueAtNode(
   reader: DocReader,
   rootSchema: SchemaRecord,
   nodeId: NodeId,
+  resolve?: NodeSchemaResolver,
 ): SchemaCompletionItem[] {
-  const evaluated = resolveSchemaAtNode(reader, rootSchema, nodeId);
+  const evaluated =
+    resolve !== undefined
+      ? resolve(reader, nodeId)
+      : resolveSchemaAtNode(reader, rootSchema, nodeId);
   if (evaluated === null) return [];
   return valueCompletionItemsFromEvaluated(evaluated, rootSchema);
 }
@@ -1905,20 +2524,26 @@ function completeSlotSelection(
   reader: DocReader,
   rootSchema: SchemaRecord,
   selection: Extract<SemanticSelection, { type: 'slot' }>,
+  resolve?: NodeSchemaResolver,
 ): SchemaCompletionItem[] {
   const parentId = selection.parentId;
   if (parentId === NONE_ID || !reader.exists(parentId)) return [];
 
   if (isJsonObject(reader, parentId)) {
     if (selection.fieldKey === undefined) {
-      return keyCompletionItemsAtMapping(reader, rootSchema, parentId);
+      return keyCompletionItemsAtMapping(reader, rootSchema, parentId, resolve);
     }
     const fieldKey = selection.fieldKey;
     const existingPair = mappingPairsOf(reader, parentId).find(
       (pair) => pair.key === fieldKey,
     );
     if (existingPair !== undefined && reader.exists(existingPair.valueId)) {
-      return completeValueAtNode(reader, rootSchema, existingPair.valueId);
+      return completeValueAtNode(
+        reader,
+        rootSchema,
+        existingPair.valueId,
+        resolve,
+      );
     }
 
     const parentSchema = walkSchemaNode(
@@ -1949,7 +2574,7 @@ function completeSlotSelection(
     if (index >= 0 && index < reader.childCount(parentId)) {
       const existingChild = reader.childAt(parentId, index);
       if (existingChild !== NONE_ID && reader.exists(existingChild)) {
-        return completeValueAtNode(reader, rootSchema, existingChild);
+        return completeValueAtNode(reader, rootSchema, existingChild, resolve);
       }
     }
     const parentSchema = walkSchemaNode(
@@ -1983,22 +2608,24 @@ function completeSelectionAtNode(
   reader: DocReader,
   rootSchema: SchemaRecord,
   nodeId: NodeId,
+  resolve?: NodeSchemaResolver,
 ): SchemaCompletionItem[] {
   if (nodeId === NONE_ID || !reader.exists(nodeId)) return [];
   if ((reader.flags(nodeId) & FLAG_IS_KEY) !== 0) {
     const parentId = reader.parent(nodeId);
-    return keyCompletionItemsAtMapping(reader, rootSchema, parentId);
+    return keyCompletionItemsAtMapping(reader, rootSchema, parentId, resolve);
   }
   if (isJsonObject(reader, nodeId)) {
-    return keyCompletionItemsAtMapping(reader, rootSchema, nodeId);
+    return keyCompletionItemsAtMapping(reader, rootSchema, nodeId, resolve);
   }
-  return completeValueAtNode(reader, rootSchema, nodeId);
+  return completeValueAtNode(reader, rootSchema, nodeId, resolve);
 }
 
 function completeCellSelection(
   reader: DocReader,
   rootSchema: SchemaRecord,
   selection: Extract<SemanticSelection, { type: 'cells' }>,
+  resolve?: NodeSchemaResolver,
 ): SchemaCompletionItem[] {
   const coord = reader.exists(selection.focus.rowId)
     ? selection.focus
@@ -2009,7 +2636,7 @@ function completeCellSelection(
     cellNodeId !== NONE_ID &&
     reader.exists(cellNodeId)
   ) {
-    return completeValueAtNode(reader, rootSchema, cellNodeId);
+    return completeValueAtNode(reader, rootSchema, cellNodeId, resolve);
   }
 
   const rowId = coord.rowId;
@@ -2050,6 +2677,15 @@ export function createJsonSchemaProvider(
     activeValidator ??= new JsonSchemaValidator();
     return activeValidator;
   };
+  let cachedSchema: SchemaRecord | null = null;
+  let resolutionCache: SchemaResolutionCache | null = null;
+  const getCache = (schema: SchemaRecord): SchemaResolutionCache => {
+    if (cachedSchema !== schema || resolutionCache === null) {
+      cachedSchema = schema;
+      resolutionCache = createSchemaResolutionCache(schema);
+    }
+    return resolutionCache;
+  };
 
   return {
     id: 'json-schema',
@@ -2063,7 +2699,7 @@ export function createJsonSchemaProvider(
     fieldsFor(reader, mappingNodeId) {
       const schema = getSchema();
       if (schema === null) return [];
-      const evaluated = resolveSchemaAtNode(reader, schema, mappingNodeId);
+      const evaluated = getCache(schema).resolveAtNode(reader, mappingNodeId);
       if (evaluated === null) return [];
 
       const requiredKeys = evaluated.requiredKeys ?? [];
@@ -2121,10 +2757,13 @@ export function createJsonSchemaProvider(
     complete(reader, selection) {
       const schema = getSchema();
       if (schema === null) return [];
+      const cache = getCache(schema);
+      const resolver: NodeSchemaResolver = (targetReader, nodeId) =>
+        cache.resolveAtNode(targetReader, nodeId);
 
       switch (selection.type) {
         case 'slot':
-          return completeSlotSelection(reader, schema, selection);
+          return completeSlotSelection(reader, schema, selection, resolver);
         case 'nodes': {
           let nodeId = selection.focusId;
           if (
@@ -2135,19 +2774,24 @@ export function createJsonSchemaProvider(
               ? selection.anchorId
               : (selection.nodeIds[0] ?? NONE_ID);
           }
-          return completeSelectionAtNode(reader, schema, nodeId);
+          return completeSelectionAtNode(reader, schema, nodeId, resolver);
         }
         case 'text':
-          return completeSelectionAtNode(reader, schema, selection.nodeId);
+          return completeSelectionAtNode(
+            reader,
+            schema,
+            selection.nodeId,
+            resolver,
+          );
         case 'cells':
-          return completeCellSelection(reader, schema, selection);
+          return completeCellSelection(reader, schema, selection, resolver);
       }
     },
 
     inferType(reader, nodeId) {
       const schema = getSchema();
       if (schema === null) return undefined;
-      const evaluated = resolveSchemaAtNode(reader, schema, nodeId);
+      const evaluated = getCache(schema).resolveAtNode(reader, nodeId);
       if (evaluated === null) return undefined;
 
       if (hasOwn(evaluated, 'constValue')) {
@@ -2181,3 +2825,5 @@ export function createJsonSchemaProvider(
     },
   };
 }
+
+export const createCachedJsonSchemaProvider = createJsonSchemaProvider;

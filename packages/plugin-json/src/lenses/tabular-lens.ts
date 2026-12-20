@@ -11,26 +11,28 @@ import type {
 } from '@typetree/layout-renderer';
 import {
   MAX_AUTO_TABLE_COLS,
-  childIdsOf,
   isJsonArray,
   isJsonObject,
   mappingPairsOf,
   materializeJsonValue,
+  readJsonKey,
   readJsonNumberRaw,
   readJsonString,
   type JsonMappingPair,
   type JsonTableConfig,
   type JsonViewStateStore,
 } from '../contracts.js';
+import { computeTableFooterSummary } from './tabular-summary.js';
 
 export const TABLE_MAP_KEY_COL = '$key' as const;
 export const TABLE_EXTRA_COL = '_extra' as const;
 
 export type TabularKind = 'object-array' | 'homogeneous-map';
 
-const SAMPLE_LIMIT = 32;
+const SAMPLE_LIMIT = 8;
 const AUTO_DISCOVERY_ROW_LIMIT = 512;
 const ALIGN_SAMPLE_LIMIT = 64;
+const EAGER_CELL_MAP_ROW_LIMIT = 200;
 
 export function computeJaccardOverlap(
   a: ReadonlySet<string>,
@@ -62,8 +64,12 @@ function averagePairwiseJaccard(keySets: readonly Set<string>[]): number {
 
 function collectObjectKeySet(reader: DocReader, objectId: NodeId): Set<string> {
   const keys = new Set<string>();
-  for (const pair of mappingPairsOf(reader, objectId)) {
-    keys.add(pair.key);
+  let keyId = reader.firstChild(objectId);
+  while (keyId !== NONE_ID) {
+    const valueId = reader.nextSibling(keyId);
+    if (valueId === NONE_ID) break;
+    keys.add(readJsonKey(reader, keyId));
+    keyId = reader.nextSibling(valueId);
   }
   return keys;
 }
@@ -137,6 +143,7 @@ export interface BuildJsonDataTableOptions {
   readonly schemaColumns?: readonly string[];
   readonly viewState?: JsonViewStateStore;
   readonly filterMatcher?: (rowId: NodeId) => boolean;
+  readonly includeSummaryRow?: boolean;
 }
 
 export function formatCompactCellValue(
@@ -263,32 +270,86 @@ export function buildJsonDataTableMeta(
 
   const rawRowIds: NodeId[] = [];
   const rowKeyIdMap = new Map<NodeId, NodeId>();
-  const rowKeyTextMap = new Map<NodeId, string>();
 
   if (isMap) {
-    for (const pair of mappingPairsOf(reader, containerId)) {
-      rawRowIds.push(pair.valueId);
-      rowKeyIdMap.set(pair.valueId, pair.keyId);
-      rowKeyTextMap.set(pair.valueId, pair.key);
+    let keyId = reader.firstChild(containerId);
+    while (keyId !== NONE_ID) {
+      const valueId = reader.nextSibling(keyId);
+      if (valueId === NONE_ID) break;
+      rawRowIds.push(valueId);
+      rowKeyIdMap.set(valueId, keyId);
+      keyId = reader.nextSibling(valueId);
     }
   } else {
-    rawRowIds.push(...childIdsOf(reader, containerId));
+    for (
+      let childId = reader.firstChild(containerId);
+      childId !== NONE_ID;
+      childId = reader.nextSibling(childId)
+    ) {
+      rawRowIds.push(childId);
+    }
   }
 
   const config =
     options?.config ?? options?.viewState?.getTableConfig(containerId);
 
+  const rowKeyTextCache = new Map<NodeId, string>();
+  const getRowKeyText = (rowId: NodeId): string | undefined => {
+    const cached = rowKeyTextCache.get(rowId);
+    if (cached !== undefined) return cached;
+    const keyId = rowKeyIdMap.get(rowId);
+    if (keyId === undefined) return undefined;
+    const text = readJsonKey(reader, keyId);
+    rowKeyTextCache.set(rowId, text);
+    return text;
+  };
+
+  const hasActiveFilter =
+    options?.filterMatcher !== undefined ||
+    (config?.filter !== undefined && config.filter.query.trim().length > 0);
+  const hasActiveSort = config?.sort !== undefined;
+  const eagerRowMap =
+    rawRowIds.length <= EAGER_CELL_MAP_ROW_LIMIT ||
+    hasActiveFilter ||
+    hasActiveSort;
+
   // Per-row key -> first value node mapping.
   const rowCellMap = new Map<NodeId, Map<string, NodeId>>();
-  for (const rowId of rawRowIds) {
-    if (!isJsonObject(reader, rowId)) continue;
+  const populateRowCells = (
+    rowId: NodeId,
+  ): Map<string, NodeId> | undefined => {
+    const cached = rowCellMap.get(rowId);
+    if (cached !== undefined) return cached;
+    if (!isJsonObject(reader, rowId)) return undefined;
     const cells = new Map<string, NodeId>();
-    for (const pair of mappingPairsOf(reader, rowId)) {
-      if (!cells.has(pair.key)) {
-        cells.set(pair.key, pair.valueId);
+    let keyId = reader.firstChild(rowId);
+    while (keyId !== NONE_ID) {
+      const valueId = reader.nextSibling(keyId);
+      if (valueId === NONE_ID) break;
+      const key = readJsonKey(reader, keyId);
+      if (!cells.has(key)) {
+        cells.set(key, valueId);
       }
+      keyId = reader.nextSibling(valueId);
     }
     rowCellMap.set(rowId, cells);
+    return cells;
+  };
+
+  const resolveCellNode = (
+    rowId: NodeId,
+    colKey: string,
+  ): NodeId | undefined => {
+    const cells = rowCellMap.get(rowId);
+    if (cells !== undefined) return cells.get(colKey);
+    if (eagerRowMap) return undefined;
+    return populateRowCells(rowId)?.get(colKey);
+  };
+
+  if (eagerRowMap) {
+    for (const rowId of rawRowIds) {
+      populateRowCells(rowId);
+    }
   }
 
   // Candidate data keys: schema columns first, then auto-discovered keys.
@@ -312,12 +373,26 @@ export function buildJsonDataTableMeta(
       rawRowIds.length,
       AUTO_DISCOVERY_ROW_LIMIT,
     );
-    for (let i = 0; i < discoveryRows; i++) {
-      const rowId = rawRowIds[i]!;
-      const cells = rowCellMap.get(rowId);
-      if (cells === undefined) continue;
-      for (const key of cells.keys()) {
-        addCandidate(key);
+    if (eagerRowMap) {
+      for (let i = 0; i < discoveryRows; i++) {
+        const rowId = rawRowIds[i]!;
+        const cells = rowCellMap.get(rowId);
+        if (cells === undefined) continue;
+        for (const key of cells.keys()) {
+          addCandidate(key);
+        }
+      }
+    } else {
+      for (let i = 0; i < discoveryRows; i++) {
+        const rowId = rawRowIds[i]!;
+        if (!isJsonObject(reader, rowId)) continue;
+        let keyId = reader.firstChild(rowId);
+        while (keyId !== NONE_ID) {
+          const valueId = reader.nextSibling(keyId);
+          if (valueId === NONE_ID) break;
+          addCandidate(readJsonKey(reader, keyId));
+          keyId = reader.nextSibling(valueId);
+        }
       }
     }
   }
@@ -371,8 +446,10 @@ export function buildJsonDataTableMeta(
   const computeColumnAlign = (colKey: string): 'left' | 'right' => {
     let presentCount = 0;
     let allNumeric = true;
-    for (const rowId of rawRowIds) {
-      const cellId = rowCellMap.get(rowId)?.get(colKey);
+    const alignRowCount = Math.min(rawRowIds.length, ALIGN_SAMPLE_LIMIT);
+    for (let i = 0; i < alignRowCount; i++) {
+      const rowId = rawRowIds[i]!;
+      const cellId = resolveCellNode(rowId, colKey);
       if (cellId === undefined) continue;
       presentCount++;
       const isNumeric =
@@ -384,7 +461,6 @@ export function buildJsonDataTableMeta(
         allNumeric = false;
         break;
       }
-      if (presentCount >= ALIGN_SAMPLE_LIMIT) break;
     }
     return presentCount > 0 && allNumeric ? 'right' : 'left';
   };
@@ -420,17 +496,17 @@ export function buildJsonDataTableMeta(
         const colKey = filter.colKey;
         viewRowOrder = viewRowOrder.filter((rowId) => {
           if (isMap && colKey === TABLE_MAP_KEY_COL) {
-            const keyText = rowKeyTextMap.get(rowId);
+            const keyText = getRowKeyText(rowId);
             return keyText !== undefined && keyText.toLowerCase().includes(q);
           }
-          const cellId = rowCellMap.get(rowId)?.get(colKey);
+          const cellId = resolveCellNode(rowId, colKey);
           if (cellId === undefined) return false;
           return valueToSearchString(reader, cellId).toLowerCase().includes(q);
         });
       } else {
         viewRowOrder = viewRowOrder.filter((rowId) => {
           if (isMap) {
-            const keyText = rowKeyTextMap.get(rowId) ?? '';
+            const keyText = getRowKeyText(rowId) ?? '';
             if (keyText.toLowerCase().includes(q)) return true;
           }
           if (isJsonObject(reader, rowId)) {
@@ -466,13 +542,13 @@ export function buildJsonDataTableMeta(
 
       let cell: SortCell;
       if (isMap && colKey === TABLE_MAP_KEY_COL) {
-        const text = rowKeyTextMap.get(rowId);
+        const text = getRowKeyText(rowId);
         cell =
           text === undefined
             ? { isNull: true, rank: -1 }
             : { isNull: false, rank: 2, text };
       } else {
-        const cellId = rowCellMap.get(rowId)?.get(colKey);
+        const cellId = resolveCellNode(rowId, colKey);
         if (cellId === undefined || !reader.exists(cellId)) {
           cell = { isNull: true, rank: -1 };
         } else if (reader.kind(cellId) === NodeKind.Scalar) {
@@ -558,12 +634,52 @@ export function buildJsonDataTableMeta(
       )
       .map((col) => col.key),
   );
+  const extraCountCache = new Map<NodeId, number>();
+  const getExtraCount = (rowId: NodeId): number => {
+    const cached = extraCountCache.get(rowId);
+    if (cached !== undefined) return cached;
+    if (
+      rowId === NONE_ID ||
+      !reader.exists(rowId) ||
+      !isJsonObject(reader, rowId)
+    ) {
+      extraCountCache.set(rowId, 0);
+      return 0;
+    }
+    let count = 0;
+    let keyId = reader.firstChild(rowId);
+    while (keyId !== NONE_ID) {
+      const valueId = reader.nextSibling(keyId);
+      if (valueId === NONE_ID) break;
+      const key = readJsonKey(reader, keyId);
+      if (!visibleDataKeySet.has(key)) count++;
+      keyId = reader.nextSibling(valueId);
+    }
+    extraCountCache.set(rowId, count);
+    return count;
+  };
+
   const extraCounts = new Map<NodeId, number>();
-  for (const rowId of viewRowOrder) {
-    const count = getExtraRowEntries(reader, rowId, visibleDataKeySet).length;
-    if (count > 0) extraCounts.set(rowId, count);
+  let hasExtra = false;
+  if (viewRowOrder.length <= EAGER_CELL_MAP_ROW_LIMIT) {
+    for (const rowId of viewRowOrder) {
+      const count = getExtraCount(rowId);
+      if (count > 0) extraCounts.set(rowId, count);
+    }
+    hasExtra = extraCounts.size > 0;
+  } else {
+    hasExtra = candidateKeys.some((key) => !visibleDataKeySet.has(key));
+    if (!hasExtra) {
+      const probeRows = Math.min(viewRowOrder.length, 64);
+      for (let i = 0; i < probeRows; i++) {
+        if (getExtraCount(viewRowOrder[i]!) > 0) {
+          hasExtra = true;
+          break;
+        }
+      }
+    }
   }
-  if (extraCounts.size > 0) {
+  if (hasExtra) {
     columns.push({
       key: TABLE_EXTRA_COL,
       title: '+…',
@@ -581,30 +697,29 @@ export function buildJsonDataTableMeta(
       return rowKeyIdMap.get(rowId);
     }
     if (colKey === TABLE_EXTRA_COL) return undefined;
-    return rowCellMap.get(rowId)?.get(colKey);
+    return resolveCellNode(rowId, colKey);
   };
 
   const isGhostCell = (rowId: NodeId, colKey: string): boolean => {
     if (colKey === TABLE_EXTRA_COL) return false;
     if (isMap && colKey === TABLE_MAP_KEY_COL) return false;
-    return rowCellMap.get(rowId)?.has(colKey) !== true;
+    return resolveCellNode(rowId, colKey) === undefined;
   };
 
   const getCellText = (rowId: NodeId, colKey: string): string => {
     if (colKey === TABLE_EXTRA_COL) {
-      const count = extraCounts.get(rowId) ?? 0;
+      const count = getExtraCount(rowId);
       return count > 0 ? `+${count}` : '';
     }
     if (isMap && colKey === TABLE_MAP_KEY_COL) {
-      return rowKeyTextMap.get(rowId) ?? '';
+      return getRowKeyText(rowId) ?? '';
     }
-    if (isGhostCell(rowId, colKey)) return '—';
-    const cellId = rowCellMap.get(rowId)?.get(colKey);
+    const cellId = resolveCellNode(rowId, colKey);
     if (cellId === undefined) return '—';
     return formatCompactCellValue(reader, cellId);
   };
 
-  return {
+  const baseMeta: DataTableMeta = {
     columns,
     rowIds: viewRowOrder,
     totalRows: viewRowOrder.length,
@@ -615,10 +730,22 @@ export function buildJsonDataTableMeta(
       ? { sortKey: config.sort.colKey, sortDir: config.sort.dir }
       : {}),
     ...(extraCounts.size > 0 ? { extraCounts } : {}),
+    getExtraCount,
     getCellNodeId,
     isGhostCell,
     getCellText,
   };
+  const shouldIncludeSummary =
+    config?.showSummaryRow !== undefined
+      ? config.showSummaryRow
+      : options?.includeSummaryRow === true;
+  if (shouldIncludeSummary && columns.length > 0) {
+    const footerSummary = computeTableFooterSummary(reader, baseMeta, config);
+    if (Object.keys(footerSummary).length > 0) {
+      return { ...baseMeta, footerSummary, footerHeight: 18 };
+    }
+  }
+  return baseMeta;
 }
 
 export function getExtraRowEntries(

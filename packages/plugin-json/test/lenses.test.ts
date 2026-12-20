@@ -2360,9 +2360,12 @@ describe('JSON block lens & LensPlugins', () => {
     const strId = valueIdForKey(reader, rootId, 'str');
     const numId = valueIdForKey(reader, rootId, 'num');
 
+    const widgetCalledFor: NodeId[] = [];
     const withWidget = createJsonNodeDescriber({
       widgetResolver: (_reader, nodeId) => {
+        widgetCalledFor.push(nodeId);
         if (nodeId === strId) return 'slot-string';
+        if (nodeId === numId) return 'slot-num';
         if (nodeId === rootId) return 'slot-root';
         return undefined;
       },
@@ -2376,14 +2379,30 @@ describe('JSON block lens & LensPlugins', () => {
       hue: 'amber',
       text: 'hello',
     });
-    expect(withWidget(reader, rootId)).toMatchObject({
+    expect(withWidget(reader, numId)).toMatchObject({
+      nodeId: numId,
+      domSlotId: 'slot-num',
+      surface: 'bg',
+      decor: 'none',
+      hue: 'green',
+      align: 'right',
+      text: '42',
+    });
+    expect(widgetCalledFor).toEqual([strId, numId]);
+
+    widgetCalledFor.length = 0;
+    const rootDesc = withWidget(reader, rootId);
+    expect(rootDesc).toMatchObject({
       nodeId: rootId,
       surface: 'none',
       decor: 'hint-bar',
       hue: 'cyan',
-      domSlotId: 'slot-root',
+      container: 'kv-grid',
     });
-    expect(withWidget(reader, rootId).container).toBeUndefined();
+    expect(rootDesc.container).toBe('kv-grid');
+    expect(rootDesc.domSlotId).toBeUndefined();
+    expect(widgetCalledFor).not.toContain(rootId);
+    expect(widgetCalledFor).toEqual([]);
 
     const diagnostics = new Map<NodeId, 'error' | 'warning'>();
     diagnostics.set(strId, 'warning');

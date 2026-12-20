@@ -420,11 +420,22 @@ export interface JsonTableFilter {
   readonly isJsonPath?: boolean;
 }
 
+export type TableAggMode =
+  | 'none'
+  | 'count'
+  | 'non-empty'
+  | 'sum'
+  | 'avg'
+  | 'min'
+  | 'max';
+
 export interface JsonTableConfig {
   readonly promotedColumns?: readonly string[];
   readonly hiddenColumns?: readonly string[];
   readonly columnOrder?: readonly string[];
   readonly columnWidths?: Readonly<Record<string, number>>;
+  readonly columnAggregations?: Readonly<Record<string, TableAggMode>>;
+  readonly showSummaryRow?: boolean;
   readonly sort?: JsonTableSort;
   readonly filter?: JsonTableFilter;
   readonly maxPreviewRows?: number;
@@ -439,8 +450,8 @@ export interface JsonNodeViewState {
 
 /**
  * Reactive ViewState store for JSON per-node visual preferences (matrix
- * column count, lens mode, table sort/filter/column order). Supports
- * undoable `ViewStateEffect` playback when wired to `DocStore`.
+ * column count, lens mode, collapsed state, table sort/filter/column order).
+ * Supports undoable `ViewStateEffect` playback when wired to `DocStore`.
  */
 export interface JsonViewStateStore {
   get(nodeId: NodeId): JsonNodeViewState | undefined;
@@ -452,6 +463,17 @@ export interface JsonViewStateStore {
     nodeId: NodeId,
     updater: (prev: JsonTableConfig) => JsonTableConfig,
   ): void;
+  isCollapsed(nodeId: NodeId): boolean;
+  setCollapsed(nodeId: NodeId, collapsed: boolean): void;
+  toggleCollapsed(nodeId: NodeId): boolean;
+  foldAll(reader: DocReader, minDepth?: number): void;
+  unfoldAll(): void;
+  clear(): void;
+  exportByPointer(reader: DocReader): Readonly<Record<string, JsonNodeViewState>>;
+  importByPointer(
+    reader: DocReader,
+    snapshot: Readonly<Record<string, JsonNodeViewState>>,
+  ): void;
   applyViewEffect(nodeId: NodeId, key: string, value: unknown): void;
   subscribe(listener: () => void): () => void;
   readonly version: number;
@@ -460,12 +482,23 @@ export interface JsonViewStateStore {
 export const VIEW_KEY_LENS_MODE = 'json.lensMode' as const;
 export const VIEW_KEY_MATRIX_COLS = 'json.matrixColumns' as const;
 export const VIEW_KEY_TABLE_CONFIG = 'json.tableConfig' as const;
+export const VIEW_KEY_COLLAPSED = 'json.collapsed' as const;
 
 export const MAX_AUTO_TABLE_COLS = 32 as const;
 
 // ---------------------------------------------------------------------------
 // Schema Engine Types (W3-D)
 // ---------------------------------------------------------------------------
+
+export interface SchemaVariantInfo {
+  readonly index: number;
+  readonly kind: 'oneOf' | 'anyOf';
+  readonly title: string;
+  readonly description?: string;
+  readonly discriminatorHint?: string;
+  readonly matchesCurrent: boolean;
+  readonly schema: Record<string, unknown>;
+}
 
 export interface JsonSchemaHint {
   readonly view?: 'block' | 'table' | 'matrix' | 'raw';

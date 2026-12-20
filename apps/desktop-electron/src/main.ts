@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  createLocalPluginStore,
   readFileBytes,
   statFileFingerprint,
   watchFileFingerprint,
@@ -10,11 +12,15 @@ import {
 import type {
   AtomicChunk,
   FileFingerprintEvent,
+  LocalPluginManifest,
+  LocalPluginStore,
   WatchFileOptions,
   WriteAtomicOptions,
 } from '@typetree/node-host';
 
 const ELECTRON_MODULE = 'electron';
+
+export const TYPETREE_PLUGIN_SCHEME = 'typetree-plugin' as const;
 
 export const IPC_CHANNELS = {
   fsReadBytes: 'typetree:fs:readBytes',
@@ -32,6 +38,10 @@ export const IPC_CHANNELS = {
   windowClose: 'typetree:window:close',
   windowSetTitle: 'typetree:window:setTitle',
   windowSetDocumentEdited: 'typetree:window:setDocumentEdited',
+  pluginsList: 'typetree:plugins:list',
+  pluginsInstall: 'typetree:plugins:install',
+  pluginsRemove: 'typetree:plugins:remove',
+  pluginsReadFile: 'typetree:plugins:readFile',
 } as const;
 
 export interface ElectronWebPreferences {
@@ -61,6 +71,18 @@ export type ElectronIpcMainHandler = (
 export interface ElectronIpcMain {
   handle(channel: string, listener: ElectronIpcMainHandler): void;
   removeHandler(channel: string): void;
+}
+
+export interface ElectronProtocolRequest {
+  readonly url: string;
+}
+
+export interface ElectronProtocol {
+  handle(
+    scheme: string,
+    handler: (request: ElectronProtocolRequest) => Response | Promise<Response>,
+  ): void;
+  unhandle?(scheme: string): void;
 }
 
 export interface ElectronFileFilter {
@@ -143,6 +165,7 @@ export interface ElectronApp {
     listener: (...args: unknown[]) => void,
   ): this;
   quit(): void;
+  getPath?(name: string): string;
 }
 
 export interface ElectronMainRuntime {
@@ -151,6 +174,7 @@ export interface ElectronMainRuntime {
   readonly ipcMain: ElectronIpcMain;
   readonly dialog: ElectronDialog;
   readonly shell: ElectronShell;
+  readonly protocol?: ElectronProtocol;
 }
 
 type WatcherDisposer = ReturnType<typeof watchFileFingerprint>;
@@ -239,8 +263,190 @@ function parseSaveDialogOptions(value: unknown): ElectronSaveDialogOptions {
   return value as ElectronSaveDialogOptions;
 }
 
-export function registerHostIpcHandlers(electron: ElectronMainRuntime): Disposer {
+function parsePluginManifest(value: unknown): LocalPluginManifest {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError('plugin manifest must be an object');
+  }
+  const record = value as Record<string, unknown>;
+  const id = requireNonEmptyString(record.id, 'manifest.id');
+  const name = requireNonEmptyString(record.name, 'manifest.name');
+  const version = requireNonEmptyString(record.version, 'manifest.version');
+  const entry = requireNonEmptyString(record.entry, 'manifest.entry');
+  if (
+    record.description !== undefined &&
+    typeof record.description !== 'string'
+  ) {
+    throw new TypeError('manifest.description must be a string');
+  }
+  const manifest: Record<string, unknown> = {};
+  for (const [key, entryValue] of Object.entries(record)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      continue;
+    }
+    manifest[key] = entryValue;
+  }
+  manifest.id = id;
+  manifest.name = name;
+  manifest.version = version;
+  manifest.entry = entry;
+  return manifest as unknown as LocalPluginManifest;
+}
+
+function parsePluginFiles(
+  value: unknown,
+): ReadonlyMap<string, string | Uint8Array> {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    Array.isArray(value)
+  ) {
+    throw new TypeError('plugin files must be a record or Map');
+  }
+  const rawEntries: Array<readonly [unknown, unknown]> = [];
+  if (value instanceof Map) {
+    const iterator = value.entries() as IterableIterator<[unknown, unknown]>;
+    for (const entry of iterator) {
+      rawEntries.push(entry);
+    }
+  } else {
+    for (const [key, content] of Object.entries(
+      value as Record<string, unknown>,
+    )) {
+      rawEntries.push([key, content]);
+    }
+  }
+  const files = new Map<string, string | Uint8Array>();
+  for (const [key, content] of rawEntries) {
+    if (typeof key !== 'string' || key.length === 0) {
+      throw new TypeError('plugin file paths must be non-empty strings');
+    }
+    if (typeof content === 'string') {
+      files.set(key, content);
+    } else if (content instanceof Uint8Array) {
+      files.set(key, content);
+    } else if (content instanceof ArrayBuffer) {
+      files.set(key, new Uint8Array(content));
+    } else {
+      throw new TypeError(
+        `plugin file ${JSON.stringify(key)} must be a string or Uint8Array`,
+      );
+    }
+  }
+  return files;
+}
+
+function getProtocolErrorCode(error: unknown): string | undefined {
+  if (typeof error === 'object' && error !== null && 'code' in error) {
+    const code = (error as { readonly code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
+function parsePluginProtocolUrl(
+  url: string,
+): { readonly pluginId: string; readonly relPath: string } | null {
+  const prefix = `${TYPETREE_PLUGIN_SCHEME}://`;
+  if (url.slice(0, prefix.length).toLowerCase() !== prefix) return null;
+  let rest = url.slice(prefix.length);
+  let cutIndex = -1;
+  for (const marker of ['?', '#']) {
+    const index = rest.indexOf(marker);
+    if (index !== -1 && (cutIndex === -1 || index < cutIndex)) {
+      cutIndex = index;
+    }
+  }
+  if (cutIndex !== -1) rest = rest.slice(0, cutIndex);
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rest);
+  } catch {
+    return null;
+  }
+  if (decoded.length === 0 || decoded.startsWith('/')) return null;
+
+  const segments = decoded.split('/');
+  let pluginId: string;
+  let relPath: string;
+  if (segments[0]?.startsWith('@') === true) {
+    if (segments.length < 3) return null;
+    pluginId = `${segments[0]}/${segments[1]}`;
+    relPath = segments.slice(2).join('/');
+  } else {
+    if (segments.length < 2) return null;
+    pluginId = segments[0] ?? '';
+    relPath = segments.slice(1).join('/');
+  }
+  if (pluginId.length === 0 || relPath.length === 0) return null;
+  return { pluginId, relPath };
+}
+
+function pluginContentType(relativePath: string): string {
+  const lower = relativePath.toLowerCase();
+  if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
+  if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
+  return 'application/javascript; charset=utf-8';
+}
+
+function protocolErrorResponse(status: number, message: string): Response {
+  return new Response(message, {
+    status,
+    headers: {
+      'content-type': 'text/plain; charset=utf-8',
+      'cache-control': 'no-store',
+    },
+  });
+}
+
+export function registerPluginProtocol(
+  protocol: ElectronProtocol,
+  store: LocalPluginStore,
+): Disposer {
+  protocol.handle(TYPETREE_PLUGIN_SCHEME, async (request) => {
+    const parsed = parsePluginProtocolUrl(request.url);
+    if (parsed === null) {
+      return protocolErrorResponse(403, 'Forbidden');
+    }
+    try {
+      const bytes = await store.readPluginFile(parsed.pluginId, parsed.relPath);
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          'content-type': pluginContentType(parsed.relPath),
+          'cache-control': 'no-store',
+        },
+      });
+    } catch (error) {
+      const code = getProtocolErrorCode(error);
+      if (code === 'ENOENT') {
+        return protocolErrorResponse(404, 'Not Found');
+      }
+      if (code === 'EINVAL' || code === 'ERR_INVALID_ARG_TYPE') {
+        return protocolErrorResponse(403, 'Forbidden');
+      }
+      return protocolErrorResponse(500, 'Internal Server Error');
+    }
+  });
+
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    protocol.unhandle?.(TYPETREE_PLUGIN_SCHEME);
+  };
+}
+
+export function registerHostIpcHandlers(
+  electron: ElectronMainRuntime,
+  options?: { readonly pluginStore?: LocalPluginStore },
+): Disposer {
   const { BrowserWindow, dialog, ipcMain, shell } = electron;
+  const pluginStore =
+    options?.pluginStore ??
+    createLocalPluginStore(
+      electron.app.getPath?.('userData') ?? join(homedir(), '.typetree'),
+    );
   const watchers = new Map<string, WatcherEntry>();
   const watchedSenders = new WeakSet<ElectronWebContents>();
   const registeredChannels = new Set<string>();
@@ -422,9 +628,35 @@ export function registerHostIpcHandlers(electron: ElectronMainRuntime): Disposer
     },
   );
 
+  registerHandler(IPC_CHANNELS.pluginsList, () => pluginStore.list());
+
+  registerHandler(IPC_CHANNELS.pluginsInstall, (_event, ...args) => {
+    const manifest = parsePluginManifest(args[0]);
+    const files = parsePluginFiles(args[1]);
+    return pluginStore.installFiles(manifest, files);
+  });
+
+  registerHandler(IPC_CHANNELS.pluginsRemove, (_event, ...args) => {
+    const id = requireNonEmptyString(args[0], 'id');
+    return pluginStore.remove(id);
+  });
+
+  registerHandler(IPC_CHANNELS.pluginsReadFile, (_event, ...args) => {
+    const id = requireNonEmptyString(args[0], 'id');
+    const relativePath = requireNonEmptyString(args[1], 'relativePath');
+    return pluginStore.readPluginFile(id, relativePath);
+  });
+
+  const disposeProtocol =
+    electron.protocol !== undefined
+      ? registerPluginProtocol(electron.protocol, pluginStore)
+      : undefined;
+
   return () => {
     if (disposed) return;
     disposed = true;
+
+    disposeProtocol?.();
 
     for (const channel of registeredChannels) {
       ipcMain.removeHandler(channel);

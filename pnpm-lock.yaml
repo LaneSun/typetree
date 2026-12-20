@@ -48,9 +48,21 @@ importers:
       '@typetree/layout-renderer':
         specifier: workspace:*
         version: link:../../packages/layout-renderer
+      '@typetree/plugin-csv':
+        specifier: workspace:*
+        version: link:../../packages/plugin-csv
+      '@typetree/plugin-inspector-extras':
+        specifier: workspace:*
+        version: link:../../packages/plugin-inspector-extras
       '@typetree/plugin-json':
         specifier: workspace:*
         version: link:../../packages/plugin-json
+      '@typetree/plugin-json-stats':
+        specifier: workspace:*
+        version: link:../../packages/plugin-json-stats
+      '@typetree/plugin-manager':
+        specifier: workspace:*
+        version: link:../../packages/plugin-manager
       '@typetree/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
@@ -116,6 +128,30 @@ importers:
         specifier: ^22.20.8
         version: 22.20.8
 
+  packages/plugin-csv:
+    dependencies:
+      '@typetree/core':
+        specifier: workspace:*
+        version: link:../core
+      '@typetree/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@typetree/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
+
+  packages/plugin-inspector-extras:
+    dependencies:
+      '@typetree/core':
+        specifier: workspace:*
+        version: link:../core
+      '@typetree/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@typetree/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
+
   packages/plugin-json:
     dependencies:
       '@typetree/core':
@@ -142,6 +178,30 @@ importers:
       jsonc-parser:
         specifier: ^3.3.1
         version: 3.3.1
+
+  packages/plugin-json-stats:
+    dependencies:
+      '@typetree/core':
+        specifier: workspace:*
+        version: link:../core
+      '@typetree/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@typetree/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
+
+  packages/plugin-manager:
+    dependencies:
+      '@typetree/core':
+        specifier: workspace:*
+        version: link:../core
+      '@typetree/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@typetree/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
 
   packages/plugin-sdk:
     dependencies:

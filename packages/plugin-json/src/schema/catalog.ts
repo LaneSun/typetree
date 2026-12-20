@@ -84,6 +84,52 @@ export const SERVICES_WORKBENCH_SCHEMA: Record<string, unknown> = {
       },
       items: { $ref: '#/$defs/ServiceEntry' },
     },
+    deployment: {
+      description: 'Deployment rollout strategy',
+      oneOf: [
+        {
+          title: 'RollingDeployment',
+          description: 'Gradual rolling instance replacement',
+          type: 'object',
+          required: ['strategy', 'maxSurge'],
+          additionalProperties: false,
+          properties: {
+            strategy: {
+              type: 'string',
+              const: 'rolling',
+            },
+            maxSurge: {
+              type: 'integer',
+              minimum: 0,
+              maximum: 100,
+              default: 25,
+              description: 'Maximum surge percentage during rollout',
+            },
+          },
+        },
+        {
+          title: 'CanaryDeployment',
+          description: 'Progressive traffic-splitting canary rollout',
+          type: 'object',
+          required: ['strategy', 'trafficPercent'],
+          additionalProperties: false,
+          properties: {
+            strategy: {
+              type: 'string',
+              const: 'canary',
+            },
+            trafficPercent: {
+              type: 'integer',
+              minimum: 0,
+              maximum: 100,
+              default: 10,
+              description: 'Percentage of traffic routed to canary',
+              'x-typetree': { widget: 'slider' },
+            },
+          },
+        },
+      ],
+    },
   },
   $defs: {
     ServiceEntry: {

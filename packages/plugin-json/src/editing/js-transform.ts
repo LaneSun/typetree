@@ -4,6 +4,7 @@ import {
   NodeKind,
   ScalarSubKind,
   type CellCoord,
+  type DocReader,
   type DocStore,
   type NodeId,
   type NodeSelection,
@@ -42,6 +43,23 @@ export interface JsTransformResult {
   readonly tx: Transaction | null;
   readonly transformedCount: number;
   readonly error?: string;
+}
+
+export interface JsTransformPreviewItem {
+  readonly nodeId: NodeId;
+  readonly path: string;
+  readonly before: string;
+  readonly after: string;
+  readonly changed: boolean;
+  readonly error?: string;
+}
+
+export interface JsTransformDryRunResult {
+  readonly ok: boolean;
+  readonly totalTargets: number;
+  readonly changedCount: number;
+  readonly samples: readonly JsTransformPreviewItem[];
+  readonly compileError?: string;
 }
 
 type CompiledTransform = (
@@ -105,6 +123,174 @@ export function evaluateJsTransformExpression(
 ): unknown {
   const runner = compileTransformExpression(expr);
   return runner(value, context);
+}
+
+function resolveTransformTargets(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+): NodeId[] {
+  if (selection === null) {
+    const rootId = reader.rootId;
+    return rootId !== NONE_ID && reader.exists(rootId) ? [rootId] : [];
+  }
+  if (selection.type === 'slot') return [];
+  if (selection.type === 'nodes') {
+    return filterTopLevelNodes(reader, selection.nodeIds);
+  }
+  if (selection.type === 'cells') {
+    return resolveCellSelectionNodeIds(reader, selection);
+  }
+  return reader.exists(selection.nodeId) ? [selection.nodeId] : [];
+}
+
+function buildEvalContext(
+  reader: DocReader,
+  nodeId: NodeId,
+  rootValue: unknown,
+  fallbackIndex: number,
+): JsTransformEvalContext {
+  const parentId = reader.parent(nodeId);
+
+  let key: string | undefined;
+  let index = fallbackIndex;
+  if (parentId !== NONE_ID && reader.exists(parentId)) {
+    if (isJsonObject(reader, parentId)) {
+      const pair = mappingPairsOf(reader, parentId).find(
+        (p) => p.keyId === nodeId || p.valueId === nodeId,
+      );
+      if (pair !== undefined) {
+        key = pair.key;
+        index = pair.pairIndex;
+      }
+    } else if (isJsonArray(reader, parentId)) {
+      const kids = childIdsOf(reader, parentId);
+      const idx = kids.indexOf(nodeId);
+      if (idx >= 0) index = idx;
+    }
+  }
+
+  const path = computeJsonPath(reader, nodeId);
+  return {
+    ...(key !== undefined ? { key } : {}),
+    index,
+    path,
+    root: rootValue,
+  };
+}
+
+const MAX_PREVIEW_CHARS = 80;
+
+function truncatePreview(text: string): string {
+  if (text.length <= MAX_PREVIEW_CHARS) return text;
+  let end = MAX_PREVIEW_CHARS - 1;
+  const code = text.charCodeAt(end - 1);
+  if (code >= 0xd800 && code <= 0xdbff) end--;
+  return `${text.slice(0, end)}…`;
+}
+
+function formatPreviewValue(value: unknown): string {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'number') {
+    return Number.isFinite(value)
+      ? Object.is(value, -0)
+        ? '0'
+        : String(value)
+      : 'null';
+  }
+  if (typeof value === 'string') return JSON.stringify(value);
+  try {
+    const json = JSON.stringify(value, (_key, val) =>
+      typeof val === 'bigint' ? val.toString() : val,
+    );
+    return json ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function dryRunJsTransform(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+  expression: string,
+  maxSamples = 5,
+): JsTransformDryRunResult {
+  const targets = resolveTransformTargets(reader, selection);
+
+  let runner: CompiledTransform;
+  try {
+    runner = compileTransformExpression(expression);
+  } catch (err) {
+    return {
+      ok: false,
+      totalTargets: targets.length,
+      changedCount: 0,
+      samples: [],
+      compileError: errorMessage(err),
+    };
+  }
+
+  if (targets.length === 0) {
+    return { ok: true, totalTargets: 0, changedCount: 0, samples: [] };
+  }
+
+  const limit = Number.isFinite(maxSamples)
+    ? Math.max(0, Math.floor(maxSamples))
+    : 5;
+  const sampleCount = Math.min(targets.length, limit);
+  const rootValue = materializeJsonValue(reader, reader.rootId);
+  const samples: JsTransformPreviewItem[] = [];
+  let changedCount = 0;
+  let hasRuntimeError = false;
+
+  for (let i = 0; i < sampleCount; i++) {
+    const nodeId = targets[i]!;
+    const context = buildEvalContext(reader, nodeId, rootValue, i);
+    const isKey = (reader.flags(nodeId) & FLAG_IS_KEY) !== 0;
+    const currentVal = isKey
+      ? readJsonKey(reader, nodeId)
+      : materializeJsonValue(reader, nodeId);
+
+    const beforeCanonical = formatPreviewValue(currentVal);
+    const before = truncatePreview(beforeCanonical);
+
+    let nextVal: unknown;
+    try {
+      nextVal = runner(currentVal, context);
+    } catch (err) {
+      hasRuntimeError = true;
+      samples.push({
+        nodeId,
+        path: context.path,
+        before,
+        after: '',
+        changed: false,
+        error: errorMessage(err),
+      });
+      continue;
+    }
+
+    const normalizedVal = isKey ? String(nextVal ?? '') : nextVal;
+    const afterCanonical = formatPreviewValue(normalizedVal);
+    const after = truncatePreview(afterCanonical);
+    const changed = beforeCanonical !== afterCanonical;
+    if (changed) changedCount++;
+    samples.push({
+      nodeId,
+      path: context.path,
+      before,
+      after,
+      changed,
+    });
+  }
+
+  return {
+    ok: !hasRuntimeError,
+    totalTargets: targets.length,
+    changedCount,
+    samples,
+  };
 }
 
 type PrimitiveTransformValue =
@@ -259,24 +445,15 @@ export function buildJsTransformTransaction(
 
   const reader = store.reader;
 
-  let targets: NodeId[];
-  if (selection === null) {
-    const rootId = reader.rootId;
-    targets =
-      rootId !== NONE_ID && reader.exists(rootId) ? [rootId] : [];
-  } else if (selection.type === 'slot') {
+  if (selection?.type === 'slot') {
     return {
       tx: null,
       transformedCount: 0,
       error: 'Cannot run JS transform on an empty slot',
     };
-  } else if (selection.type === 'nodes') {
-    targets = filterTopLevelNodes(reader, selection.nodeIds);
-  } else if (selection.type === 'cells') {
-    targets = resolveCellSelectionNodeIds(reader, selection);
-  } else {
-    targets = reader.exists(selection.nodeId) ? [selection.nodeId] : [];
   }
+
+  const targets = resolveTransformTargets(reader, selection);
 
   if (targets.length === 0) {
     return {
@@ -295,32 +472,7 @@ export function buildJsTransformTransaction(
   for (let i = 0; i < targets.length; i++) {
     const nodeId = targets[i]!;
     const parentId = reader.parent(nodeId);
-
-    let key: string | undefined;
-    let index = i;
-    if (parentId !== NONE_ID && reader.exists(parentId)) {
-      if (isJsonObject(reader, parentId)) {
-        const pair = mappingPairsOf(reader, parentId).find(
-          (p) => p.keyId === nodeId || p.valueId === nodeId,
-        );
-        if (pair !== undefined) {
-          key = pair.key;
-          index = pair.pairIndex;
-        }
-      } else if (isJsonArray(reader, parentId)) {
-        const kids = childIdsOf(reader, parentId);
-        const idx = kids.indexOf(nodeId);
-        if (idx >= 0) index = idx;
-      }
-    }
-
-    const path = computeJsonPath(reader, nodeId);
-    const context: JsTransformEvalContext = {
-      ...(key !== undefined ? { key } : {}),
-      index,
-      path,
-      root: rootValue,
-    };
+    const context = buildEvalContext(reader, nodeId, rootValue, i);
 
     const isKey = (reader.flags(nodeId) & FLAG_IS_KEY) !== 0;
     const currentVal = isKey

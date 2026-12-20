@@ -1,16 +1,28 @@
-import type { DocStore, NodeId } from '@typetree/core';
+import {
+  NONE_ID,
+  NodeKind,
+  type DocReader,
+  type DocStore,
+  type NodeId,
+} from '@typetree/core';
 import type { Disposer } from '@typetree/kernel';
 import {
+  VIEW_KEY_COLLAPSED,
   VIEW_KEY_LENS_MODE,
   VIEW_KEY_MATRIX_COLS,
   VIEW_KEY_TABLE_CONFIG,
+  childIdsOf,
+  computeJsonPointer,
+  isJsonArray,
+  isJsonObject,
+  mappingPairsOf,
   type JsonLensMode,
   type JsonNodeViewState,
   type JsonTableConfig,
   type JsonViewStateStore,
 } from '../contracts.js';
 
-export const VIEW_KEY_COLLAPSED = 'json.collapsed' as const;
+export { VIEW_KEY_COLLAPSED } from '../contracts.js';
 
 function isJsonLensMode(value: unknown): value is JsonLensMode {
   return (
@@ -51,6 +63,8 @@ function normalizeTableConfig(
   const hasHiddenColumns = config.hiddenColumns !== undefined;
   const hasColumnOrder = config.columnOrder !== undefined;
   const hasColumnWidths = config.columnWidths !== undefined;
+  const hasColumnAggregations = config.columnAggregations !== undefined;
+  const hasShowSummaryRow = config.showSummaryRow !== undefined;
   const hasSort = config.sort !== undefined;
   const hasFilter = config.filter !== undefined;
   const hasMaxPreviewRows = config.maxPreviewRows !== undefined;
@@ -60,6 +74,8 @@ function normalizeTableConfig(
     !hasHiddenColumns &&
     !hasColumnOrder &&
     !hasColumnWidths &&
+    !hasColumnAggregations &&
+    !hasShowSummaryRow &&
     !hasSort &&
     !hasFilter &&
     !hasMaxPreviewRows
@@ -74,6 +90,10 @@ function normalizeTableConfig(
     ...(hasHiddenColumns ? { hiddenColumns: config.hiddenColumns } : {}),
     ...(hasColumnOrder ? { columnOrder: config.columnOrder } : {}),
     ...(hasColumnWidths ? { columnWidths: config.columnWidths } : {}),
+    ...(hasColumnAggregations
+      ? { columnAggregations: config.columnAggregations }
+      : {}),
+    ...(hasShowSummaryRow ? { showSummaryRow: config.showSummaryRow } : {}),
     ...(hasSort ? { sort: config.sort } : {}),
     ...(hasFilter ? { filter: config.filter } : {}),
     ...(hasMaxPreviewRows ? { maxPreviewRows: config.maxPreviewRows } : {}),
@@ -98,6 +118,70 @@ function tableConfigsEqual(
   return true;
 }
 
+function nodeStatesEqual(
+  a: JsonNodeViewState | undefined,
+  b: JsonNodeViewState | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return (
+    a.lensMode === b.lensMode &&
+    a.matrixColumns === b.matrixColumns &&
+    a.collapsed === b.collapsed &&
+    tableConfigsEqual(a.tableConfig, b.tableConfig)
+  );
+}
+
+function isContainerKind(kind: number): boolean {
+  return (
+    kind === NodeKind.Mapping ||
+    kind === NodeKind.Sequence ||
+    kind === NodeKind.Construct
+  );
+}
+
+const ARRAY_INDEX_RE = /^(?:0|[1-9]\d*)$/;
+
+function resolveJsonPointerLocal(
+  reader: DocReader,
+  pointer: string,
+): NodeId | undefined {
+  if (pointer === '') return reader.rootId;
+  if (!pointer.startsWith('/')) return undefined;
+  let current = reader.rootId;
+  if (current === NONE_ID || !reader.exists(current)) return undefined;
+
+  const segments = pointer.slice(1).split('/');
+  for (const rawSegment of segments) {
+    const segment = rawSegment.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (current === NONE_ID || !reader.exists(current)) return undefined;
+
+    if (isJsonObject(reader, current)) {
+      const pairs = mappingPairsOf(reader, current);
+      let matched: NodeId | undefined;
+      for (const pair of pairs) {
+        if (pair.key === segment) {
+          matched = pair.valueId;
+          break;
+        }
+      }
+      if (matched === undefined) return undefined;
+      current = matched;
+    } else if (isJsonArray(reader, current)) {
+      if (!ARRAY_INDEX_RE.test(segment)) return undefined;
+      const idx = Number(segment);
+      const kids = childIdsOf(reader, current);
+      if (!Number.isSafeInteger(idx) || idx < 0 || idx >= kids.length) {
+        return undefined;
+      }
+      current = kids[idx]!;
+    } else {
+      return undefined;
+    }
+  }
+  return current;
+}
+
 export function createJsonViewStateStore(): JsonViewStateStore {
   const entries = new Map<NodeId, JsonNodeViewState>();
   const listeners = new Set<() => void>();
@@ -117,6 +201,19 @@ export function createJsonViewStateStore(): JsonViewStateStore {
     for (const listener of Array.from(listeners)) {
       listener();
     }
+  };
+
+  const isCollapsedInternal = (nodeId: NodeId): boolean => {
+    return entries.get(nodeId)?.collapsed === true;
+  };
+
+  const setCollapsedInternal = (nodeId: NodeId, collapsed: boolean): void => {
+    const prev = entries.get(nodeId);
+    const nextCollapsed = collapsed ? true : undefined;
+    if (prev?.collapsed === nextCollapsed) return;
+    const changed = (prev?.collapsed === true) !== collapsed;
+    writeState(nodeId, { ...(prev ?? {}), collapsed: nextCollapsed });
+    if (changed) notify();
   };
 
   return {
@@ -175,6 +272,172 @@ export function createJsonViewStateStore(): JsonViewStateStore {
       const base = entries.get(nodeId) ?? {};
       writeState(nodeId, { ...base, tableConfig: normalized });
       notify();
+    },
+
+    isCollapsed(nodeId: NodeId): boolean {
+      return isCollapsedInternal(nodeId);
+    },
+
+    setCollapsed(nodeId: NodeId, collapsed: boolean): void {
+      setCollapsedInternal(nodeId, collapsed);
+    },
+
+    toggleCollapsed(nodeId: NodeId): boolean {
+      const next = !isCollapsedInternal(nodeId);
+      setCollapsedInternal(nodeId, next);
+      return next;
+    },
+
+    foldAll(reader: DocReader, minDepth = 1): void {
+      if (reader.rootId === NONE_ID || !reader.exists(reader.rootId)) return;
+      const threshold = Number.isFinite(minDepth)
+        ? Math.max(0, Math.floor(minDepth))
+        : 1;
+      const stack: Array<{ nodeId: NodeId; depth: number }> = [
+        { nodeId: reader.rootId, depth: 0 },
+      ];
+      const visited = new Set<NodeId>();
+      let changed = false;
+
+      while (stack.length > 0) {
+        const item = stack.pop();
+        if (item === undefined) break;
+        const nodeId = item.nodeId;
+        const depth = item.depth;
+        if (visited.has(nodeId)) continue;
+        visited.add(nodeId);
+        if (nodeId === NONE_ID || !reader.exists(nodeId)) continue;
+        if (!isContainerKind(reader.kind(nodeId))) continue;
+
+        if (reader.childCount(nodeId) > 0) {
+          if (depth >= threshold && entries.get(nodeId)?.collapsed !== true) {
+            writeState(nodeId, {
+              ...(entries.get(nodeId) ?? {}),
+              collapsed: true,
+            });
+            changed = true;
+          }
+        }
+
+        let childId = reader.firstChild(nodeId);
+        while (childId !== NONE_ID) {
+          if (reader.exists(childId)) {
+            if (isContainerKind(reader.kind(childId))) {
+              stack.push({ nodeId: childId, depth: depth + 1 });
+            }
+          }
+          childId = reader.nextSibling(childId);
+        }
+      }
+
+      if (changed) notify();
+    },
+
+    unfoldAll(): void {
+      let changed = false;
+      for (const [nodeId, state] of Array.from(entries.entries())) {
+        if (state.collapsed === undefined) continue;
+        if (state.collapsed === true) changed = true;
+        writeState(nodeId, { ...state, collapsed: undefined });
+      }
+      if (changed) notify();
+    },
+
+    clear(): void {
+      if (entries.size === 0) return;
+      entries.clear();
+      notify();
+    },
+
+    exportByPointer(
+      reader: DocReader,
+    ): Readonly<Record<string, JsonNodeViewState>> {
+      const snapshot: Record<string, JsonNodeViewState> = {};
+      for (const [nodeId, state] of entries) {
+        if (
+          nodeId === NONE_ID ||
+          !reader.exists(nodeId) ||
+          isEmptyState(state)
+        ) {
+          continue;
+        }
+        const pointer = computeJsonPointer(reader, nodeId);
+        const pruned = pruneEmpty(state);
+        Object.defineProperty(snapshot, pointer, {
+          value: pruned,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return snapshot;
+    },
+
+    importByPointer(
+      reader: DocReader,
+      snapshot: Readonly<Record<string, JsonNodeViewState>>,
+    ): void {
+      let changed = false;
+      for (const pointer of Object.keys(snapshot)) {
+        const rawState: unknown = snapshot[pointer];
+        if (
+          rawState === null ||
+          typeof rawState !== 'object' ||
+          Array.isArray(rawState)
+        ) {
+          continue;
+        }
+        const stateInput = rawState as {
+          lensMode?: unknown;
+          matrixColumns?: unknown;
+          collapsed?: unknown;
+          tableConfig?: unknown;
+        };
+        const nodeId = resolveJsonPointerLocal(reader, pointer);
+        if (nodeId === undefined || nodeId === NONE_ID) continue;
+        if (!reader.exists(nodeId)) continue;
+
+        const sanitized: {
+          -readonly [K in keyof JsonNodeViewState]: JsonNodeViewState[K];
+        } = {};
+        if (isJsonLensMode(stateInput.lensMode)) {
+          sanitized.lensMode = stateInput.lensMode;
+        }
+        const matrixColumns = stateInput.matrixColumns;
+        if (
+          typeof matrixColumns === 'number' &&
+          Number.isFinite(matrixColumns)
+        ) {
+          sanitized.matrixColumns = Math.max(1, Math.floor(matrixColumns));
+        }
+        if (stateInput.collapsed === true) {
+          sanitized.collapsed = true;
+        }
+        if (
+          stateInput.tableConfig !== undefined &&
+          stateInput.tableConfig !== null &&
+          typeof stateInput.tableConfig === 'object'
+        ) {
+          const normalized = normalizeTableConfig(
+            stateInput.tableConfig as JsonTableConfig,
+          );
+          if (normalized !== undefined) {
+            sanitized.tableConfig = normalized;
+          }
+        }
+
+        const pruned = pruneEmpty(sanitized);
+        const next = isEmptyState(pruned) ? undefined : pruned;
+        const prev = entries.get(nodeId);
+        if (nodeStatesEqual(prev, next)) continue;
+        if (next === undefined) {
+          entries.delete(nodeId);
+        } else {
+          entries.set(nodeId, next);
+        }
+        changed = true;
+      }
+      if (changed) notify();
     },
 
     applyViewEffect(nodeId: NodeId, key: string, value: unknown): void {

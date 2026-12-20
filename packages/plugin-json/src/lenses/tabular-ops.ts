@@ -34,6 +34,266 @@ import {
 } from '../contracts.js';
 import { TABLE_EXTRA_COL, TABLE_MAP_KEY_COL } from './tabular-lens.js';
 
+export interface InsertTableRowOptions {
+  readonly afterRowId?: NodeId;
+  readonly columns?: readonly string[];
+  readonly defaultRow?: Record<string, unknown>;
+  readonly mapRowKey?: string;
+}
+
+export interface InsertTableRowResult {
+  readonly tx: Transaction;
+  readonly newRowId: NodeId;
+  readonly firstCellId: NodeId;
+}
+
+const INSERT_SAMPLE_ROW_LIMIT = 32;
+const INSERT_TYPE_SAMPLE_ROW_LIMIT = 16;
+
+function collectInsertSampleRows(
+  reader: DocReader,
+  tableId: NodeId,
+  isMap: boolean,
+): NodeId[] {
+  const rows: NodeId[] = [];
+  if (isMap) {
+    let keyId = reader.firstChild(tableId);
+    while (keyId !== NONE_ID && rows.length < INSERT_SAMPLE_ROW_LIMIT) {
+      const valueId = reader.nextSibling(keyId);
+      if (valueId === NONE_ID) break;
+      if (isJsonObject(reader, valueId)) rows.push(valueId);
+      keyId = reader.nextSibling(valueId);
+    }
+  } else {
+    for (
+      let childId = reader.firstChild(tableId);
+      childId !== NONE_ID && rows.length < INSERT_SAMPLE_ROW_LIMIT;
+      childId = reader.nextSibling(childId)
+    ) {
+      if (isJsonObject(reader, childId)) rows.push(childId);
+    }
+  }
+  return rows;
+}
+
+function findMappingValueId(
+  reader: DocReader,
+  mappingId: NodeId,
+  key: string,
+): NodeId | undefined {
+  let keyId = reader.firstChild(mappingId);
+  while (keyId !== NONE_ID) {
+    const valueId = reader.nextSibling(keyId);
+    if (valueId === NONE_ID) break;
+    if (readJsonKey(reader, keyId) === key) return valueId;
+    keyId = reader.nextSibling(valueId);
+  }
+  return undefined;
+}
+
+function buildInferredDefaultCellSubtree(
+  store: DocStore,
+  reader: DocReader,
+  sampleRowIds: readonly NodeId[],
+  key: string,
+): SerializedSubtree {
+  for (const rowId of sampleRowIds) {
+    const valueId = findMappingValueId(reader, rowId, key);
+    if (valueId === undefined || !reader.exists(valueId)) continue;
+    if (reader.kind(valueId) === NodeKind.Scalar) {
+      const sub = reader.subKind(valueId);
+      if (sub === ScalarSubKind.Null) continue;
+      switch (sub) {
+        case ScalarSubKind.Number:
+        case ScalarSubKind.BigInt:
+          return allocJsonScalarSubtree(store, ScalarSubKind.Number, '0');
+        case ScalarSubKind.BoolTrue:
+        case ScalarSubKind.BoolFalse:
+          return allocJsonScalarSubtree(store, ScalarSubKind.BoolFalse, 'false');
+        case ScalarSubKind.String:
+        default:
+          return allocJsonScalarSubtree(store, ScalarSubKind.String, '');
+      }
+    }
+    if (isJsonArray(reader, valueId)) {
+      return allocJsonContainerSubtree(store, NodeKind.Sequence, []);
+    }
+    if (isJsonObject(reader, valueId)) {
+      return allocJsonContainerSubtree(store, NodeKind.Mapping, []);
+    }
+    return allocJsonScalarSubtree(store, ScalarSubKind.String, '');
+  }
+  return allocJsonScalarSubtree(store, ScalarSubKind.String, '');
+}
+
+export function buildInsertTableRowTransaction(
+  store: DocStore,
+  tableId: NodeId,
+  options?: InsertTableRowOptions,
+): InsertTableRowResult | null {
+  if (tableId === NONE_ID || !store.reader.exists(tableId)) return null;
+  const reader = store.reader;
+  const isArr = isJsonArray(reader, tableId);
+  const isMap = isJsonObject(reader, tableId);
+  if (!isArr && !isMap) return null;
+
+  const rowChildren: SerializedSubtree[] = [];
+  const defaultRow = options?.defaultRow;
+
+  if (defaultRow !== undefined && options?.columns === undefined) {
+    for (const key of Object.keys(defaultRow)) {
+      rowChildren.push(
+        allocJsonKeySubtree(store, key),
+        buildJsonSubtreeFromValue(store, defaultRow[key]),
+      );
+    }
+  } else {
+    const sampleRows = collectInsertSampleRows(reader, tableId, isMap);
+    const colKeys: string[] = [];
+    const seenCols = new Set<string>();
+    const addCol = (key: string): void => {
+      if (key === TABLE_EXTRA_COL) return;
+      if (isMap && key === TABLE_MAP_KEY_COL) return;
+      if (seenCols.has(key)) return;
+      seenCols.add(key);
+      colKeys.push(key);
+    };
+
+    if (options?.columns !== undefined && options.columns.length > 0) {
+      for (const key of options.columns) addCol(key);
+    } else {
+      for (const rowId of sampleRows) {
+        let keyId = reader.firstChild(rowId);
+        while (keyId !== NONE_ID) {
+          const valueId = reader.nextSibling(keyId);
+          if (valueId === NONE_ID) break;
+          addCol(readJsonKey(reader, keyId));
+          keyId = reader.nextSibling(valueId);
+        }
+      }
+    }
+
+    const typeSampleRows = sampleRows.slice(0, INSERT_TYPE_SAMPLE_ROW_LIMIT);
+    for (const key of colKeys) {
+      const valueSub =
+        defaultRow !== undefined &&
+        Object.prototype.hasOwnProperty.call(defaultRow, key)
+          ? buildJsonSubtreeFromValue(store, defaultRow[key])
+          : buildInferredDefaultCellSubtree(
+              store,
+              reader,
+              typeSampleRows,
+              key,
+            );
+      rowChildren.push(allocJsonKeySubtree(store, key), valueSub);
+    }
+
+    if (defaultRow !== undefined) {
+      for (const key of Object.keys(defaultRow)) {
+        if (seenCols.has(key)) continue;
+        rowChildren.push(
+          allocJsonKeySubtree(store, key),
+          buildJsonSubtreeFromValue(store, defaultRow[key]),
+        );
+      }
+    }
+  }
+
+  const rowSub = allocJsonContainerSubtree(store, NodeKind.Mapping, rowChildren);
+  const newRowId = rowSub.id;
+  const afterRowId = options?.afterRowId;
+
+  if (isArr) {
+    let insertIndex = reader.childCount(tableId);
+    if (afterRowId !== undefined) {
+      const children = childIdsOf(reader, tableId);
+      const idx = children.indexOf(afterRowId);
+      if (idx >= 0) insertIndex = idx + 1;
+    }
+    const firstCellId =
+      rowChildren.length >= 2 ? rowChildren[1]!.id : newRowId;
+    const step: SpliceChildrenStep = {
+      type: 'SpliceChildren',
+      parentId: tableId,
+      index: insertIndex,
+      deleteCount: 0,
+      insert: [rowSub],
+    };
+    const tx: Transaction = {
+      steps: [step],
+      selectionBefore: store.selection.peek(),
+      selectionAfter: {
+        type: 'nodes',
+        anchorId: firstCellId,
+        focusId: firstCellId,
+        nodeIds: [firstCellId],
+      },
+      label: 'Insert table row',
+      origin: 'json.table.insertRow',
+    };
+    return { tx, newRowId, firstCellId };
+  }
+
+  const pairs = mappingPairsOf(reader, tableId);
+  const usedKeys = new Set(pairs.map((pair) => pair.key));
+  let rowKey: string;
+  const requestedKey = options?.mapRowKey;
+  if (requestedKey !== undefined && requestedKey.length > 0) {
+    if (!usedKeys.has(requestedKey)) {
+      rowKey = requestedKey;
+    } else {
+      let suffix = 1;
+      let candidate = `${requestedKey}_${suffix}`;
+      while (usedKeys.has(candidate)) {
+        suffix++;
+        candidate = `${requestedKey}_${suffix}`;
+      }
+      rowKey = candidate;
+    }
+  } else {
+    let n = pairs.length + 1;
+    let candidate = `row_${n}`;
+    while (usedKeys.has(candidate)) {
+      n++;
+      candidate = `row_${n}`;
+    }
+    rowKey = candidate;
+  }
+
+  let insertIndex = reader.childCount(tableId);
+  if (afterRowId !== undefined) {
+    for (const pair of pairs) {
+      if (pair.valueId === afterRowId || pair.keyId === afterRowId) {
+        insertIndex = pair.childIndex + 2;
+        break;
+      }
+    }
+  }
+  const rowKeySub = allocJsonKeySubtree(store, rowKey);
+  const firstCellId =
+    rowChildren.length >= 2 ? rowChildren[1]!.id : rowKeySub.id;
+  const step: SpliceChildrenStep = {
+    type: 'SpliceChildren',
+    parentId: tableId,
+    index: insertIndex,
+    deleteCount: 0,
+    insert: [rowKeySub, rowSub],
+  };
+  const tx: Transaction = {
+    steps: [step],
+    selectionBefore: store.selection.peek(),
+    selectionAfter: {
+      type: 'nodes',
+      anchorId: firstCellId,
+      focusId: firstCellId,
+      nodeIds: [firstCellId],
+    },
+    label: 'Insert table row',
+    origin: 'json.table.insertRow',
+  };
+  return { tx, newRowId, firstCellId };
+}
+
 export function buildGhostCellInsertTransaction(
   store: DocStore,
   rowId: NodeId,

@@ -3,6 +3,8 @@ import type {
   AtomicChunk,
   FileFingerprint,
   FileFingerprintEvent,
+  LocalPluginEntry,
+  LocalPluginManifest,
   WatchFileOptions,
   WriteAtomicOptions,
   WriteAtomicResult,
@@ -25,6 +27,10 @@ const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'typetree:window:toggleMaximize';
 const WINDOW_CLOSE_CHANNEL = 'typetree:window:close';
 const WINDOW_SET_TITLE_CHANNEL = 'typetree:window:setTitle';
 const WINDOW_SET_DOCUMENT_EDITED_CHANNEL = 'typetree:window:setDocumentEdited';
+const PLUGINS_LIST_CHANNEL = 'typetree:plugins:list';
+const PLUGINS_INSTALL_CHANNEL = 'typetree:plugins:install';
+const PLUGINS_REMOVE_CHANNEL = 'typetree:plugins:remove';
+const PLUGINS_READ_FILE_CHANNEL = 'typetree:plugins:readFile';
 
 export interface ElectronIpcRendererEvent {
   readonly sender: unknown;
@@ -112,11 +118,24 @@ export interface HostWindowBridge {
   setDocumentEdited(edited: boolean): Promise<void>;
 }
 
+export interface HostPluginsBridge {
+  list(): Promise<readonly LocalPluginEntry[]>;
+  install(
+    manifest: LocalPluginManifest,
+    files:
+      | Readonly<Record<string, string | Uint8Array>>
+      | ReadonlyMap<string, string | Uint8Array>,
+  ): Promise<LocalPluginEntry>;
+  remove(id: string): Promise<boolean>;
+  readFile(id: string, relativePath: string): Promise<Uint8Array>;
+}
+
 export interface TypeTreeHostBridge {
   readonly fs: HostFsBridge;
   readonly shell: HostShellBridge;
   readonly watcher: HostWatcherBridge;
   readonly window: HostWindowBridge;
+  readonly plugins?: HostPluginsBridge;
   readonly platform: NodeJS.Platform;
 }
 
@@ -277,11 +296,58 @@ export function createHostBridge(ipcRenderer: ElectronIpcRenderer): TypeTreeHost
     },
   };
 
+  const plugins: HostPluginsBridge = {
+    async list(): Promise<readonly LocalPluginEntry[]> {
+      const result = await ipcRenderer.invoke(PLUGINS_LIST_CHANNEL);
+      if (!Array.isArray(result)) {
+        throw new TypeError('Invalid plugin list returned from host');
+      }
+      return result as readonly LocalPluginEntry[];
+    },
+
+    async install(
+      manifest: LocalPluginManifest,
+      files:
+        | Readonly<Record<string, string | Uint8Array>>
+        | ReadonlyMap<string, string | Uint8Array>,
+    ): Promise<LocalPluginEntry> {
+      const result = await ipcRenderer.invoke(
+        PLUGINS_INSTALL_CHANNEL,
+        manifest,
+        files,
+      );
+      if (typeof result !== 'object' || result === null) {
+        throw new TypeError('Invalid plugin entry returned from host');
+      }
+      return result as LocalPluginEntry;
+    },
+
+    async remove(id: string): Promise<boolean> {
+      const result = await ipcRenderer.invoke(PLUGINS_REMOVE_CHANNEL, id);
+      if (typeof result !== 'boolean') {
+        throw new TypeError('Invalid plugin removal result returned from host');
+      }
+      return result;
+    },
+
+    async readFile(id: string, relativePath: string): Promise<Uint8Array> {
+      const result = await ipcRenderer.invoke(
+        PLUGINS_READ_FILE_CHANNEL,
+        id,
+        relativePath,
+      );
+      if (result instanceof Uint8Array) return result;
+      if (result instanceof ArrayBuffer) return new Uint8Array(result);
+      throw new TypeError('Invalid byte payload returned from host');
+    },
+  };
+
   return {
     fs,
     shell,
     watcher,
     window: windowBridge,
+    plugins,
     platform: process.platform,
   };
 }

@@ -45,6 +45,7 @@ export interface JsonDescriberOptions {
   ) => readonly string[] | undefined;
   readonly rootViewMode?: JsonLensMode;
   readonly tableFilterMatcher?: (tableId: NodeId, rowId: NodeId) => boolean;
+  readonly showTableSummaryRow?: boolean;
 }
 
 export function createJsonNodeDescriber(
@@ -55,10 +56,8 @@ export function createJsonNodeDescriber(
     nodeId: NodeId,
   ): PrimitiveDescriptor => {
     const diagnosticSeverity = options?.diagnosticsByNode?.get(nodeId);
-    const domSlotId = options?.widgetResolver?.(reader, nodeId);
     const diagProp =
       diagnosticSeverity !== undefined ? { diagnosticSeverity } : {};
-    const slotProp = domSlotId !== undefined ? { domSlotId } : {};
 
     if (nodeId === NONE_ID || !reader.exists(nodeId)) {
       return {
@@ -84,7 +83,6 @@ export function createJsonNodeDescriber(
         mono: true,
         editable: true,
         diagnosticSeverity: diagnosticSeverity ?? 'error',
-        ...slotProp,
       };
     }
 
@@ -106,11 +104,12 @@ export function createJsonNodeDescriber(
               diagnosticSeverity: diagnosticSeverity ?? 'warning',
             }
           : diagProp),
-        ...slotProp,
       };
     }
 
     if (reader.kind(nodeId) === NodeKind.Scalar) {
+      const domSlotId = options?.widgetResolver?.(reader, nodeId);
+      const slotProp = domSlotId !== undefined ? { domSlotId } : {};
       const sub = reader.subKind(nodeId);
       switch (sub) {
         case ScalarSubKind.Null:
@@ -137,6 +136,7 @@ export function createJsonNodeDescriber(
             editable: true,
             ...diagProp,
             ...slotProp,
+            ...(domSlotId === undefined ? { booleanPill: true } : {}),
           };
         case ScalarSubKind.Number:
         case ScalarSubKind.BigInt:
@@ -177,10 +177,13 @@ export function createJsonNodeDescriber(
         ? options.rootViewMode
         : 'auto');
 
-    const schemaCols = options?.schemaColumnsResolver?.(reader, nodeId);
     const tableFilterMatcher = options?.tableFilterMatcher;
-    const buildTableMeta = () =>
-      buildJsonDataTableMeta(reader, nodeId, {
+    const buildTableMeta = (collapsed: boolean) => {
+      const schemaCols = options?.schemaColumnsResolver?.(reader, nodeId);
+      const includeSummaryRow = collapsed
+        ? false
+        : options?.showTableSummaryRow;
+      return buildJsonDataTableMeta(reader, nodeId, {
         ...(options?.viewState !== undefined
           ? { viewState: options.viewState }
           : {}),
@@ -191,10 +194,13 @@ export function createJsonNodeDescriber(
                 tableFilterMatcher(nodeId, rowId),
             }
           : {}),
+        ...(includeSummaryRow !== undefined ? { includeSummaryRow } : {}),
       });
+    };
 
     if (isJsonObject(reader, nodeId)) {
-      if (reader.childCount(nodeId) === 0) {
+      const childCount = reader.childCount(nodeId);
+      if (childCount === 0) {
         return {
           nodeId,
           surface: 'placeholder',
@@ -205,26 +211,33 @@ export function createJsonNodeDescriber(
           mono: true,
           editable: false,
           ...diagProp,
-          ...slotProp,
         };
       }
-      if (domSlotId !== undefined) {
-        return {
-          nodeId,
-          surface: 'none',
-          decor: 'hint-bar',
-          hue: 'cyan',
-          domSlotId,
-          ...diagProp,
-        };
-      }
+      const collapsed = options?.viewState?.isCollapsed(nodeId) === true;
       const mode = resolveMode(nodeId);
       const useTable =
         mode === 'table' ||
         (mode === 'auto' &&
           detectTabularKind(reader, nodeId) === 'homogeneous-map');
       if (useTable) {
-        const tableMeta = buildTableMeta();
+        const tableMeta = buildTableMeta(collapsed);
+        if (collapsed) {
+          const dataColCount = tableMeta.columns.filter(
+            (c) => !c.isExtra,
+          ).length;
+          return {
+            nodeId,
+            surface: 'none',
+            decor: 'hint-bar',
+            hue: 'cyan',
+            container: 'data-table',
+            tableMeta,
+            collapsible: true,
+            collapsed: true,
+            collapsedSummary: `[ ${tableMeta.totalRows} rows · ${dataColCount} cols ]`,
+            ...diagProp,
+          };
+        }
         return {
           nodeId,
           surface: 'none',
@@ -232,6 +245,20 @@ export function createJsonNodeDescriber(
           hue: 'cyan',
           container: 'data-table',
           tableMeta,
+          collapsible: true,
+          ...diagProp,
+        };
+      }
+      if (collapsed) {
+        return {
+          nodeId,
+          surface: 'none',
+          decor: 'hint-bar',
+          hue: 'cyan',
+          container: 'kv-grid',
+          collapsible: true,
+          collapsed: true,
+          collapsedSummary: `{ ${Math.floor(childCount / 2)} keys }`,
           ...diagProp,
         };
       }
@@ -241,12 +268,14 @@ export function createJsonNodeDescriber(
         decor: 'hint-bar',
         hue: 'cyan',
         container: 'kv-grid',
+        collapsible: true,
         ...diagProp,
       };
     }
 
     if (isJsonArray(reader, nodeId)) {
-      if (reader.childCount(nodeId) === 0) {
+      const childCount = reader.childCount(nodeId);
+      if (childCount === 0) {
         return {
           nodeId,
           surface: 'placeholder',
@@ -257,25 +286,32 @@ export function createJsonNodeDescriber(
           mono: true,
           editable: false,
           ...diagProp,
-          ...slotProp,
         };
       }
-      if (domSlotId !== undefined) {
-        return {
-          nodeId,
-          surface: 'none',
-          decor: 'sbracket',
-          hue: 'purple',
-          domSlotId,
-          ...diagProp,
-        };
-      }
+      const collapsed = options?.viewState?.isCollapsed(nodeId) === true;
       const mode = resolveMode(nodeId);
       const useTable =
         mode === 'table' ||
         (mode === 'auto' && detectTabularKind(reader, nodeId) === 'object-array');
       if (useTable) {
-        const tableMeta = buildTableMeta();
+        const tableMeta = buildTableMeta(collapsed);
+        if (collapsed) {
+          const dataColCount = tableMeta.columns.filter(
+            (c) => !c.isExtra,
+          ).length;
+          return {
+            nodeId,
+            surface: 'none',
+            decor: 'sbracket',
+            hue: 'purple',
+            container: 'data-table',
+            tableMeta,
+            collapsible: true,
+            collapsed: true,
+            collapsedSummary: `[ ${tableMeta.totalRows} rows · ${dataColCount} cols ]`,
+            ...diagProp,
+          };
+        }
         return {
           nodeId,
           surface: 'none',
@@ -283,12 +319,28 @@ export function createJsonNodeDescriber(
           hue: 'purple',
           container: 'data-table',
           tableMeta,
+          collapsible: true,
           ...diagProp,
         };
       }
       const columns =
         options?.viewState?.getMatrixColumns(nodeId) ??
         computeAutoMatrixColumns(reader, nodeId);
+      if (collapsed) {
+        return {
+          nodeId,
+          surface: 'none',
+          decor: 'sbracket',
+          hue: 'purple',
+          container: 'matrix-grid',
+          columns,
+          scalableRight: true,
+          collapsible: true,
+          collapsed: true,
+          collapsedSummary: `[ ${childCount} items ]`,
+          ...diagProp,
+        };
+      }
       return {
         nodeId,
         surface: 'none',
@@ -297,6 +349,7 @@ export function createJsonNodeDescriber(
         container: 'matrix-grid',
         columns,
         scalableRight: true,
+        collapsible: true,
         ...diagProp,
       };
     }
@@ -310,7 +363,6 @@ export function createJsonNodeDescriber(
       text: '∅',
       mono: true,
       ...diagProp,
-      ...slotProp,
     };
   };
 }

@@ -29,6 +29,7 @@ import {
   JSON_WIDGET_DATETIME,
   JSON_WIDGET_ENUM,
   JSON_WIDGET_MULTILINE,
+  JSON_WIDGET_SLIDER,
   JSON_WIDGET_STYLE_CSS,
   JSON_WIDGET_URL,
   JsonSchemaValidator,
@@ -41,9 +42,14 @@ import {
   TSCONFIG_JSON_SCHEMA_URI,
   buildDefaultSkeletonFromSchema,
   buildSwitchVariantTransaction,
+  buildVariantSwitchTransaction,
+  createCachedJsonSchemaProvider,
   createJsonAtomicWidgetSlots,
+  createJsonDomSlotDescriptors,
   createJsonSchemaProvider,
+  createSchemaResolutionCache,
   createSharedWidgetStyleSheet,
+  describeSchemaVariants,
   detectDocumentSchemaUri,
   detectJsonSchemaDraft,
   getMissingRequiredKeys,
@@ -52,6 +58,7 @@ import {
   resolveJsonPointerInSchema,
   resolveNodeByJsonPointer,
   resolveSchemaAtNode,
+  schemaHasWidgets,
   selectWidgetForSchemaType,
   validateBuiltinFormat,
   type JsonWidgetCallbacks,
@@ -311,14 +318,19 @@ type MockListener = (event: MockEvent) => void;
 class MockEvent {
   readonly type: string;
   readonly bubbles: boolean;
+  readonly key: string;
   target: MockElement | null = null;
   currentTarget: MockElement | null = null;
   propagationStopped = false;
   defaultPrevented = false;
 
-  constructor(type: string, options?: { readonly bubbles?: boolean }) {
+  constructor(
+    type: string,
+    options?: { readonly bubbles?: boolean; readonly key?: string },
+  ) {
     this.type = type;
     this.bubbles = options?.bubbles ?? true;
+    this.key = options?.key ?? '';
   }
 
   stopPropagation(): void {
@@ -344,13 +356,61 @@ class MockElement {
   value = '';
   selectedIndex = -1;
   type = '';
+  hidden = false;
+  tabIndex = 0;
   readonly attributes: Record<string, string> = {};
+  readonly classList = {
+    add: (...tokens: string[]): void => {
+      const classes = new Set(
+        this.className.split(/\s+/).filter((token) => token.length > 0),
+      );
+      for (const token of tokens) {
+        if (token.length > 0) classes.add(token);
+      }
+      this.className = [...classes].join(' ');
+    },
+    remove: (...tokens: string[]): void => {
+      const removeSet = new Set(tokens);
+      this.className = this.className
+        .split(/\s+/)
+        .filter(
+          (token) => token.length > 0 && !removeSet.has(token),
+        )
+        .join(' ');
+    },
+    toggle: (token: string, force?: boolean): boolean => {
+      const classes = new Set(
+        this.className.split(/\s+/).filter((entry) => entry.length > 0),
+      );
+      const shouldHave = force ?? !classes.has(token);
+      if (shouldHave) classes.add(token);
+      else classes.delete(token);
+      this.className = [...classes].join(' ');
+      return shouldHave;
+    },
+    contains: (token: string): boolean =>
+      this.className
+        .split(/\s+/)
+        .filter((entry) => entry.length > 0)
+        .includes(token),
+  };
+  private _innerHTML = '';
   private _textContent = '';
   private readonly _listeners = new Map<string, Set<MockListener>>();
 
   constructor(ownerDocument: MockDocument, tagName: string) {
     this.ownerDocument = ownerDocument;
     this.tagName = tagName.toUpperCase();
+  }
+
+  get innerHTML(): string {
+    return this._innerHTML;
+  }
+
+  set innerHTML(next: string) {
+    this._innerHTML = next;
+    for (const child of this.children) child.parentNode = null;
+    this.children.length = 0;
   }
 
   get textContent(): string {
@@ -377,6 +437,19 @@ class MockElement {
   getAttribute(name: string): string | null {
     return this.attributes[name] ?? null;
   }
+
+  removeAttribute(name: string): void {
+    delete this.attributes[name];
+    if (name === 'type') this.type = '';
+  }
+
+  append(...nodes: readonly MockElement[]): void {
+    for (const node of nodes) this.appendChild(node);
+  }
+
+  focus(): void {}
+  blur(): void {}
+  select(): void {}
 
   appendChild(child: MockElement): MockElement {
     if (child.parentNode !== null) child.parentNode.removeChild(child);
@@ -520,6 +593,28 @@ interface WidgetHarness {
   readonly openMultiline: NodeId[];
 }
 
+function createStubPortal(): NonNullable<JsonWidgetCallbacks['portal']> {
+  const handle = {
+    id: 'stub-portal',
+    panelEl: {} as HTMLElement,
+    isOpen: false,
+    reposition(): void {},
+    close(): void {},
+    dispose(): void {},
+  };
+  return {
+    rootEl: null,
+    open() {
+      return handle;
+    },
+    closeAll(): void {},
+    containsOwnedNode() {
+      return false;
+    },
+    dispose(): void {},
+  };
+}
+
 function createWidgetCallbacks(
   evaluatedByNode: ReadonlyMap<NodeId, EvaluatedJsonType>,
 ): WidgetHarness {
@@ -541,6 +636,7 @@ function createWidgetCallbacks(
     getEvaluatedType(_reader, nodeId) {
       return evaluatedByNode.get(nodeId) ?? null;
     },
+    portal: createStubPortal(),
   };
   return { callbacks, commits, openUrls, openMultiline };
 }
@@ -1259,6 +1355,159 @@ describe('JsonSchemaValidator — draft 2020-12, drafts 07/06/04, 2019-09, forma
     expect(issue?.message).toContain(
       'https://example.invalid/defs/user.schema.json',
     );
+  });
+
+  it('weakCache returns O(1) identity hits without rehashing while deep-cloned schemas hit the structural LRU', () => {
+    const rawSchema: Record<string, unknown> = {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      required: ['name'],
+      properties: {
+        name: { type: 'string', minLength: 1 },
+        count: { type: 'number', minimum: 0 },
+      },
+    };
+    let getCount = 0;
+    const proxySchema = new Proxy(rawSchema, {
+      get(target, property, receiver) {
+        getCount += 1;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+
+    const validator = new JsonSchemaValidator({ maxCacheEntries: 8 });
+    const validate = validator.compile(proxySchema);
+    expect(getCount).toBeGreaterThan(0);
+    expect(validate({ name: 'ok', count: 1 })).toBe(true);
+    expect(validate({ name: '', count: 1 })).toBe(false);
+    expect(validate({ name: 'ok', count: -1 })).toBe(false);
+
+    getCount = 0;
+    for (let i = 0; i < 10; i += 1) {
+      const hit = validator.compile(proxySchema);
+      expect(hit).toBe(validate);
+      expect(getCount).toBe(0);
+    }
+
+    const clonedUnknown: unknown = JSON.parse(JSON.stringify(rawSchema));
+    const clonedSchema = requireRecord(clonedUnknown, 'cloned schema');
+    expect(validator.compile(clonedSchema)).toBe(validate);
+  });
+
+  it('populates quick-fix metadata on SchemaValidationIssue for required, additionalProperties, enum, const, type, and union type', () => {
+    const schema: Record<string, unknown> = {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      required: ['name', 'theme'],
+      additionalProperties: false,
+      properties: {
+        name: { type: 'string' },
+        theme: { type: 'string', enum: ['dark', 'light'] },
+        fixed: { type: 'string', const: 'only' },
+        count: { type: 'number' },
+        label: { type: ['string', 'null'] },
+        extra: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            allowed: { type: 'string' },
+          },
+        },
+      },
+    };
+    const store = createJsonDocStore({
+      theme: 'neon',
+      fixed: 'wrong',
+      count: 'not-a-number',
+      label: 5,
+      extra: { unexpected: true },
+      rogue: 1,
+    });
+    const reader = store.reader;
+    const issues = new JsonSchemaValidator().validateDocument(reader, schema);
+    expect(issues).toHaveLength(7);
+
+    const requiredIssue = issues.find((issue) => issue.code === 'required');
+    expect(requiredIssue).toBeDefined();
+    expect(requiredIssue).toMatchObject({
+      code: 'required',
+      missingKey: 'name',
+      instancePath: '',
+      nodeId: reader.rootId,
+    });
+    expect(requiredIssue?.additionalKey).toBeUndefined();
+    expect(requiredIssue?.allowedValues).toBeUndefined();
+    expect(requiredIssue?.expectedType).toBeUndefined();
+
+    const rootAdditionalIssue = issues.find(
+      (issue) =>
+        issue.code === 'additionalProperties' &&
+        issue.additionalKey === 'rogue',
+    );
+    expect(rootAdditionalIssue).toBeDefined();
+    expect(rootAdditionalIssue).toMatchObject({
+      code: 'additionalProperties',
+      additionalKey: 'rogue',
+      instancePath: '',
+      nodeId: findNodeAt(reader, '/rogue'),
+    });
+    expect(rootAdditionalIssue?.missingKey).toBeUndefined();
+
+    const nestedAdditionalIssue = issues.find(
+      (issue) =>
+        issue.code === 'additionalProperties' &&
+        issue.additionalKey === 'unexpected',
+    );
+    expect(nestedAdditionalIssue).toBeDefined();
+    expect(nestedAdditionalIssue).toMatchObject({
+      code: 'additionalProperties',
+      additionalKey: 'unexpected',
+      instancePath: '/extra',
+      nodeId: findNodeAt(reader, '/extra/unexpected'),
+    });
+
+    const enumIssue = issues.find((issue) => issue.code === 'enum');
+    expect(enumIssue).toBeDefined();
+    expect(enumIssue).toMatchObject({
+      code: 'enum',
+      allowedValues: ['dark', 'light'],
+      instancePath: '/theme',
+      nodeId: findNodeAt(reader, '/theme'),
+    });
+    expect(enumIssue?.missingKey).toBeUndefined();
+
+    const constIssue = issues.find((issue) => issue.code === 'const');
+    expect(constIssue).toBeDefined();
+    expect(constIssue).toMatchObject({
+      code: 'const',
+      allowedValues: ['only'],
+      instancePath: '/fixed',
+      nodeId: findNodeAt(reader, '/fixed'),
+    });
+
+    const numberTypeIssue = issues.find(
+      (issue) =>
+        issue.code === 'type' && issue.instancePath === '/count',
+    );
+    expect(numberTypeIssue).toBeDefined();
+    expect(numberTypeIssue).toMatchObject({
+      code: 'type',
+      expectedType: 'number',
+      instancePath: '/count',
+      nodeId: findNodeAt(reader, '/count'),
+    });
+
+    const unionTypeIssue = issues.find(
+      (issue) =>
+        issue.code === 'type' && issue.instancePath === '/label',
+    );
+    expect(unionTypeIssue).toBeDefined();
+    expect(unionTypeIssue).toMatchObject({
+      code: 'type',
+      expectedType: 'string | null',
+      instancePath: '/label',
+      nodeId: findNodeAt(reader, '/label'),
+    });
   });
 });
 
@@ -2112,6 +2361,887 @@ describe('Path resolver — lazy <1ms resolution, $ref/allOf/if/oneOf, skeletons
       inferTableColumnsFromSchema(tableSchema, reader, NONE_ID),
     ).toBeUndefined();
   });
+
+  it('schemaHasWidgets detects widget triggers, memoizes via WeakMap, and handles cycles safely', () => {
+    expect(schemaHasWidgets(null)).toBe(false);
+    expect(schemaHasWidgets({ type: 'object' })).toBe(false);
+    expect(schemaHasWidgets({ type: 'string' })).toBe(false);
+    expect(schemaHasWidgets({ type: 'number' })).toBe(false);
+    expect(schemaHasWidgets({ type: 'number', minimum: 0 })).toBe(false);
+    expect(
+      schemaHasWidgets({ type: 'number', minimum: 0, maximum: 50_000 }),
+    ).toBe(false);
+    expect(schemaHasWidgets({ type: 'string', enum: [] })).toBe(false);
+    expect(schemaHasWidgets({ type: 'string', enum: ['a'] })).toBe(true);
+
+    for (const format of [
+      'color',
+      'hex-color',
+      'date-time',
+      'date',
+      'uri',
+      'url',
+    ]) {
+      expect(
+        schemaHasWidgets({ type: 'string', format }),
+        `${format} should trigger a widget`,
+      ).toBe(true);
+    }
+    for (const format of ['email', 'uuid', 'ipv4']) {
+      expect(
+        schemaHasWidgets({ type: 'string', format }),
+        `${format} should not trigger a widget`,
+      ).toBe(false);
+    }
+
+    expect(
+      schemaHasWidgets({
+        type: 'string',
+        'x-typetree': { widget: 'multiline' },
+      }),
+    ).toBe(true);
+    expect(
+      schemaHasWidgets({
+        type: 'number',
+        'x-typetree': { widget: 'slider' },
+      }),
+    ).toBe(true);
+    expect(
+      schemaHasWidgets({ type: 'number', minimum: 0, maximum: 100 }),
+    ).toBe(true);
+    expect(
+      schemaHasWidgets({
+        type: 'object',
+        examples: [{ format: 'color' }],
+      }),
+    ).toBe(false);
+    expect(
+      schemaHasWidgets({
+        type: 'object',
+        properties: {
+          child: { type: 'string', format: 'color' },
+        },
+      }),
+    ).toBe(true);
+
+    const cyclic: Record<string, unknown> = {
+      type: 'object',
+      properties: {},
+    };
+    const cyclicProps = cyclic['properties'] as Record<string, unknown>;
+    cyclicProps['self'] = cyclic;
+    expect(schemaHasWidgets(cyclic)).toBe(false);
+
+    const cyclicWidget: Record<string, unknown> = {
+      type: 'object',
+      properties: {},
+    };
+    const cyclicWidgetProps = cyclicWidget['properties'] as Record<
+      string,
+      unknown
+    >;
+    cyclicWidgetProps['self'] = cyclicWidget;
+    cyclicWidgetProps['leaf'] = { format: 'color' };
+    expect(schemaHasWidgets(cyclicWidget)).toBe(true);
+
+    const target: Record<string, unknown> = {
+      type: 'number',
+      minimum: 0,
+      maximum: 100,
+    };
+    let getCount = 0;
+    const proxy = new Proxy(target, {
+      get(value, property, receiver) {
+        getCount += 1;
+        return Reflect.get(value, property, receiver);
+      },
+    });
+    expect(schemaHasWidgets(proxy)).toBe(true);
+    expect(getCount).toBeGreaterThan(0);
+    getCount = 0;
+    expect(schemaHasWidgets(proxy)).toBe(true);
+    expect(getCount).toBe(0);
+
+    expect(schemaHasWidgets(SERVICES_WORKBENCH_SCHEMA)).toBe(true);
+  });
+
+  it('createSchemaResolutionCache matches resolveSchemaAtNode across root, nested, array, $ref, allOf, conditionals, oneOf, keys, escaped pointers, and NONE_ID', () => {
+    const sharedSchema: Record<string, unknown> = {
+      type: 'object',
+      properties: {
+        deep: { type: 'boolean' },
+      },
+    };
+    const schema: Record<string, unknown> = {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      $id: 'https://example.com/resolution-cache-parity.json',
+      type: 'object',
+      required: ['kind'],
+      properties: {
+        kind: { type: 'string', enum: ['a', 'b'] },
+        plain: { type: 'string' },
+        nested: {
+          type: 'object',
+          properties: {
+            value: { type: 'number', minimum: 0 },
+            arr: { type: 'array', items: { type: 'string' } },
+          },
+        },
+        refProp: { $ref: '#/$defs/Shared' },
+        'a/b': { type: 'string' },
+        'm~n': { type: 'number' },
+        composed: {
+          allOf: [
+            {
+              type: 'object',
+              required: ['x'],
+              properties: { x: { type: 'string' } },
+            },
+            {
+              properties: {
+                y: { type: 'number', minimum: 1, maximum: 10 },
+              },
+            },
+          ],
+        },
+      },
+      if: {
+        required: ['kind'],
+        properties: { kind: { const: 'a' } },
+      },
+      then: {
+        properties: { alpha: { type: 'string' } },
+      },
+      else: {
+        properties: { beta: { type: 'number' } },
+      },
+      oneOf: [
+        {
+          title: 'A',
+          type: 'object',
+          required: ['kind', 'alpha'],
+          properties: {
+            kind: { const: 'a' },
+            alpha: { type: 'string' },
+            shared: { type: 'string' },
+          },
+        },
+        {
+          title: 'B',
+          type: 'object',
+          required: ['kind', 'beta'],
+          properties: {
+            kind: { const: 'b' },
+            beta: { type: 'number' },
+            shared: { type: 'string' },
+          },
+        },
+      ],
+      $defs: { Shared: sharedSchema },
+    };
+    const store = createJsonDocStore({
+      kind: 'a',
+      plain: 'x',
+      alpha: 'hi',
+      shared: 's',
+      nested: { value: 3, arr: ['one', 'two'] },
+      refProp: { deep: true },
+      'a/b': 'slash',
+      'm~n': 7,
+      composed: { x: 'cx', y: 5 },
+    });
+    const reader = store.reader;
+    const cache = createSchemaResolutionCache(schema);
+    expect(cache.rootSchema).toBe(schema);
+
+    const pointers = [
+      '',
+      '/kind',
+      '/plain',
+      '/nested',
+      '/nested/value',
+      '/nested/arr',
+      '/nested/arr/0',
+      '/nested/arr/1',
+      '/refProp',
+      '/refProp/deep',
+      '/composed',
+      '/composed/x',
+      '/composed/y',
+      '/a~1b',
+      '/m~0n',
+      '/alpha',
+    ];
+    for (const pointer of pointers) {
+      const nodeId = findNodeAt(reader, pointer);
+      expect(
+        cache.resolveAtNode(reader, nodeId),
+        `parity at ${pointer}`,
+      ).toEqual(resolveSchemaAtNode(reader, schema, nodeId));
+    }
+
+    const plainPair = mappingPairsOf(reader, reader.rootId).find(
+      (pair) => pair.key === 'plain',
+    );
+    if (plainPair === undefined) throw new Error('Missing plain key pair');
+    expect((reader.flags(plainPair.keyId) & FLAG_IS_KEY) !== 0).toBe(true);
+    expect(cache.resolveAtNode(reader, plainPair.keyId)).toEqual(
+      resolveSchemaAtNode(reader, schema, plainPair.keyId),
+    );
+    expect(cache.resolveAtNode(reader, plainPair.keyId)?.pointer).toBe(
+      '/plain',
+    );
+
+    expect(cache.resolveAtNode(reader, NONE_ID)).toBeNull();
+    expect(resolveSchemaAtNode(reader, schema, NONE_ID)).toBeNull();
+
+    const nestedValueId = findNodeAt(reader, '/nested/value');
+    const firstCached = cache.resolveAtNode(reader, nestedValueId);
+    expect(firstCached).not.toBeNull();
+    expect(cache.resolveAtNode(reader, nestedValueId)).toBe(firstCached);
+  });
+
+  it('createSchemaResolutionCache invalidates on document revision, explicit clear, and reader swaps', () => {
+    const conditionalStore = createJsonDocStore({
+      kind: 'a',
+      alpha: 'hello',
+      beta: 5,
+    });
+    const cache = createSchemaResolutionCache(CONDITIONAL_SCHEMA);
+    const reader = conditionalStore.reader;
+    const before = cache.resolveAtNode(reader, reader.rootId);
+    expect(before?.requiredKeys).toEqual(['kind', 'alpha']);
+    expect(before?.properties?.['alpha']).toBeDefined();
+    expect(before?.properties?.['beta']).toBeUndefined();
+
+    const revBefore = reader.rev;
+    setScalar(
+      conditionalStore,
+      findNodeAt(reader, '/kind'),
+      encodeJsonStringLiteral('b'),
+      ScalarSubKind.String,
+    );
+    expect(reader.rev).toBeGreaterThan(revBefore);
+    const after = cache.resolveAtNode(reader, reader.rootId);
+    expect(after?.requiredKeys).toEqual(['kind', 'beta']);
+    expect(after?.properties?.['alpha']).toBeUndefined();
+    expect(after?.properties?.['beta']).toBeDefined();
+
+    const cachedBeforeClear = cache.resolveAtNode(reader, reader.rootId);
+    expect(cachedBeforeClear).toBe(after);
+    cache.clear();
+    const cachedAfterClear = cache.resolveAtNode(reader, reader.rootId);
+    expect(cachedAfterClear).toEqual(cachedBeforeClear);
+    expect(cachedAfterClear).not.toBe(cachedBeforeClear);
+
+    const storeA = createJsonDocStore({ kind: 'a', alpha: 'hello', beta: 5 });
+    const storeB = createJsonDocStore({ kind: 'b', alpha: 'hello', beta: 5 });
+    expect(storeA.reader.rev).toBe(storeB.reader.rev);
+    const swapCache = createSchemaResolutionCache(CONDITIONAL_SCHEMA);
+    const evalA = swapCache.resolveAtNode(storeA.reader, storeA.reader.rootId);
+    expect(evalA?.requiredKeys).toEqual(['kind', 'alpha']);
+    const evalB = swapCache.resolveAtNode(storeB.reader, storeB.reader.rootId);
+    expect(evalB?.requiredKeys).toEqual(['kind', 'beta']);
+    expect(evalB?.properties?.['alpha']).toBeUndefined();
+  });
+
+  it('createSchemaResolutionCache resolves 1,000 service rows and 5,000+ cells within 500ms', () => {
+    const statuses = ['healthy', 'degraded', 'down', 'maintenance'] as const;
+    const tiers = ['edge', 'core', 'batch'] as const;
+    const services = Array.from({ length: 1000 }, (_, index) => ({
+      id: `svc-${index}`,
+      service: `service-${index}`,
+      status: statuses[index % statuses.length],
+      latencyMs: index,
+      tier: tiers[index % tiers.length],
+    }));
+    const store = createJsonDocStore({
+      name: 'Scale Workbench',
+      version: '1.0.0',
+      services,
+    });
+    const reader = store.reader;
+    const servicesId = findNodeAt(reader, '/services');
+    const rowIds = Array.from(reader.childrenOf(servicesId));
+    expect(rowIds).toHaveLength(1000);
+
+    const cellKeys = ['id', 'service', 'status', 'latencyMs', 'tier'] as const;
+    const rows = rowIds.map((rowId) => {
+      const byKey = new Map<string, NodeId>();
+      for (const pair of mappingPairsOf(reader, rowId)) {
+        byKey.set(pair.key, pair.valueId);
+      }
+      const getCell = (key: string): NodeId => {
+        const id = byKey.get(key);
+        if (id === undefined) throw new Error(`Missing cell ${key}`);
+        return id;
+      };
+      return {
+        rowId,
+        cellIds: cellKeys.map((key) => getCell(key)),
+        statusId: getCell('status'),
+        latencyId: getCell('latencyMs'),
+      };
+    });
+
+    let resolvedRows = 0;
+    let resolvedCells = 0;
+    let nullCells = 0;
+    const statusResults: Array<EvaluatedJsonType | null> = [];
+    const latencyResults: Array<EvaluatedJsonType | null> = [];
+
+    const started = performance.now();
+    const cache = createSchemaResolutionCache(SERVICES_WORKBENCH_SCHEMA);
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (row === undefined) continue;
+      const rowEval = cache.resolveAtNode(reader, row.rowId);
+      if (rowEval !== null) resolvedRows += 1;
+      for (let c = 0; c < row.cellIds.length; c += 1) {
+        const cellId = row.cellIds[c];
+        if (cellId === undefined) continue;
+        const cellEval = cache.resolveAtNode(reader, cellId);
+        if (cellEval === null) {
+          nullCells += 1;
+        } else {
+          resolvedCells += 1;
+        }
+        if (c === 2) statusResults.push(cellEval);
+        if (c === 3) latencyResults.push(cellEval);
+      }
+    }
+    const elapsedMs = performance.now() - started;
+
+    expect(resolvedRows).toBe(1000);
+    expect(resolvedCells).toBe(5000);
+    expect(nullCells).toBe(0);
+    expect(elapsedMs, `resolution took ${elapsedMs.toFixed(2)}ms`).toBeLessThan(
+      500,
+    );
+
+    for (let i = 0; i < 1000; i += 1) {
+      const statusEval = statusResults[i];
+      expect(statusEval, `status eval row ${i}`).not.toBeNull();
+      expect(statusEval?.enumValues).toEqual([
+        'healthy',
+        'degraded',
+        'down',
+        'maintenance',
+      ]);
+      expect(statusEval?.pointer).toBe(`/services/${i}/status`);
+
+      const latencyEval = latencyResults[i];
+      expect(latencyEval, `latency eval row ${i}`).not.toBeNull();
+      expect(latencyEval?.minimum).toBe(0);
+      expect(latencyEval?.pointer).toBe(`/services/${i}/latencyMs`);
+    }
+  });
+
+  it('describeSchemaVariants describes titles, discriminator hints, anyOf/primitive branches, matchesCurrent, and non-variant nodes', () => {
+    const httpStore = createJsonDocStore({
+      kind: 'http',
+      url: 'https://api.example.com',
+      method: 'POST',
+    });
+    const httpVariants = describeSchemaVariants(
+      httpStore.reader,
+      TRANSPORT_ROOT_SCHEMA,
+      httpStore.reader.rootId,
+    );
+    expect(httpVariants).toHaveLength(2);
+    expect(httpVariants[0]).toMatchObject({
+      index: 0,
+      kind: 'oneOf',
+      title: 'HTTP transport',
+      discriminatorHint: 'kind: "http"',
+      matchesCurrent: true,
+    });
+    expect(httpVariants[1]).toMatchObject({
+      index: 1,
+      kind: 'oneOf',
+      title: 'gRPC transport',
+      discriminatorHint: 'kind: "grpc"',
+      matchesCurrent: false,
+    });
+    expect(httpVariants[0]?.schema['title']).toBe('HTTP transport');
+    expect(httpVariants[1]?.schema['title']).toBe('gRPC transport');
+
+    const grpcStore = createJsonDocStore({
+      kind: 'grpc',
+      host: 'api.internal',
+      port: 443,
+    });
+    const grpcVariants = describeSchemaVariants(
+      grpcStore.reader,
+      TRANSPORT_ROOT_SCHEMA,
+      grpcStore.reader.rootId,
+    );
+    expect(grpcVariants.map((variant) => variant.matchesCurrent)).toEqual([
+      false,
+      true,
+    ]);
+
+    const unnamedSchema: Record<string, unknown> = {
+      oneOf: [
+        {
+          type: 'object',
+          required: ['kind'],
+          properties: {
+            kind: { const: 'alpha' },
+            value: { type: 'string' },
+          },
+        },
+        {
+          type: 'object',
+          required: ['kind'],
+          properties: {
+            kind: { const: 'beta' },
+            value: { type: 'number' },
+          },
+        },
+      ],
+    };
+    const alphaStore = createJsonDocStore({ kind: 'alpha', value: 'hello' });
+    const alphaVariants = describeSchemaVariants(
+      alphaStore.reader,
+      unnamedSchema,
+      alphaStore.reader.rootId,
+    );
+    expect(alphaVariants.map((variant) => variant.title)).toEqual([
+      'kind: "alpha"',
+      'kind: "beta"',
+    ]);
+    expect(alphaVariants.map((variant) => variant.discriminatorHint)).toEqual([
+      'kind: "alpha"',
+      'kind: "beta"',
+    ]);
+    expect(alphaVariants.map((variant) => variant.matchesCurrent)).toEqual([
+      true,
+      false,
+    ]);
+
+    const anyOfSchema: Record<string, unknown> = {
+      anyOf: [{ title: 'Text', type: 'string' }, { type: 'number' }],
+    };
+    const anyStore = createJsonDocStore('hello');
+    const anyVariants = describeSchemaVariants(
+      anyStore.reader,
+      anyOfSchema,
+      anyStore.reader.rootId,
+    );
+    expect(anyVariants).toHaveLength(2);
+    expect(anyVariants[0]).toMatchObject({
+      index: 0,
+      kind: 'anyOf',
+      title: 'Text',
+      matchesCurrent: true,
+    });
+    expect(anyVariants[1]).toMatchObject({
+      index: 1,
+      kind: 'anyOf',
+      title: 'number',
+      matchesCurrent: false,
+    });
+
+    const primitiveSchema: Record<string, unknown> = {
+      oneOf: [{ type: 'string' }, { type: 'array' }],
+    };
+    const stringStore = createJsonDocStore('hello');
+    const stringVariants = describeSchemaVariants(
+      stringStore.reader,
+      primitiveSchema,
+      stringStore.reader.rootId,
+    );
+    expect(stringVariants.map((variant) => variant.title)).toEqual([
+      'string',
+      'array',
+    ]);
+    expect(stringVariants.map((variant) => variant.matchesCurrent)).toEqual([
+      true,
+      false,
+    ]);
+    const arrayStore = createJsonDocStore([1, 2]);
+    const arrayVariants = describeSchemaVariants(
+      arrayStore.reader,
+      primitiveSchema,
+      arrayStore.reader.rootId,
+    );
+    expect(arrayVariants.map((variant) => variant.matchesCurrent)).toEqual([
+      false,
+      true,
+    ]);
+
+    const plainSchema: Record<string, unknown> = {
+      type: 'object',
+      properties: { name: { type: 'string' } },
+    };
+    const plainStore = createJsonDocStore({ name: 'x' });
+    expect(
+      describeSchemaVariants(
+        plainStore.reader,
+        plainSchema,
+        plainStore.reader.rootId,
+      ),
+    ).toEqual([]);
+    expect(
+      describeSchemaVariants(
+        plainStore.reader,
+        plainSchema,
+        findNodeAt(plainStore.reader, '/name'),
+      ),
+    ).toEqual([]);
+    expect(
+      describeSchemaVariants(plainStore.reader, plainSchema, NONE_ID),
+    ).toEqual([]);
+  });
+
+  it('buildVariantSwitchTransaction preserves compatible fields, drops or resets incompatible fields, updates discriminators, and supports undo/redo', () => {
+    const rollingVariant: Record<string, unknown> = {
+      title: 'RollingDeployment',
+      type: 'object',
+      required: ['strategy', 'region', 'maxSurge'],
+      additionalProperties: false,
+      properties: {
+        strategy: { type: 'string', const: 'rolling' },
+        region: { type: 'string', default: 'us-east-1' },
+        tags: { type: 'array', items: { type: 'string' } },
+        retries: { type: 'number', default: 3 },
+        maxSurge: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 100,
+          default: 25,
+        },
+      },
+    };
+    const canaryVariant: Record<string, unknown> = {
+      title: 'CanaryDeployment',
+      type: 'object',
+      required: ['strategy', 'region', 'trafficPercent'],
+      additionalProperties: false,
+      properties: {
+        strategy: { type: 'string', const: 'canary' },
+        region: { type: 'string', default: 'us-east-1' },
+        tags: { type: 'array', items: { type: 'string' } },
+        retries: { type: 'number', default: 3 },
+        trafficPercent: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 100,
+          default: 15,
+        },
+      },
+    };
+    const variantSchema: Record<string, unknown> = {
+      oneOf: [rollingVariant, canaryVariant],
+    };
+
+    const store = createJsonDocStore({
+      deployment: {
+        strategy: 'rolling',
+        region: 'eu-west-1',
+        tags: ['a', 'b'],
+        retries: 4,
+        maxSurge: 25,
+      },
+    });
+    const reader = store.reader;
+    const deploymentId = findNodeAt(reader, '/deployment');
+    const originalRoot = materializeJsonValue(reader, reader.rootId);
+    const tx = buildVariantSwitchTransaction(
+      store,
+      deploymentId,
+      canaryVariant,
+      variantSchema,
+    );
+    expect(tx).not.toBeNull();
+    if (tx === null) throw new Error('Expected deployment switch transaction');
+    expect(tx.label).toBe('Switch variant to CanaryDeployment');
+    expect(tx.origin).toBe('schema.switchVariant');
+    expect(tx.addToHistory).toBe(true);
+    expect(tx.steps).toHaveLength(1);
+
+    store.dispatch(tx);
+    const switchedRoot = materializeJsonValue(reader, reader.rootId);
+    expect(switchedRoot).toEqual({
+      deployment: {
+        strategy: 'canary',
+        region: 'eu-west-1',
+        tags: ['a', 'b'],
+        retries: 4,
+        trafficPercent: 15,
+      },
+    });
+
+    expect(store.history.undo()).toBe(true);
+    expect(materializeJsonValue(reader, reader.rootId)).toEqual(originalRoot);
+    expect(store.history.redo()).toBe(true);
+    expect(materializeJsonValue(reader, reader.rootId)).toEqual(switchedRoot);
+
+    const invalidStore = createJsonDocStore({
+      deployment: {
+        strategy: 'rolling',
+        region: 'ap-south-1',
+        retries: 'not-a-number',
+        maxSurge: 25,
+      },
+    });
+    const invalidReader = invalidStore.reader;
+    const invalidId = findNodeAt(invalidReader, '/deployment');
+    const invalidTx = buildVariantSwitchTransaction(
+      invalidStore,
+      invalidId,
+      canaryVariant,
+      variantSchema,
+    );
+    if (invalidTx === null) {
+      throw new Error('Expected invalid-retries switch transaction');
+    }
+    invalidStore.dispatch(invalidTx);
+    const invalidRoot = requireRecord(
+      materializeJsonValue(invalidReader, invalidReader.rootId),
+      'invalid switch root',
+    );
+    const invalidDeployment = requireRecord(
+      invalidRoot['deployment'],
+      'invalid switched deployment',
+    );
+    expect(invalidDeployment['strategy']).toBe('canary');
+    expect(invalidDeployment['region']).toBe('ap-south-1');
+    expect(invalidDeployment['trafficPercent']).toBe(15);
+    expect(invalidDeployment['maxSurge']).toBeUndefined();
+    expect(invalidDeployment['retries']).toBeUndefined();
+
+    const resetStore = createJsonDocStore({
+      deployment: {
+        strategy: 'rolling',
+        region: 'eu-west-1',
+        tags: ['x'],
+        retries: 4,
+        maxSurge: 25,
+      },
+    });
+    const resetReader = resetStore.reader;
+    const resetId = findNodeAt(resetReader, '/deployment');
+    const resetTx = buildVariantSwitchTransaction(
+      resetStore,
+      resetId,
+      canaryVariant,
+      variantSchema,
+      { preserveCompatibleFields: false },
+    );
+    if (resetTx === null) throw new Error('Expected reset switch transaction');
+    resetStore.dispatch(resetTx);
+    expect(materializeJsonValue(resetReader, resetReader.rootId)).toEqual({
+      deployment: {
+        strategy: 'canary',
+        region: 'us-east-1',
+        trafficPercent: 15,
+      },
+    });
+
+    const rootStore = createJsonDocStore({
+      strategy: 'rolling',
+      region: 'eu-west-1',
+      tags: ['a'],
+      retries: 2,
+      maxSurge: 25,
+    });
+    const rootReader = rootStore.reader;
+    const rootId = rootReader.rootId;
+    const originalRootValue = materializeJsonValue(rootReader, rootId);
+    const rootTx = buildVariantSwitchTransaction(
+      rootStore,
+      rootId,
+      canaryVariant,
+      variantSchema,
+    );
+    if (rootTx === null) throw new Error('Expected root switch transaction');
+    rootStore.dispatch(rootTx);
+    expect(rootReader.rootId).toBe(rootId);
+    expect(materializeJsonValue(rootReader, rootId)).toEqual({
+      strategy: 'canary',
+      region: 'eu-west-1',
+      tags: ['a'],
+      retries: 2,
+      trafficPercent: 15,
+    });
+    expect(rootStore.history.undo()).toBe(true);
+    expect(materializeJsonValue(rootReader, rootId)).toEqual(originalRootValue);
+  });
+
+  it('SERVICES_WORKBENCH_SCHEMA deployment is optional, validates and describes both variants, and switches cleanly', () => {
+    const baseDocument = {
+      name: 'Deployment Workbench',
+      version: '1.0.0',
+      services: [
+        {
+          id: 'svc-1',
+          service: 'api',
+          status: 'healthy',
+          latencyMs: 12,
+          tier: 'core',
+        },
+      ],
+    };
+    const validator = new JsonSchemaValidator();
+    const withoutDeployment = createJsonDocStore(baseDocument);
+    expect(
+      validator.validateDocument(
+        withoutDeployment.reader,
+        SERVICES_WORKBENCH_SCHEMA,
+      ),
+    ).toEqual([]);
+
+    const rollingStore = createJsonDocStore({
+      ...baseDocument,
+      deployment: { strategy: 'rolling', maxSurge: 25 },
+    });
+    expect(
+      validator.validateDocument(
+        rollingStore.reader,
+        SERVICES_WORKBENCH_SCHEMA,
+      ),
+    ).toEqual([]);
+
+    const canaryStore = createJsonDocStore({
+      ...baseDocument,
+      deployment: { strategy: 'canary', trafficPercent: 15 },
+    });
+    expect(
+      validator.validateDocument(canaryStore.reader, SERVICES_WORKBENCH_SCHEMA),
+    ).toEqual([]);
+
+    const rollingDeploymentId = findNodeAt(
+      rollingStore.reader,
+      '/deployment',
+    );
+    const rollingVariants = describeSchemaVariants(
+      rollingStore.reader,
+      SERVICES_WORKBENCH_SCHEMA,
+      rollingDeploymentId,
+    );
+    expect(rollingVariants).toHaveLength(2);
+    expect(rollingVariants[0]).toMatchObject({
+      index: 0,
+      kind: 'oneOf',
+      title: 'RollingDeployment',
+      description: 'Gradual rolling instance replacement',
+      discriminatorHint: 'strategy: "rolling"',
+      matchesCurrent: true,
+    });
+    expect(rollingVariants[1]).toMatchObject({
+      index: 1,
+      kind: 'oneOf',
+      title: 'CanaryDeployment',
+      description: 'Progressive traffic-splitting canary rollout',
+      discriminatorHint: 'strategy: "canary"',
+      matchesCurrent: false,
+    });
+
+    const canaryDeploymentId = findNodeAt(canaryStore.reader, '/deployment');
+    const canaryVariants = describeSchemaVariants(
+      canaryStore.reader,
+      SERVICES_WORKBENCH_SCHEMA,
+      canaryDeploymentId,
+    );
+    expect(canaryVariants.map((variant) => variant.matchesCurrent)).toEqual([
+      false,
+      true,
+    ]);
+
+    const switchStore = createJsonDocStore({
+      ...baseDocument,
+      deployment: { strategy: 'rolling', maxSurge: 25 },
+    });
+    const switchReader = switchStore.reader;
+    const deploymentId = findNodeAt(switchReader, '/deployment');
+    const properties = requireRecord(
+      SERVICES_WORKBENCH_SCHEMA['properties'],
+      'SERVICES properties',
+    );
+    const deploymentSchema = requireRecord(
+      properties['deployment'],
+      'deployment schema',
+    );
+    const oneOf = deploymentSchema['oneOf'];
+    if (!Array.isArray(oneOf)) throw new Error('deployment oneOf missing');
+    const canaryBranch = requireRecord(oneOf[1], 'CanaryDeployment branch');
+    const switchTx = buildVariantSwitchTransaction(
+      switchStore,
+      deploymentId,
+      canaryBranch,
+      SERVICES_WORKBENCH_SCHEMA,
+    );
+    if (switchTx === null) throw new Error('Expected deployment switch');
+    switchStore.dispatch(switchTx);
+    const switchedRoot = requireRecord(
+      materializeJsonValue(switchReader, switchReader.rootId),
+      'switched workbench root',
+    );
+    expect(switchedRoot['deployment']).toEqual({
+      strategy: 'canary',
+      trafficPercent: 10,
+    });
+    expect(
+      validator.validateDocument(switchReader, SERVICES_WORKBENCH_SCHEMA),
+    ).toEqual([]);
+    const switchedDeploymentId = findNodeAt(switchReader, '/deployment');
+    const switchedVariants = describeSchemaVariants(
+      switchReader,
+      SERVICES_WORKBENCH_SCHEMA,
+      switchedDeploymentId,
+    );
+    expect(switchedVariants.map((variant) => variant.matchesCurrent)).toEqual([
+      false,
+      true,
+    ]);
+  });
+
+  it('selectWidgetForSchemaType selects JSON_WIDGET_SLIDER for deployment maxSurge and trafficPercent', () => {
+    const rollingStore = createJsonDocStore({
+      name: 'Deployment Workbench',
+      version: '1.0.0',
+      services: [],
+      deployment: { strategy: 'rolling', maxSurge: 25 },
+    });
+    const maxSurgeId = findNodeAt(rollingStore.reader, '/deployment/maxSurge');
+    const maxSurgeEval = resolveSchemaAtNode(
+      rollingStore.reader,
+      SERVICES_WORKBENCH_SCHEMA,
+      maxSurgeId,
+    );
+    expect(maxSurgeEval?.types).toEqual(['integer']);
+    expect(maxSurgeEval?.minimum).toBe(0);
+    expect(maxSurgeEval?.maximum).toBe(100);
+    expect(
+      selectWidgetForSchemaType(
+        maxSurgeEval,
+        rollingStore.reader,
+        maxSurgeId,
+      ),
+    ).toBe(JSON_WIDGET_SLIDER);
+
+    const canaryStore = createJsonDocStore({
+      name: 'Deployment Workbench',
+      version: '1.0.0',
+      services: [],
+      deployment: { strategy: 'canary', trafficPercent: 15 },
+    });
+    const trafficId = findNodeAt(
+      canaryStore.reader,
+      '/deployment/trafficPercent',
+    );
+    const trafficEval = resolveSchemaAtNode(
+      canaryStore.reader,
+      SERVICES_WORKBENCH_SCHEMA,
+      trafficId,
+    );
+    expect(trafficEval?.uiHint?.widget).toBe('slider');
+    expect(
+      selectWidgetForSchemaType(trafficEval, canaryStore.reader, trafficId),
+    ).toBe(JSON_WIDGET_SLIDER);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -2585,6 +3715,95 @@ describe('createJsonSchemaProvider — validate, fieldsFor, complete, inferType'
     expect(
       nullProvider.inferType?.(reader, findNodeAt(reader, '/color')),
     ).toBeUndefined();
+  });
+
+  it('createCachedJsonSchemaProvider aliases createJsonSchemaProvider and reacts to document edits and active schema changes', () => {
+    expect(createCachedJsonSchemaProvider).toBe(createJsonSchemaProvider);
+    let activeSchema: Record<string, unknown> = {
+      type: 'object',
+      required: ['mode'],
+      properties: {
+        mode: { type: 'string', enum: ['on', 'off'] },
+      },
+      if: {
+        required: ['mode'],
+        properties: { mode: { const: 'on' } },
+      },
+      then: {
+        required: ['count'],
+        properties: {
+          count: { type: 'number', minimum: 0, maximum: 10 },
+        },
+      },
+      else: {
+        required: ['value'],
+        properties: {
+          value: { type: 'string' },
+        },
+      },
+    };
+    const store = createJsonDocStore({ mode: 'on', count: 5 });
+    const reader = store.reader;
+    const rootId = reader.rootId;
+    const provider = createCachedJsonSchemaProvider(() => activeSchema);
+
+    expect(provider.fieldsFor?.(reader, rootId)?.map((field) => field.key)).toEqual([
+      'mode',
+      'count',
+    ]);
+    const countId = findNodeAt(reader, '/count');
+    expect(provider.inferType?.(reader, countId)).toBe('number');
+    expect(
+      completeSelection(provider, reader, {
+        type: 'slot',
+        parentId: rootId,
+        index: 0,
+      }),
+    ).toEqual([]);
+
+    setScalar(
+      store,
+      findNodeAt(reader, '/mode'),
+      encodeJsonStringLiteral('off'),
+      ScalarSubKind.String,
+    );
+    expect(provider.fieldsFor?.(reader, rootId)?.map((field) => field.key)).toEqual([
+      'mode',
+      'value',
+    ]);
+    expect(provider.inferType?.(reader, countId)).toBeUndefined();
+    expect(
+      completeSelection(provider, reader, {
+        type: 'slot',
+        parentId: rootId,
+        index: 0,
+      }).map((item) => item.label),
+    ).toEqual(['value', 'Insert required fields']);
+
+    activeSchema = {
+      type: 'object',
+      required: ['title'],
+      properties: {
+        title: { type: 'string', description: 'Title' },
+        count: { type: 'integer' },
+        mode: { type: 'string', enum: ['on', 'off'] },
+        flag: { type: 'boolean' },
+      },
+    };
+    expect(provider.fieldsFor?.(reader, rootId)?.map((field) => field.key)).toEqual([
+      'title',
+      'count',
+      'mode',
+      'flag',
+    ]);
+    expect(provider.inferType?.(reader, countId)).toBe('integer');
+    expect(
+      completeSelection(provider, reader, {
+        type: 'slot',
+        parentId: rootId,
+        index: 0,
+      }).map((item) => item.label),
+    ).toEqual(['title', 'Insert required fields', 'flag']);
   });
 });
 
@@ -3240,6 +4459,28 @@ describe('Offline catalog and SchemaRegistryCache (SWR)', () => {
 // Suite 5: Atomic widgets & DomSlotDescriptor lifecycle
 // ---------------------------------------------------------------------------
 
+function collectMockElements(root: MockElement): MockElement[] {
+  const out: MockElement[] = [];
+  const visit = (node: MockElement): void => {
+    out.push(node);
+    for (const child of node.children) visit(child);
+  };
+  visit(root);
+  return out;
+}
+
+function expectNoNativeFormControls(root: MockElement): void {
+  for (const node of collectMockElements(root)) {
+    expect(node.tagName).not.toBe('SELECT');
+    expect(node.tagName).not.toBe('OPTION');
+    if (node.tagName === 'INPUT') {
+      expect(['color', 'date', 'datetime-local', 'range', 'time']).not.toContain(
+        node.type,
+      );
+    }
+  }
+}
+
 describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
   it('selectWidgetForSchemaType obeys hint > enum > format > string heuristics and rejects non-scalars/keys', () => {
     const store = createJsonDocStore({
@@ -3262,6 +4503,10 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
       multilineText: 'a\nb',
       short: 'hi',
       number: 5,
+      sliderHint: 25,
+      bounded: 50,
+      wide: 1000,
+      enumBounded: 1,
       obj: { a: 1 },
       arr: [1],
     });
@@ -3328,6 +4573,38 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
       ['/short', makeEvaluated('/short', { types: ['string'] })],
       ['/number', makeEvaluated('/number', { types: ['number'] })],
       [
+        '/sliderHint',
+        makeEvaluated('/sliderHint', {
+          types: ['number'],
+          uiHint: { widget: 'slider' },
+        }),
+      ],
+      [
+        '/bounded',
+        makeEvaluated('/bounded', {
+          types: ['number'],
+          minimum: 0,
+          maximum: 100,
+        }),
+      ],
+      [
+        '/wide',
+        makeEvaluated('/wide', {
+          types: ['number'],
+          minimum: 0,
+          maximum: 20_000,
+        }),
+      ],
+      [
+        '/enumBounded',
+        makeEvaluated('/enumBounded', {
+          types: ['number'],
+          enumValues: [1, 2, 3],
+          minimum: 0,
+          maximum: 100,
+        }),
+      ],
+      [
         '/obj',
         makeEvaluated('/obj', {
           types: ['object'],
@@ -3372,6 +4649,10 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     expect(selectAt('/short')).toBeUndefined();
     expect(selectAt('/short', null)).toBeUndefined();
     expect(selectAt('/number')).toBeUndefined();
+    expect(selectAt('/sliderHint')).toBe(JSON_WIDGET_SLIDER);
+    expect(selectAt('/bounded')).toBe(JSON_WIDGET_SLIDER);
+    expect(selectAt('/wide')).toBeUndefined();
+    expect(selectAt('/enumBounded')).toBe(JSON_WIDGET_ENUM);
     expect(selectAt('/obj')).toBeUndefined();
     expect(selectAt('/arr')).toBeUndefined();
 
@@ -3422,12 +4703,13 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     expect(createSharedWidgetStyleSheet()).toBeUndefined();
   });
 
-  it('createJsonAtomicWidgetSlots exposes all 5 descriptors and measures each widget', () => {
+  it('createJsonAtomicWidgetSlots exposes all 6 descriptors in order and measures each widget', () => {
     const store = createJsonDocStore({
       mode: 'healthy',
       color: '#4f9cf9',
       stamp: '2024-02-29T12:30:00Z',
       date: '2024-02-29',
+      slider: 25,
       url: 'https://example.com/a/long/path',
       notes: 'line one\nline two',
     });
@@ -3436,6 +4718,7 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     const colorId = findNodeAt(reader, '/color');
     const stampId = findNodeAt(reader, '/stamp');
     const dateId = findNodeAt(reader, '/date');
+    const sliderId = findNodeAt(reader, '/slider');
     const urlId = findNodeAt(reader, '/url');
     const notesId = findNodeAt(reader, '/notes');
     const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
@@ -3449,6 +4732,14 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
       [colorId, makeEvaluated('/color', { format: 'color' })],
       [stampId, makeEvaluated('/stamp', { format: 'date-time' })],
       [dateId, makeEvaluated('/date', { format: 'date' })],
+      [
+        sliderId,
+        makeEvaluated('/slider', {
+          types: ['integer'],
+          minimum: 0,
+          maximum: 100,
+        }),
+      ],
       [urlId, makeEvaluated('/url', { format: 'uri' })],
       [
         notesId,
@@ -3456,11 +4747,13 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
       ],
     ]);
     const harness = createWidgetCallbacks(evaluatedByNode);
+    expect(createJsonDomSlotDescriptors).toBe(createJsonAtomicWidgetSlots);
     const slots = createJsonAtomicWidgetSlots(harness.callbacks);
     expect([...slots.keys()]).toEqual([
       JSON_WIDGET_ENUM,
       JSON_WIDGET_COLOR,
       JSON_WIDGET_DATETIME,
+      JSON_WIDGET_SLIDER,
       JSON_WIDGET_URL,
       JSON_WIDGET_MULTILINE,
     ]);
@@ -3482,7 +4775,7 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
 
     const colorDescriptor = requireSlot(slots, JSON_WIDGET_COLOR);
     expect(colorDescriptor.measure(reader, colorId, 300)).toEqual({
-      width: 86,
+      width: 94,
       height: 18,
     });
     expect(colorDescriptor.measure(reader, colorId, 70)).toEqual({
@@ -3492,11 +4785,11 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
 
     const datetimeDescriptor = requireSlot(slots, JSON_WIDGET_DATETIME);
     expect(datetimeDescriptor.measure(reader, stampId, 300)).toEqual({
-      width: 162,
+      width: 187,
       height: 18,
     });
     expect(datetimeDescriptor.measure(reader, dateId, 300)).toEqual({
-      width: 116,
+      width: 104,
       height: 18,
     });
     expect(datetimeDescriptor.measure(reader, dateId, 100)).toEqual({
@@ -3504,10 +4797,20 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
       height: 18,
     });
 
+    const sliderDescriptor = requireSlot(slots, JSON_WIDGET_SLIDER);
+    expect(sliderDescriptor.measure(reader, sliderId, 300)).toEqual({
+      width: 108,
+      height: 18,
+    });
+    expect(sliderDescriptor.measure(reader, sliderId, 90)).toEqual({
+      width: 90,
+      height: 18,
+    });
+
     const urlDescriptor = requireSlot(slots, JSON_WIDGET_URL);
     const urlText = 'https://example.com/a/long/path';
     const expectedUrlWidth = Math.min(
-      Math.max(urlText.length * 7 + 26, 80),
+      Math.max(urlText.length * 7 + 48, 92),
       300,
     );
     expect(urlDescriptor.measure(reader, urlId, 300)).toEqual({
@@ -3521,7 +4824,7 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
 
     const multilineDescriptor = requireSlot(slots, JSON_WIDGET_MULTILINE);
     expect(multilineDescriptor.measure(reader, notesId, 300)).toEqual({
-      width: 149,
+      width: 167,
       height: 18,
     });
     expect(multilineDescriptor.measure(reader, notesId, 120)).toEqual({
@@ -3530,7 +4833,7 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     });
   });
 
-  it('enum widget preserves option nodes on unchanged updates, commits typed values, stops propagation, and cleans up', () => {
+  it('enum widget renders a custom button chip without native controls, updates label/invalid state, stops propagation, and cleans up', () => {
     const store = createJsonDocStore({ enumValue: 1 });
     const reader = store.reader;
     const enumNodeId = findNodeAt(reader, '/enumValue');
@@ -3551,78 +4854,82 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
 
     descriptor.mount(asWidgetElement(el), enumNodeId, reader);
     expect(el.children).toHaveLength(1);
-    const select = el.childAt(0);
-    expect(select.tagName).toBe('SELECT');
-    expect(select.className).toBe('tt-json-widget tt-json-widget-enum');
-    expect(select.children).toHaveLength(3);
-    expect(select.children.map((option) => option.value)).toEqual([
-      '1',
-      '2',
-      '"three"',
-    ]);
-    expect(select.children.map((option) => option.textContent)).toEqual([
-      '1',
-      '2',
-      'three',
-    ]);
-    expect(select.value).toBe('1');
-    expect(select.selectedIndex).toBe(0);
+    const trigger = el.childAt(0);
+    expect(trigger.tagName).toBe('BUTTON');
+    expect(trigger.className).toBe('tt-json-widget tt-json-widget-enum');
+    expect(trigger.type).toBe('button');
+    expect(trigger.attributes['type']).toBe('button');
+    expect(trigger.getAttribute('role')).toBe('combobox');
+    expect(trigger.getAttribute('aria-haspopup')).toBe('listbox');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger.getAttribute('data-invalid')).toBeNull();
+    expect(trigger.children).toHaveLength(2);
+    const label = trigger.childAt(0);
+    const chevron = trigger.childAt(1);
+    expect(label.tagName).toBe('SPAN');
+    expect(label.className).toBe('tt-json-enum-label');
+    expect(label.textContent).toBe('1');
+    expect(chevron.tagName).toBe('SPAN');
+    expect(chevron.className).toBe('tt-json-enum-chevron');
+    expect(chevron.getAttribute('data-icon')).toBe('chevron-down');
+    expect(chevron.getAttribute('aria-hidden')).toBe('true');
+    expect(chevron.innerHTML).toContain('<svg');
+    expectNoNativeFormControls(el);
+    const iconMarkup = chevron.innerHTML;
 
-    const optionNodes = select.children.slice();
     descriptor.update(asWidgetElement(el), enumNodeId, reader);
-    expect(el.childAt(0)).toBe(select);
-    expect(select.children).toHaveLength(3);
-    for (let i = 0; i < optionNodes.length; i += 1) {
-      expect(select.children[i]).toBe(optionNodes[i]);
-    }
-
-    assertStopsOnEvents(select, ['pointerdown', 'mousedown', 'click'], el);
+    expect(el.childAt(0)).toBe(trigger);
+    expect(trigger.childAt(0)).toBe(label);
+    expect(trigger.childAt(1)).toBe(chevron);
+    expect(chevron.innerHTML).toBe(iconMarkup);
+    expect(label.textContent).toBe('1');
+    expect(harness.commits).toHaveLength(0);
 
     setScalar(store, enumNodeId, '2', ScalarSubKind.Number);
     descriptor.update(asWidgetElement(el), enumNodeId, reader);
-    expect(select.children).toHaveLength(3);
-    for (let i = 0; i < optionNodes.length; i += 1) {
-      expect(select.children[i]).toBe(optionNodes[i]);
-    }
-    expect(select.value).toBe('2');
-    expect(select.selectedIndex).toBe(1);
+    expect(el.childAt(0)).toBe(trigger);
+    expect(trigger.childAt(0)).toBe(label);
+    expect(label.textContent).toBe('2');
+    expect(trigger.getAttribute('data-invalid')).toBeNull();
+
+    setScalar(store, enumNodeId, '99', ScalarSubKind.Number);
+    descriptor.update(asWidgetElement(el), enumNodeId, reader);
+    expect(label.textContent).toBe('99');
+    expect(trigger.getAttribute('data-invalid')).toBe('true');
+
+    setScalar(store, enumNodeId, '2', ScalarSubKind.Number);
+    descriptor.update(asWidgetElement(el), enumNodeId, reader);
+    expect(label.textContent).toBe('2');
+    expect(trigger.getAttribute('data-invalid')).toBeNull();
+
+    assertStopsOnEvents(
+      trigger,
+      ['pointerdown', 'mousedown', 'click', 'dblclick'],
+      el,
+    );
     expect(harness.commits).toHaveLength(0);
 
-    select.value = '"three"';
-    dispatchAndVerifyStopped(select, 'change', el);
-    expect(harness.commits).toHaveLength(1);
-    expect(harness.commits[0]).toEqual({
-      nodeId: enumNodeId,
-      value: 'three',
-    });
-
-    select.value = '2';
-    dispatchAndVerifyStopped(select, 'change', el);
-    expect(harness.commits).toHaveLength(2);
-    expect(harness.commits[1]).toEqual({
-      nodeId: enumNodeId,
-      value: 2,
-    });
-    expect(typeof harness.commits[1]?.value).toBe('number');
-
-    expect(select.listenerCount('pointerdown')).toBe(1);
-    expect(select.listenerCount('mousedown')).toBe(1);
-    expect(select.listenerCount('click')).toBe(1);
-    expect(select.listenerCount('change')).toBe(1);
+    expect(trigger.listenerCount()).toBe(5);
+    expect(trigger.listenerCount('click')).toBe(1);
+    expect(trigger.listenerCount('keydown')).toBe(1);
+    expect(label.listenerCount()).toBe(0);
+    expect(chevron.listenerCount()).toBe(0);
 
     descriptor.unmount(asWidgetElement(el));
     expect(el.children).toHaveLength(0);
-    expect(select.listenerCount()).toBe(0);
+    expect(trigger.listenerCount()).toBe(0);
+    expect(trigger.listenerCount('click')).toBe(0);
+    expect(label.listenerCount()).toBe(0);
+    expect(chevron.listenerCount()).toBe(0);
     expect(el.listenerCount()).toBe(0);
 
-    select.value = '1';
-    const afterUnmount = new MockEvent('change', { bubbles: true });
-    select.dispatchEvent(afterUnmount);
-    expect(harness.commits).toHaveLength(2);
+    const afterUnmount = new MockEvent('click', { bubbles: true });
+    trigger.dispatchEvent(afterUnmount);
     expect(afterUnmount.propagationStopped).toBe(false);
+    expect(harness.commits).toHaveLength(0);
   });
 
-  it('color widget supports hex/oklch previews, commits on change, stops propagation, and cleans up', () => {
+  it('color widget renders a custom OKLCH chip with swatch, copy icon feedback, stops propagation, and cleans up', () => {
     const store = createJsonDocStore({
       color: '#4f9cf9',
       oklch: 'oklch(0.7 0.1 120)',
@@ -3642,35 +4949,65 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
 
     descriptor.mount(asWidgetElement(el), colorNodeId, reader);
     const root = el.childAt(0);
+    expect(root.tagName).toBe('DIV');
     expect(root.className).toBe('tt-json-widget tt-json-widget-color');
-    expect(root.children).toHaveLength(3);
-    const swatch = root.childAt(0);
-    const input = root.childAt(1);
-    const label = root.childAt(2);
+    expect(root.children).toHaveLength(2);
+
+    const trigger = root.childAt(0);
+    expect(trigger.tagName).toBe('BUTTON');
+    expect(trigger.className).toBe('tt-json-color-trigger');
+    expect(trigger.type).toBe('button');
+    expect(trigger.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(trigger.children).toHaveLength(2);
+    const frame = trigger.childAt(0);
+    const label = trigger.childAt(1);
+    expect(frame.tagName).toBe('SPAN');
+    expect(frame.className).toBe('tt-json-color-swatch-frame');
+    expect(frame.children).toHaveLength(1);
+    const swatch = frame.childAt(0);
     expect(swatch.tagName).toBe('SPAN');
     expect(swatch.className).toBe('tt-json-color-swatch');
-    expect(input.tagName).toBe('INPUT');
-    expect(input.className).toBe('tt-json-color-input');
-    expect(input.type).toBe('color');
-    expect(input.attributes['type']).toBe('color');
-    expect(input.value).toBe('#4f9cf9');
     expect(swatch.style.backgroundColor).toBe('#4f9cf9');
     expect(label.tagName).toBe('SPAN');
     expect(label.className).toBe('tt-json-color-label');
     expect(label.textContent).toBe('#4f9cf9');
 
+    const copyButton = root.childAt(1);
+    expect(copyButton.tagName).toBe('BUTTON');
+    expect(copyButton.className).toBe(
+      'tt-json-widget-copy tt-json-color-copy',
+    );
+    expect(copyButton.type).toBe('button');
+    expect(copyButton.getAttribute('aria-label')).toBe('Copy color');
+    expect(copyButton.getAttribute('title')).toBe('Copy color');
+    expect(copyButton.children).toHaveLength(1);
+    const copyIcon = copyButton.childAt(0);
+    expect(copyIcon.tagName).toBe('SPAN');
+    expect(copyIcon.className).toBe('tt-json-widget-copy-icon');
+    expect(copyIcon.getAttribute('data-icon')).toBe('copy');
+    expect(copyIcon.innerHTML).toContain('<svg');
+    expectNoNativeFormControls(el);
+
     descriptor.update(asWidgetElement(el), colorNodeId, reader);
     expect(el.childAt(0)).toBe(root);
-    expect(root.children).toHaveLength(3);
-    expect(root.childAt(0)).toBe(swatch);
-    expect(root.childAt(1)).toBe(input);
-    expect(root.childAt(2)).toBe(label);
+    expect(root.childAt(0)).toBe(trigger);
+    expect(trigger.childAt(0)).toBe(frame);
+    expect(frame.childAt(0)).toBe(swatch);
+    expect(trigger.childAt(1)).toBe(label);
+    expect(root.childAt(1)).toBe(copyButton);
+    expect(copyButton.childAt(0)).toBe(copyIcon);
+    expect(label.textContent).toBe('#4f9cf9');
 
-    setScalar(store, colorNodeId, encodeJsonStringLiteral('#abc'), ScalarSubKind.String);
+    setScalar(
+      store,
+      colorNodeId,
+      encodeJsonStringLiteral('#abc'),
+      ScalarSubKind.String,
+    );
     descriptor.update(asWidgetElement(el), colorNodeId, reader);
-    expect(input.value).toBe('#aabbcc');
-    expect(swatch.style.backgroundColor).toBe('#abc');
     expect(label.textContent).toBe('#abc');
+    expect(swatch.style.backgroundColor).toBe('#abc');
 
     setScalar(
       store,
@@ -3679,63 +5016,73 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
       ScalarSubKind.String,
     );
     descriptor.update(asWidgetElement(el), colorNodeId, reader);
-    expect(input.value).toBe('#12ab34');
-    expect(swatch.style.backgroundColor).toBe('#12ab34');
     expect(label.textContent).toBe('#12ab34');
+    expect(swatch.style.backgroundColor).toBe('#12ab34');
 
-    assertStopsOnEvents(input, ['pointerdown', 'mousedown', 'click'], el);
+    assertStopsOnEvents(
+      trigger,
+      ['pointerdown', 'mousedown', 'click', 'dblclick'],
+      el,
+    );
+    assertStopsOnEvents(
+      root,
+      ['pointerdown', 'mousedown', 'click', 'dblclick'],
+      el,
+    );
 
-    input.value = '#abcdef';
-    dispatchAndVerifyStopped(input, 'input', el);
-    expect(swatch.style.backgroundColor).toBe('#abcdef');
-    expect(label.textContent).toBe('#abcdef');
+    vi.useFakeTimers();
+    try {
+      dispatchAndVerifyStopped(copyButton, 'click', el);
+      expect(copyIcon.getAttribute('data-icon')).toBe('check');
+      expect(copyIcon.innerHTML).toContain('<svg');
+      vi.advanceTimersByTime(1000);
+      expect(copyIcon.getAttribute('data-icon')).toBe('copy');
+    } finally {
+      vi.useRealTimers();
+    }
+    assertStopsOnEvents(
+      copyButton,
+      ['pointerdown', 'mousedown', 'dblclick'],
+      el,
+    );
     expect(harness.commits).toHaveLength(0);
-
-    input.value = '#fedcba';
-    dispatchAndVerifyStopped(input, 'change', el);
-    expect(swatch.style.backgroundColor).toBe('#fedcba');
-    expect(label.textContent).toBe('#fedcba');
-    expect(harness.commits).toHaveLength(1);
-    expect(harness.commits[0]).toEqual({
-      nodeId: colorNodeId,
-      value: '#fedcba',
-    });
 
     const el2 = doc.createElement('div');
     descriptor.mount(asWidgetElement(el2), oklchNodeId, reader);
     const root2 = el2.childAt(0);
-    const swatch2 = root2.childAt(0);
-    const input2 = root2.childAt(1);
-    const label2 = root2.childAt(2);
-    expect(input2.value).toBe('#000000');
-    expect(swatch2.style.backgroundColor).toBe('oklch(0.7 0.1 120)');
+    const trigger2 = root2.childAt(0);
+    const swatch2 = trigger2.childAt(0).childAt(0);
+    const label2 = trigger2.childAt(1);
     expect(label2.textContent).toBe('oklch(0.7 0.1 120)');
+    expect(swatch2.style.backgroundColor).toBe('oklch(0.7 0.1 120)');
+    expectNoNativeFormControls(el2);
 
-    expect(input.listenerCount()).toBe(5);
-    expect(input.listenerCount('input')).toBe(1);
-    expect(input.listenerCount('change')).toBe(1);
+    expect(trigger.listenerCount()).toBe(5);
+    expect(copyButton.listenerCount()).toBe(4);
+    expect(root.listenerCount()).toBe(4);
+    expect(label.listenerCount()).toBe(0);
     expect(swatch.listenerCount()).toBe(0);
-    expect(root.listenerCount()).toBe(0);
 
     descriptor.unmount(asWidgetElement(el));
-    expect(el.children).toHaveLength(0);
-    expect(root.listenerCount()).toBe(0);
-    expect(input.listenerCount()).toBe(0);
-    expect(swatch.listenerCount()).toBe(0);
-
-    input.value = '#000000';
-    const afterUnmount = new MockEvent('change', { bubbles: true });
-    input.dispatchEvent(afterUnmount);
-    expect(harness.commits).toHaveLength(1);
-    expect(afterUnmount.propagationStopped).toBe(false);
-
     descriptor.unmount(asWidgetElement(el2));
+    expect(el.children).toHaveLength(0);
     expect(el2.children).toHaveLength(0);
-    expect(input2.listenerCount()).toBe(0);
-    expect(label2.listenerCount()).toBe(0);
+    expect(root.listenerCount()).toBe(0);
+    expect(trigger.listenerCount()).toBe(0);
+    expect(copyButton.listenerCount()).toBe(0);
+    expect(label.listenerCount()).toBe(0);
+    expect(frame.listenerCount()).toBe(0);
+    expect(swatch.listenerCount()).toBe(0);
+    expect(copyIcon.listenerCount()).toBe(0);
+    expect(root2.listenerCount()).toBe(0);
+    expect(trigger2.listenerCount()).toBe(0);
+
+    const afterUnmount = new MockEvent('click', { bubbles: true });
+    trigger.dispatchEvent(afterUnmount);
+    expect(afterUnmount.propagationStopped).toBe(false);
   });
 
-  it('datetime widget round-trips date and datetime-local ISO values and cleans up', () => {
+  it('datetime widget renders a custom chip with icon and label, stops propagation, and cleans up', () => {
     const store = createJsonDocStore({
       date: '2024-02-29',
       stamp: '2024-02-29T12:34:56Z',
@@ -3770,81 +5117,117 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     const elDate = doc.createElement('div');
     descriptor.mount(asWidgetElement(elDate), dateNodeId, reader);
     const rootDate = elDate.childAt(0);
+    expect(rootDate.tagName).toBe('BUTTON');
     expect(rootDate.className).toBe('tt-json-widget tt-json-widget-datetime');
-    const inputDate = rootDate.childAt(0);
-    expect(inputDate.className).toBe('tt-json-datetime-input');
-    expect(inputDate.type).toBe('date');
-    expect(inputDate.attributes['type']).toBe('date');
-    expect(inputDate.value).toBe('2024-02-29');
+    expect(rootDate.type).toBe('button');
+    expect(rootDate.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(rootDate.getAttribute('aria-expanded')).toBe('false');
+    expect(rootDate.children).toHaveLength(2);
+    const iconDate = rootDate.childAt(0);
+    const labelDate = rootDate.childAt(1);
+    expect(iconDate.tagName).toBe('SPAN');
+    expect(iconDate.className).toBe('tt-json-datetime-icon');
+    expect(iconDate.getAttribute('aria-hidden')).toBe('true');
+    expect(iconDate.getAttribute('data-icon')).toBe('calendar');
+    expect(iconDate.innerHTML).toContain('<svg');
+    expect(labelDate.tagName).toBe('SPAN');
+    expect(labelDate.className).toBe('tt-json-datetime-label');
+    expect(labelDate.textContent).toBe('2024-02-29');
+    expectNoNativeFormControls(elDate);
+
     descriptor.update(asWidgetElement(elDate), dateNodeId, reader);
     expect(elDate.childAt(0)).toBe(rootDate);
-    expect(rootDate.childAt(0)).toBe(inputDate);
+    expect(rootDate.childAt(0)).toBe(iconDate);
+    expect(rootDate.childAt(1)).toBe(labelDate);
+    expect(labelDate.textContent).toBe('2024-02-29');
 
-    inputDate.value = '2024-03-01';
-    dispatchAndVerifyStopped(inputDate, 'change', elDate);
-    expect(harness.commits).toHaveLength(1);
-    expect(harness.commits[0]).toEqual({
-      nodeId: dateNodeId,
-      value: '2024-03-01',
-    });
+    setScalar(
+      store,
+      dateNodeId,
+      encodeJsonStringLiteral('2024-03-01'),
+      ScalarSubKind.String,
+    );
+    descriptor.update(asWidgetElement(elDate), dateNodeId, reader);
+    expect(labelDate.textContent).toBe('2024-03-01');
+    expect(rootDate.childAt(0)).toBe(iconDate);
 
     const elStamp = doc.createElement('div');
     descriptor.mount(asWidgetElement(elStamp), stampNodeId, reader);
     const rootStamp = elStamp.childAt(0);
-    const inputStamp = rootStamp.childAt(0);
-    expect(inputStamp.type).toBe('datetime-local');
-    expect(inputStamp.value).toBe('2024-02-29T12:34');
+    expect(rootStamp.tagName).toBe('BUTTON');
+    expect(rootStamp.className).toBe('tt-json-widget tt-json-widget-datetime');
+    const iconStamp = rootStamp.childAt(0);
+    const labelStamp = rootStamp.childAt(1);
+    expect(iconStamp.getAttribute('data-icon')).toBe('calendar');
+    expect(labelStamp.textContent).toBe('2024-02-29 12:34:56 UTC');
+    expectNoNativeFormControls(elStamp);
     descriptor.update(asWidgetElement(elStamp), stampNodeId, reader);
     expect(elStamp.childAt(0)).toBe(rootStamp);
-    expect(rootStamp.childAt(0)).toBe(inputStamp);
+    expect(rootStamp.childAt(0)).toBe(iconStamp);
+    expect(rootStamp.childAt(1)).toBe(labelStamp);
 
-    inputStamp.value = '2024-03-01T08:15';
-    dispatchAndVerifyStopped(inputStamp, 'change', elStamp);
-    inputStamp.value = '2024-03-01T08:15:30';
-    dispatchAndVerifyStopped(inputStamp, 'change', elStamp);
-    inputStamp.value = '2024-03-01T08:15:30.250';
-    dispatchAndVerifyStopped(inputStamp, 'change', elStamp);
-    inputStamp.value = '2024-03-01T08:15:30+02:00';
-    dispatchAndVerifyStopped(inputStamp, 'change', elStamp);
-    expect(harness.commits).toEqual([
-      { nodeId: dateNodeId, value: '2024-03-01' },
-      { nodeId: stampNodeId, value: '2024-03-01T08:15:00Z' },
-      { nodeId: stampNodeId, value: '2024-03-01T08:15:30Z' },
-      { nodeId: stampNodeId, value: '2024-03-01T08:15:30.250Z' },
-      { nodeId: stampNodeId, value: '2024-03-01T08:15:30+02:00' },
-    ]);
-
-    assertStopsOnEvents(
-      inputStamp,
-      ['pointerdown', 'mousedown', 'click'],
-      elStamp,
+    setScalar(
+      store,
+      stampNodeId,
+      encodeJsonStringLiteral('2024-03-01T08:15:30.250Z'),
+      ScalarSubKind.String,
     );
+    descriptor.update(asWidgetElement(elStamp), stampNodeId, reader);
+    expect(labelStamp.textContent).toBe('2024-03-01 08:15:30.250 UTC');
+
+    setScalar(
+      store,
+      stampNodeId,
+      encodeJsonStringLiteral('2024-03-01T08:15:30+02:00'),
+      ScalarSubKind.String,
+    );
+    descriptor.update(asWidgetElement(elStamp), stampNodeId, reader);
+    expect(labelStamp.textContent).toBe('2024-03-01 08:15:30 +02:00');
 
     const elRaw = doc.createElement('div');
     descriptor.mount(asWidgetElement(elRaw), rawDateNodeId, reader);
-    const inputRaw = elRaw.childAt(0).childAt(0);
-    expect(inputRaw.type).toBe('date');
-    expect(inputRaw.value).toBe('2024-05-06');
+    const rootRaw = elRaw.childAt(0);
+    expect(rootRaw.className).toBe('tt-json-widget tt-json-widget-datetime');
+    expect(rootRaw.childAt(1).textContent).toBe('2024-05-06');
+    expectNoNativeFormControls(elRaw);
 
-    expect(inputStamp.listenerCount()).toBe(4);
+    assertStopsOnEvents(
+      rootDate,
+      ['pointerdown', 'mousedown', 'click', 'dblclick'],
+      elDate,
+    );
+    assertStopsOnEvents(
+      rootStamp,
+      ['pointerdown', 'mousedown', 'dblclick'],
+      elStamp,
+    );
+    dispatchAndVerifyStopped(rootStamp, 'click', elStamp);
+
+    expect(rootDate.listenerCount()).toBe(5);
+    expect(rootStamp.listenerCount()).toBe(5);
+    expect(iconStamp.listenerCount()).toBe(0);
+    expect(labelStamp.listenerCount()).toBe(0);
+    expect(harness.commits).toHaveLength(0);
+
     descriptor.unmount(asWidgetElement(elDate));
     descriptor.unmount(asWidgetElement(elStamp));
     descriptor.unmount(asWidgetElement(elRaw));
     expect(elDate.children).toHaveLength(0);
     expect(elStamp.children).toHaveLength(0);
     expect(elRaw.children).toHaveLength(0);
-    expect(inputDate.listenerCount()).toBe(0);
-    expect(inputStamp.listenerCount()).toBe(0);
-    expect(inputRaw.listenerCount()).toBe(0);
+    expect(rootDate.listenerCount()).toBe(0);
+    expect(rootStamp.listenerCount()).toBe(0);
+    expect(rootRaw.listenerCount()).toBe(0);
+    expect(iconStamp.listenerCount()).toBe(0);
+    expect(labelStamp.listenerCount()).toBe(0);
 
-    inputStamp.value = '2024-04-01T00:00';
-    const afterUnmount = new MockEvent('change', { bubbles: true });
-    inputStamp.dispatchEvent(afterUnmount);
-    expect(harness.commits).toHaveLength(5);
+    const afterUnmount = new MockEvent('click', { bubbles: true });
+    rootStamp.dispatchEvent(afterUnmount);
     expect(afterUnmount.propagationStopped).toBe(false);
+    expect(harness.commits).toHaveLength(0);
   });
 
-  it('url widget opens safe URLs, blocks javascript: XSS, stops propagation, and cleans up', () => {
+  it('url widget renders dot, text, copy/open buttons, blocks javascript/data XSS URLs, stops propagation, and cleans up', () => {
     const safeUrl = 'https://example.com/docs';
     const updatedUrl = 'https://example.org/new';
     const mailUrl = 'mailto:ops@example.com';
@@ -3899,28 +5282,59 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     const elSafe = doc.createElement('div');
     descriptor.mount(asWidgetElement(elSafe), safeNodeId, reader);
     const root = elSafe.childAt(0);
+    expect(root.tagName).toBe('DIV');
     expect(root.className).toBe('tt-json-widget tt-json-widget-url');
-    expect(root.children).toHaveLength(2);
-    const text = root.childAt(0);
-    const button = root.childAt(1);
+    expect(root.children).toHaveLength(4);
+
+    const dot = root.childAt(0);
+    const text = root.childAt(1);
+    const copyButton = root.childAt(2);
+    const openButton = root.childAt(3);
+    expect(dot.tagName).toBe('SPAN');
+    expect(dot.className).toBe('tt-json-url-dot');
+    expect(dot.getAttribute('data-protocol')).toBe('https');
+    expect(dot.getAttribute('aria-hidden')).toBe('true');
+    expect(dot.style.backgroundColor).toBe(
+      'var(--tt-hue-green-fg, oklch(0.66 0.12 148))',
+    );
+    expect(text.tagName).toBe('SPAN');
     expect(text.className).toBe('tt-json-url-text');
     expect(text.textContent).toBe(safeUrl);
-    expect(button.tagName).toBe('BUTTON');
-    expect(button.className).toBe('tt-json-url-open');
-    expect(button.type).toBe('button');
-    expect(button.textContent).toBe('↗');
+
+    expect(copyButton.tagName).toBe('BUTTON');
+    expect(copyButton.className).toBe(
+      'tt-json-widget-copy tt-json-url-copy',
+    );
+    expect(copyButton.type).toBe('button');
+    expect(copyButton.getAttribute('aria-label')).toBe('Copy URL');
+    expect(copyButton.getAttribute('title')).toBe('Copy URL');
+    expect(copyButton.children).toHaveLength(1);
+    const copyIcon = copyButton.childAt(0);
+    expect(copyIcon.tagName).toBe('SPAN');
+    expect(copyIcon.className).toBe('tt-json-widget-copy-icon');
+    expect(copyIcon.getAttribute('data-icon')).toBe('copy');
+    expect(copyIcon.innerHTML).toContain('<svg');
+
+    expect(openButton.tagName).toBe('BUTTON');
+    expect(openButton.className).toBe('tt-json-url-open');
+    expect(openButton.type).toBe('button');
+    expect(openButton.getAttribute('aria-label')).toBe('Open URL');
+    expect(openButton.getAttribute('title')).toBe('Open URL');
+    expect(openButton.children).toHaveLength(1);
+    const openIcon = openButton.childAt(0);
+    expect(openIcon.tagName).toBe('SPAN');
+    expect(openIcon.className).toBe('tt-json-url-open-icon');
+    expect(openIcon.getAttribute('data-icon')).toBe('external-link');
+    expect(openIcon.innerHTML).toContain('<svg');
+    expectNoNativeFormControls(elSafe);
 
     descriptor.update(asWidgetElement(elSafe), safeNodeId, reader);
     expect(elSafe.childAt(0)).toBe(root);
-    expect(root.childAt(0)).toBe(text);
-    expect(root.childAt(1)).toBe(button);
+    expect(root.childAt(0)).toBe(dot);
+    expect(root.childAt(1)).toBe(text);
+    expect(root.childAt(2)).toBe(copyButton);
+    expect(root.childAt(3)).toBe(openButton);
     expect(text.textContent).toBe(safeUrl);
-
-    dispatchAndVerifyStopped(button, 'click', elSafe);
-    expect(harness.openUrls).toEqual([
-      { url: safeUrl, nodeId: safeNodeId },
-    ]);
-    assertStopsOnEvents(button, ['pointerdown', 'mousedown'], elSafe);
 
     setScalar(
       store,
@@ -3930,38 +5344,68 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     );
     descriptor.update(asWidgetElement(elSafe), safeNodeId, reader);
     expect(text.textContent).toBe(updatedUrl);
-    dispatchAndVerifyStopped(button, 'click', elSafe);
+    expect(dot.getAttribute('data-protocol')).toBe('https');
+    expect(root.childAt(1)).toBe(text);
+
+    dispatchAndVerifyStopped(openButton, 'click', elSafe);
     expect(harness.openUrls).toEqual([
-      { url: safeUrl, nodeId: safeNodeId },
       { url: updatedUrl, nodeId: safeNodeId },
     ]);
+    assertStopsOnEvents(
+      openButton,
+      ['pointerdown', 'mousedown', 'dblclick'],
+      elSafe,
+    );
+    assertStopsOnEvents(
+      root,
+      ['pointerdown', 'mousedown', 'click', 'dblclick'],
+      elSafe,
+    );
+
+    assertStopsOnEvents(
+      copyButton,
+      ['pointerdown', 'mousedown', 'click', 'dblclick'],
+      elSafe,
+    );
+    expect(copyIcon.getAttribute('data-icon')).toBe('check');
+    expect(harness.openUrls).toHaveLength(1);
 
     const elMail = doc.createElement('div');
     descriptor.mount(asWidgetElement(elMail), mailNodeId, reader);
-    const mailButton = elMail.childAt(0).childAt(1);
+    const mailRoot = elMail.childAt(0);
+    expect(mailRoot.childAt(0).getAttribute('data-protocol')).toBe('other');
+    const mailButton = mailRoot.childAt(3);
     dispatchAndVerifyStopped(mailButton, 'click', elMail);
-    expect(harness.openUrls).toHaveLength(3);
-    expect(harness.openUrls[2]).toEqual({
+    expect(harness.openUrls).toHaveLength(2);
+    expect(harness.openUrls[1]).toEqual({
       url: mailUrl,
       nodeId: mailNodeId,
     });
+    expectNoNativeFormControls(elMail);
 
     const elUnsafe = doc.createElement('div');
     descriptor.mount(asWidgetElement(elUnsafe), unsafeNodeId, reader);
     const unsafeRoot = elUnsafe.childAt(0);
-    expect(unsafeRoot.childAt(0).textContent).toBe(unsafeUrl);
-    const unsafeButton = unsafeRoot.childAt(1);
+    expect(unsafeRoot.childAt(1).textContent).toBe(unsafeUrl);
+    const unsafeButton = unsafeRoot.childAt(3);
     dispatchAndVerifyStopped(unsafeButton, 'click', elUnsafe);
-    expect(harness.openUrls).toHaveLength(3);
+    expect(harness.openUrls).toHaveLength(2);
 
     const elData = doc.createElement('div');
     descriptor.mount(asWidgetElement(elData), dataNodeId, reader);
-    const dataButton = elData.childAt(0).childAt(1);
+    const dataRoot = elData.childAt(0);
+    expect(dataRoot.childAt(1).textContent).toBe(dataUrl);
+    const dataButton = dataRoot.childAt(3);
     dispatchAndVerifyStopped(dataButton, 'click', elData);
-    expect(harness.openUrls).toHaveLength(3);
+    expect(harness.openUrls).toHaveLength(2);
 
-    expect(button.listenerCount()).toBe(3);
-    expect(button.listenerCount('click')).toBe(1);
+    expect(openButton.listenerCount()).toBe(4);
+    expect(openButton.listenerCount('click')).toBe(1);
+    expect(copyButton.listenerCount()).toBe(4);
+    expect(root.listenerCount()).toBe(4);
+    expect(dot.listenerCount()).toBe(0);
+    expect(text.listenerCount()).toBe(0);
+    expect(openIcon.listenerCount()).toBe(0);
 
     descriptor.unmount(asWidgetElement(elSafe));
     descriptor.unmount(asWidgetElement(elMail));
@@ -3971,19 +5415,24 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     expect(elMail.children).toHaveLength(0);
     expect(elUnsafe.children).toHaveLength(0);
     expect(elData.children).toHaveLength(0);
-    expect(button.listenerCount()).toBe(0);
+    expect(root.listenerCount()).toBe(0);
+    expect(openButton.listenerCount()).toBe(0);
+    expect(copyButton.listenerCount()).toBe(0);
     expect(mailButton.listenerCount()).toBe(0);
     expect(unsafeButton.listenerCount()).toBe(0);
     expect(dataButton.listenerCount()).toBe(0);
+    expect(dot.listenerCount()).toBe(0);
     expect(text.listenerCount()).toBe(0);
+    expect(copyIcon.listenerCount()).toBe(0);
+    expect(openIcon.listenerCount()).toBe(0);
 
     const afterUnmount = new MockEvent('click', { bubbles: true });
-    button.dispatchEvent(afterUnmount);
-    expect(harness.openUrls).toHaveLength(3);
+    openButton.dispatchEvent(afterUnmount);
+    expect(harness.openUrls).toHaveLength(2);
     expect(afterUnmount.propagationStopped).toBe(false);
   });
 
-  it('multiline widget previews line counts, calls onOpenMultiline on click, and cleans up', () => {
+  it('multiline widget renders line-count badge, preview, and expand button, calls onOpenMultiline, stops propagation, and cleans up', () => {
     const store = createJsonDocStore({
       notes: 'line one\nline two\nline three',
       single: 'just one line',
@@ -4009,32 +5458,55 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     const elMulti = doc.createElement('div');
     descriptor.mount(asWidgetElement(elMulti), notesNodeId, reader);
     const rootMulti = elMulti.childAt(0);
+    expect(rootMulti.tagName).toBe('DIV');
     expect(rootMulti.className).toBe(
       'tt-json-widget tt-json-widget-multiline',
     );
-    expect(rootMulti.children).toHaveLength(2);
-    const preview = rootMulti.childAt(0);
-    const expand = rootMulti.childAt(1);
+    expect(rootMulti.children).toHaveLength(3);
+    const badge = rootMulti.childAt(0);
+    const preview = rootMulti.childAt(1);
+    const expand = rootMulti.childAt(2);
+    expect(badge.tagName).toBe('SPAN');
+    expect(badge.className).toBe('tt-json-multiline-badge');
+    expect(badge.textContent).toBe('3L');
+    expect(preview.tagName).toBe('SPAN');
     expect(preview.className).toBe('tt-json-multiline-preview');
-    expect(preview.textContent).toBe(
-      'line one↵line two↵line three (3 lines)',
-    );
+    expect(preview.textContent).toBe('line one↵line two↵line three');
     expect(expand.tagName).toBe('BUTTON');
     expect(expand.className).toBe('tt-json-multiline-expand');
     expect(expand.type).toBe('button');
-    expect(expand.textContent).toBe('⤢');
+    expect(expand.getAttribute('aria-label')).toBe(
+      'Expand multiline editor',
+    );
+    expect(expand.getAttribute('title')).toBe('Expand editor');
+    expect(expand.children).toHaveLength(1);
+    const expandIcon = expand.childAt(0);
+    expect(expandIcon.tagName).toBe('SPAN');
+    expect(expandIcon.className).toBe('tt-json-multiline-expand-icon');
+    expect(expandIcon.getAttribute('data-icon')).toBe('maximize');
+    expect(expandIcon.innerHTML).toContain('<svg');
+    expectNoNativeFormControls(elMulti);
 
     descriptor.update(asWidgetElement(elMulti), notesNodeId, reader);
     expect(elMulti.childAt(0)).toBe(rootMulti);
-    expect(rootMulti.childAt(0)).toBe(preview);
-    expect(rootMulti.childAt(1)).toBe(expand);
-    expect(preview.textContent).toBe(
-      'line one↵line two↵line three (3 lines)',
-    );
+    expect(rootMulti.childAt(0)).toBe(badge);
+    expect(rootMulti.childAt(1)).toBe(preview);
+    expect(rootMulti.childAt(2)).toBe(expand);
+    expect(badge.textContent).toBe('3L');
+    expect(preview.textContent).toBe('line one↵line two↵line three');
 
     dispatchAndVerifyStopped(expand, 'click', elMulti);
     expect(harness.openMultiline).toEqual([notesNodeId]);
-    assertStopsOnEvents(expand, ['pointerdown', 'mousedown'], elMulti);
+    assertStopsOnEvents(
+      expand,
+      ['pointerdown', 'mousedown', 'dblclick'],
+      elMulti,
+    );
+    assertStopsOnEvents(
+      rootMulti,
+      ['pointerdown', 'mousedown', 'click', 'dblclick'],
+      elMulti,
+    );
 
     setScalar(
       store,
@@ -4043,33 +5515,198 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
       ScalarSubKind.String,
     );
     descriptor.update(asWidgetElement(elMulti), notesNodeId, reader);
-    expect(preview.textContent).toBe('alpha↵beta (2 lines)');
+    expect(badge.textContent).toBe('2L');
+    expect(preview.textContent).toBe('alpha↵beta');
 
     const elSingle = doc.createElement('div');
     descriptor.mount(asWidgetElement(elSingle), singleNodeId, reader);
     const rootSingle = elSingle.childAt(0);
-    const previewSingle = rootSingle.childAt(0);
-    const expandSingle = rootSingle.childAt(1);
+    const badgeSingle = rootSingle.childAt(0);
+    const previewSingle = rootSingle.childAt(1);
+    const expandSingle = rootSingle.childAt(2);
+    expect(badgeSingle.textContent).toBe('1L');
     expect(previewSingle.textContent).toBe('just one line');
     dispatchAndVerifyStopped(expandSingle, 'click', elSingle);
     expect(harness.openMultiline).toEqual([notesNodeId, singleNodeId]);
+    expectNoNativeFormControls(elSingle);
 
-    expect(expand.listenerCount()).toBe(3);
+    expect(expand.listenerCount()).toBe(4);
     expect(expand.listenerCount('click')).toBe(1);
+    expect(rootMulti.listenerCount()).toBe(4);
+    expect(badge.listenerCount()).toBe(0);
     expect(preview.listenerCount()).toBe(0);
+    expect(expandIcon.listenerCount()).toBe(0);
 
     descriptor.unmount(asWidgetElement(elMulti));
     descriptor.unmount(asWidgetElement(elSingle));
     expect(elMulti.children).toHaveLength(0);
     expect(elSingle.children).toHaveLength(0);
+    expect(rootMulti.listenerCount()).toBe(0);
+    expect(rootSingle.listenerCount()).toBe(0);
     expect(expand.listenerCount()).toBe(0);
     expect(expandSingle.listenerCount()).toBe(0);
+    expect(badge.listenerCount()).toBe(0);
     expect(preview.listenerCount()).toBe(0);
+    expect(badgeSingle.listenerCount()).toBe(0);
     expect(previewSingle.listenerCount()).toBe(0);
+    expect(expandIcon.listenerCount()).toBe(0);
 
     const afterUnmount = new MockEvent('click', { bubbles: true });
     expand.dispatchEvent(afterUnmount);
     expect(harness.openMultiline).toHaveLength(2);
     expect(afterUnmount.propagationStopped).toBe(false);
+  });
+
+  it('slider widget mounts a custom number scrubber control, updates values/bounds, commits typed values, stops propagation, and cleans up', () => {
+    const store = createJsonDocStore({ value: 25 });
+    const reader = store.reader;
+    const valueNodeId = findNodeAt(reader, '/value');
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [
+        valueNodeId,
+        makeEvaluated('/value', {
+          types: ['integer'],
+          minimum: 0,
+          maximum: 100,
+        }),
+      ],
+    ]);
+    const harness = createWidgetCallbacks(evaluatedByNode);
+    const slots = createJsonAtomicWidgetSlots(harness.callbacks);
+    const descriptor = requireSlot(slots, JSON_WIDGET_SLIDER);
+    const doc = new MockDocument();
+    const el = doc.createElement('div');
+
+    descriptor.mount(asWidgetElement(el), valueNodeId, reader);
+    const root = el.childAt(0);
+    expect(root.tagName).toBe('DIV');
+    expect(root.className).toBe('tt-json-widget tt-json-widget-slider');
+    expect(root.children).toHaveLength(1);
+    const scrubber = root.childAt(0);
+    expect(scrubber.tagName).toBe('DIV');
+    expect(scrubber.className).toBe('tt-num');
+    expect(scrubber.children).toHaveLength(3);
+    const bar = scrubber.childAt(0);
+    const handleEl = scrubber.childAt(1);
+    const readout = scrubber.childAt(2);
+    expect(bar.tagName).toBe('DIV');
+    expect(bar.className).toBe('tt-num-bar');
+    expect(bar.hidden).toBe(false);
+    expect(bar.style.width).toBe('25%');
+    expect(handleEl.tagName).toBe('DIV');
+    expect(handleEl.className).toBe('tt-num-handle');
+    expect(handleEl.getAttribute('aria-hidden')).toBe('true');
+    expect(readout.tagName).toBe('SPAN');
+    expect(readout.className).toBe('tt-num-readout');
+    expect(readout.tabIndex).toBe(0);
+    expect(readout.getAttribute('aria-label')).toBe('Numeric slider');
+    expect(readout.children).toHaveLength(3);
+    const valueSpan = readout.childAt(0);
+    const unitSpan = readout.childAt(1);
+    const input = readout.childAt(2);
+    expect(valueSpan.tagName).toBe('SPAN');
+    expect(valueSpan.className).toBe('tt-num-value');
+    expect(valueSpan.textContent).toBe('25');
+    expect(unitSpan.tagName).toBe('SPAN');
+    expect(unitSpan.className).toBe('tt-num-unit');
+    expect(unitSpan.hidden).toBe(true);
+    expect(input.tagName).toBe('INPUT');
+    expect(input.className).toBe('tt-num-edit');
+    expect(input.type).toBe('text');
+    expect(input.getAttribute('data-tt-text-input')).toBe('true');
+    expectNoNativeFormControls(el);
+
+    descriptor.update(asWidgetElement(el), valueNodeId, reader);
+    expect(el.childAt(0)).toBe(root);
+    expect(root.childAt(0)).toBe(scrubber);
+    expect(scrubber.childAt(0)).toBe(bar);
+    expect(scrubber.childAt(1)).toBe(handleEl);
+    expect(scrubber.childAt(2)).toBe(readout);
+    expect(readout.childAt(0)).toBe(valueSpan);
+    expect(readout.childAt(2)).toBe(input);
+    expect(valueSpan.textContent).toBe('25');
+    expect(scrubber.listenerCount()).toBe(1);
+    expect(readout.listenerCount()).toBe(2);
+    expect(input.listenerCount()).toBe(4);
+    expect(root.listenerCount()).toBe(4);
+
+    setScalar(store, valueNodeId, '40', ScalarSubKind.Number);
+    descriptor.update(asWidgetElement(el), valueNodeId, reader);
+    expect(root.childAt(0)).toBe(scrubber);
+    expect(readout.childAt(0)).toBe(valueSpan);
+    expect(valueSpan.textContent).toBe('40');
+    expect(bar.style.width).toBe('40%');
+    expect(harness.commits).toHaveLength(0);
+
+    evaluatedByNode.set(
+      valueNodeId,
+      makeEvaluated('/value', {
+        types: ['integer'],
+        minimum: 0,
+        maximum: 200,
+      }),
+    );
+    descriptor.update(asWidgetElement(el), valueNodeId, reader);
+    expect(root.children).toHaveLength(1);
+    const newScrubber = root.childAt(0);
+    expect(newScrubber).not.toBe(scrubber);
+    expect(scrubber.listenerCount()).toBe(0);
+    expect(readout.listenerCount()).toBe(0);
+    expect(input.listenerCount()).toBe(0);
+    expect(newScrubber.className).toBe('tt-num');
+    const newBar = newScrubber.childAt(0);
+    const newReadout = newScrubber.childAt(2);
+    const newValueSpan = newReadout.childAt(0);
+    const newInput = newReadout.childAt(2);
+    expect(newValueSpan.textContent).toBe('40');
+    expect(newBar.style.width).toBe('20%');
+    expectNoNativeFormControls(el);
+
+    const enterEdit = new MockEvent('keydown', {
+      bubbles: true,
+      key: 'Enter',
+    });
+    newReadout.dispatchEvent(enterEdit);
+    expect(enterEdit.defaultPrevented).toBe(true);
+    expect(newScrubber.classList.contains('editing')).toBe(true);
+    expect(newInput.value).toBe('40');
+
+    newInput.value = '55';
+    const commitEvent = new MockEvent('keydown', {
+      bubbles: false,
+      key: 'Enter',
+    });
+    newInput.dispatchEvent(commitEvent);
+    expect(commitEvent.defaultPrevented).toBe(true);
+    expect(newScrubber.classList.contains('editing')).toBe(false);
+    expect(newValueSpan.textContent).toBe('55');
+    expect(newBar.style.width).toContain('27.5');
+    expect(harness.commits).toEqual([{ nodeId: valueNodeId, value: 55 }]);
+    expect(typeof harness.commits[0]?.value).toBe('number');
+
+    assertStopsOnEvents(
+      root,
+      ['pointerdown', 'mousedown', 'click', 'dblclick'],
+      el,
+    );
+
+    descriptor.unmount(asWidgetElement(el));
+    expect(el.children).toHaveLength(0);
+    expect(root.parentNode).toBeNull();
+    expect(root.listenerCount()).toBe(0);
+    expect(newScrubber.listenerCount()).toBe(0);
+    expect(newReadout.listenerCount()).toBe(0);
+    expect(newInput.listenerCount()).toBe(0);
+    expect(newValueSpan.listenerCount()).toBe(0);
+    expect(newBar.listenerCount()).toBe(0);
+    expect(el.listenerCount()).toBe(0);
+
+    const afterUnmount = new MockEvent('keydown', {
+      bubbles: true,
+      key: 'Enter',
+    });
+    newInput.dispatchEvent(afterUnmount);
+    expect(afterUnmount.propagationStopped).toBe(false);
+    expect(harness.commits).toHaveLength(1);
   });
 });

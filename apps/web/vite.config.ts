@@ -20,6 +20,10 @@ export default defineConfig({
         replacement: resolve(repoRoot, 'packages/ui-shell/src/tokens/tokens.css'),
       },
       {
+        find: '@typetree/ui-shell/controls',
+        replacement: resolve(repoRoot, 'packages/ui-shell/src/controls.ts'),
+      },
+      {
         find: /^@typetree\/ui-shell$/,
         replacement: resolve(repoRoot, 'packages/ui-shell/src/index.ts'),
       },
@@ -46,6 +50,22 @@ export default defineConfig({
       {
         find: /^@typetree\/plugin-json$/,
         replacement: resolve(repoRoot, 'packages/plugin-json/src/index.ts'),
+      },
+      {
+        find: /^@typetree\/plugin-manager$/,
+        replacement: resolve(repoRoot, 'packages/plugin-manager/src/index.ts'),
+      },
+      {
+        find: /^@typetree\/plugin-csv$/,
+        replacement: resolve(repoRoot, 'packages/plugin-csv/src/index.ts'),
+      },
+      {
+        find: /^@typetree\/plugin-inspector-extras$/,
+        replacement: resolve(repoRoot, 'packages/plugin-inspector-extras/src/index.ts'),
+      },
+      {
+        find: /^@typetree\/plugin-json-stats$/,
+        replacement: resolve(repoRoot, 'packages/plugin-json-stats/src/index.ts'),
       },
     ],
   },

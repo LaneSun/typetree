@@ -3,7 +3,6 @@ import {
   type DocReader,
   type NodeId,
 } from '@typetree/core';
-import type { SchemaValidationIssue } from '@typetree/plugin-sdk';
 import AjvDefault from 'ajv';
 import Ajv2020Default from 'ajv/dist/2020.js';
 import Ajv2019Default from 'ajv/dist/2019.js';
@@ -14,6 +13,18 @@ import {
   mappingPairsOf,
   materializeJsonValue,
 } from '../contracts.js';
+
+export interface SchemaValidationIssue {
+  readonly nodeId: NodeId;
+  readonly severity: 'error' | 'warning';
+  readonly message: string;
+  readonly code: string;
+  readonly missingKey?: string;
+  readonly additionalKey?: string;
+  readonly allowedValues?: readonly unknown[];
+  readonly expectedType?: string;
+  readonly instancePath?: string;
+}
 
 // ---------------------------------------------------------------------------
 // Ajv instance setup
@@ -481,13 +492,13 @@ export class JsonSchemaValidator {
   }
 
   compile(schema: Record<string, unknown>): ValidateFunction {
-    const draft = detectJsonSchemaDraft(schema);
-    const hash = hashSchema(schema);
     const identityHit = this.weakCache.get(schema);
-    if (identityHit !== undefined && identityHit.hash === hash) {
+    if (identityHit !== undefined) {
       return identityHit.validate;
     }
 
+    const draft = detectJsonSchemaDraft(schema);
+    const hash = hashSchema(schema);
     const cacheKey = `${draft}:${hash}`;
     const lruHit = this.lru.get(cacheKey);
     if (lruHit !== undefined) {
@@ -568,11 +579,54 @@ export class JsonSchemaValidator {
       const dedupeKey = `${nodeId}\u0000${code}\u0000${message}`;
       if (seen.has(dedupeKey)) continue;
       seen.add(dedupeKey);
+
+      const params = err.params as Record<string, unknown>;
+      const missingProperty = params['missingProperty'];
+      const missingKey: string | undefined =
+        err.keyword === 'required' && typeof missingProperty === 'string'
+          ? missingProperty
+          : undefined;
+      const additionalProperty = params['additionalProperty'];
+      const additionalKey: string | undefined =
+        err.keyword === 'additionalProperties' &&
+        typeof additionalProperty === 'string'
+          ? additionalProperty
+          : undefined;
+
+      let allowedValues: readonly unknown[] | undefined;
+      const rawAllowedValues = params['allowedValues'];
+      if (err.keyword === 'enum' && Array.isArray(rawAllowedValues)) {
+        allowedValues = (rawAllowedValues as unknown[]).slice();
+      } else if (
+        err.keyword === 'const' &&
+        Object.prototype.hasOwnProperty.call(params, 'allowedValue')
+      ) {
+        allowedValues = [params['allowedValue']];
+      }
+
+      let expectedType: string | undefined;
+      if (err.keyword === 'type') {
+        const rawType = params['type'];
+        if (typeof rawType === 'string') {
+          expectedType = rawType;
+        } else if (Array.isArray(rawType)) {
+          const joined = rawType
+            .filter((item): item is string => typeof item === 'string')
+            .join(' | ');
+          if (joined.length > 0) expectedType = joined;
+        }
+      }
+
       issues.push({
         nodeId,
         severity: 'error',
         message,
         code,
+        instancePath: err.instancePath,
+        ...(missingKey !== undefined ? { missingKey } : {}),
+        ...(additionalKey !== undefined ? { additionalKey } : {}),
+        ...(allowedValues !== undefined ? { allowedValues } : {}),
+        ...(expectedType !== undefined ? { expectedType } : {}),
       });
     }
     return issues;
