@@ -285,7 +285,9 @@
     min-height: 0;
     box-sizing: border-box;
     padding-right: 4px;
-    overflow: hidden;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: thin;
     background: var(--tt-bg-sunken);
     border-right: 1px solid var(--tt-border);
     color: var(--tt-fg);
@@ -305,7 +307,7 @@
   .tt-sb-section--timeline.tt-sb-section--expanded,
   .tt-sb-panel--grow {
     flex: 1 1 0;
-    min-height: 0;
+    min-height: 76px;
   }
 
   .tt-sb-section--file {

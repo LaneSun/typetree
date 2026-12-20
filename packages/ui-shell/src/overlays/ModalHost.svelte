@@ -288,8 +288,17 @@
         inputEl?.focus();
       });
     } else if (req.kind === 'shortcuts') {
-      queueMicrotask(() => {
-        shortcutInputEl?.focus();
+      const schedule =
+        typeof requestAnimationFrame === 'function'
+          ? requestAnimationFrame
+          : (cb: () => void) => setTimeout(cb, 0);
+      schedule(() => {
+        if (request !== req) return;
+        shortcutQuery = '';
+        if (shortcutInputEl != null) {
+          shortcutInputEl.value = '';
+          shortcutInputEl.focus();
+        }
       });
     }
   });

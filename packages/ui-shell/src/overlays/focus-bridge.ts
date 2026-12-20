@@ -52,10 +52,11 @@ function isEditableElement(node: unknown): boolean {
   }
 
   const tagName = readProp(node, 'tagName');
+  let upperTag = '';
   if (typeof tagName === 'string') {
-    const tag = tagName.toUpperCase();
-    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
-    if (tag === 'INPUT') {
+    upperTag = tagName.toUpperCase();
+    if (upperTag === 'TEXTAREA' || upperTag === 'SELECT') return true;
+    if (upperTag === 'INPUT') {
       const rawType = readProp(node, 'type');
       let typeValue: unknown = rawType;
       if (typeValue === null || typeValue === undefined) {
@@ -84,6 +85,10 @@ function isEditableElement(node: unknown): boolean {
       return true;
     }
   }
+
+  // Non-text <button> triggers (e.g. custom enum combobox buttons) must not
+  // block global FocusStack shortcuts like Ctrl+Z once their popover closes.
+  if (upperTag === 'BUTTON') return false;
 
   const role = readAttribute(node, 'role');
   if (role !== null) {

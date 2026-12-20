@@ -1,7 +1,20 @@
 import './app.css';
 import { mount } from 'svelte';
+import * as kernel from '@typetree/kernel';
+import * as core from '@typetree/core';
+import * as pluginSdk from '@typetree/plugin-sdk';
+import * as uiShellControls from '@typetree/ui-shell/controls';
 import { createThemeService, registerAllElements } from '@typetree/ui-shell';
+import { installTypeTreeRuntimeBridge } from '@typetree/plugin-manager';
 import JsonWorkbenchApp from './JsonWorkbenchApp.svelte';
+
+installTypeTreeRuntimeBridge({
+  version: '2.0.0-alpha.0',
+  kernel,
+  core,
+  pluginSdk,
+  uiShell: uiShellControls,
+});
 
 registerAllElements();
 

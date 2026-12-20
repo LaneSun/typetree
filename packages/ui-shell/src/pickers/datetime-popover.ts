@@ -499,7 +499,7 @@ const DATETIME_POPOVER_CSS = `
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
   font-size: 10px;
   line-height: 14px;
-  color: var(--tt-fg-muted);
+  color: var(--tt-fg);
   text-align: center;
   user-select: none;
 }
@@ -546,10 +546,10 @@ const DATETIME_POPOVER_CSS = `
   color: var(--tt-fg-bright);
 }
 .day-cell[data-outside-month="true"] {
-  color: var(--tt-fg-disabled);
+  color: var(--tt-fg-muted);
 }
 .day-cell[data-outside-month="true"]:hover {
-  color: var(--tt-fg-muted);
+  color: var(--tt-fg-bright);
 }
 .day-cell[data-today="true"] {
   border-color: var(--tt-hue-amber-stroke);

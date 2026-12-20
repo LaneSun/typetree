@@ -324,6 +324,7 @@ export function createSharedWidgetStyleSheet(): CSSStyleSheet | undefined {
 
 export interface JsonWidgetCallbacks {
   readonly onCommitScalar: (nodeId: NodeId, nextValue: unknown) => void;
+  readonly onSelectNode?: (nodeId: NodeId) => void;
   readonly onOpenMultiline?: (nodeId: NodeId) => void;
   readonly onOpenUrl?: (url: string, nodeId: NodeId) => void;
   readonly getEvaluatedType?: (
@@ -2012,7 +2013,16 @@ function mountUrlWidget(
   );
   addPropagationStops(copyButton, cleanups, false);
 
-  addPropagationStops(root, cleanups, true);
+  addListener(
+    root,
+    'click',
+    (event: Event): void => {
+      stopEvent(event);
+      callbacks.onSelectNode?.(state.nodeId);
+    },
+    cleanups,
+  );
+  addPropagationStops(root, cleanups, false);
 
   el.appendChild(root);
   mountedWidgetStates.set(el, state);

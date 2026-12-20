@@ -934,7 +934,7 @@ export function paintOverflowTextRuns(
       }
 
       const colors = palette.resolveHue(run.hue);
-      const opacity = run.isPlaceholder ? 0.35 : run.isGhost ? 0.45 : 1;
+      const opacity = run.isPlaceholder ? 0.78 : run.isGhost ? 0.62 : 1;
       const family = run.mono ? palette.fontMono : palette.fontSans;
       const font = `${formatCssNumber(fontSize)}px ${family}`;
       const lines = run.text.split(/\r\n|\r|\n/);

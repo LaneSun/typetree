@@ -243,15 +243,24 @@ export class HistoryStack {
     for (let i = 0; i < steps; i++) {
       const entry = this._undoStack[this._undoStack.length - 1];
       if (entry === undefined) break;
-      const newRev = this._executor({
-        kind: 'undo',
-        entry,
-        steps: entry.inverseSteps,
-        viewEffects: entry.inverseViewEffects,
-        selection: copySelectionOrNull(entry.selectionBefore),
-      });
       this._undoStack.pop();
       this._redoStack.push(entry);
+      this._syncSignals();
+      let newRev: number;
+      try {
+        newRev = this._executor({
+          kind: 'undo',
+          entry,
+          steps: entry.inverseSteps,
+          viewEffects: entry.inverseViewEffects,
+          selection: copySelectionOrNull(entry.selectionBefore),
+        });
+      } catch (err) {
+        this._redoStack.pop();
+        this._undoStack.push(entry);
+        this._syncSignals();
+        throw err;
+      }
       this._rev = newRev;
       this._emitWal({
         type: 'undo',
@@ -267,7 +276,6 @@ export class HistoryStack {
       });
       undone++;
     }
-    if (undone > 0) this._syncSignals();
     return undone > 0;
   }
 
@@ -278,15 +286,24 @@ export class HistoryStack {
     for (let i = 0; i < steps; i++) {
       const entry = this._redoStack[this._redoStack.length - 1];
       if (entry === undefined) break;
-      const newRev = this._executor({
-        kind: 'redo',
-        entry,
-        steps: entry.forwardSteps,
-        viewEffects: entry.forwardViewEffects,
-        selection: copySelectionOrNull(entry.selectionAfter),
-      });
       this._redoStack.pop();
       this._undoStack.push(entry);
+      this._syncSignals();
+      let newRev: number;
+      try {
+        newRev = this._executor({
+          kind: 'redo',
+          entry,
+          steps: entry.forwardSteps,
+          viewEffects: entry.forwardViewEffects,
+          selection: copySelectionOrNull(entry.selectionAfter),
+        });
+      } catch (err) {
+        this._undoStack.pop();
+        this._redoStack.push(entry);
+        this._syncSignals();
+        throw err;
+      }
       this._rev = newRev;
       this._emitWal({
         type: 'redo',
@@ -302,7 +319,6 @@ export class HistoryStack {
       });
       redone++;
     }
-    if (redone > 0) this._syncSignals();
     return redone > 0;
   }
 

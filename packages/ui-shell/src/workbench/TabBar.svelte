@@ -622,8 +622,8 @@
     position: fixed;
     z-index: 960;
     box-sizing: border-box;
-    min-width: 184px;
-    max-width: 280px;
+    min-width: 248px;
+    max-width: 340px;
     max-height: 260px;
     padding: 2px;
     overflow-y: auto;

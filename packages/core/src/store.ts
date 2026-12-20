@@ -480,13 +480,6 @@ export class DocStore {
         ? cloneSelection(tr.selectionBefore)
         : selectionBeforeRaw;
 
-    batchSignals(() => {
-      this._revSignal.set(nextRev);
-      if (nextSelection !== undefined) {
-        this._selectionSignal.set(nextSelection);
-      }
-    });
-
     this.history.push(
       nextRev,
       tr,
@@ -496,6 +489,13 @@ export class DocStore {
       selectionBeforeEffective,
       selectionAfterEffective,
     );
+
+    batchSignals(() => {
+      this._revSignal.set(nextRev);
+      if (nextSelection !== undefined) {
+        this._selectionSignal.set(nextSelection);
+      }
+    });
 
     this._notify(
       this._makeEvent(

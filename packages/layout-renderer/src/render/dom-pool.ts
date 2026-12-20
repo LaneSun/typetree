@@ -665,7 +665,7 @@ export class FlatDomPool {
       leaf.lastFont = font;
     }
 
-    const opacity = run.isPlaceholder ? '0.35' : run.isGhost ? '0.45' : '1';
+    const opacity = run.isPlaceholder ? '0.78' : run.isGhost ? '0.62' : '1';
     if (leaf.lastOpacity !== opacity) {
       leaf.el.style.opacity = opacity;
       leaf.lastOpacity = opacity;

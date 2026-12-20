@@ -1,0 +1,634 @@
+<script module lang="ts">
+  export interface SettingsModalValues {
+    readonly themeMode: 'dark' | 'light' | 'system';
+    readonly locale: 'zh-CN' | 'en-US';
+    readonly fontSizePx: 11 | 12 | 13 | 14;
+    readonly density: 'compact' | 'comfortable';
+    readonly defaultIndent: '2' | '4' | 'tab';
+    readonly autoSaveEnabled: boolean;
+    readonly showTableSummaryRow: boolean;
+    readonly maxInlinePreviewRows: number;
+  }
+</script>
+
+<script lang="ts">
+  import { FocusLayer } from '@typetree/core';
+  import type { FocusKeyEvent, FocusStack } from '@typetree/core';
+  import { renderIconSvg } from '@typetree/ui-shell';
+
+  interface Props {
+    open: boolean;
+    settings: SettingsModalValues;
+    focusStack?: FocusStack;
+    locale?: string;
+    onChange: (next: SettingsModalValues) => void;
+    onResetDefaults: () => void;
+    onClose: () => void;
+  }
+
+  let {
+    open,
+    settings,
+    focusStack,
+    locale,
+    onChange,
+    onResetDefaults,
+    onClose,
+  }: Props = $props();
+
+  const isEn = $derived(
+    (locale ?? settings.locale ?? 'zh-CN').toLowerCase().startsWith('en'),
+  );
+
+  const themeModes = ['dark', 'light', 'system'] as const;
+  const fontSizes = [11, 12, 13, 14] as const;
+  const densities = ['compact', 'comfortable'] as const;
+  const indents = ['2', '4', 'tab'] as const;
+  const previewRows = [50, 200, 1000] as const;
+
+  function patch(partial: Partial<SettingsModalValues>): void {
+    onChange({ ...settings, ...partial });
+  }
+
+  function themeModeLabel(mode: SettingsModalValues['themeMode']): string {
+    if (isEn) {
+      return mode === 'dark' ? 'Dark' : mode === 'light' ? 'Light' : 'System';
+    }
+    return mode === 'dark' ? '深色' : mode === 'light' ? '浅色' : '系统';
+  }
+
+  function densityLabel(density: SettingsModalValues['density']): string {
+    return density === 'compact'
+      ? isEn
+        ? 'Compact'
+        : '紧凑'
+      : isEn
+        ? 'Comfortable'
+        : '舒适';
+  }
+
+  function handleBackdropClick(ev: MouseEvent): void {
+    if (ev.target === ev.currentTarget) onClose();
+  }
+
+  function handleDialogKeyDown(ev: KeyboardEvent): void {
+    if (ev.key !== 'Escape' && ev.key !== 'Esc') {
+      ev.stopPropagation();
+    }
+  }
+
+  $effect(() => {
+    if (!open) return;
+    const stack = focusStack;
+    if (stack !== undefined) {
+      const dispose = stack.push({
+        id: 'web:settings-modal',
+        layer: FocusLayer.Modal,
+        onKey(ev: FocusKeyEvent): boolean {
+          if (ev.key === 'Escape' || ev.key === 'Esc') {
+            onClose();
+            return true;
+          }
+          return false;
+        },
+        onCancel: () => onClose(),
+      });
+      return () => {
+        dispose();
+      };
+    }
+    if (typeof window === 'undefined') return;
+    const handleWindowKey = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Escape' || ev.key === 'Esc') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleWindowKey);
+    return () => {
+      window.removeEventListener('keydown', handleWindowKey);
+    };
+  });
+</script>
+
+{#if open}
+  <div
+    class="tt-settings-backdrop"
+    role="presentation"
+    onclick={handleBackdropClick}
+  >
+    <div
+      class="tt-settings-dialog"
+      role="dialog"
+      tabindex="-1"
+      aria-modal="true"
+      aria-label={isEn ? 'Preferences' : '偏好设置'}
+      onclick={(ev) => ev.stopPropagation()}
+      onkeydown={handleDialogKeyDown}
+    >
+      <div class="tt-settings-header">
+        <div class="tt-settings-title">
+          <span class="tt-settings-title-icon">
+            {@html renderIconSvg('settings', 13)}
+          </span>
+          <span>{isEn ? 'Preferences' : '偏好设置'}</span>
+        </div>
+        <button
+          type="button"
+          class="tt-settings-close"
+          aria-label={isEn ? 'Close' : '关闭'}
+          onclick={onClose}
+        >
+          {@html renderIconSvg('x', 14)}
+        </button>
+      </div>
+
+      <div class="tt-settings-body">
+        <div class="tt-field">
+          <span class="tt-field-label">{isEn ? 'Theme' : '主题'}</span>
+          <div class="tt-seg" role="group" aria-label={isEn ? 'Theme' : '主题'}>
+            {#each themeModes as mode (mode)}
+              <button
+                type="button"
+                class={['tt-seg-btn', settings.themeMode === mode && 'is-active']}
+                aria-pressed={settings.themeMode === mode}
+                onclick={() => patch({ themeMode: mode })}
+              >
+                {themeModeLabel(mode)}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="tt-field">
+          <span class="tt-field-label">{isEn ? 'Language' : '语言'}</span>
+          <div
+            class="tt-seg"
+            role="group"
+            aria-label={isEn ? 'Language' : '语言'}
+          >
+            <button
+              type="button"
+              class={['tt-seg-btn', settings.locale === 'zh-CN' && 'is-active']}
+              aria-pressed={settings.locale === 'zh-CN'}
+              onclick={() => patch({ locale: 'zh-CN' })}
+            >
+              中文
+            </button>
+            <button
+              type="button"
+              class={['tt-seg-btn', settings.locale === 'en-US' && 'is-active']}
+              aria-pressed={settings.locale === 'en-US'}
+              onclick={() => patch({ locale: 'en-US' })}
+            >
+              EN
+            </button>
+          </div>
+        </div>
+
+        <div class="tt-field">
+          <span class="tt-field-label">{isEn ? 'Font Size' : '字号'}</span>
+          <div
+            class="tt-seg"
+            role="group"
+            aria-label={isEn ? 'Font Size' : '字号'}
+          >
+            {#each fontSizes as size (size)}
+              <button
+                type="button"
+                class={['tt-seg-btn', 'tt-seg-btn--mono', settings.fontSizePx === size && 'is-active']}
+                aria-pressed={settings.fontSizePx === size}
+                onclick={() => patch({ fontSizePx: size })}
+              >
+                {size}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="tt-field">
+          <span class="tt-field-label">{isEn ? 'Density' : '界面密度'}</span>
+          <div
+            class="tt-seg"
+            role="group"
+            aria-label={isEn ? 'Density' : '界面密度'}
+          >
+            {#each densities as density (density)}
+              <button
+                type="button"
+                class={['tt-seg-btn', settings.density === density && 'is-active']}
+                aria-pressed={settings.density === density}
+                onclick={() => patch({ density })}
+              >
+                {densityLabel(density)}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="tt-field">
+          <span class="tt-field-label">{isEn ? 'Default Indent' : '默认缩进'}</span>
+          <div
+            class="tt-seg"
+            role="group"
+            aria-label={isEn ? 'Default Indent' : '默认缩进'}
+          >
+            {#each indents as indent (indent)}
+              <button
+                type="button"
+                class={['tt-seg-btn', 'tt-seg-btn--mono', settings.defaultIndent === indent && 'is-active']}
+                aria-pressed={settings.defaultIndent === indent}
+                onclick={() => patch({ defaultIndent: indent })}
+              >
+                {indent === 'tab' ? 'Tab' : `${indent}sp`}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="tt-field">
+          <span class="tt-field-label">{isEn ? 'Preview Rows' : '表格预览行数'}</span>
+          <div
+            class="tt-seg"
+            role="group"
+            aria-label={isEn ? 'Preview Rows' : '表格预览行数'}
+          >
+            {#each previewRows as rows (rows)}
+              <button
+                type="button"
+                class={['tt-seg-btn', 'tt-seg-btn--mono', settings.maxInlinePreviewRows === rows && 'is-active']}
+                aria-pressed={settings.maxInlinePreviewRows === rows}
+                onclick={() => patch({ maxInlinePreviewRows: rows })}
+              >
+                {rows}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="tt-field">
+          <span class="tt-field-label">{isEn ? 'Auto-Save' : '自动保存 IndexedDB'}</span>
+          <button
+            type="button"
+            class="tt-switch"
+            role="switch"
+            aria-checked={settings.autoSaveEnabled}
+            onclick={() => patch({ autoSaveEnabled: !settings.autoSaveEnabled })}
+          >
+            <span
+              class={['tt-switch-indicator', settings.autoSaveEnabled && 'is-on']}
+            ></span>
+            <span class="tt-switch-text">
+              {settings.autoSaveEnabled
+                ? isEn
+                  ? 'On'
+                  : '开启'
+                : isEn
+                  ? 'Off'
+                  : '关闭'}
+            </span>
+          </button>
+        </div>
+
+        <div class="tt-field">
+          <span class="tt-field-label">{isEn ? 'Table Summary Row Σ' : '表格汇总行 Σ'}</span>
+          <button
+            type="button"
+            class="tt-switch"
+            role="switch"
+            aria-checked={settings.showTableSummaryRow}
+            onclick={() =>
+              patch({ showTableSummaryRow: !settings.showTableSummaryRow })}
+          >
+            <span
+              class={['tt-switch-indicator', settings.showTableSummaryRow && 'is-on']}
+            ></span>
+            <span class="tt-switch-text">
+              {settings.showTableSummaryRow
+                ? isEn
+                  ? 'On'
+                  : '开启'
+                : isEn
+                  ? 'Off'
+                  : '关闭'}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      <div class="tt-settings-footer">
+        <button
+          type="button"
+          class="tt-btn"
+          onclick={onResetDefaults}
+        >
+          {isEn ? 'Reset Defaults' : '恢复默认'}
+        </button>
+        <div class="tt-settings-footer-right">
+          <span class="tt-kbd-hint">Esc</span>
+          <button type="button" class="tt-btn tt-btn--primary" onclick={onClose}>
+            {isEn ? 'Done' : '完成'}
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<style>
+  .tt-settings-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 960;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    box-sizing: border-box;
+    background: oklch(0 0 0 / 0.36);
+  }
+
+  .tt-settings-dialog {
+    display: flex;
+    flex-direction: column;
+    width: min(520px, calc(100vw - 24px));
+    max-height: min(86vh, 560px);
+    overflow: hidden;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg);
+    box-shadow: none;
+    font-family: var(--tt-font-sans);
+    font-size: 11px;
+  }
+
+  .tt-settings-header {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 28px;
+    padding: 0 4px 0 8px;
+    box-sizing: border-box;
+    border-bottom: 1px solid var(--tt-border);
+    background: var(--tt-bg-panel, var(--tt-bg-sunken));
+    font-size: 12px;
+  }
+
+  .tt-settings-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-settings-title-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--tt-fg-muted);
+  }
+
+  .tt-settings-title-icon :global(svg),
+  .tt-settings-close :global(svg) {
+    display: block;
+    width: 13px;
+    height: 13px;
+  }
+
+  .tt-settings-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--tt-radius, 2px);
+    background: transparent;
+    color: var(--tt-fg-muted);
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-settings-close:hover {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-settings-close :global(svg) {
+    width: 14px;
+    height: 14px;
+  }
+
+  .tt-settings-close:focus-visible,
+  .tt-seg-btn:focus-visible,
+  .tt-switch:focus-visible,
+  .tt-btn:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
+  }
+
+  .tt-settings-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+    padding: 10px;
+    box-sizing: border-box;
+  }
+
+  .tt-field {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .tt-field-label {
+    color: var(--tt-fg-muted);
+    font-size: 11px;
+    line-height: 14px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  .tt-seg {
+    display: inline-flex;
+    align-items: stretch;
+    max-width: 100%;
+    height: 20px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-sunken);
+    overflow: hidden;
+  }
+
+  .tt-seg-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+    min-width: 0;
+    padding: 0 7px;
+    border: 0;
+    border-right: 1px solid var(--tt-border);
+    border-radius: 0;
+    background: transparent;
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-sans);
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-seg-btn:last-child {
+    border-right: 0;
+  }
+
+  .tt-seg-btn--mono {
+    font-family: var(--tt-font-mono);
+    font-size: 10px;
+  }
+
+  .tt-seg-btn:hover {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-seg-btn.is-active {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 20px;
+    padding: 0 8px 0 6px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-sunken);
+    color: var(--tt-fg);
+    font-family: var(--tt-font-sans);
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-switch:hover {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-switch-indicator {
+    display: block;
+    width: 10px;
+    height: 10px;
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-sunken);
+  }
+
+  .tt-switch-indicator.is-on {
+    border-color: var(--tt-hue-green-stroke);
+    background: var(--tt-hue-green-fg);
+  }
+
+  .tt-switch-text {
+    color: var(--tt-fg-muted);
+    white-space: nowrap;
+  }
+
+  .tt-switch[aria-checked="true"] .tt-switch-text {
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-settings-footer {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 30px;
+    padding: 0 8px;
+    box-sizing: border-box;
+    border-top: 1px solid var(--tt-border);
+    background: var(--tt-bg-panel, var(--tt-bg-sunken));
+  }
+
+  .tt-settings-footer-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .tt-kbd-hint {
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono);
+    font-size: 10px;
+    line-height: 1;
+    padding: 2px 4px;
+    border: 1px solid var(--tt-border);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-sunken);
+  }
+
+  .tt-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 20px;
+    padding: 0 8px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: var(--tt-radius, 2px);
+    background: transparent;
+    color: var(--tt-fg);
+    font-family: var(--tt-font-sans);
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-btn:hover {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-btn--primary {
+    border-color: var(--tt-hue-blue-stroke);
+    background: var(--tt-hue-blue-fill);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-btn--primary:hover {
+    background: var(--tt-selection-fill);
+    border-color: var(--tt-selection);
+    color: var(--tt-fg-bright);
+  }
+</style>

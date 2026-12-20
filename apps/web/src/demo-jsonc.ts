@@ -24,6 +24,10 @@ export const DEMO_JSONC_SOURCE = `// TypeTree vNext — Precision JSONC Workbenc
   "accentColor": "#4f9cf9",
   "updatedAt": "2026-12-20T18:00:00Z",
   "homepage": "https://typetree.dev",
+  "deployment": {
+    "strategy": "canary",
+    "trafficPercent": 25
+  },
   /* Exact IEEE-754 >2^53 BigInt lexeme preserved verbatim */
   "bigInt": 9007199254740993,
   "null": null,
