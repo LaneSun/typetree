@@ -48,14 +48,14 @@
 
 直接打开 **[https://lanesun.github.io/typetree/](https://lanesun.github.io/typetree/)** 即可在浏览器中使用，所有解析与编辑均在本地完成，**不会上传任何数据**：
 
-- **拖拽导入**：将 `.json`、`.jsonc`、`.csv`、`.tsv` 文件拖放到窗口任意位置即可直接打开（支持多文件批量拖入，即使处于分屏/Monaco 源码视图也同样生效）。
+- **拖拽导入**：默认开箱支持 `.json`、`.jsonc`（安装对应格式插件如 `@typetree/plugin-csv` 后动态扩展 `.csv`、`.tsv` 等），拖放未注册后缀的文件时会自动从插件索引推荐并支持一键 **安装并打开**（支持多文件批量拖入，即使处于分屏/Monaco 源码视图也同样生效）。
 - **本地读写与导出**：在支持的浏览器中通过 File System Access API 直接打开并原位保存本地文件；在其他浏览器中自动回退为文件选择器打开与下载保存。
 - **剪贴板直贴**：在起始页直接按 `Ctrl/⌘ + V`（或点击「从剪贴板新建」）即可从文本或文件立即创建文档。
 - **多标签与会话恢复**：支持多标签页工作区、最近文件列表与浏览器本地会话恢复。
 
 Open **[https://lanesun.github.io/typetree/](https://lanesun.github.io/typetree/)** directly in your browser—100% client-side with zero data uploaded:
 
-- **Drag & Drop Anywhere**: Drop single or multiple `.json`, `.jsonc`, `.csv`, or `.tsv` files anywhere onto the window (including over the Monaco pane).
+- **Drag & Drop Anywhere**: Supports `.json` and `.jsonc` out of the box, and dynamically extends to `.csv`, `.tsv`, and other formats as codec plugins (such as `@typetree/plugin-csv`) are installed—dropping an unregistered extension offers one-click **Install & Open** from plugin indexes (works across the entire window, including over the Monaco pane).
 - **Open & Save**: Uses the browser File System Access API for native open and in-place save where supported, with automatic file-picker and download fallback everywhere else.
 - **Instant Paste**: Press `Ctrl/⌘ + V` on the Start Surface (or click *New from Clipboard*) to open pasted JSON/JSONC/CSV immediately.
 
@@ -68,31 +68,31 @@ Open **[https://lanesun.github.io/typetree/](https://lanesun.github.io/typetree/
 | **Linux (x64)** | `.AppImage` / `.deb` / `.rpm` | 免安装便携镜像及 Debian/Ubuntu、Fedora/RHEL 原生包 |
 | **Windows (x64)** | `TypeTree-Setup-*-x64.exe` | NSIS 安装向导，支持自定义安装路径与文件关联 |
 
-桌面端额外提供：无边框锐利窗口体验、原子写盘防损坏、外部磁盘文件变更实时监听与差异对比、本地文件系统插件持久化，以及 `.json` / `.jsonc` / `.csv` / `.tsv` 系统文件关联。
+桌面端额外提供：无边框锐利窗口体验、原子写盘防损坏、崩溃恢复 WAL 日志、外部磁盘文件变更实时监听与差异对比、本地文件系统插件持久化（支持 `esbuild` 安装期打包与本地源码热重载）与高权限 `api.host` 原生能力桥接，以及 `.json` / `.jsonc` 系统默认文件关联。
 
 ---
 
 ## 核心特性 · Key Features
 
 - **高性能文档与渲染引擎 · High-Performance Core & Canvas Engine**
-  - 基于扁平 `Uint32Array` / `Float64Array` 结构的 `BaseTape` 文档引擎与事务历史栈（支持百万级节点遍历与毫秒级单点编辑）。
-  - 虚拟化 Canvas 2D 空间布局渲染器，支持滚动时**表格表头与父块头部 Sticky 吸顶**、亚像素对齐线条与自由缩放。
+  - 基于扁平 `Uint32Array` / `Float64Array` 结构的 `BaseTape` 文档引擎、独立 Web Worker 后台压实（Compaction）与事务历史栈（支持大文档遍历与毫秒级单点增量编辑）。
+  - 虚拟化 Canvas 2D 空间布局渲染器，支持同宽标量编辑 $O(k)$ 增量布局、滚动时**表格表头与父块头部 Sticky 吸顶**、亚像素对齐线条、自由缩放与插件级自定义绘制 / DOM 槽位扩展。
 - **多视图透镜 · Multi-Lens Visualization**
   - **树形（Tree）**：结构化嵌套块、数组方括号与折叠摘要。
-  - **表格（DataTable）**：对象数组 / 键值对象映射自动表格化，支持列宽拖拽、列顺序拖拽重排、列显隐、按列过滤、排序提交、底部汇总行（计数 / 求和等）及 CSV/TSV 剪贴板互操作与导出。
+  - **表格（DataTable）**：不仅支持对象数组与同构键值映射，还支持扁平对象属性表、一维/二维数组表格化投影及嵌套路径列扁平化（`a.b.c`）；支持列宽拖拽、列顺序拖拽重排、列显隐、按列过滤、排序提交、底部汇总行（计数 / 非空 / 求和等）及由 `TableExporterFacet` 动态驱动的 JSON / NDJSON / Markdown / CSV / TSV 导出。
   - **二维矩阵（2D Matrix）**：数值二维数组以紧凑对齐网格呈现，支持快捷调整列数。
-  - **分屏与源码（Split / Raw）**：深度内嵌 **Monaco Editor**，与结构化画布双向同步，提供格式化、压缩、差异对比与 JSON Schema 源码校验。
-- **完整的 JSON / JSONC / CSV 支持 · First-Class Format Support**
+  - **分屏与源码（Split / Raw）**：深度内嵌轻量核心 **Monaco Editor**（语法高亮通过 `EditorLanguageFacet` 插件化扩展），与结构化画布双向增量同步，提供格式化、压缩、差异对比与统一 JSON Schema 诊断标记。
+- **完整的 JSON / JSONC 及可扩展格式生态 · First-Class JSON/JSONC & Pluggable Codecs**
   - 原生保留并可视化展示 **JSONC 注释**（前导/行内/内部注释），支持直接在画布与检查器中新增、编辑和一键显隐注释。
-  - 容错解析（保留 BigInt 原文、尾逗号、语法错误恢复定位）与**重复键（`DUP`）高亮及一键修复**。
-  - 原生读写 **CSV / TSV** 并以 DataTable 形式编辑与导出。
+  - 容错解析（原生无损 64 位 `BigInt` 支持、尾逗号、语法错误恢复定位）与**重复键（`DUP`）高亮及一键修复**。
+  - 文件选择器、拖拽提示、导出器与语法高亮完全以已激活插件为单一事实源（SSOT）；在左侧扩展侧边栏一键安装 `@typetree/plugin-csv` 即可原生读写与表格编辑 **CSV / TSV**。
 - **JSON Schema 智能校验与控件 · JSON Schema Validation & Inline Widgets**
-  - 实时校验文档并汇总至底部「问题」面板，支持一键快速修复与缺失必填键补全。
-  - 支持 `oneOf` / `anyOf` 变体切换与 `$ref` 解析。
+  - 实时校验文档并汇总至底部「问题」面板与 Monaco 源码标记，支持一键快速修复与缺失必填键补全。
+  - 支持 `oneOf` / `anyOf` 变体切换、远程 `$schema` 异步加载与相对 `$ref` 自动解析。
   - 针对 Schema 类型与 `format` 自动提供定制内联控件：颜色选择器、日期/时间选择器、枚举下拉框、数值滑块/拖拽微调器。
 - **插件化微内核架构 · Plugin-First Architecture**
-  - 所有格式编解码器、透镜、检查器扩展、命令与菜单均通过 Facet / Extension SDK 注册。
-  - 内置扩展管理器，支持通过插件索引（Index）、NPM 包或 GitHub 仓库安装与热启停；生产模式与测试夹具插件（`plugin-dev-fixtures`）清晰隔离。
+  - 核心工作台逻辑抽象至格式无关的 `@typetree/structural-workbench`，所有格式编解码器、透镜、自定义绘制器、DOM 槽位、语言高亮、表格导出器、检查器扩展、命令与菜单均通过 Facet / Extension SDK 注册。
+  - 全部扩展管理集成于左侧**扩展侧边栏**（已安装 / 发现 / 源与安装），支持通过插件索引（Index）、NPM 包、GitHub 仓库、URL 及桌面端本地目录（`local:`）安装与热启停；生产模式与测试夹具插件（`plugin-dev-fixtures`）清晰隔离。
 - **工作台效率工具 · Workbench Productivity**
   - 全局命令面板（`Ctrl/⌘ + K`）、支持正则与 JSONPath 的查找替换、JS 表达式批量变换、大纲导航与历史时间线回溯。
 
@@ -164,10 +164,11 @@ typetree/
 │   ├── worker-engine/             # 后台压实（Compaction）与重计算工作线程
 │   ├── layout-renderer/           # 虚拟化 Canvas 2D 空间布局引擎、Sticky 分层、拖拽选区与 OKLCH 主题
 │   ├── ui-shell/                  # 跨插件复用的锐利 0px 工作台壳层与定制输入控件
-│   ├── plugin-sdk/                # 插件定义契约、Facet 令牌与快捷键/菜单协议
-│   ├── plugin-manager/            # 插件索引、NPM / GitHub 安装器与启停管理
-│   ├── plugin-json/               # JSON / JSONC 编解码、DataTable / Matrix 透镜、Schema 校验与内联控件
-│   ├── plugin-csv/                # CSV / TSV 编解码与表格支持
+│   ├── plugin-sdk/                # 插件定义契约、Facet 令牌（Codec/Lens/Painter/Slot/Language/Exporter）与高权限宿主接口
+│   ├── structural-workbench/      # 格式无关的结构化工作台引擎（大纲、面包屑、视图状态与透镜分发，零 JSON 依赖）
+│   ├── plugin-manager/            # DSH 插件索引、NPM / GitHub / Local 安装器、IndexedDB/磁盘存储与启停管理
+│   ├── plugin-json/               # 默认安装的 JSON / JSONC 编解码、DataTable / Matrix 透镜、远程 Schema 解析与内联控件
+│   ├── plugin-csv/                # 可按需安装的 CSV / TSV 编解码、Monarch 高亮与表格导出插件
 │   ├── plugin-json-stats/         # 结构统计信息扩展
 │   ├── plugin-inspector-extras/   # 检查器增强解码器（Base64 / JWT / 时间戳等）
 │   ├── plugin-dev-fixtures/       # 可选开发/压测示例数据集插件（默认分离）
