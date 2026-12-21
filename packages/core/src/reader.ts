@@ -1,6 +1,7 @@
 import { KeyInternTable } from './intern.js';
 import {
   FLAG_DIRTY as _FLAG_DIRTY,
+  FLAG_AUX_RAW as _FLAG_AUX_RAW,
   FLAG_HAS_ERROR as _FLAG_HAS_ERROR,
   FLAG_IS_KEY as _FLAG_IS_KEY,
   FLAG_TOMBSTONE as _FLAG_TOMBSTONE,
@@ -28,6 +29,7 @@ import {
 // transforms can turn imported live bindings into namespace lookups on every
 // access, which is costly in DocReader's hot traversal methods.
 const FLAG_DIRTY = _FLAG_DIRTY;
+const FLAG_AUX_RAW = _FLAG_AUX_RAW;
 const FLAG_HAS_ERROR = _FLAG_HAS_ERROR;
 const FLAG_IS_KEY = _FLAG_IS_KEY;
 const FLAG_TOMBSTONE = _FLAG_TOMBSTONE;
@@ -551,6 +553,22 @@ export class DocReader {
     return sharedTextDecoder.decode(slice);
   }
 
+  private _rememberText(id: NodeId, text: string): void {
+    if (text.length > TEXT_CACHE_MAX_ENTRY_CHARS) return;
+    while (
+      this._textCache.size >= TEXT_CACHE_MAX ||
+      this._textCacheChars + text.length > TEXT_CACHE_MAX_CHARS
+    ) {
+      const first = this._textCache.keys().next();
+      if (first.done) break;
+      const evicted = this._textCache.get(first.value);
+      if (evicted !== undefined) this._textCacheChars -= evicted.length;
+      this._textCache.delete(first.value);
+    }
+    this._textCache.set(id, text);
+    this._textCacheChars += text.length;
+  }
+
   rawText(id: NodeId): string {
     if (!this.exists(id)) return '';
     const patch = this._patch(id);
@@ -559,25 +577,19 @@ export class DocReader {
     }
     const cached = this._textCache.get(id);
     if (cached !== undefined) return cached;
+    if ((this.flags(id) & FLAG_AUX_RAW) !== 0 && this._auxBytes !== undefined) {
+      const aux = this.auxText(id);
+      if (aux !== undefined) {
+        this._rememberText(id, aux);
+        return aux;
+      }
+    }
     const start = this.spanStart(id);
     const end = this.spanEnd(id);
     const text = sharedTextDecoder.decode(
       this._sourceBytes.subarray(start, end),
     );
-    if (text.length <= TEXT_CACHE_MAX_ENTRY_CHARS) {
-      while (
-        this._textCache.size >= TEXT_CACHE_MAX ||
-        this._textCacheChars + text.length > TEXT_CACHE_MAX_CHARS
-      ) {
-        const first = this._textCache.keys().next();
-        if (first.done) break;
-        const evicted = this._textCache.get(first.value);
-        if (evicted !== undefined) this._textCacheChars -= evicted.length;
-        this._textCache.delete(first.value);
-      }
-      this._textCache.set(id, text);
-      this._textCacheChars += text.length;
-    }
+    this._rememberText(id, text);
     return text;
   }
 

@@ -183,6 +183,9 @@
   --tt-bg-active: oklch(0.86 0 0);
   --tt-border: oklch(0.80 0 0);
   --tt-border-strong: oklch(0.62 0 0);
+  --tt-fg: oklch(0.22 0 0);
+  --tt-fg-bright: oklch(0.10 0 0);
+  --tt-fg-muted: oklch(0.45 0 0);
   --tt-selection: oklch(0.48 0.17 250);
   --tt-selection-fill: oklch(0.48 0.17 250 / 0.18);
   --tt-cursor-accent: oklch(0.46 0.19 250);
@@ -236,6 +239,9 @@
     --tt-bg-active: oklch(0.86 0 0);
     --tt-border: oklch(0.80 0 0);
     --tt-border-strong: oklch(0.62 0 0);
+    --tt-fg: oklch(0.22 0 0);
+    --tt-fg-bright: oklch(0.10 0 0);
+    --tt-fg-muted: oklch(0.45 0 0);
     --tt-selection: oklch(0.48 0.17 250);
     --tt-selection-fill: oklch(0.48 0.17 250 / 0.18);
     --tt-cursor-accent: oklch(0.46 0.19 250);

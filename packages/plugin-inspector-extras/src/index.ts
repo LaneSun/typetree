@@ -1875,7 +1875,7 @@ function mountInspectorExtrasPanel(
 export function createInspectorExtrasExtension(): ExtensionDefinition {
   return defineExtension({
     id: '@typetree/plugin-inspector-extras',
-    version: '2.0.0-alpha.0',
+    version: '2.0.0-alpha.1',
     activate(api: ExtensionAPI): void {
       if (api.ctx.getService(I18nRegistryKey) !== undefined) {
         api.registerI18n('en-US', INSPECTOR_EXTRAS_I18N_EN);

@@ -948,7 +948,7 @@ describe('json-stats extension', () => {
 
   it('exports expected extension identity and i18n dictionaries', () => {
     expect(createJsonStatsExtension().id).toBe('@typetree/plugin-json-stats');
-    expect(createJsonStatsExtension().version).toBe('2.0.0-alpha.0');
+    expect(createJsonStatsExtension().version).toBe('2.0.0-alpha.1');
     expect(jsonStatsPluginExtension.id).toBe('@typetree/plugin-json-stats');
     expect(defaultExtension).toBe(jsonStatsPluginExtension);
     expect(JSON_STATS_I18N_EN).toMatchObject({

@@ -31,6 +31,10 @@ export default defineConfig({
         repoRoot,
         'packages/ui-shell/src/index.ts',
       ),
+      '@typetree/node-host/ipc-protocol': resolve(
+        repoRoot,
+        'packages/node-host/src/ipc-protocol.ts',
+      ),
       '@typetree/node-host': resolve(repoRoot, 'packages/node-host/src/index.ts'),
       '@typetree/plugin-json': resolve(
         repoRoot,

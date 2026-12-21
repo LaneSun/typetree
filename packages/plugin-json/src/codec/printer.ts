@@ -7,6 +7,7 @@ import {
   type NodeId,
 } from '@typetree/core';
 import type {
+  CodecFileInfo,
   CodecFormatOptions,
   CodecPlugin,
 } from '@typetree/plugin-sdk';
@@ -588,10 +589,37 @@ export const jsonCodecPlugin: CodecPlugin = {
   mimeTypes: JSON_MIME_TYPES,
   badgeLabel: 'JSON',
   editorLanguage: 'json',
+  binary: false,
+  defaultViewMode: 'tree',
   comments: jsonCommentSyntax,
+  resolveFileInfo(fileName: string): CodecFileInfo {
+    if (fileName.toLowerCase().endsWith('.jsonc')) {
+      return {
+        formatLabel: 'JSONC',
+        editorLanguage: 'jsonc',
+        mimeType: 'application/json',
+      };
+    }
+    return {
+      formatLabel: 'JSON',
+      editorLanguage: 'json',
+      mimeType: 'application/json',
+    };
+  },
   detect: (bytes: Uint8Array, fileName?: string): number =>
     detectJsonScore(bytes, fileName),
   parse: parseJsonc,
+  encode(reader: DocReader, options?: CodecFormatOptions): Uint8Array {
+    const printOptions = options as JsonPrintOptions | undefined;
+    if (
+      printOptions?.preserveTrivia !== false &&
+      printOptions?.indent === undefined &&
+      printOptions?.eol === undefined
+    ) {
+      return patchJsonDocument(reader, undefined);
+    }
+    return formatJsonDocument(reader, printOptions);
+  },
   printSubtree: printJsonDirtySubtree,
   formatDocument: formatJsonDocument,
   minifyDocument: minifyJsonDocument,

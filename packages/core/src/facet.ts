@@ -242,7 +242,10 @@ export class FacetRegistry {
   query<T>(facet: Facet<T>, kind: NodeKind): readonly T[];
   query<T>(facet: Facet<T>, kind?: NodeKind): readonly T[] {
     if (this._dirty) this._recompile();
-    const bucket = kind === undefined ? 0 : kind & 0x0f;
+    const bucket =
+      kind === undefined || (facet as { global?: boolean }).global === true
+        ? 0
+        : kind & 0x0f;
     return (
       (this._table[(facet.id << 4) | bucket] as
         | readonly T[]
@@ -254,7 +257,10 @@ export class FacetRegistry {
   first<T>(facet: Facet<T>, kind: NodeKind): T | undefined;
   first<T>(facet: Facet<T>, kind?: NodeKind): T | undefined {
     if (this._dirty) this._recompile();
-    const bucket = kind === undefined ? 0 : kind & 0x0f;
+    const bucket =
+      kind === undefined || (facet as { global?: boolean }).global === true
+        ? 0
+        : kind & 0x0f;
     return this._firstTable[(facet.id << 4) | bucket] as T | undefined;
   }
 

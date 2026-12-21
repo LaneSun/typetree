@@ -139,8 +139,8 @@ export function computeRowHeightPx(
   settings: Pick<WorkbenchSettings, 'fontSizePx' | 'density'>,
 ): number {
   return settings.density === 'comfortable'
-    ? settings.fontSizePx + 10
-    : settings.fontSizePx + 6;
+    ? settings.fontSizePx + 13
+    : settings.fontSizePx + 9;
 }
 
 export function indentStringFromSetting(
@@ -161,6 +161,7 @@ export function applySettingsToDocument(
   root.style.setProperty('--tt-font-size', `${settings.fontSizePx}px`);
   root.style.setProperty('--tt-line-height', `${lineHeightPx}px`);
   root.style.setProperty('--tt-row-height', `${rowHeightPx}px`);
+  root.style.setProperty('--tt-item-h', `${rowHeightPx}px`);
   root.setAttribute('data-density', settings.density);
   root.lang = settings.locale;
 }

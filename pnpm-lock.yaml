@@ -54,6 +54,9 @@ importers:
       '@typetree/layout-renderer':
         specifier: workspace:*
         version: link:../../packages/layout-renderer
+      '@typetree/node-host':
+        specifier: workspace:*
+        version: link:../../packages/node-host
       '@typetree/plugin-csv':
         specifier: workspace:*
         version: link:../../packages/plugin-csv

@@ -11,6 +11,7 @@
     { "path": "../../packages/core" },
     { "path": "../../packages/worker-engine" },
     { "path": "../../packages/plugin-sdk" },
+    { "path": "../../packages/node-host" },
     { "path": "../../packages/layout-renderer" },
     { "path": "../../packages/plugin-json" }
   ]

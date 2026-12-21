@@ -808,7 +808,7 @@ function renderStatsPanel(
 export function createJsonStatsExtension(): ExtensionDefinition {
   return defineExtension({
     id: '@typetree/plugin-json-stats',
-    version: '2.0.0-alpha.0',
+    version: '2.0.0-alpha.1',
     activate(api: ExtensionAPI): void {
       const t: Translate = (key, fallback, params) =>
         translate(api, key, fallback, params);

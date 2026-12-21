@@ -6,6 +6,10 @@ import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  IPC_CHANNELS,
+  TYPETREE_APP_ORIGIN,
+  TYPETREE_APP_SCHEME,
+  TYPETREE_PLUGIN_SCHEME,
   createLocalPluginStore,
   readFileBytes,
   statFileFingerprint,
@@ -14,47 +18,26 @@ import {
 } from '@typetree/node-host';
 import type {
   AtomicChunk,
+  DialogFilter,
   FileFingerprintEvent,
+  HostPluginInstallOptions,
+  HostWindowState,
   LocalPluginManifest,
   LocalPluginStore,
+  OpenDialogOptions,
+  SaveDialogOptions,
   WatchFileOptions,
   WriteAtomicOptions,
 } from '@typetree/node-host';
 
 const ELECTRON_MODULE = 'electron';
 
-export const TYPETREE_APP_SCHEME = 'typetree-app' as const;
-export const TYPETREE_APP_ORIGIN = 'typetree-app://app' as const;
-export const TYPETREE_PLUGIN_SCHEME = 'typetree-plugin' as const;
-
-export const IPC_CHANNELS = {
-  fsReadBytes: 'typetree:fs:readBytes',
-  fsWriteAtomic: 'typetree:fs:writeAtomic',
-  fsStatFingerprint: 'typetree:fs:statFingerprint',
-  fsOpenDialog: 'typetree:fs:openDialog',
-  fsSaveDialog: 'typetree:fs:saveDialog',
-  shellOpenExternal: 'typetree:shell:openExternal',
-  shellShowItemInFolder: 'typetree:shell:showItemInFolder',
-  watcherWatch: 'typetree:watcher:watch',
-  watcherUnwatch: 'typetree:watcher:unwatch',
-  watcherChange: 'typetree:watcher:change',
-  windowMinimize: 'typetree:window:minimize',
-  windowToggleMaximize: 'typetree:window:toggleMaximize',
-  windowClose: 'typetree:window:close',
-  windowGetState: 'typetree:window:getState',
-  windowStateChange: 'typetree:window:stateChange',
-  windowSetTitle: 'typetree:window:setTitle',
-  windowSetDocumentEdited: 'typetree:window:setDocumentEdited',
-  windowRequestClose: 'typetree:window:requestClose',
-  windowConfirmClose: 'typetree:window:confirmClose',
-  appRendererReady: 'typetree:app:rendererReady',
-  appOpenFiles: 'typetree:app:openFiles',
-  appMenuCommand: 'typetree:app:menuCommand',
-  pluginsList: 'typetree:plugins:list',
-  pluginsInstall: 'typetree:plugins:install',
-  pluginsRemove: 'typetree:plugins:remove',
-  pluginsReadFile: 'typetree:plugins:readFile',
-} as const;
+export {
+  IPC_CHANNELS,
+  TYPETREE_APP_ORIGIN,
+  TYPETREE_APP_SCHEME,
+  TYPETREE_PLUGIN_SCHEME,
+};
 
 export interface ElectronWebPreferences {
   readonly preload: string;
@@ -108,36 +91,16 @@ export interface ElectronProtocol {
   unhandle?(scheme: string): void;
 }
 
-export interface ElectronFileFilter {
-  readonly name: string;
-  readonly extensions: readonly string[];
-}
+export type ElectronFileFilter = DialogFilter;
 
-export interface ElectronOpenDialogOptions {
-  readonly title?: string;
-  readonly defaultPath?: string;
-  readonly buttonLabel?: string;
-  readonly filters?: readonly ElectronFileFilter[];
-  readonly properties?: readonly string[];
-  readonly message?: string;
-  readonly securityScopedBookmarks?: boolean;
-}
+export type ElectronOpenDialogOptions = OpenDialogOptions;
 
 export interface ElectronOpenDialogResult {
   readonly canceled: boolean;
   readonly filePaths: string[];
 }
 
-export interface ElectronSaveDialogOptions {
-  readonly title?: string;
-  readonly defaultPath?: string;
-  readonly buttonLabel?: string;
-  readonly filters?: readonly ElectronFileFilter[];
-  readonly message?: string;
-  readonly nameFieldLabel?: string;
-  readonly showsTagField?: boolean;
-  readonly properties?: readonly string[];
-}
+export type ElectronSaveDialogOptions = SaveDialogOptions;
 
 export interface ElectronSaveDialogResult {
   readonly canceled: boolean;
@@ -168,11 +131,7 @@ export interface ElectronBrowserWindowOptions {
   readonly webPreferences: ElectronWebPreferences;
 }
 
-export interface ElectronWindowChromeState {
-  readonly isMaximized: boolean;
-  readonly isFocused: boolean;
-  readonly isFullScreen: boolean;
-}
+export type ElectronWindowChromeState = HostWindowState;
 
 export interface ElectronBounds {
   readonly x: number;
@@ -969,7 +928,7 @@ function parsePluginFiles(
 
 function parsePluginInstallOptions(
   value: unknown,
-): { readonly installSource?: Record<string, unknown> } | undefined {
+): HostPluginInstallOptions | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'object' || Array.isArray(value)) {
     throw new TypeError('plugin install options must be an object');

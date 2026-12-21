@@ -72,32 +72,86 @@ export function formatShortcutForPlatform(
     .join(' / ');
 }
 
-function normalizeChordKey(chord: string): string {
-  return chord
-    .split(' / ')
-    .map((part) => {
-      const compact = part.trim().toLowerCase().replace(/\s+/g, '');
-      return compact
-        .split('+')
-        .filter((token) => token.length > 0)
-        .map((token) => {
-          if (
-            token === 'ctrl' ||
-            token === 'control' ||
-            token === 'mod' ||
-            token === 'cmd' ||
-            token === 'command' ||
-            token === 'meta'
-          ) {
-            return 'mod';
-          }
-          if (token === 'option') return 'alt';
-          return token;
-        })
-        .sort()
-        .join('+');
+const ARROW_TOKEN_ALIASES: Readonly<Record<string, string>> = {
+  '↑': 'arrowup',
+  '↓': 'arrowdown',
+  '←': 'arrowleft',
+  '→': 'arrowright',
+};
+
+function normalizeChordPart(part: string): string[] {
+  let normalized = part.trim().toLowerCase();
+  if (normalized.length === 0) return [];
+  normalized = normalized
+    .replace(/ctrl\/⌘/g, 'mod+')
+    .replace(/ctrl\/cmd/g, 'mod+')
+    .replace(/\s+/g, '');
+  const symbol = ARROW_TOKEN_ALIASES[normalized];
+  if (symbol !== undefined) return [symbol];
+
+  const rangeMatch = /^mod\+(\d)\.\.(\d)$/.exec(normalized);
+  if (rangeMatch !== null) {
+    const start = Number(rangeMatch[1]);
+    const end = Number(rangeMatch[2]);
+    const expanded: string[] = [];
+    if (Number.isInteger(start) && Number.isInteger(end)) {
+      for (let digit = start; digit <= end; digit++) {
+        expanded.push(`${digit}+mod`);
+      }
+    }
+    if (expanded.length > 0) return expanded;
+  }
+
+  const tokens = normalized
+    .split('+')
+    .filter((token) => token.length > 0)
+    .map((token) => {
+      const arrow = ARROW_TOKEN_ALIASES[token];
+      if (arrow !== undefined) return arrow;
+      if (
+        token === 'ctrl' ||
+        token === 'control' ||
+        token === 'mod' ||
+        token === 'cmd' ||
+        token === 'command' ||
+        token === 'meta'
+      ) {
+        return 'mod';
+      }
+      if (token === 'option') return 'alt';
+      if (token === 'esc' || token === 'escape') return 'esc';
+      if (token === 'del' || token === 'delete') return 'delete';
+      return token;
     })
-    .join('/');
+    .sort();
+  return [tokens.join('+')];
+}
+
+function normalizeChordKeys(chord: string): string[] {
+  const result: string[] = [];
+  for (const part of chord.split(' / ')) {
+    result.push(...normalizeChordPart(part));
+  }
+  return result;
+}
+
+function normalizeChordKey(chord: string): string {
+  return normalizeChordKeys(chord).join('/');
+}
+
+const STATIC_GESTURE_KEYS: ReadonlySet<string> = new Set([
+  '↑ / ↓ / ← / →',
+  'Tab / Shift+Tab',
+  'Alt+Click',
+  'Esc',
+  'Ctrl/⌘ 1..9',
+  '?',
+]);
+
+function getStaticGestureShortcuts(locale: string): readonly ShortcutEntry[] {
+  return getWorkbenchShortcuts(locale).filter((entry) =>
+    STATIC_GESTURE_KEYS.has(entry.keys),
+  );
 }
 
 export function buildShortcutsCatalog(
@@ -116,7 +170,21 @@ export function buildShortcutsCatalog(
     entries.push(entry);
   };
 
-  for (const entry of getWorkbenchShortcuts(locale)) {
+  const hasCommandInputs =
+    options.bindings !== undefined && options.commands !== undefined;
+  const baseEntries = hasCommandInputs
+    ? getStaticGestureShortcuts(locale)
+    : getWorkbenchShortcuts(locale);
+  const staticGestureSignatures = new Set<string>();
+  if (hasCommandInputs) {
+    for (const gesture of baseEntries) {
+      for (const signature of normalizeChordKeys(gesture.keys)) {
+        staticGestureSignatures.add(signature);
+      }
+    }
+  }
+
+  for (const entry of baseEntries) {
     pushEntry({
       ...entry,
       keys: formatShortcutForPlatform(entry.keys, isMac),
@@ -147,7 +215,11 @@ export function buildShortcutsCatalog(
       if (typeof binding.key !== 'string') continue;
       const rawKey = binding.key.trim();
       if (rawKey.length === 0) continue;
-      const normalizedKey = normalizeChordKey(rawKey);
+      const signatures = normalizeChordKeys(rawKey).filter(
+        (signature) => !staticGestureSignatures.has(signature),
+      );
+      if (signatures.length === 0) continue;
+      const normalizedKey = signatures.join('/');
       const dedupeKey = `${command.id}::${normalizedKey}`;
       if (seenCommandKeys.has(dedupeKey)) continue;
       seenCommandKeys.add(dedupeKey);

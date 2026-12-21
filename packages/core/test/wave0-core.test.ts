@@ -3,6 +3,7 @@ import {
   DocReader,
   DocStore,
   FacetRegistry,
+  FLAG_AUX_RAW,
   KeyInternTable,
   NONE_ID,
   NodeKind,
@@ -112,6 +113,36 @@ describe('Wave 0: Transferable auxBytes pool', () => {
     expect(reader.auxText(plain)).toBeUndefined();
     expect(reader.auxText(key)).toBeUndefined();
     expect(reader.auxBytesSlice(aux2)).toEqual(big);
+  });
+
+  it('uses FLAG_AUX_RAW auxText for rawText while retaining non-zero source spans', () => {
+    const sourceBytes = new TextEncoder().encode('raw-source-token');
+    const builder = new TapeBuilder(8);
+    const auxOffset = builder.appendAuxString('"canonical-aux-value"');
+    const auxId = builder.addScalar(
+      ScalarSubKind.String,
+      5,
+      12,
+      FLAG_AUX_RAW,
+      0,
+      auxOffset,
+    );
+    const plainId = builder.addScalar(ScalarSubKind.String, 0, 3);
+    const finished = builder.finish(auxId);
+    const reader = new DocReader({
+      tape: finished.tape,
+      rootId: auxId,
+      sourceBytes,
+      auxBytes: finished.auxBytes,
+    });
+
+    expect(reader.spanStart(auxId)).toBe(5);
+    expect(reader.spanEnd(auxId)).toBe(12);
+    expect((reader.flags(auxId) & FLAG_AUX_RAW) !== 0).toBe(true);
+    expect(reader.rawText(auxId)).toBe('"canonical-aux-value"');
+    expect(reader.auxText(auxId)).toBe('"canonical-aux-value"');
+    expect((reader.flags(plainId) & FLAG_AUX_RAW) !== 0).toBe(false);
+    expect(reader.rawText(plainId)).toBe('raw');
   });
 
   it('omits auxBytes when no aux pool was written', () => {

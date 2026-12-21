@@ -1874,7 +1874,7 @@ describe('Extension registration and commands', () => {
     const harness = setupExtension(store);
     const view = harness.view;
     expect(harness.mounted.id).toBe('@typetree/plugin-inspector-extras');
-    expect(harness.mounted.version).toBe('2.0.0-alpha.0');
+    expect(harness.mounted.version).toBe('2.0.0-alpha.1');
     expect(harness.mounted.capabilities.commands).toBe(7);
     expect(harness.mounted.capabilities.panels).toBe(1);
     expect(view.id).toBe('inspector-extras.tools');
@@ -3255,5 +3255,5 @@ describe('Sidebar panel DOM rendering and interaction', () => {
 });
 
 function getCommands(facets: FacetRegistry): readonly CommandDefinition[] {
-  return facets.query(CommandFacet, NodeKind.Scalar);
+  return facets.queryGlobal(CommandFacet);
 }

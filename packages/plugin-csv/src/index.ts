@@ -19,6 +19,7 @@ import {
   type ExtensionAPI,
   type ExtensionDefinition,
   type ExtensionStatusBarItem,
+  type TableExportContext,
   type WorkbenchService,
 } from '@typetree/plugin-sdk';
 import {
@@ -26,6 +27,7 @@ import {
   inferCsvCellValue,
   parseCsvRows,
   serializeCsv,
+  serializeTableToCsv,
   type CsvParseRowsResult,
 } from './csv-parser.js';
 import {
@@ -124,6 +126,57 @@ function translate(
 
 function normalizeDelimiter(value: string): CsvDelimiter {
   return value === '\t' || value === ';' ? value : ',';
+}
+
+function createCsvMonarchLanguage(
+  delimiter: ',' | '\t',
+): Record<string, unknown> {
+  const delimiterRe = delimiter === '\t' ? /\t/ : /,/;
+  const unquotedRe =
+    delimiter === '\t' ? /[^\t;"\r\n]+/ : /[^,;"\r\n]+/;
+  const numberRe =
+    delimiter === '\t'
+      ? /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?=\t|;|\r?\n|$)/
+      : /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?(?=[,;\t\r\n]|$)/;
+  const booleanRe =
+    delimiter === '\t'
+      ? /\b(?:true|false)\b(?=\t|;|\r?\n|$)/
+      : /\b(?:true|false)\b(?=[,;\t\r\n]|$)/;
+  const nullRe =
+    delimiter === '\t'
+      ? /\bnull\b(?=\t|;|\r?\n|$)/
+      : /\bnull\b(?=[,;\t\r\n]|$)/;
+  const tokenPostfix = delimiter === '\t' ? '.tsv' : '.csv';
+  return {
+    defaultToken: '',
+    tokenPostfix,
+    ignoreCase: false,
+    tokenizer: {
+      root: [
+        [/[^\r\n]+/, { token: `header${tokenPostfix}`, next: '@body' }],
+        [/\r?\n/, ''],
+      ],
+      body: [
+        [/"(?:[^"]|"")*"/, `string.quoted${tokenPostfix}`],
+        [delimiterRe, `delimiter${tokenPostfix}`],
+        [numberRe, `number${tokenPostfix}`],
+        [booleanRe, `keyword.boolean${tokenPostfix}`],
+        [nullRe, `constant.language.null${tokenPostfix}`],
+        [unquotedRe, `string.unquoted${tokenPostfix}`],
+        [/"/, `string.quoted.invalid${tokenPostfix}`],
+      ],
+    },
+  };
+}
+
+function tableDelimiter(
+  context: TableExportContext,
+  fallback: CsvDelimiter,
+): CsvDelimiter {
+  const requested = context.delimiter;
+  return requested === ',' || requested === '\t' || requested === ';'
+    ? requested
+    : fallback;
 }
 
 type LocalizedCategory = (() => string) & {
@@ -957,9 +1010,57 @@ function menuCtxToCommandContext(
 export function createCsvPluginExtension(): ExtensionDefinition {
   return defineExtension({
     id: '@typetree/plugin-csv',
-    version: '2.0.0-alpha.0',
+    version: '2.0.0-alpha.1',
     activate(api: ExtensionAPI): void {
       api.registerCodec(csvCodecPlugin);
+
+      api.registerEditorLanguage({
+        id: 'csv',
+        aliases: ['csv'],
+        extensions: ['.csv'],
+        mimeTypes: ['text/csv'],
+        monarchTokensProvider: createCsvMonarchLanguage(','),
+      });
+      api.registerEditorLanguage({
+        id: 'tsv',
+        aliases: ['tsv'],
+        extensions: ['.tsv'],
+        mimeTypes: ['text/tab-separated-values'],
+        monarchTokensProvider: createCsvMonarchLanguage('\t'),
+      });
+
+      api.registerTableExporter({
+        id: 'typetree.tableExporter.csv',
+        label: 'CSV',
+        extension: '.csv',
+        mimeType: 'text/csv',
+        order: 10,
+        exportTable(ctx: TableExportContext): string {
+          return serializeTableToCsv(
+            ctx.reader,
+            ctx.tableId,
+            ctx.columns,
+            ctx.rowIds,
+            { delimiter: tableDelimiter(ctx, ',') },
+          );
+        },
+      });
+      api.registerTableExporter({
+        id: 'typetree.tableExporter.tsv',
+        label: 'TSV',
+        extension: '.tsv',
+        mimeType: 'text/tab-separated-values',
+        order: 20,
+        exportTable(ctx: TableExportContext): string {
+          return serializeTableToCsv(
+            ctx.reader,
+            ctx.tableId,
+            ctx.columns,
+            ctx.rowIds,
+            { delimiter: tableDelimiter(ctx, '\t') },
+          );
+        },
+      });
 
       if (api.ctx.getService(I18nRegistryKey) !== undefined) {
         api.registerI18n('en-US', CSV_I18N_EN);

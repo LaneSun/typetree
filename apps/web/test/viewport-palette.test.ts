@@ -144,7 +144,13 @@ describe('static vNext UI regression invariants', () => {
     expect(source).not.toContain('replaceChildren(');
     expect(source).not.toContain('openComboboxPopover');
     expect(source).toContain('MenuSurface');
-    expect(source).toContain("'ndjson'");
+    expect(source).toContain('TableExporterOption');
+    expect(source).toContain('exporters?: readonly TableExporterOption[]');
+    expect(source).toContain('exporters.map(');
+    expect(source).not.toContain("'ndjson'");
+    expect(source).not.toContain("'table.export.csv'");
+    expect(source).not.toContain("'table.export.tsv'");
+    expect(/<select\b/i.test(source)).toBe(false);
 
     const disabledMoveBlock =
       /\.tt-tbl-col-move:disabled\)?\s*\{([^}]*)\}/.exec(source)?.[1];

@@ -13,12 +13,14 @@ import {
   CodecFacet,
   CommandFacet,
   DocStoreKey,
+  EditorLanguageFacet,
   FacetRegistryKey,
   FocusStackKey,
   I18nRegistryKey,
   KeymapFacet,
   LensFacet,
   SchemaFacet,
+  TableExporterFacet,
   TransformFacet,
 } from '@typetree/plugin-sdk';
 import { LayoutArena } from '@typetree/layout-renderer';
@@ -341,5 +343,73 @@ describe('@typetree/plugin-json end-to-end integration', () => {
     } finally {
       unregister();
     }
+  });
+
+  it('registers json/jsonc editor languages and JSON/NDJSON/Markdown table exporters', () => {
+    const rootCtx = new Context('json-facets');
+    const facets = new FacetRegistry();
+    const i18n = new I18nRegistry('en-US');
+    const focus = new FocusStack();
+    rootCtx.provideService(FacetRegistryKey, facets);
+    rootCtx.provideService(I18nRegistryKey, i18n);
+    rootCtx.provideService(FocusStackKey, focus);
+    const mounted = createJsonPluginExtension().mount(rootCtx);
+
+    const languages = facets.queryGlobal(EditorLanguageFacet);
+    expect(languages.map((lang) => lang.id).sort()).toEqual(['json', 'jsonc']);
+    for (const language of languages) {
+      expect(language.builtinMonacoLanguage).toBe('json');
+      expect(language.monarchTokensProvider).toBeDefined();
+    }
+    const jsonContribution = languages.find((lang) => lang.id === 'json');
+    expect(jsonContribution?.extensions).toContain('.json');
+    expect(
+      languages.find((lang) => lang.id === 'jsonc')?.extensions,
+    ).toContain('.jsonc');
+
+    const exporters = facets.queryGlobal(TableExporterFacet);
+    expect(exporters.map((exporter) => exporter.order)).toEqual([30, 40, 50]);
+
+    const source =
+      '[{"name":"Ada","age":36},{"name":"Bob","age":41}]';
+    const parsed = parseJsoncWithMeta(encoder.encode(source));
+    const reader = DocStore.fromTape(
+      parsed.tape,
+      parsed.rootId,
+      parsed.sourceBytes,
+      parsed.keys,
+    ).reader;
+    const rootId = reader.rootId;
+    const rowIds = Array.from(reader.childrenOf(rootId));
+    const ctx = {
+      reader,
+      tableId: rootId,
+      columns: [
+        { key: 'name', title: 'Name' },
+        { key: 'age', title: 'Age' },
+      ],
+      rowIds,
+    };
+    expect(exporters[0]!.exportTable(ctx)).toBe(
+      JSON.stringify(
+        [
+          { name: 'Ada', age: 36 },
+          { name: 'Bob', age: 41 },
+        ],
+        null,
+        2,
+      ),
+    );
+    expect(exporters[1]!.exportTable(ctx)).toBe(
+      '{"name":"Ada","age":36}\n{"name":"Bob","age":41}',
+    );
+    expect(exporters[2]!.exportTable(ctx)).toBe(
+      '| Name | Age |\n| --- | --- |\n| Ada | 36 |\n| Bob | 41 |',
+    );
+    expect(mounted.capabilities.editorLanguages).toBe(2);
+    expect(mounted.capabilities.exporters).toBe(3);
+    mounted.dispose();
+    expect(facets.queryGlobal(EditorLanguageFacet)).toEqual([]);
+    expect(facets.queryGlobal(TableExporterFacet)).toEqual([]);
   });
 });

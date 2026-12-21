@@ -1,6 +1,10 @@
 import type * as MonacoTypes from 'monaco-editor/editor/editor.api.js';
 import type { LoadedMonacoRuntime } from './monaco-loader.js';
 import {
+  registerMonacoLanguages,
+  type MonacoLanguageRegistration,
+} from './monaco-languages.js';
+import {
   resolveMonacoLanguageId,
   resolveMonacoModelExtension,
   resolveMonacoThemeName,
@@ -10,6 +14,16 @@ import {
 export interface MonacoCursorPosition {
   readonly line: number;
   readonly column: number;
+}
+
+export interface MonacoDiagnosticMarker {
+  readonly severity: 'error' | 'warning' | 'info';
+  readonly message: string;
+  readonly startLineNumber: number;
+  readonly startColumn: number;
+  readonly endLineNumber: number;
+  readonly endColumn: number;
+  readonly code?: string;
 }
 
 export interface MonacoSourcePaneOptions {
@@ -47,6 +61,11 @@ export interface MonacoSourcePane {
   syncSchema(
     schema: Record<string, unknown> | null,
     schemaUri: string | null,
+  ): void;
+  syncLanguages(languages: readonly MonacoLanguageRegistration[]): void;
+  setDiagnosticsMarkers(
+    owner: string,
+    markers: readonly MonacoDiagnosticMarker[],
   ): void;
   focus(): void;
   hasFocus(): boolean;
@@ -157,10 +176,15 @@ export function createMonacoSourcePane(
   let pendingRevealLine: { readonly line: number; readonly column: number } | null =
     null;
   let pendingFocus = false;
+  let syncedLanguages: readonly MonacoLanguageRegistration[] | null = null;
+  let languageSyncSequence = 0;
+  let languageSyncChain: Promise<void> = Promise.resolve();
+  let diagnosticsRequestSequence = 0;
 
   const tabModels = new Map<string, TabModelEntry>();
   const bufferedTabs = new Map<string, BufferedTabState>();
   const disposables: Array<{ dispose(): void }> = [];
+  const markersByOwner = new Map<string, readonly MonacoDiagnosticMarker[]>();
 
   const getActiveTabBuffer = (): BufferedTabState => {
     let buf = bufferedTabs.get(activeTabId);
@@ -173,6 +197,12 @@ export function createMonacoSourcePane(
 
   const applyDiagnosticsConfig = (): void => {
     if (runtime === null) return;
+    const monacoLanguageId = resolveMonacoLanguageId(currentLanguage);
+    if (monacoLanguageId !== 'json') return;
+
+    const requestSequence = ++diagnosticsRequestSequence;
+    const runtimeSnapshot = runtime;
+    const wasJsonLoaded = runtimeSnapshot.getJsonDefaults() !== null;
     const isStrictJson = currentLanguage === 'json';
     const activeEntry = tabModels.get(activeTabId);
     const activeUriStr = activeEntry?.model.uri.toString();
@@ -196,13 +226,152 @@ export function createMonacoSourcePane(
       }
     }
 
-    runtime.jsonDefaults.setDiagnosticsOptions({
-      validate: true,
-      allowComments: !isStrictJson,
-      trailingCommas: isStrictJson ? 'error' : 'ignore',
-      enableSchemaRequest: false,
-      schemas,
-    });
+    void runtimeSnapshot
+      .ensureJsonLanguage()
+      .then((jsonDefaults) => {
+        if (
+          disposed ||
+          runtime !== runtimeSnapshot ||
+          requestSequence !== diagnosticsRequestSequence
+        ) {
+          return;
+        }
+        if (typeof jsonDefaults.setModeConfiguration === 'function') {
+          jsonDefaults.setModeConfiguration({
+            documentFormattingEdits: true,
+            documentRangeFormattingEdits: true,
+            completionItems: true,
+            hovers: true,
+            documentSymbols: true,
+            tokens: true,
+            colors: true,
+            foldingRanges: true,
+            diagnostics: true,
+            selectionRanges: true,
+          });
+        }
+        jsonDefaults.setDiagnosticsOptions({
+          validate: true,
+          allowComments: !isStrictJson,
+          trailingCommas: isStrictJson ? 'error' : 'ignore',
+          enableSchemaRequest: false,
+          schemas,
+        });
+        if (!wasJsonLoaded) {
+          const entry = tabModels.get(activeTabId);
+          if (
+            entry !== undefined &&
+            typeof entry.model.getLanguageId === 'function' &&
+            entry.model.getLanguageId() === 'json'
+          ) {
+            runtimeSnapshot.monaco.editor.setModelLanguage(
+              entry.model,
+              'json',
+            );
+          }
+        }
+      })
+      .catch(() => {
+        // Monaco runtime may be torn down or unavailable in partial hosts.
+      });
+  };
+
+  const applyActiveModelLanguage = (): void => {
+    if (runtime === null) return;
+    const entry = tabModels.get(activeTabId);
+    if (entry === undefined) return;
+    const targetLanguage = resolveMonacoLanguageId(entry.language);
+    const currentModelLanguage =
+      typeof entry.model.getLanguageId === 'function'
+        ? entry.model.getLanguageId()
+        : null;
+    if (currentModelLanguage !== targetLanguage) {
+      runtime.monaco.editor.setModelLanguage(entry.model, targetLanguage);
+    }
+  };
+
+  const syncRegisteredLanguages = (): void => {
+    if (runtime === null || syncedLanguages === null) return;
+    const runtimeSnapshot = runtime;
+    const languages = syncedLanguages;
+    const sequence = ++languageSyncSequence;
+    languageSyncChain = languageSyncChain
+      .then(async () => {
+        if (
+          disposed ||
+          runtime !== runtimeSnapshot ||
+          sequence !== languageSyncSequence
+        ) {
+          return;
+        }
+        await registerMonacoLanguages(runtimeSnapshot, languages);
+        if (
+          disposed ||
+          runtime !== runtimeSnapshot ||
+          sequence !== languageSyncSequence
+        ) {
+          return;
+        }
+        applyActiveModelLanguage();
+        applyDiagnosticsConfig();
+      })
+      .catch(() => {
+        // Language contributions are best-effort; keep the pane usable.
+      });
+  };
+
+  const toMonacoMarker = (
+    api: LoadedMonacoRuntime['monaco'],
+    marker: MonacoDiagnosticMarker,
+  ): MonacoTypes.editor.IMarkerData => {
+    const severity =
+      marker.severity === 'error'
+        ? api.MarkerSeverity.Error
+        : marker.severity === 'warning'
+          ? api.MarkerSeverity.Warning
+          : api.MarkerSeverity.Info;
+    const clampPositive = (value: number): number =>
+      Number.isFinite(value) ? Math.max(1, Math.trunc(value)) : 1;
+    return {
+      severity,
+      message: marker.message,
+      startLineNumber: clampPositive(marker.startLineNumber),
+      startColumn: clampPositive(marker.startColumn),
+      endLineNumber: clampPositive(marker.endLineNumber),
+      endColumn: clampPositive(marker.endColumn),
+      ...(marker.code !== undefined ? { code: marker.code } : {}),
+    };
+  };
+
+  const applyMarkersToModel = (
+    model: MonacoTypes.editor.ITextModel,
+    owner: string,
+    markers: readonly MonacoDiagnosticMarker[],
+  ): void => {
+    if (runtime === null) return;
+    runtime.monaco.editor.setModelMarkers(
+      model,
+      owner,
+      markers.map((marker) => toMonacoMarker(runtime!.monaco, marker)),
+    );
+  };
+
+  const applyMarkersForOwner = (owner: string): void => {
+    if (runtime === null) return;
+    const entry = tabModels.get(activeTabId);
+    const model = entry?.model ?? editor?.getModel() ?? null;
+    if (model === null) return;
+    applyMarkersToModel(model, owner, markersByOwner.get(owner) ?? []);
+  };
+
+  const applyMarkersForActiveModel = (): void => {
+    if (runtime === null) return;
+    const entry = tabModels.get(activeTabId);
+    const model = entry?.model ?? editor?.getModel() ?? null;
+    if (model === null) return;
+    for (const [owner, markers] of markersByOwner) {
+      applyMarkersToModel(model, owner, markers);
+    }
   };
 
   const ensureModelForTab = (
@@ -417,6 +586,10 @@ export function createMonacoSourcePane(
     }
 
     applyDiagnosticsConfig();
+    applyMarkersForActiveModel();
+    if (syncedLanguages !== null) {
+      syncRegisteredLanguages();
+    }
 
     if (pendingSelectionRange !== null) {
       const pending = pendingSelectionRange;
@@ -446,8 +619,16 @@ export function createMonacoSourcePane(
     if (!canMountMonacoInEnvironment(doc)) return;
     loadingStarted = true;
     void loadMonacoRuntimeLazy()
-      .then((loaded) => {
+      .then(async (loaded) => {
         if (disposed) return;
+        if (resolveMonacoLanguageId(currentLanguage) === 'json') {
+          try {
+            await loaded.ensureJsonLanguage();
+          } catch {
+            // Continue mounting the editor even if the JSON mode failed.
+          }
+          if (disposed) return;
+        }
         mountMonacoInstance(loaded);
       })
       .catch((err) => {
@@ -549,6 +730,7 @@ export function createMonacoSourcePane(
             setModelValuePreservingView(entry.model, text);
           }
           applyDiagnosticsConfig();
+          applyMarkersForActiveModel();
           const pos = editor.getPosition();
           if (pos !== null) {
             cursorPosition = { line: pos.lineNumber, column: pos.column };
@@ -611,6 +793,21 @@ export function createMonacoSourcePane(
       activeSchema = schema;
       activeSchemaUri = schemaUri;
       applyDiagnosticsConfig();
+    },
+
+    syncLanguages(languages: readonly MonacoLanguageRegistration[]): void {
+      syncedLanguages = languages;
+      if (runtime !== null) {
+        syncRegisteredLanguages();
+      }
+    },
+
+    setDiagnosticsMarkers(
+      owner: string,
+      markers: readonly MonacoDiagnosticMarker[],
+    ): void {
+      markersByOwner.set(owner, markers);
+      applyMarkersForOwner(owner);
     },
 
     focus(): void {
@@ -711,6 +908,7 @@ export function createMonacoSourcePane(
       }
       tabModels.clear();
       bufferedTabs.clear();
+      markersByOwner.clear();
       element.remove();
     },
   };

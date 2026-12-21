@@ -1,3 +1,5 @@
+import { NONE_ID, NodeKind, type NodeId } from '@typetree/core';
+import type { DataTableMeta } from '@typetree/layout-renderer';
 import {
   CodecServiceKey,
   DocStoreKey,
@@ -5,16 +7,23 @@ import {
   defineExtension,
   type ExtensionAPI,
   type ExtensionDefinition,
+  type TableExportContext,
 } from '@typetree/plugin-sdk';
 import {
   JsonViewStateKey,
+  mappingPairsOf,
+  readJsonKey,
   type JsonViewStateStore,
 } from './contracts.js';
 import { jsonCodecPlugin } from './codec/index.js';
 import {
   ALL_JSON_LENSES,
+  TABLE_MAP_KEY_COL,
   attachViewStateToStore,
   createJsonViewStateStore,
+  exportTableToJson,
+  exportTableToMarkdown,
+  exportTableToNdjson,
 } from './lenses/index.js';
 import {
   JSON_I18N_EN,
@@ -42,12 +51,98 @@ export interface JsonPluginExtensionOptions {
   readonly schemaCache?: SchemaRegistryCache;
 }
 
+function createJsonMonarchTokens(): Record<string, unknown> {
+  return {
+    defaultToken: '',
+    tokenPostfix: '.json',
+    ignoreCase: false,
+    brackets: [
+      { open: '{', close: '}', token: 'delimiter.bracket.json' },
+      { open: '[', close: ']', token: 'delimiter.array.json' },
+    ],
+    tokenizer: {
+      root: [
+        [/\/\/.*$/, 'comment.line'],
+        [/\/\*/, 'comment.block', '@comment'],
+        [/\s+/, ''],
+        [/"(?:[^"\\]|\\.)*"(?=\s*:)/, 'string.key.json'],
+        [/"(?:[^"\\]|\\.)*"/, 'string.value.json'],
+        [/-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/, 'number.json'],
+        [/\b(?:true|false|null)\b/, 'keyword.json'],
+        [/{|}/, 'delimiter.bracket.json'],
+        [/\[|\]/, 'delimiter.array.json'],
+        [/[:,]/, 'delimiter.json'],
+      ],
+      comment: [
+        [/[^*/]+/, 'comment.block'],
+        [/\*\//, 'comment.block', '@pop'],
+        [/[/*]/, 'comment.block'],
+      ],
+    },
+  };
+}
+
+function createJsonTableMeta(ctx: TableExportContext): DataTableMeta {
+  const reader = ctx.reader;
+  const parentKeyByRow = new Map<NodeId, NodeId | undefined>();
+  const findParentKeyNode = (rowId: NodeId): NodeId | undefined => {
+    if (parentKeyByRow.has(rowId)) return parentKeyByRow.get(rowId);
+    let found: NodeId | undefined;
+    const parentId = reader.parent(rowId);
+    if (parentId !== NONE_ID && reader.exists(parentId)) {
+      for (const pair of mappingPairsOf(reader, parentId)) {
+        if (pair.valueId === rowId) {
+          found = pair.keyId;
+          break;
+        }
+      }
+    }
+    parentKeyByRow.set(rowId, found);
+    return found;
+  };
+
+  const getCellNodeId = (
+    rowId: NodeId,
+    colKey: string,
+  ): NodeId | undefined => {
+    if (colKey === TABLE_MAP_KEY_COL) return findParentKeyNode(rowId);
+    const rowKind = reader.kind(rowId);
+    if (rowKind === NodeKind.Mapping) {
+      let keyId = reader.firstChild(rowId);
+      while (keyId !== NONE_ID) {
+        const valueId = reader.nextSibling(keyId);
+        if (valueId === NONE_ID) break;
+        if (readJsonKey(reader, keyId) === colKey) return valueId;
+        keyId = reader.nextSibling(valueId);
+      }
+      return undefined;
+    }
+    if (rowKind === NodeKind.Sequence) {
+      const index = Number(colKey);
+      if (Number.isInteger(index) && index >= 0) {
+        return reader.childAt(rowId, index);
+      }
+    }
+    return undefined;
+  };
+
+  return {
+    columns: ctx.columns.map((col) => ({
+      key: col.key,
+      title: col.title,
+    })),
+    rowIds: ctx.rowIds,
+    totalRows: ctx.rowIds.length,
+    getCellNodeId,
+  };
+}
+
 export function createJsonPluginExtension(
   options: JsonPluginExtensionOptions = {},
 ): ExtensionDefinition {
   return defineExtension({
     id: '@typetree/plugin-json',
-    version: '2.0.0-alpha.0',
+    version: '2.0.0-alpha.1',
     activate(api: ExtensionAPI): void {
       const viewState = options.viewState ?? createJsonViewStateStore();
       api.provideService(JsonViewStateKey, viewState);
@@ -60,6 +155,75 @@ export function createJsonPluginExtension(
       // 1. Codec
       api.registerCodec(jsonCodecPlugin);
       api.provideService(CodecServiceKey, jsonCodecPlugin);
+
+      // Editor language contributions (Monarch fallback + shared JSON Monaco language)
+      api.registerEditorLanguage({
+        id: 'json',
+        aliases: ['json'],
+        extensions: ['.json', '.geojson', '.webmanifest'],
+        mimeTypes: [
+          'application/json',
+          'application/geo+json',
+          'application/manifest+json',
+        ],
+        configuration: {
+          comments: { lineComment: '//', blockComment: ['/*', '*/'] },
+        },
+        builtinMonacoLanguage: 'json',
+        monarchTokensProvider: createJsonMonarchTokens(),
+      });
+      api.registerEditorLanguage({
+        id: 'jsonc',
+        aliases: ['jsonc'],
+        extensions: ['.jsonc'],
+        mimeTypes: ['application/jsonc', 'application/json'],
+        configuration: {
+          comments: { lineComment: '//', blockComment: ['/*', '*/'] },
+        },
+        builtinMonacoLanguage: 'json',
+        monarchTokensProvider: createJsonMonarchTokens(),
+      });
+
+      // Tabular table exporters
+      api.registerTableExporter({
+        id: 'typetree.tableExporter.json',
+        label: 'JSON',
+        extension: '.json',
+        mimeType: 'application/json',
+        order: 30,
+        exportTable(ctx: TableExportContext): string {
+          return exportTableToJson(
+            ctx.reader,
+            createJsonTableMeta(ctx),
+          );
+        },
+      });
+      api.registerTableExporter({
+        id: 'typetree.tableExporter.ndjson',
+        label: 'NDJSON',
+        extension: '.ndjson',
+        mimeType: 'application/x-ndjson',
+        order: 40,
+        exportTable(ctx: TableExportContext): string {
+          return exportTableToNdjson(
+            ctx.reader,
+            createJsonTableMeta(ctx),
+          );
+        },
+      });
+      api.registerTableExporter({
+        id: 'typetree.tableExporter.markdown',
+        label: 'Markdown',
+        extension: '.md',
+        mimeType: 'text/markdown',
+        order: 50,
+        exportTable(ctx: TableExportContext): string {
+          return exportTableToMarkdown(
+            ctx.reader,
+            createJsonTableMeta(ctx),
+          );
+        },
+      });
 
       // 2. Lenses (Block / Matrix / Table / Raw)
       for (const lens of ALL_JSON_LENSES) {

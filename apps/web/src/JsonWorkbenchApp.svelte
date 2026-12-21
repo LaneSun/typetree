@@ -28,7 +28,6 @@
     NodeInspectorPanel,
     OutlineView,
     OutputPanel,
-    PluginManagerModal,
     ProblemsPanel,
     RecentFilesView,
     RenameColumnModal,
@@ -41,6 +40,7 @@
     type ProblemItemView,
     type SettingsModalValues,
     type TableExportFormat,
+    type TableExporterOption,
   } from './components/index.js';
   import {
     attachWindowFileDrop,
@@ -123,7 +123,6 @@
 
   // Modals signals
   const settingsModalOpen = fromSignal(wb.settingsModalOpen);
-  const pluginManagerModalOpen = fromSignal(wb.pluginManagerModalOpen);
   const jsTransformModalOpen = fromSignal(wb.jsTransformModalOpen);
   const jsTransformExpression = fromSignal(wb.jsTransformExpression);
   const jsTransformPreview = fromSignal(wb.jsTransformPreview);
@@ -135,10 +134,49 @@
   const pluginIndexes = fromSignal(wb.pluginManager.indexes);
   const pluginSafeMode = fromSignal(wb.pluginManager.safeMode);
   const pluginLoading = fromSignal(wb.pluginManager.loading);
+  const supportedExtensions = fromSignal(wb.supportedExtensions);
+  const tableExporters = fromSignal(wb.tableExporters);
+  const recommendedPlugin = fromSignal(wb.recommendedPlugin);
+  const extensionsRequestedTab = fromSignal(wb.extensionsRequestedTab);
+  const extensionsRequestedTabNonce = fromSignal(wb.extensionsRequestedTabNonce);
+  const extensionsHighlightPluginId = fromSignal(
+    wb.extensionsHighlightPluginId,
+  );
+
+  const isMacPlatform =
+    wb.platformHost.platform === 'darwin' ||
+    (typeof navigator !== 'undefined' && /mac/i.test(navigator.platform ?? ''));
 
   let dropOverlayActive = $state(false);
 
   const isEn = $derived(locale().toLowerCase().startsWith('en'));
+
+  const tableExporterOptions = $derived.by((): readonly TableExporterOption[] => {
+    locale();
+    return tableExporters().map((exporter) => ({
+      id: exporter.id,
+      label:
+        typeof exporter.label === 'function' ? exporter.label() : exporter.label,
+      extension: exporter.extension,
+      mimeType: exporter.mimeType,
+    }));
+  });
+
+  const dropOverlayLabel = $derived.by((): string => {
+    const extensions = supportedExtensions()
+      .map((raw) => String(raw).trim().replace(/^\./, '').toUpperCase())
+      .filter((value) => value.length > 0);
+    const unique = [...new Set(extensions)];
+    const joined = unique.join(' / ');
+    if (isEn) {
+      return unique.length > 0
+        ? `Drop ${joined} files to open`
+        : 'Drop files to open';
+    }
+    return unique.length > 0
+      ? `拖放 ${joined} 文件以打开`
+      : '拖放文件以打开';
+  });
   const schemaOptions = $derived(
     schemaCatalog().map((entry) => ({
       uri: entry.uri,
@@ -358,6 +396,8 @@
   const startSurfaceProps = $state<{
     recentFiles: ReturnType<typeof recentFiles>;
     locale: string;
+    supportedExtensions: readonly string[];
+    isMac: boolean;
     onNewDocument: () => void;
     onOpenFile: () => void;
     onNewFromClipboard: () => void;
@@ -368,18 +408,15 @@
   }>({
     recentFiles: [],
     locale: 'zh-CN',
+    supportedExtensions: [],
+    isMac: isMacPlatform,
     onNewDocument: () => wb.newDocument(),
     onOpenFile: () => void wb.openFile(),
     onNewFromClipboard: () => void wb.newFromClipboard(),
     onOpenRecentFile: (id) => void wb.openRecentFile(id),
     onRemoveRecentFile: (id) => wb.removeRecentFile(id),
     onClearRecentFiles: () => wb.clearRecentFiles(),
-    onOpenExtensions: () => {
-      extensionsSidebarProps.requestedTab = 'discover';
-      extensionsSidebarProps.requestedTabNonce += 1;
-      wb.ui.setActiveActivityId('extensions');
-      wb.ui.setSidebarOpen(true);
-    },
+    onOpenExtensions: () => wb.openExtensionsSidebar('discover'),
   });
 
   const timelinePanelProps = $state<{
@@ -406,13 +443,20 @@
     loading: boolean;
     safeMode: boolean;
     locale: string;
-    requestedTab?: 'installed' | 'discover';
+    requestedTab?: 'installed' | 'discover' | 'sources';
     requestedTabNonce: number;
+    highlightPluginId: string | null;
+    recommendedPlugin: ReturnType<typeof recommendedPlugin>;
     onInstallIndexEntry: (indexUrl: string, pluginId: string) => Promise<void>;
+    onInstallSpec: (spec: string) => Promise<void>;
     onEnable: (id: string) => Promise<void>;
     onDisable: (id: string) => Promise<void>;
+    onReload: (id: string) => Promise<void>;
     onUninstall: (id: string) => Promise<void>;
-    onOpenManager: () => void;
+    onToggleSafeMode: (enabled: boolean) => Promise<void>;
+    onAddIndex: (url: string) => Promise<void>;
+    onInstallRecommended: () => Promise<void>;
+    onDismissRecommended: () => void;
   }>({
     plugins: [],
     indexes: [],
@@ -421,11 +465,20 @@
     locale: 'zh-CN',
     requestedTab: undefined,
     requestedTabNonce: 0,
+    highlightPluginId: null,
+    recommendedPlugin: null,
     onInstallIndexEntry: handleInstallIndexEntry,
+    onInstallSpec: handleInstallSpec,
     onEnable: handleEnablePlugin,
     onDisable: handleDisablePlugin,
+    onReload: handleReloadPlugin,
     onUninstall: handleUninstallPlugin,
-    onOpenManager: () => wb.openPluginManagerModal(),
+    onToggleSafeMode: handleToggleSafeMode,
+    onAddIndex: handleAddIndex,
+    onInstallRecommended: async () => {
+      await wb.installRecommendedPlugin();
+    },
+    onDismissRecommended: () => wb.dismissRecommendedPlugin(),
   });
 
   const outputPanelProps = $state<{
@@ -476,6 +529,7 @@
   $effect(() => {
     startSurfaceProps.recentFiles = recentFiles();
     startSurfaceProps.locale = locale();
+    startSurfaceProps.supportedExtensions = supportedExtensions();
   });
 
   $effect(() => {
@@ -495,6 +549,10 @@
     extensionsSidebarProps.loading = pluginLoading();
     extensionsSidebarProps.safeMode = pluginSafeMode();
     extensionsSidebarProps.locale = locale();
+    extensionsSidebarProps.requestedTab = extensionsRequestedTab();
+    extensionsSidebarProps.requestedTabNonce = extensionsRequestedTabNonce();
+    extensionsSidebarProps.highlightPluginId = extensionsHighlightPluginId();
+    extensionsSidebarProps.recommendedPlugin = recommendedPlugin();
   });
 
   $effect(() => {
@@ -1120,6 +1178,7 @@
           menuContext={getMenuContext}
           focusStack={wb.focusStack}
           locale={locale()}
+          exporters={tableExporterOptions}
           onFilterChange={(q) => wb.setTableFilter(activeTableInfo()!.tableId, q)}
           onFilterColumnChange={(colKey, q) =>
             wb.setTableColumnFilter(
@@ -1207,25 +1266,6 @@
     onClose={() => wb.closeSettingsModal()}
   />
 
-  <PluginManagerModal
-    open={pluginManagerModalOpen()}
-    plugins={installedPlugins()}
-    indexes={pluginIndexes()}
-    safeMode={pluginSafeMode()}
-    loading={pluginLoading()}
-    focusStack={wb.focusStack}
-    locale={locale()}
-    onInstallSpec={handleInstallSpec}
-    onInstallIndexEntry={handleInstallIndexEntry}
-    onEnable={handleEnablePlugin}
-    onDisable={handleDisablePlugin}
-    onReload={handleReloadPlugin}
-    onUninstall={handleUninstallPlugin}
-    onToggleSafeMode={handleToggleSafeMode}
-    onAddIndex={handleAddIndex}
-    onClose={() => wb.closePluginManagerModal()}
-  />
-
   <JsTransformModal
     open={jsTransformModalOpen()}
     expression={jsTransformExpression()}
@@ -1254,11 +1294,7 @@
         <span class="tt-drop-icon" aria-hidden="true">
           {@html renderIconSvg('upload', 20)}
         </span>
-        <span class="tt-drop-title">
-          {isEn
-            ? 'Drop JSON / JSONC / CSV / TSV files to open'
-            : '拖放 JSON / JSONC / CSV / TSV 文件以打开'}
-        </span>
+        <span class="tt-drop-title">{dropOverlayLabel}</span>
       </div>
     </div>
   {/if}

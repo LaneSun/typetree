@@ -10,10 +10,13 @@ import {
   type ExtensionAPI,
 } from '@typetree/plugin-sdk';
 import {
+  BUILTIN_DEV_INDEX_URL,
   BUILTIN_OFFICIAL_INDEX_URL,
   DEFAULT_STORAGE_KEY,
+  DEV_BUILTIN_INDEX,
   OFFICIAL_BUILTIN_INDEX,
   PluginManager,
+  TYPETREE_BRIDGE_VERSION,
   createElectronPluginHostAdapter,
   createWebPluginHostAdapter,
   formatInstallSpec,
@@ -127,7 +130,7 @@ export default defineExtension({
 }
 
 function commandIds(facets: FacetRegistry): string[] {
-  return facets.query(CommandFacet, NodeKind.Scalar).map((command) => command.id);
+  return facets.queryGlobal(CommandFacet).map((command) => command.id);
 }
 
 function facetValues(facets: FacetRegistry, name: string): readonly string[] {
@@ -390,6 +393,27 @@ describe('validatePluginManifest and validatePluginIndexDocument', () => {
       expect(result.manifest.tags).toEqual(['demo', 'test']);
       expect(result.manifest.contributes?.commands).toEqual(['demo.run']);
     }
+
+    const withFileExtensions = validatePluginManifest({
+      ...validManifestRaw,
+      contributes: {
+        codecs: ['csv'],
+        fileExtensions: ['.csv', '.tsv'],
+      },
+    });
+    expect(withFileExtensions.ok).toBe(true);
+    if (withFileExtensions.ok) {
+      expect(withFileExtensions.manifest.contributes?.fileExtensions).toEqual([
+        '.csv',
+        '.tsv',
+      ]);
+    }
+    expect(
+      validatePluginManifest({
+        ...validManifestRaw,
+        contributes: { fileExtensions: ['.csv', 42] },
+      }).ok,
+    ).toBe(false);
 
     const minimal = validatePluginManifest({
       id: 'minimal',
@@ -1181,6 +1205,8 @@ describe('Web host adapter source resolution', () => {
     });
     const official = await adapter.fetchIndex(BUILTIN_OFFICIAL_INDEX_URL);
     expect(official).toBe(OFFICIAL_BUILTIN_INDEX);
+    const dev = await adapter.fetchIndex(BUILTIN_DEV_INDEX_URL);
+    expect(dev).toBe(DEV_BUILTIN_INDEX);
     expect(calls).toEqual([]);
 
     const manager = new PluginManager({ context, adapter });
@@ -1349,34 +1375,71 @@ describe('PluginManager per-plugin serial lock', () => {
 });
 
 describe('OFFICIAL_BUILTIN_INDEX', () => {
-  it('validates and registers dev fixtures while cleaning up csv commands', () => {
+  it('validates and exposes only production builtin plugins at the bridge version', () => {
     const validated = validatePluginIndexDocument(
       OFFICIAL_BUILTIN_INDEX,
       BUILTIN_OFFICIAL_INDEX_URL,
     );
     expect(validated.ok).toBe(true);
     if (!validated.ok) return;
-    expect(validated.index.plugins.map((plugin) => plugin.id)).toContain(
+    expect(validated.index.plugins).toHaveLength(3);
+    expect(validated.index.plugins.map((plugin) => plugin.id)).toEqual([
+      '@typetree/plugin-csv',
+      '@typetree/plugin-inspector-extras',
+      '@typetree/plugin-json-stats',
+    ]);
+    expect(validated.index.plugins.map((plugin) => plugin.id)).not.toContain(
       '@typetree/plugin-dev-fixtures',
     );
+    for (const plugin of OFFICIAL_BUILTIN_INDEX.plugins) {
+      expect(plugin.version).toBe(TYPETREE_BRIDGE_VERSION);
+      expect(plugin.version).toBe('2.0.0-alpha.1');
+      expect(plugin.source).toMatchObject({ version: TYPETREE_BRIDGE_VERSION });
+    }
 
-    const devFixtures = OFFICIAL_BUILTIN_INDEX.plugins.find(
+    const csvPlugin = OFFICIAL_BUILTIN_INDEX.plugins.find(
+      (plugin) => plugin.id === '@typetree/plugin-csv',
+    );
+    expect(csvPlugin?.contributes?.fileExtensions).toEqual(['.csv', '.tsv']);
+    expect(csvPlugin?.contributes?.commands).toEqual([
+      'csv.importCsv',
+      'csv.exportCsv',
+      'csv.exportTsv',
+    ]);
+    expect(csvPlugin?.contributes?.commands).not.toContain('csv.loadSample');
+  });
+});
+
+describe('DEV_BUILTIN_INDEX', () => {
+  it('isolates dev fixtures in the dev builtin index with its own source URL', () => {
+    const validated = validatePluginIndexDocument(
+      DEV_BUILTIN_INDEX,
+      BUILTIN_DEV_INDEX_URL,
+    );
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+    expect(validated.index.url).toBe(BUILTIN_DEV_INDEX_URL);
+    expect(validated.index.plugins.map((plugin) => plugin.id)).toEqual([
+      '@typetree/plugin-dev-fixtures',
+    ]);
+
+    const devFixtures = DEV_BUILTIN_INDEX.plugins.find(
       (plugin) => plugin.id === '@typetree/plugin-dev-fixtures',
     );
     expect(devFixtures).toBeDefined();
     expect(devFixtures).toMatchObject({
       id: '@typetree/plugin-dev-fixtures',
       name: 'Dev Fixtures & Stress Benchmarks',
-      version: '2.0.0-alpha.0',
+      version: TYPETREE_BRIDGE_VERSION,
       entry: 'builtin://@typetree/plugin-dev-fixtures',
       tags: ['developer', 'samples', 'benchmark', 'qa'],
       builtin: true,
       featured: false,
       source: {
         kind: 'index',
-        indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
+        indexUrl: BUILTIN_DEV_INDEX_URL,
         pluginId: '@typetree/plugin-dev-fixtures',
-        version: '2.0.0-alpha.0',
+        version: TYPETREE_BRIDGE_VERSION,
       },
     });
     expect(devFixtures?.contributes).toEqual({
@@ -1392,16 +1455,6 @@ describe('OFFICIAL_BUILTIN_INDEX', () => {
       statusItems: ['dev-fixtures.frameHud'],
       schemas: ['typetree://schemas/services-workbench.schema.json'],
     });
-
-    const csvPlugin = OFFICIAL_BUILTIN_INDEX.plugins.find(
-      (plugin) => plugin.id === '@typetree/plugin-csv',
-    );
-    expect(csvPlugin?.contributes?.commands).toEqual([
-      'csv.importCsv',
-      'csv.exportCsv',
-      'csv.exportTsv',
-    ]);
-    expect(csvPlugin?.contributes?.commands).not.toContain('csv.loadSample');
   });
 });
 

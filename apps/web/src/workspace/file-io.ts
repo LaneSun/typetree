@@ -14,6 +14,14 @@ export interface PickedFile {
   readonly diskFingerprint?: PlatformFileFingerprint | null;
 }
 
+export interface CodecFilterDescriptor {
+  readonly id: string;
+  readonly name: string;
+  readonly extensions: readonly string[];
+  readonly mimeTypes: readonly string[];
+  readonly binary?: boolean;
+}
+
 interface FilePickerAcceptType {
   readonly description?: string;
   readonly accept: Readonly<Record<string, readonly string[]>>;
@@ -57,8 +65,6 @@ interface DroppedEntry {
   readonly file: File;
   readonly handlePromise?: Promise<FileSystemHandle | null>;
 }
-
-const FILE_INPUT_ACCEPT = '.json,.jsonc,.csv,.tsv,.txt';
 
 export const BINARY_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.png',
@@ -129,8 +135,127 @@ function extractLowercaseExtension(fileName: string): string {
   return basename.slice(dot);
 }
 
-export function isBinaryFile(fileName: string, bytes: Uint8Array): boolean {
-  if (BINARY_FILE_EXTENSIONS.has(extractLowercaseExtension(fileName))) {
+export type DetectedTextEncoding =
+  | 'utf-8'
+  | 'utf-16le'
+  | 'utf-16be'
+  | 'utf-32le'
+  | 'utf-32be';
+
+export function detectTextBom(bytes: Uint8Array): DetectedTextEncoding | null {
+  if (bytes.byteLength >= 4) {
+    if (
+      bytes[0] === 0xff &&
+      bytes[1] === 0xfe &&
+      bytes[2] === 0x00 &&
+      bytes[3] === 0x00
+    ) {
+      return 'utf-32le';
+    }
+    if (
+      bytes[0] === 0x00 &&
+      bytes[1] === 0x00 &&
+      bytes[2] === 0xfe &&
+      bytes[3] === 0xff
+    ) {
+      return 'utf-32be';
+    }
+  }
+  if (
+    bytes.byteLength >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    return 'utf-8';
+  }
+  if (bytes.byteLength >= 2) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+  }
+  return null;
+}
+
+const utf8Decoder = new TextDecoder('utf-8');
+const utf16LeDecoder = new TextDecoder('utf-16le');
+const utf16BeDecoder = new TextDecoder('utf-16be');
+const utf8Encoder = new TextEncoder();
+
+function decodeUtf32CodeUnits(
+  bytes: Uint8Array,
+  littleEndian: boolean,
+): string {
+  const start = 4;
+  const unitCount = Math.floor((bytes.byteLength - start) / 4);
+  let text = '';
+  for (let i = 0; i < unitCount; i++) {
+    const offset = start + i * 4;
+    const codePoint = littleEndian
+      ? (bytes[offset]! |
+          (bytes[offset + 1]! << 8) |
+          (bytes[offset + 2]! << 16) |
+          (bytes[offset + 3]! << 24)) >>>
+        0
+      : ((bytes[offset]! << 24) |
+          (bytes[offset + 1]! << 16) |
+          (bytes[offset + 2]! << 8) |
+          bytes[offset + 3]!) >>>
+        0;
+    if (codePoint <= 0x10ffff) {
+      text += String.fromCodePoint(codePoint);
+    } else {
+      text += '\ufffd';
+    }
+  }
+  return text;
+}
+
+export function decodeTextBytesWithBom(bytes: Uint8Array): {
+  readonly text: string;
+  readonly encoding: DetectedTextEncoding;
+  readonly utf8Bytes: Uint8Array;
+} {
+  const bom = detectTextBom(bytes);
+  if (bom === 'utf-8' || bom === null) {
+    return {
+      text: utf8Decoder.decode(bytes),
+      encoding: 'utf-8',
+      utf8Bytes: bytes,
+    };
+  }
+  if (bom === 'utf-16le') {
+    const text = utf16LeDecoder.decode(bytes.subarray(2));
+    return { text, encoding: bom, utf8Bytes: utf8Encoder.encode(text) };
+  }
+  if (bom === 'utf-16be') {
+    const text = utf16BeDecoder.decode(bytes.subarray(2));
+    return { text, encoding: bom, utf8Bytes: utf8Encoder.encode(text) };
+  }
+  if (bom === 'utf-32le') {
+    const text = decodeUtf32CodeUnits(bytes, true);
+    return { text, encoding: bom, utf8Bytes: utf8Encoder.encode(text) };
+  }
+  const text = decodeUtf32CodeUnits(bytes, false);
+  return { text, encoding: bom, utf8Bytes: utf8Encoder.encode(text) };
+}
+
+export function isBinaryFile(
+  fileName: string,
+  bytes: Uint8Array,
+  binaryCodecExtensions?: ReadonlySet<string>,
+): boolean {
+  const extension = extractLowercaseExtension(fileName);
+  if (
+    extension.length > 0 &&
+    (binaryCodecExtensions?.has(extension) === true ||
+      binaryCodecExtensions?.has(stripLeadingDot(extension)) === true)
+  ) {
+    return false;
+  }
+  if (detectTextBom(bytes) !== null) {
+    return false;
+  }
+  if (BINARY_FILE_EXTENSIONS.has(extension)) {
     return true;
   }
   const limit = Math.min(bytes.byteLength, 4096);
@@ -140,62 +265,171 @@ export function isBinaryFile(fileName: string, bytes: Uint8Array): boolean {
   return false;
 }
 
-const PICKER_TYPES: readonly FilePickerAcceptType[] = [
-  {
-    description: 'JSON, JSONC, CSV, TSV, and text files',
-    accept: {
-      'application/json': ['.json', '.jsonc'],
-      'text/csv': ['.csv'],
-      'text/tab-separated-values': ['.tsv'],
-      'text/plain': ['.txt'],
-    },
-  },
-];
+const DEFAULT_CODEC_FILTER_DESCRIPTORS: readonly CodecFilterDescriptor[] = [];
 
-const DESKTOP_OPEN_FILTERS: readonly {
-  readonly name: string;
-  readonly extensions: readonly string[];
-}[] = [
-  {
-    name: 'JSON, JSONC, CSV, TSV, and text files',
-    extensions: ['json', 'jsonc', 'csv', 'tsv', 'txt'],
-  },
-];
-
-const DESKTOP_SAVE_FILTERS: readonly {
-  readonly name: string;
-  readonly extensions: readonly string[];
-}[] = [
-  { name: 'JSON and JSONC files', extensions: ['json', 'jsonc'] },
-  { name: 'CSV, TSV, and text files', extensions: ['csv', 'tsv', 'txt'] },
-];
-
-const SAVE_PICKER_TYPES: readonly FilePickerAcceptType[] = [
-  {
-    description: 'JSON and JSONC files',
-    accept: {
-      'application/json': ['.json', '.jsonc'],
-    },
-  },
-  {
-    description: 'CSV, TSV, and text files',
-    accept: {
-      'text/csv': ['.csv'],
-      'text/tab-separated-values': ['.tsv'],
-      'text/plain': ['.txt'],
-    },
-  },
-];
-
-function inferDownloadMimeType(fileName: string): string {
-  const lower = fileName.toLowerCase();
-  if (lower.endsWith('.csv')) return 'text/csv;charset=utf-8';
-  if (lower.endsWith('.tsv')) return 'text/tab-separated-values;charset=utf-8';
-  if (lower.endsWith('.txt')) return 'text/plain;charset=utf-8';
-  return 'application/json;charset=utf-8';
+function normalizeCodecExtension(extension: string): string {
+  const trimmed = extension.trim().toLowerCase();
+  if (trimmed.length === 0) return '';
+  return trimmed.startsWith('.') ? trimmed : `.${trimmed}`;
 }
 
-const utf8Decoder = new TextDecoder('utf-8');
+function stripLeadingDot(extension: string): string {
+  return extension.startsWith('.') ? extension.slice(1) : extension;
+}
+
+function buildBinaryCodecExtensionSet(
+  codecs: readonly CodecFilterDescriptor[],
+): ReadonlySet<string> {
+  const extensions = new Set<string>();
+  for (const codec of codecs) {
+    if (codec.binary !== true) continue;
+    for (const raw of codec.extensions) {
+      const ext = normalizeCodecExtension(raw);
+      if (ext.length > 0) extensions.add(ext);
+    }
+  }
+  return extensions;
+}
+
+export function buildFileFiltersFromCodecs(
+  codecs: readonly CodecFilterDescriptor[],
+  locale?: string,
+): {
+  readonly inputAccept: string;
+  readonly pickerTypes: readonly FilePickerAcceptType[];
+  readonly desktopOpenFilters: readonly {
+    readonly name: string;
+    readonly extensions: readonly string[];
+  }[];
+  readonly desktopSaveFilters: readonly {
+    readonly name: string;
+    readonly extensions: readonly string[];
+  }[];
+  readonly supportedExtensions: readonly string[];
+  resolveMimeType(fileName: string): string;
+} {
+  const isEn = (locale ?? 'zh-CN').toLowerCase().startsWith('en');
+  const supportedLabel = isEn ? 'Supported Files' : '支持的文件';
+  const allFilesLabel = isEn ? 'All Files' : '所有文件';
+
+  interface NormalizedCodec {
+    readonly codec: CodecFilterDescriptor;
+    readonly extensions: readonly string[];
+    readonly explicitMime: string | null;
+    readonly pickerMime: string;
+  }
+
+  const supportedExtensions: string[] = [];
+  const seenSupported = new Set<string>();
+  const normalizedCodecs: NormalizedCodec[] = [];
+
+  for (const codec of codecs) {
+    const extensions: string[] = [];
+    const seenWithin = new Set<string>();
+    for (const raw of codec.extensions ?? []) {
+      const ext = normalizeCodecExtension(raw);
+      if (ext.length === 0 || seenWithin.has(ext)) continue;
+      seenWithin.add(ext);
+      extensions.push(ext);
+      if (!seenSupported.has(ext)) {
+        seenSupported.add(ext);
+        supportedExtensions.push(ext);
+      }
+    }
+    const firstMime = codec.mimeTypes?.[0];
+    const explicitMime =
+      typeof firstMime === 'string' && firstMime.trim().length > 0
+        ? firstMime.trim()
+        : null;
+    normalizedCodecs.push({
+      codec,
+      extensions,
+      explicitMime,
+      pickerMime: explicitMime ?? 'application/octet-stream',
+    });
+  }
+
+  const pickerTypes: FilePickerAcceptType[] = [];
+  const combinedAccept: Record<string, string[]> = {};
+  for (const item of normalizedCodecs) {
+    if (item.extensions.length === 0) continue;
+    pickerTypes.push({
+      description:
+        item.codec.name.length > 0 ? item.codec.name : item.codec.id,
+      accept: { [item.pickerMime]: [...item.extensions] },
+    });
+    const existing = combinedAccept[item.pickerMime];
+    if (existing === undefined) {
+      combinedAccept[item.pickerMime] = [...item.extensions];
+    } else {
+      for (const ext of item.extensions) {
+        if (!existing.includes(ext)) existing.push(ext);
+      }
+    }
+  }
+  if (Object.keys(combinedAccept).length > 0) {
+    pickerTypes.unshift({
+      description: supportedLabel,
+      accept: combinedAccept,
+    });
+  }
+
+  const desktopOpenFilters: Array<{
+    readonly name: string;
+    readonly extensions: readonly string[];
+  }> = [];
+  if (supportedExtensions.length > 0) {
+    desktopOpenFilters.push({
+      name: supportedLabel,
+      extensions: supportedExtensions.map(stripLeadingDot),
+    });
+  }
+  for (const item of normalizedCodecs) {
+    if (item.extensions.length === 0) continue;
+    desktopOpenFilters.push({
+      name: item.codec.name.length > 0 ? item.codec.name : item.codec.id,
+      extensions: item.extensions.map(stripLeadingDot),
+    });
+  }
+  desktopOpenFilters.push({ name: allFilesLabel, extensions: ['*'] });
+
+  const desktopSaveFilters: Array<{
+    readonly name: string;
+    readonly extensions: readonly string[];
+  }> = [];
+  for (const item of normalizedCodecs) {
+    if (item.extensions.length === 0) continue;
+    desktopSaveFilters.push({
+      name: item.codec.name.length > 0 ? item.codec.name : item.codec.id,
+      extensions: item.extensions.map(stripLeadingDot),
+    });
+  }
+  desktopSaveFilters.push({ name: allFilesLabel, extensions: ['*'] });
+
+  const inputAccept = supportedExtensions.join(',');
+
+  return {
+    inputAccept,
+    pickerTypes,
+    desktopOpenFilters,
+    desktopSaveFilters,
+    supportedExtensions,
+    resolveMimeType(fileName: string): string {
+      const extension = extractLowercaseExtension(fileName);
+      for (const item of normalizedCodecs) {
+        if (!item.extensions.includes(extension)) continue;
+        if (item.explicitMime !== null) return item.explicitMime;
+        return item.codec.binary === true
+          ? 'application/octet-stream'
+          : 'text/plain;charset=utf-8';
+      }
+      if (BINARY_FILE_EXTENSIONS.has(extension)) {
+        return 'application/octet-stream';
+      }
+      return 'text/plain;charset=utf-8';
+    },
+  };
+}
 
 function isAbortError(error: unknown): boolean {
   if (typeof error !== 'object' || error === null) return false;
@@ -209,13 +443,30 @@ function isFileSystemFileHandle(
   return handle !== null && handle.kind === 'file';
 }
 
+function decodePickedBytes(
+  name: string,
+  rawBytes: Uint8Array,
+  binaryCodecExtensions?: ReadonlySet<string>,
+): { readonly text: string; readonly bytes: Uint8Array } {
+  if (isBinaryFile(name, rawBytes, binaryCodecExtensions)) {
+    return { text: utf8Decoder.decode(rawBytes), bytes: rawBytes };
+  }
+  const decoded = decodeTextBytesWithBom(rawBytes);
+  return { text: decoded.text, bytes: decoded.utf8Bytes };
+}
+
 async function readFileToPicked(
   file: File,
   handle?: FileSystemFileHandle,
+  binaryCodecExtensions?: ReadonlySet<string>,
 ): Promise<PickedFile> {
   const buffer = await file.arrayBuffer();
-  const bytes = new Uint8Array(buffer);
-  const text = utf8Decoder.decode(bytes);
+  const rawBytes = new Uint8Array(buffer);
+  const { text, bytes } = decodePickedBytes(
+    file.name,
+    rawBytes,
+    binaryCodecExtensions,
+  );
   return handle !== undefined
     ? { name: file.name, text, bytes, handle }
     : { name: file.name, text, bytes };
@@ -224,20 +475,27 @@ async function readFileToPicked(
 export async function openFilesFromHostPaths(
   host: PlatformHost,
   filePaths: readonly string[],
+  binaryCodecExtensions?: ReadonlySet<string>,
 ): Promise<readonly PickedFile[]> {
   const picked: PickedFile[] = [];
   for (const filePath of filePaths) {
     try {
-      const bytes = await host.fs.readFile(filePath);
+      const rawBytes = await host.fs.readFile(filePath);
       let diskFingerprint: PlatformFileFingerprint | null = null;
       try {
         diskFingerprint = await host.fs.statFingerprint(filePath);
       } catch {
         diskFingerprint = null;
       }
+      const name = extractBasename(filePath);
+      const { text, bytes } = decodePickedBytes(
+        name,
+        rawBytes,
+        binaryCodecExtensions,
+      );
       picked.push({
-        name: extractBasename(filePath),
-        text: utf8Decoder.decode(bytes),
+        name,
+        text,
         bytes,
         filePath,
         diskFingerprint,
@@ -249,14 +507,17 @@ export async function openFilesFromHostPaths(
   return picked;
 }
 
-function pickFilesWithInputFallback(): Promise<readonly PickedFile[]> {
+function pickFilesWithInputFallback(
+  inputAccept: string,
+  binaryCodecExtensions?: ReadonlySet<string>,
+): Promise<readonly PickedFile[]> {
   if (typeof document === 'undefined') return Promise.resolve([]);
 
   return new Promise<readonly PickedFile[]>((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = true;
-    input.accept = FILE_INPUT_ACCEPT;
+    input.accept = inputAccept;
     input.style.position = 'fixed';
     input.style.left = '-9999px';
     input.style.top = '-9999px';
@@ -301,7 +562,11 @@ function pickFilesWithInputFallback(): Promise<readonly PickedFile[]> {
         settle([]);
         return;
       }
-      void Promise.all(selected.map((file) => readFileToPicked(file)))
+      void Promise.all(
+        selected.map((file) =>
+          readFileToPicked(file, undefined, binaryCodecExtensions),
+        ),
+      )
         .then((picked) => {
           settle(picked);
         })
@@ -333,17 +598,30 @@ function pickFilesWithInputFallback(): Promise<readonly PickedFile[]> {
   });
 }
 
+export interface OpenFilesWithPickerOptions {
+  readonly codecs?: readonly CodecFilterDescriptor[];
+  readonly locale?: string;
+}
+
 export async function openFilesWithPicker(
   host?: PlatformHost,
+  options?: OpenFilesWithPickerOptions,
 ): Promise<readonly PickedFile[]> {
   const effectiveHost = host ?? resolvePlatformHost();
+  const codecs = options?.codecs ?? DEFAULT_CODEC_FILTER_DESCRIPTORS;
+  const filters = buildFileFiltersFromCodecs(codecs, options?.locale);
+  const binaryCodecExtensions = buildBinaryCodecExtensionSet(codecs);
   if (effectiveHost.isDesktop) {
     try {
       const paths = await effectiveHost.fs.openDialog({
         multiple: true,
-        filters: DESKTOP_OPEN_FILTERS,
+        filters: filters.desktopOpenFilters,
       });
-      return await openFilesFromHostPaths(effectiveHost, paths);
+      return await openFilesFromHostPaths(
+        effectiveHost,
+        paths,
+        binaryCodecExtensions,
+      );
     } catch {
       return [];
     }
@@ -355,12 +633,12 @@ export async function openFilesWithPicker(
         const handles = await pickerWindow.showOpenFilePicker({
           multiple: true,
           excludeAcceptAllOption: false,
-          types: PICKER_TYPES,
+          types: filters.pickerTypes,
         });
         const picked: PickedFile[] = [];
         for (const handle of handles) {
           const file = await handle.getFile();
-          picked.push(await readFileToPicked(file, handle));
+          picked.push(await readFileToPicked(file, handle, binaryCodecExtensions));
         }
         return picked;
       } catch (error) {
@@ -369,13 +647,17 @@ export async function openFilesWithPicker(
       }
     }
   }
-  return pickFilesWithInputFallback();
+  return pickFilesWithInputFallback(
+    filters.inputAccept,
+    binaryCodecExtensions,
+  );
 }
 
 export async function openFileWithPicker(
   host?: PlatformHost,
+  options?: OpenFilesWithPickerOptions,
 ): Promise<PickedFile | null> {
-  const files = await openFilesWithPicker(host);
+  const files = await openFilesWithPicker(host, options);
   return files[0] ?? null;
 }
 
@@ -407,23 +689,36 @@ export async function readPickedFileFromHandle(
 
 async function writeHandle(
   handle: FileSystemFileHandle,
-  text: string,
+  bytes: Uint8Array,
 ): Promise<void> {
   const writable = await handle.createWritable();
-  await writable.write(text);
+  await writable.write(bytes);
   await writable.close();
 }
 
+export interface SaveFileWithPickerOptions {
+  readonly suggestedName: string;
+  readonly existingHandle?: FileSystemFileHandle;
+  readonly forcePicker?: boolean;
+  readonly existingPath?: string;
+  readonly host?: PlatformHost;
+  readonly bytes?: Uint8Array;
+  readonly codecs?: readonly CodecFilterDescriptor[];
+  readonly mimeType?: string;
+  readonly locale?: string;
+}
+
+function resolveSavePayloadBytes(
+  content: string | Uint8Array,
+  explicitBytes: Uint8Array | undefined,
+): Uint8Array {
+  if (content instanceof Uint8Array) return content;
+  return explicitBytes ?? utf8Encoder.encode(content);
+}
+
 export async function saveFileWithPicker(
-  text: string,
-  opts: {
-    readonly suggestedName: string;
-    readonly existingHandle?: FileSystemFileHandle;
-    readonly forcePicker?: boolean;
-    readonly existingPath?: string;
-    readonly host?: PlatformHost;
-    readonly bytes?: Uint8Array;
-  },
+  textOrBytes: string | Uint8Array,
+  opts: SaveFileWithPickerOptions,
 ): Promise<{
   readonly saved: boolean;
   readonly handle?: FileSystemFileHandle;
@@ -432,6 +727,9 @@ export async function saveFileWithPicker(
   readonly diskFingerprint?: PlatformFileFingerprint | null;
 }> {
   const effectiveHost = opts.host ?? resolvePlatformHost();
+  const codecs = opts.codecs ?? DEFAULT_CODEC_FILTER_DESCRIPTORS;
+  const filters = buildFileFiltersFromCodecs(codecs, opts.locale);
+  const payloadBytes = resolveSavePayloadBytes(textOrBytes, opts.bytes);
   if (effectiveHost.isDesktop) {
     let targetPath: string | null;
     if (
@@ -443,13 +741,12 @@ export async function saveFileWithPicker(
     } else {
       targetPath = await effectiveHost.fs.saveDialog({
         defaultPath: opts.existingPath ?? opts.suggestedName,
-        filters: DESKTOP_SAVE_FILTERS,
+        filters: filters.desktopSaveFilters,
       });
     }
     if (targetPath === null || targetPath.length === 0) {
       return { saved: false, name: opts.suggestedName };
     }
-    const payloadBytes = opts.bytes ?? new TextEncoder().encode(text);
     await effectiveHost.fs.writeFile(targetPath, payloadBytes);
     let diskFingerprint: PlatformFileFingerprint | null = null;
     try {
@@ -471,7 +768,7 @@ export async function saveFileWithPicker(
     typeof existingHandle.createWritable === 'function'
   ) {
     try {
-      await writeHandle(existingHandle, text);
+      await writeHandle(existingHandle, payloadBytes);
       return {
         saved: true,
         handle: existingHandle,
@@ -489,9 +786,9 @@ export async function saveFileWithPicker(
         const handle = await pickerWindow.showSaveFilePicker({
           suggestedName: opts.suggestedName,
           excludeAcceptAllOption: false,
-          types: SAVE_PICKER_TYPES,
+          types: filters.pickerTypes,
         });
-        await writeHandle(handle, text);
+        await writeHandle(handle, payloadBytes);
         return {
           saved: true,
           handle,
@@ -506,12 +803,48 @@ export async function saveFileWithPicker(
     }
   }
 
-  downloadTextFile(
+  downloadBytesFile(
     opts.suggestedName,
-    text,
-    inferDownloadMimeType(opts.suggestedName),
+    payloadBytes,
+    opts.mimeType ?? filters.resolveMimeType(opts.suggestedName),
   );
   return { saved: true, name: opts.suggestedName };
+}
+
+export function downloadBytesFile(
+  fileName: string,
+  content: Uint8Array,
+  mimeType = 'application/octet-stream',
+): void {
+  if (
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return;
+  }
+
+  const blob = new Blob([content as unknown as BlobPart], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  anchor.rel = 'noopener';
+  anchor.style.display = 'none';
+  document.body?.appendChild(anchor);
+  anchor.click();
+  if (anchor.parentNode !== null) {
+    anchor.parentNode.removeChild(anchor);
+  }
+
+  const revoke = (): void => {
+    URL.revokeObjectURL(url);
+  };
+  if (typeof window !== 'undefined') {
+    window.setTimeout(revoke, 1000);
+  } else {
+    revoke();
+  }
 }
 
 export function downloadTextFile(

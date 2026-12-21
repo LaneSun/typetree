@@ -3,6 +3,7 @@ import {
   CodecFacet,
   CodecServiceKey,
   CommandFacet,
+  EditorLanguageFacet,
   Context,
   DISPOSE_SYMBOL,
   DocStore,
@@ -22,13 +23,17 @@ import {
   ScalarSubKind,
   SchemaFacet,
   SchemaServiceKey,
+  TableExporterFacet,
   TapeBuilder,
   TransformFacet,
   WorkbenchServiceKey,
   createServiceKey,
   defineExtension,
   defineFacet,
+  defineGlobalFacet,
+  encodeCodecDocument,
   extensionSdkHelpers,
+  parseCodecBytes,
   signal,
   type CodecPlugin,
   type CommandDefinition,
@@ -176,6 +181,162 @@ describe('plugin-sdk re-exports', () => {
     expect(typeof KeymapFacet.id).toBe('number');
     expect(typeof TransformFacet.id).toBe('number');
     expect(typeof LensFacet.id).toBe('number');
+    expect(defineGlobalFacet).toBe(extensionSdkHelpers.defineGlobalFacet);
+    expect(EditorLanguageFacet).toBe(extensionSdkHelpers.EditorLanguageFacet);
+    expect(TableExporterFacet).toBe(extensionSdkHelpers.TableExporterFacet);
+    expect(EditorLanguageFacet.global).toBe(true);
+    expect(TableExporterFacet.global).toBe(true);
+  });
+
+  it('parses codec bytes through sync/async and encodes with fallback priority', async () => {
+    const bytes = new TextEncoder().encode('{"ok":true}');
+    const builder = new TapeBuilder(4);
+    const rootId = builder.addScalar(ScalarSubKind.String, 0, 0);
+    const finished = builder.finish(rootId);
+    const store = new DocStore({
+      tape: finished.tape,
+      rootId,
+      sourceBytes: new Uint8Array(0),
+    });
+
+    const syncCodec = makeCodec('sync');
+    const syncParsed = await parseCodecBytes(syncCodec, bytes);
+    expect(syncParsed.sourceBytes).toBe(bytes);
+    expect(syncParsed.tape).toBeInstanceOf(Uint32Array);
+
+    const asyncResult = makeCodec('async').parse(bytes);
+    const parseAsync = vi.fn(async (input: Uint8Array) => {
+      expect(input).toBe(bytes);
+      return asyncResult;
+    });
+    const asyncCodec: CodecPlugin = {
+      ...makeCodec('async'),
+      parseAsync,
+    };
+    expect(await parseCodecBytes(asyncCodec, bytes)).toBe(asyncResult);
+    expect(parseAsync).toHaveBeenCalledTimes(1);
+
+    const calls: string[] = [];
+    const fullCodec: CodecPlugin = {
+      ...makeCodec('full'),
+      encode: async () => {
+        calls.push('encode');
+        return new Uint8Array([1]);
+      },
+      formatDocument: () => {
+        calls.push('format');
+        return new Uint8Array([2]);
+      },
+      printSubtree: () => {
+        calls.push('print');
+        return new Uint8Array([3]);
+      },
+    };
+    expect(await encodeCodecDocument(fullCodec, store.reader)).toEqual(
+      new Uint8Array([1]),
+    );
+    expect(calls).toEqual(['encode']);
+
+    calls.length = 0;
+    const formatCodec: CodecPlugin = {
+      ...makeCodec('format'),
+      formatDocument: () => {
+        calls.push('format');
+        return new Uint8Array([2]);
+      },
+      printSubtree: () => {
+        calls.push('print');
+        return new Uint8Array([3]);
+      },
+    };
+    expect(await encodeCodecDocument(formatCodec, store.reader)).toEqual(
+      new Uint8Array([2]),
+    );
+    expect(calls).toEqual(['format']);
+
+    calls.length = 0;
+    const legacyCodec = {
+      ...makeCodec('legacy'),
+      serialize: () => {
+        calls.push('serialize');
+        return new TextEncoder().encode('legacy');
+      },
+    } as CodecPlugin & { serialize: () => Uint8Array };
+    expect(await encodeCodecDocument(legacyCodec, store.reader)).toEqual(
+      new TextEncoder().encode('legacy'),
+    );
+    expect(calls).toEqual(['serialize']);
+
+    calls.length = 0;
+    const printOnly: CodecPlugin = {
+      ...makeCodec('print-only'),
+      printSubtree: (reader, nodeId) => {
+        calls.push(`print:${nodeId === reader.rootId}`);
+        return new Uint8Array([9]);
+      },
+    };
+    expect(await encodeCodecDocument(printOnly, store.reader)).toEqual(
+      new Uint8Array([9]),
+    );
+    expect(calls).toEqual(['print:true']);
+  });
+
+  it('registers EditorLanguageFacet and TableExporterFacet globally with non-enumerable counters', () => {
+    const { rootCtx, facets } = createHost();
+    const language = {
+      id: 'demo',
+      aliases: ['demo'],
+      extensions: ['.demo'],
+      mimeTypes: ['text/demo'],
+      monarchTokensProvider: { tokenizer: { root: [] } },
+    };
+    const exporter = {
+      id: 'demo.exporter',
+      label: 'Demo',
+      extension: '.demo',
+      mimeType: 'text/demo',
+      order: 5,
+      exportTable: () => 'demo-table',
+    };
+    let disposeLanguage: (() => void) | undefined;
+    let disposeExporter: (() => void) | undefined;
+    const extension = defineExtension({
+      id: 'global.extras.ext',
+      activate(api) {
+        disposeLanguage = api.registerEditorLanguage(language);
+        disposeExporter = api.registerTableExporter(exporter);
+      },
+    });
+    const mounted = extension.mount(rootCtx);
+    expect(facets.queryGlobal(EditorLanguageFacet)).toEqual([language]);
+    expect(facets.queryGlobal(TableExporterFacet)).toEqual([exporter]);
+    expect(mounted.capabilities.editorLanguages).toBe(1);
+    expect(mounted.capabilities.exporters).toBe(1);
+    expect(Object.keys(mounted.capabilities)).toEqual([
+      'codecs',
+      'lenses',
+      'commands',
+      'panels',
+      'statusItems',
+    ]);
+    expect(
+      Object.getOwnPropertyDescriptor(
+        mounted.capabilities,
+        'editorLanguages',
+      )?.enumerable,
+    ).toBe(false);
+    expect(
+      Object.getOwnPropertyDescriptor(mounted.capabilities, 'exporters')
+        ?.enumerable,
+    ).toBe(false);
+
+    disposeLanguage?.();
+    disposeExporter?.();
+    expect(facets.queryGlobal(EditorLanguageFacet)).toEqual([]);
+    expect(facets.queryGlobal(TableExporterFacet)).toEqual([]);
+    expect(mounted.capabilities.editorLanguages).toBe(0);
+    expect(mounted.capabilities.exporters).toBe(0);
+    mounted.dispose();
   });
 });
 
@@ -273,12 +434,12 @@ describe('defineExtension', () => {
     expect(facets.query(LensFacet, NodeKind.Sequence)).toEqual([lensSecondary]);
 
     // Codec, schema, transform, command, keymap, custom facet.
-    expect(facets.query(CodecFacet, NodeKind.Scalar)).toEqual([codec]);
+    expect(facets.queryGlobal(CodecFacet)).toEqual([codec]);
     expect(facets.query(SchemaFacet, NodeKind.Mapping)).toEqual([schema]);
     expect(facets.query(SchemaFacet, NodeKind.Scalar)).toEqual([]);
     expect(facets.query(TransformFacet, NodeKind.Scalar)).toEqual([transform]);
-    expect(facets.query(CommandFacet, NodeKind.Scalar)).toEqual([command]);
-    expect(facets.query(KeymapFacet, NodeKind.Scalar)).toEqual([keymap]);
+    expect(facets.queryGlobal(CommandFacet)).toEqual([command]);
+    expect(facets.queryGlobal(KeymapFacet)).toEqual([keymap]);
     expect(facets.query(customFacet, NodeKind.Scalar)).toEqual([7]);
     expect(facets.query(customFacet, NodeKind.Mapping)).toEqual([]);
 
@@ -300,11 +461,11 @@ describe('defineExtension', () => {
     expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
     expect(facets.query(LensFacet, NodeKind.Mapping)).toEqual([]);
     expect(facets.query(LensFacet, NodeKind.Sequence)).toEqual([]);
-    expect(facets.query(CodecFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.queryGlobal(CodecFacet)).toEqual([]);
     expect(facets.query(SchemaFacet, NodeKind.Mapping)).toEqual([]);
     expect(facets.query(TransformFacet, NodeKind.Scalar)).toEqual([]);
-    expect(facets.query(CommandFacet, NodeKind.Scalar)).toEqual([]);
-    expect(facets.query(KeymapFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.queryGlobal(CommandFacet)).toEqual([]);
+    expect(facets.queryGlobal(KeymapFacet)).toEqual([]);
     expect(facets.query(customFacet, NodeKind.Scalar)).toEqual([]);
     expect(i18n.t('ext.greeting', { name: 'World' })).toBe('ext.greeting');
     expect(rootCtx.getService(serviceKey)).toBeUndefined();
@@ -391,11 +552,11 @@ describe('defineExtension', () => {
 
     expect(facets.compileCount - baseline).toBe(1);
     expect(facets.query(LensFacet, NodeKind.Scalar)).toHaveLength(20);
-    expect(facets.query(CommandFacet, NodeKind.Scalar)).toHaveLength(20);
+    expect(facets.queryGlobal(CommandFacet)).toHaveLength(20);
 
     for (const mounted of disposers) mounted.dispose();
     expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
-    expect(facets.query(CommandFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.queryGlobal(CommandFacet)).toEqual([]);
   });
 
   it('rolls back partial registrations when activate throws', () => {
@@ -424,7 +585,7 @@ describe('defineExtension', () => {
     expect(capturedScope?.signal.aborted).toBe(true);
     expect(capturedScope?.disposed).toBe(true);
     expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
-    expect(facets.query(CommandFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.queryGlobal(CommandFacet)).toEqual([]);
     expect(i18n.t('rb.rollbackKey')).toBe('rb.rollbackKey');
     expect(rootCtx.getService(leakedServiceKey)).toBeUndefined();
     expect(cleanupCalls).toEqual(['rolled-back']);
@@ -492,9 +653,9 @@ describe('defineExtension', () => {
       panels: 0,
       statusItems: 0,
     });
-    expect(facets.query(CodecFacet, NodeKind.Scalar)).toHaveLength(1);
+    expect(facets.queryGlobal(CodecFacet)).toHaveLength(1);
     expect(facets.query(LensFacet, NodeKind.Scalar)).toHaveLength(1);
-    expect(facets.query(CommandFacet, NodeKind.Scalar)).toHaveLength(1);
+    expect(facets.queryGlobal(CommandFacet)).toHaveLength(1);
     expect(i18n.t('async.hello')).toBe('Async Hello');
 
     const asyncProfileEvent = profileEvents.find(
@@ -516,9 +677,9 @@ describe('defineExtension', () => {
       panels: 0,
       statusItems: 0,
     });
-    expect(facets.query(CodecFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.queryGlobal(CodecFacet)).toEqual([]);
     expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
-    expect(facets.query(CommandFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.queryGlobal(CommandFacet)).toEqual([]);
     expect(i18n.t('async.hello')).toBe('async.hello');
   });
 
@@ -587,7 +748,7 @@ describe('defineExtension', () => {
     );
     expect(capturedScope?.disposed).toBe(true);
     expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
-    expect(facets.query(CommandFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.queryGlobal(CommandFacet)).toEqual([]);
     expect(i18n.t('rej.k')).toBe('rej.k');
     expect(mountedPanels.size).toBe(0);
     expect(mountedStatusItems.size).toBe(0);
@@ -602,7 +763,7 @@ describe('defineExtension', () => {
       },
     });
     await expect(syncThrowExt.mountAsync(rootCtx)).rejects.toThrow('sync boom');
-    expect(facets.query(CodecFacet, NodeKind.Scalar)).toEqual([]);
+    expect(facets.queryGlobal(CodecFacet)).toEqual([]);
   });
 
   it('handles mid-boot disposal race during mountAsync with zero leaks', async () => {

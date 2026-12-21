@@ -42,9 +42,11 @@ import {
   KeymapFacet,
   LensFacet,
   SchemaFacet,
+  TableExporterFacet,
   TransformFacet,
   WorkbenchServiceKey,
   createKeymapDispatcher,
+  encodeCodecDocument,
   ensureWorkbenchExtensionHost,
   onRevealView,
   type CodecPlugin,
@@ -64,6 +66,7 @@ import {
   type DynamicSchemaRegistration,
   type FrameMetricSample,
   type OpenDocumentOptions,
+  type TableExporterContribution,
 } from '@typetree/plugin-sdk';
 import {
   DuplicateKeyIndex,
@@ -117,10 +120,6 @@ import {
   detectDocumentSchemaUri,
   detectTabularKind,
   dryRunJsTransform,
-  exportTableToCsv,
-  exportTableToJson,
-  exportTableToMarkdown,
-  exportTableToTsv,
   findCatalogSchemaByUri,
   formatJsonDocument,
   getExtraRowEntries,
@@ -169,12 +168,13 @@ import {
   type TableAggMode,
 } from '@typetree/plugin-json';
 import {
-  BUILTIN_OFFICIAL_INDEX_URL,
+  BUILTIN_DEV_INDEX_URL,
   PluginManager,
   PluginManagerKey,
   createElectronPluginHostAdapter,
   createWebPluginHostAdapter,
   type ElectronHostPluginsBridge,
+  type PluginIndexEntry,
 } from '@typetree/plugin-manager';
 import {
   createUiShellService,
@@ -200,6 +200,7 @@ import {
   buildShortcutsCatalog,
   createRecentFilesStore,
   createWorkspaceSessionStore,
+  downloadBytesFile,
   downloadTextFile,
   indentStringFromSetting,
   isBinaryFile,
@@ -212,6 +213,7 @@ import {
   saveFileWithPicker,
   saveWorkbenchLayout,
   saveWorkbenchSettings,
+  type CodecFilterDescriptor,
   type PersistedTabSnapshot,
   type PersistedWorkbenchLayout,
   type PersistedWorkspaceSnapshot,
@@ -226,7 +228,16 @@ import {
 export type WorkbenchViewMode = 'tree' | 'table' | 'split' | 'raw';
 export type SearchMode = 'text' | 'regex' | 'jsonpath';
 export type SearchScope = 'all' | 'keys' | 'values';
-export type TableExportFormat = 'csv' | 'tsv' | 'markdown' | 'json' | 'ndjson';
+export type TableExportFormat = string;
+
+export interface RecommendedPluginInfo {
+  readonly fileName: string;
+  readonly extension: string;
+  readonly pluginId: string;
+  readonly pluginName: string;
+  readonly indexUrl: string;
+  readonly installedDisabled?: boolean;
+}
 
 export interface UnifiedDiagnostic {
   readonly nodeId: NodeId;
@@ -1172,18 +1183,42 @@ function convertSchemaIssue(
   return attachLineColForNode(reader, issue.nodeId, diagnostic);
 }
 
-function serializeCodecToText(
+function encodeCodecToBytesSync(
   codec: CodecPlugin,
   reader: DocReader,
-): string | null {
-  if (!('serialize' in codec)) return null;
-  const candidate = codec as CodecPlugin & {
+): Uint8Array | null {
+  const normalize = (value: unknown): Uint8Array | undefined => {
+    if (value instanceof Uint8Array) return value;
+    if (typeof value === 'string') return encoder.encode(value);
+    return undefined;
+  };
+  const isPromiseLike = (value: unknown): boolean =>
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { readonly then?: unknown }).then === 'function';
+  if (typeof codec.encode === 'function') {
+    const raw: unknown = codec.encode(reader);
+    if (isPromiseLike(raw)) return null;
+    const encoded = normalize(raw);
+    if (encoded !== undefined) return encoded;
+  }
+  if (typeof codec.formatDocument === 'function') {
+    const formatted = normalize(codec.formatDocument(reader));
+    if (formatted !== undefined) return formatted;
+  }
+  const legacy = codec as CodecPlugin & {
     readonly serialize?: (input: DocReader) => unknown;
   };
-  if (typeof candidate.serialize !== 'function') return null;
-  const result: unknown = candidate.serialize(reader);
-  if (result instanceof Uint8Array) return decoder.decode(result);
-  if (typeof result === 'string') return result;
+  if (typeof legacy.serialize === 'function') {
+    const raw: unknown = legacy.serialize(reader);
+    if (isPromiseLike(raw)) return null;
+    const serialized = normalize(raw);
+    if (serialized !== undefined) return serialized;
+  }
+  if (typeof codec.printSubtree === 'function') {
+    const printed = normalize(codec.printSubtree(reader, reader.rootId));
+    if (printed !== undefined) return printed;
+  }
   return null;
 }
 
@@ -1238,6 +1273,14 @@ export interface JsonWorkbenchState {
   readonly drillStack: TableDrillStack;
   readonly pluginManager: PluginManager;
   readonly extensionHost: WorkbenchExtensionHost;
+  readonly supportedExtensions: ReadonlySignal<readonly string[]>;
+  readonly tableExporters: ReadonlySignal<readonly TableExporterContribution[]>;
+  readonly recommendedPlugin: ReadonlySignal<RecommendedPluginInfo | null>;
+  readonly extensionsRequestedTab: ReadonlySignal<
+    'installed' | 'discover' | 'sources'
+  >;
+  readonly extensionsRequestedTabNonce: ReadonlySignal<number>;
+  readonly extensionsHighlightPluginId: ReadonlySignal<string | null>;
   readonly outputLog: ReadonlySignal<readonly WorkbenchOutputEntry[]>;
   readonly availableContainerLenses: ReadonlySignal<
     readonly ContainerLensOption[]
@@ -1325,7 +1368,6 @@ export interface JsonWorkbenchState {
   readonly diffCurrentText: ReadonlySignal<string>;
   readonly settings: ReadonlySignal<WorkbenchSettings>;
   readonly settingsModalOpen: ReadonlySignal<boolean>;
-  readonly pluginManagerModalOpen: ReadonlySignal<boolean>;
   readonly jsTransformModalOpen: ReadonlySignal<boolean>;
   readonly jsTransformExpression: ReadonlySignal<string>;
   readonly jsTransformPreview: ReadonlySignal<JsTransformDryRunResult | null>;
@@ -1456,7 +1498,7 @@ export interface JsonWorkbenchState {
     colKey: string | undefined,
     query: string,
   ): void;
-  exportActiveTable(format: TableExportFormat): void;
+  exportActiveTable(formatOrId: string): void;
   getExtraRowProperties(
     tableId: NodeId,
     rowId: NodeId,
@@ -1585,8 +1627,12 @@ export interface JsonWorkbenchState {
   closeSettingsModal(): void;
   updateSettings(patch: Partial<WorkbenchSettings>): void;
   resetSettings(): void;
-  openPluginManagerModal(): void;
-  closePluginManagerModal(): void;
+  openExtensionsSidebar(
+    tab?: 'installed' | 'discover' | 'sources',
+    highlightPluginId?: string | null,
+  ): void;
+  installRecommendedPlugin(): Promise<boolean>;
+  dismissRecommendedPlugin(): void;
   openShortcutsModal(): void;
 
   // Zoom and viewport registration
@@ -1698,7 +1744,6 @@ export function createJsonWorkbenchState(
   const diffBaselineTextSignal = signal<string>('');
   const diffCurrentTextSignal = signal<string>('');
   const settingsModalOpenSignal = signal<boolean>(false);
-  const pluginManagerModalOpenSignal = signal<boolean>(false);
   const jsTransformModalOpenSignal = signal<boolean>(false);
   const jsTransformExpressionSignal = signal<string>(
     'typeof v === "number" ? v * 2 : v',
@@ -1707,6 +1752,81 @@ export function createJsonWorkbenchState(
   const renameColumnModalStateSignal = signal<RenameColumnModalState | null>(null);
   const renameColumnConflictCountSignal = signal<number>(0);
   const zoomPercentSignal = signal<number>(100);
+  const recommendedPluginSignal = signal<RecommendedPluginInfo | null>(null);
+  const extensionsRequestedTabSignal = signal<
+    'installed' | 'discover' | 'sources'
+  >('installed');
+  const extensionsRequestedTabNonceSignal = signal<number>(0);
+  const extensionsHighlightPluginIdSignal = signal<string | null>(null);
+  let pendingRecommendedFiles: PickedFile[] = [];
+
+  const activeCodecsSignal = computed<readonly CodecPlugin[]>(() => {
+    facets.version();
+    return facets.queryGlobal(CodecFacet);
+  });
+
+  const supportedExtensionsSignal = computed<readonly string[]>(() => {
+    const seen = new Set<string>();
+    const extensions: string[] = [];
+    for (const codec of activeCodecsSignal()) {
+      for (const raw of codec.extensions) {
+        const ext = normalizeExtensionToken(raw);
+        if (ext.length === 0 || seen.has(ext)) continue;
+        seen.add(ext);
+        extensions.push(ext);
+      }
+    }
+    return extensions;
+  });
+
+  const tableExportersSignal = computed<readonly TableExporterContribution[]>(
+    () => {
+      facets.version();
+      return [...facets.queryGlobal(TableExporterFacet)].sort(
+        (a, b) =>
+          (a.order ?? 100) - (b.order ?? 100) || a.id.localeCompare(b.id),
+      );
+    },
+  );
+
+  function normalizeExtensionToken(raw: string): string {
+    const trimmed = raw.trim().toLowerCase();
+    if (trimmed.length === 0) return '';
+    return trimmed.startsWith('.') ? trimmed : `.${trimmed}`;
+  }
+
+  function extractFileExtension(fileName: string): string {
+    const slash = Math.max(fileName.lastIndexOf('/'), fileName.lastIndexOf('\\'));
+    const basename = (
+      slash >= 0 ? fileName.slice(slash + 1) : fileName
+    ).toLowerCase();
+    const dot = basename.lastIndexOf('.');
+    if (dot < 0) return '';
+    if (dot === 0 && basename.indexOf('.', 1) === -1) return '';
+    return basename.slice(dot);
+  }
+
+  function getActiveCodecFilterDescriptors(): readonly CodecFilterDescriptor[] {
+    return activeCodecsSignal.peek().map((codec) => ({
+      id: codec.id,
+      name: codec.name,
+      extensions: codec.extensions,
+      mimeTypes: codec.mimeTypes,
+      ...(codec.binary !== undefined ? { binary: codec.binary } : {}),
+    }));
+  }
+
+  function getActiveBinaryCodecExtensions(): ReadonlySet<string> {
+    const extensions = new Set<string>();
+    for (const codec of activeCodecsSignal.peek()) {
+      if (codec.binary !== true) continue;
+      for (const raw of codec.extensions) {
+        const ext = normalizeExtensionToken(raw);
+        if (ext.length > 0) extensions.add(ext);
+      }
+    }
+    return extensions;
+  }
 
   const activeSchemaSignal = computed<Record<string, unknown> | null>(() => {
     schemaCatalogVersionSignal();
@@ -1906,6 +2026,7 @@ export function createJsonWorkbenchState(
     readonly rootId: NodeId;
     readonly sourceBytes: Uint8Array;
     readonly keys: KeyInternTable;
+    readonly auxBytes?: Uint8Array;
     readonly trivia?: ReadonlyMap<NodeId, TriviaEntry>;
   }): DocStore {
     return new DocStore({
@@ -1913,6 +2034,7 @@ export function createJsonWorkbenchState(
       rootId: parsed.rootId,
       sourceBytes: parsed.sourceBytes,
       keys: parsed.keys,
+      ...(parsed.auxBytes !== undefined ? { auxBytes: parsed.auxBytes } : {}),
       ...(parsed.trivia !== undefined ? { initialTrivia: parsed.trivia } : {}),
     });
   }
@@ -2609,7 +2731,7 @@ export function createJsonWorkbenchState(
     const codecId = session.codecId;
     if (codecId !== undefined && codecId !== JSON_CODEC_ID) {
       const codec = facets
-        .query(CodecFacet, NodeKind.Mapping)
+        .queryGlobal(CodecFacet)
         .find((entry) => entry.id === codecId);
       if (codec !== undefined) {
         try {
@@ -2695,16 +2817,120 @@ export function createJsonWorkbenchState(
     return tabRuntimes.find((tab) => tab.session.filePath === filePath);
   }
 
-  function isJsonCodecFile(
+  function contributesClaimExtension(
+    contributions: readonly string[] | undefined,
+    ext: string,
+  ): boolean {
+    if (contributions === undefined) return false;
+    const needle = normalizeExtensionToken(ext);
+    if (needle.length === 0) return false;
+    const bare = needle.slice(1);
+    for (const raw of contributions) {
+      const token = raw.trim().toLowerCase();
+      if (token.length === 0) continue;
+      if (normalizeExtensionToken(token) === needle || token === bare) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function findPluginRecommendationForExtension(
+    ext: string,
+    fileName: string,
+  ): RecommendedPluginInfo | null {
+    if (ext.length === 0) return null;
+    const needle = normalizeExtensionToken(ext);
+    if (needle.length === 0) return null;
+    const installed = pluginManager.plugins.peek();
+    for (const record of installed) {
+      if (record.enabled) continue;
+      const contributes = record.manifest.contributes;
+      if (
+        contributesClaimExtension(contributes?.fileExtensions, needle) ||
+        contributesClaimExtension(contributes?.codecs, needle)
+      ) {
+        return {
+          fileName,
+          extension: needle,
+          pluginId: record.id,
+          pluginName: record.manifest.name,
+          indexUrl: '',
+          installedDisabled: true,
+        };
+      }
+    }
+    for (const index of pluginManager.indexes.peek()) {
+      const entries: readonly PluginIndexEntry[] = index.plugins;
+      for (const entry of entries) {
+        if (
+          !contributesClaimExtension(entry.contributes?.fileExtensions, needle) &&
+          !contributesClaimExtension(entry.contributes?.codecs, needle)
+        ) {
+          continue;
+        }
+        const installedRecord = installed.find(
+          (record) => record.id === entry.id,
+        );
+        const installedDisabled =
+          installedRecord !== undefined && !installedRecord.enabled;
+        return {
+          fileName,
+          extension: needle,
+          pluginId: entry.id,
+          pluginName: entry.name,
+          indexUrl: index.url,
+          ...(installedDisabled ? { installedDisabled: true } : {}),
+        };
+      }
+    }
+    return null;
+  }
+
+  function codecMatchesExtension(codec: CodecPlugin, lowerName: string): boolean {
+    for (const raw of codec.extensions) {
+      const ext = normalizeExtensionToken(raw);
+      if (ext.length > 0 && lowerName.endsWith(ext)) return true;
+    }
+    return false;
+  }
+
+  function findMatchingCodec(
     codecs: readonly CodecPlugin[],
     name: string,
+    bytes: Uint8Array,
+    explicitCodecId?: string,
   ): CodecPlugin | undefined {
+    if (explicitCodecId !== undefined) {
+      return codecs.find((codec) => codec.id === explicitCodecId);
+    }
+    const ext = extractFileExtension(name);
     const lower = name.toLowerCase();
-    return codecs.find(
-      (codec) =>
-        codec.id !== JSON_CODEC_ID &&
-        codec.extensions.some((ext) => lower.endsWith(ext.toLowerCase())),
-    );
+    const jsonCodec = codecs.find((codec) => codec.id === JSON_CODEC_ID);
+    for (const codec of codecs) {
+      if (codec.id === JSON_CODEC_ID) continue;
+      if (codecMatchesExtension(codec, lower)) return codec;
+    }
+    if (jsonCodec !== undefined && codecMatchesExtension(jsonCodec, lower)) {
+      return jsonCodec;
+    }
+    if (
+      ext.length > 0 &&
+      findPluginRecommendationForExtension(ext, name) !== null
+    ) {
+      return undefined;
+    }
+    for (const codec of codecs) {
+      if (codec.id === JSON_CODEC_ID) continue;
+      if (codecSniffScore(codec, bytes, name) >= 0.5) return codec;
+    }
+    if (
+      jsonCodec !== undefined &&
+      codecSniffScore(jsonCodec, bytes, name) >= 0.5
+    ) {
+      return jsonCodec;
+    }
+    return undefined;
   }
 
   function parseBytesToTabInit(
@@ -2712,23 +2938,11 @@ export function createJsonWorkbenchState(
     bytes: Uint8Array,
     codecId?: string,
   ): CreateTabInit | null {
-    const codecs = facets.query(CodecFacet, NodeKind.Mapping);
-    let matched: CodecPlugin | undefined;
-    if (codecId !== undefined) {
-      matched = codecs.find((codec) => codec.id === codecId);
-    } else {
-      matched = isJsonCodecFile(codecs, name);
-      if (matched === undefined) {
-        matched = codecs.find(
-          (codec) =>
-            codec.id !== JSON_CODEC_ID &&
-            codecSniffScore(codec, bytes, name) >= 0.5,
-        );
-      }
-    }
-
+    const codecs = facets.queryGlobal(CodecFacet);
+    const matched = findMatchingCodec(codecs, name, bytes, codecId);
+    if (matched === undefined) return null;
     const lower = name.toLowerCase();
-    if (matched !== undefined && matched.id !== JSON_CODEC_ID) {
+    if (matched.id !== JSON_CODEC_ID) {
       let parsed: ReturnType<CodecPlugin['parse']>;
       try {
         parsed = matched.parse(bytes);
@@ -2744,23 +2958,23 @@ export function createJsonWorkbenchState(
         duplicateKeys: [],
         errorNodeIds: [],
       };
+      const fileInfo = matched.resolveFileInfo?.(name);
       const firstExt = matched.extensions[0]?.replace(/^\./, '').toUpperCase();
+      const formatLabel =
+        fileInfo?.formatLabel ??
+        (matched.badgeLabel !== undefined && matched.badgeLabel.length > 0
+          ? matched.badgeLabel
+          : firstExt || 'DATA');
       return {
         fileName: name,
-        formatLabel:
-          matched.badgeLabel !== undefined && matched.badgeLabel.length > 0
-            ? matched.badgeLabel
-            : lower.endsWith('.tsv')
-              ? 'TSV'
-              : firstExt || 'DATA',
+        formatLabel,
         store: nextStore,
         baselineText: rawText,
         rawSourceText: rawText,
         formatStyle: style,
         codecMeta: meta,
         activeSchemaUri: null,
-        viewMode:
-          lower.endsWith('.csv') || lower.endsWith('.tsv') ? 'table' : 'tree',
+        viewMode: matched.defaultViewMode ?? 'tree',
         codecId: matched.id,
       };
     }
@@ -2896,6 +3110,60 @@ export function createJsonWorkbenchState(
     );
   }
 
+  function handleUnmatchedPickedFile(file: PickedFile): void {
+    const ext = extractFileExtension(file.name);
+    const rec = findPluginRecommendationForExtension(ext, file.name);
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    if (rec !== null) {
+      const current = recommendedPluginSignal.peek();
+      const key = `${file.name}:${file.bytes.byteLength}`;
+      if (current === null || current.pluginId !== rec.pluginId) {
+        pendingRecommendedFiles = [file];
+      } else if (
+        !pendingRecommendedFiles.some(
+          (pending) =>
+            `${pending.name}:${pending.bytes.byteLength}` === key,
+        )
+      ) {
+        pendingRecommendedFiles = [...pendingRecommendedFiles, file];
+      }
+      recommendedPluginSignal.set(rec);
+      openExtensionsSidebar(
+        rec.installedDisabled === true ? 'installed' : 'discover',
+        rec.pluginId,
+      );
+      const pluginName =
+        rec.pluginName.length > 0 ? rec.pluginName : rec.pluginId;
+      const fileLabel = ext || file.name;
+      const message = isEn
+        ? `${fileLabel} files can be opened with ${pluginName}`
+        : `可使用 ${pluginName} 打开 ${fileLabel} 文件`;
+      const actionLabel =
+        rec.installedDisabled === true
+          ? isEn
+            ? 'Enable & Open'
+            : '启用并打开'
+          : isEn
+            ? 'Install & Open'
+            : '安装并打开';
+      ui.notify(message, {
+        hue: 'cyan',
+        actionLabel,
+        onAction: () => {
+          void installRecommendedPlugin();
+        },
+      });
+      return;
+    }
+    const label = ext || file.name;
+    ui.notify(
+      isEn
+        ? `Unsupported file type "${label}" — no active format plugin handles it`
+        : `暂不支持的文件类型 "${label}"：当前没有已启用的格式插件支持此格式`,
+      { hue: 'amber' },
+    );
+  }
+
   function loadDocumentBytes(
     name: string,
     bytes: Uint8Array,
@@ -2930,12 +3198,15 @@ export function createJsonWorkbenchState(
 
   async function openFile(): Promise<void> {
     markInteracted();
-    const pickedFiles = await openFilesWithPicker(platformHost);
+    const pickedFiles = await openFilesWithPicker(platformHost, {
+      codecs: getActiveCodecFilterDescriptors(),
+      locale: i18n.locale.peek(),
+    });
     if (disposed || pickedFiles.length === 0) return;
     let last: TabRuntime | null = null;
     for (const picked of pickedFiles) {
       const bytes = bytesForPicked(picked);
-      if (isBinaryFile(picked.name, bytes)) {
+      if (isBinaryFile(picked.name, bytes, getActiveBinaryCodecExtensions())) {
         notifyBinaryFileRejected(picked.name);
         continue;
       }
@@ -2957,6 +3228,8 @@ export function createJsonWorkbenchState(
       if (opened !== null) {
         recordRecentTab(opened, picked.text);
         last = opened;
+      } else {
+        handleUnmatchedPickedFile(picked);
       }
     }
     if (last !== null && activeTabRuntime !== last) {
@@ -2971,7 +3244,7 @@ export function createJsonWorkbenchState(
     let openedCount = 0;
     for (const file of files) {
       const bytes = bytesForPicked(file);
-      if (isBinaryFile(file.name, bytes)) {
+      if (isBinaryFile(file.name, bytes, getActiveBinaryCodecExtensions())) {
         notifyBinaryFileRejected(file.name);
         continue;
       }
@@ -2994,6 +3267,8 @@ export function createJsonWorkbenchState(
         openedCount++;
         recordRecentTab(opened, file.text);
         last = opened;
+      } else {
+        handleUnmatchedPickedFile(file);
       }
     }
     if (last !== null && activeTabRuntime !== last) {
@@ -3022,7 +3297,11 @@ export function createJsonWorkbenchState(
       }
     }
     if (toOpen.length === 0) return;
-    const picked = await openFilesFromHostPaths(platformHost, toOpen);
+    const picked = await openFilesFromHostPaths(
+      platformHost,
+      toOpen,
+      getActiveBinaryCodecExtensions(),
+    );
     if (disposed || picked.length === 0) return;
     openDroppedFiles(picked);
   }
@@ -3040,14 +3319,16 @@ export function createJsonWorkbenchState(
         activateTabRuntime(existing);
         return true;
       }
-      const picked = await openFilesFromHostPaths(platformHost, [
-        entry.filePath,
-      ]);
+      const picked = await openFilesFromHostPaths(
+        platformHost,
+        [entry.filePath],
+        getActiveBinaryCodecExtensions(),
+      );
       if (disposed) return false;
       const file = picked[0];
       if (file !== undefined) {
         const bytes = bytesForPicked(file);
-        if (isBinaryFile(file.name, bytes)) {
+        if (isBinaryFile(file.name, bytes, getActiveBinaryCodecExtensions())) {
           notifyBinaryFileRejected(file.name);
           return false;
         }
@@ -3066,6 +3347,8 @@ export function createJsonWorkbenchState(
           recordRecentTab(opened, file.text);
           return true;
         }
+        handleUnmatchedPickedFile(file);
+        return false;
       }
     }
     if (entry.hasHandle) {
@@ -3077,7 +3360,7 @@ export function createJsonWorkbenchState(
           if (disposed) return false;
           if (picked !== null) {
             const bytes = bytesForPicked(picked);
-            if (isBinaryFile(picked.name, bytes)) {
+            if (isBinaryFile(picked.name, bytes, getActiveBinaryCodecExtensions())) {
               notifyBinaryFileRejected(picked.name);
               return false;
             }
@@ -3091,6 +3374,8 @@ export function createJsonWorkbenchState(
               recordRecentTab(opened, picked.text);
               return true;
             }
+            handleUnmatchedPickedFile(picked);
+            return false;
           }
         }
       } catch {
@@ -3100,15 +3385,22 @@ export function createJsonWorkbenchState(
     const cached = recentFilesStore.getCachedText(id);
     if (cached !== null) {
       if (disposed) return false;
+      const cachedBytes = encoder.encode(cached);
       const opened = loadBytesIntoWorkbench(
         entry.fileName,
-        encoder.encode(cached),
+        cachedBytes,
         entry.codecId,
       );
       if (opened !== null) {
         recordRecentTab(opened, cached);
         return true;
       }
+      handleUnmatchedPickedFile({
+        name: entry.fileName,
+        text: cached,
+        bytes: cachedBytes,
+      });
+      return false;
     }
     const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
     ui.notify(
@@ -3212,16 +3504,16 @@ export function createJsonWorkbenchState(
     const codecId = session.codecId;
     if (codecId !== undefined && codecId !== JSON_CODEC_ID) {
       const codec = facets
-        .query(CodecFacet, NodeKind.Mapping)
+        .queryGlobal(CodecFacet)
         .find((entry) => entry.id === codecId);
       if (codec !== undefined) {
-        let serialized: string | null = null;
+        let encoded: Uint8Array | null = null;
         try {
-          serialized = serializeCodecToText(codec, session.store.reader);
+          encoded = encodeCodecToBytesSync(codec, session.store.reader);
         } catch {
-          serialized = null;
+          encoded = null;
         }
-        if (serialized !== null) return serialized;
+        if (encoded !== null) return decoder.decode(encoded);
       }
       throw new Error(
         `Codec "${codecId}" is unavailable; cannot save "${session.fileName}" safely`,
@@ -3463,6 +3755,29 @@ export function createJsonWorkbenchState(
     bindTabRuntime(tab);
   }
 
+  async function exportTabPayloadAsync(
+    tab: TabRuntime,
+  ): Promise<{ readonly text: string; readonly bytes?: Uint8Array }> {
+    const session = tab.session;
+    if (tab.overrideText !== null) return { text: tab.overrideText };
+    const codecId = session.codecId;
+    if (codecId !== undefined && codecId !== JSON_CODEC_ID) {
+      const codec = facets
+        .queryGlobal(CodecFacet)
+        .find((entry) => entry.id === codecId);
+      if (codec !== undefined) {
+        const encoded = await encodeCodecDocument(codec, session.store.reader);
+        if (encoded !== null) {
+          return { text: decoder.decode(encoded), bytes: encoded };
+        }
+      }
+      throw new Error(
+        `Codec "${codecId}" is unavailable; cannot save "${session.fileName}" safely`,
+      );
+    }
+    return { text: exportTabText(tab) };
+  }
+
   async function saveTabRuntime(
     tab: TabRuntime,
     saveAs: boolean,
@@ -3470,11 +3785,14 @@ export function createJsonWorkbenchState(
     const hasRawDraft =
       tab.rawDraftDirtySignal.peek() && tab.rawDraftText !== null;
     let text: string;
+    let rawBytes: Uint8Array | undefined;
     if (hasRawDraft) {
       text = tab.rawDraftText!;
     } else {
       try {
-        text = exportTabText(tab);
+        const payload = await exportTabPayloadAsync(tab);
+        text = payload.text;
+        rawBytes = payload.bytes;
       } catch {
         const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
         const codecLabel = tab.session.codecId ?? 'unknown';
@@ -3488,6 +3806,7 @@ export function createJsonWorkbenchState(
     }
     const result = await saveFileWithPicker(text, {
       suggestedName: tab.session.fileName,
+      ...(rawBytes !== undefined ? { bytes: rawBytes } : {}),
       ...(tab.session.fileHandle !== undefined
         ? { existingHandle: tab.session.fileHandle }
         : {}),
@@ -3496,11 +3815,19 @@ export function createJsonWorkbenchState(
         : {}),
       forcePicker: saveAs,
       host: platformHost,
+      codecs: getActiveCodecFilterDescriptors(),
+      locale: i18n.locale.peek(),
     });
     if (!result.saved) return false;
     if (hasRawDraft) {
       commitRawDraftIntoTab(tab, text);
-      if (exportTabText(tab) !== text) {
+      let exported = text;
+      try {
+        exported = exportTabText(tab);
+      } catch {
+        exported = text;
+      }
+      if (exported !== text) {
         tab.overrideText = text;
       }
     }
@@ -3745,7 +4072,7 @@ export function createJsonWorkbenchState(
   function getCodecForTab(tab: TabRuntime): CodecPlugin | undefined {
     const codecId = tab.session.codecId ?? JSON_CODEC_ID;
     return facets
-      .query(CodecFacet, NodeKind.Mapping)
+      .queryGlobal(CodecFacet)
       .find((entry) => entry.id === codecId);
   }
 
@@ -5450,7 +5777,7 @@ export function createJsonWorkbenchState(
     );
     const keymapShortcuts = new Map<string, string>();
     facets.version();
-    for (const binding of facets.query(KeymapFacet, NodeKind.None)) {
+    for (const binding of facets.queryGlobal(KeymapFacet)) {
       if (binding.commandId.length === 0) continue;
       if (keymapShortcuts.has(binding.commandId)) continue;
       keymapShortcuts.set(
@@ -5458,7 +5785,7 @@ export function createJsonWorkbenchState(
         normalizeShortcut(binding.key),
       );
     }
-    for (const command of facets.query(CommandFacet, NodeKind.Mapping)) {
+    for (const command of facets.queryGlobal(CommandFacet)) {
       if (command.id.startsWith('workbench.')) continue;
       if (SUPERSEDED_PLUGIN_COMMAND_IDS.has(command.id)) continue;
       if (seen.has(command.id)) continue;
@@ -5685,7 +6012,7 @@ export function createJsonWorkbenchState(
             openSettingsModal();
             break;
           case 'plugins:open':
-            openPluginManagerModal();
+            openExtensionsSidebar();
             break;
           case 'shortcuts:open':
             openShortcutsModal();
@@ -7714,7 +8041,7 @@ export function createJsonWorkbenchState(
         icon: 'puzzle',
         shortcut: normalizeShortcut('Ctrl+Shift+X'),
         label: loc('Extensions', '扩展'),
-        run: () => openPluginManagerModal(),
+        run: () => openExtensionsSidebar(),
       },
 
       // Help
@@ -7884,12 +8211,51 @@ export function createJsonWorkbenchState(
     });
   }
 
-  function openPluginManagerModal(): void {
-    pluginManagerModalOpenSignal.set(true);
+  function openExtensionsSidebar(
+    tab?: 'installed' | 'discover' | 'sources',
+    highlightPluginId?: string | null,
+  ): void {
+    if (tab !== undefined) {
+      extensionsRequestedTabSignal.set(tab);
+      extensionsRequestedTabNonceSignal.set(
+        extensionsRequestedTabNonceSignal.peek() + 1,
+      );
+    }
+    if (highlightPluginId !== undefined) {
+      extensionsHighlightPluginIdSignal.set(highlightPluginId);
+    }
+    ui.revealView('extensions.list');
   }
 
-  function closePluginManagerModal(): void {
-    pluginManagerModalOpenSignal.set(false);
+  async function installRecommendedPlugin(): Promise<boolean> {
+    const rec = recommendedPluginSignal.peek();
+    if (rec === null) return false;
+    const filesToOpen = pendingRecommendedFiles.slice();
+    const installed = pluginManager.plugins
+      .peek()
+      .some((plugin) => plugin.id === rec.pluginId);
+    if (installed) {
+      await pluginManager.enable(rec.pluginId);
+    } else {
+      await pluginManager.install({
+        kind: 'index',
+        indexUrl: rec.indexUrl,
+        pluginId: rec.pluginId,
+      });
+    }
+    recommendedPluginSignal.set(null);
+    extensionsHighlightPluginIdSignal.set(null);
+    pendingRecommendedFiles = [];
+    if (filesToOpen.length > 0) {
+      openDroppedFiles(filesToOpen);
+    }
+    return true;
+  }
+
+  function dismissRecommendedPlugin(): void {
+    recommendedPluginSignal.set(null);
+    extensionsHighlightPluginIdSignal.set(null);
+    pendingRecommendedFiles = [];
   }
 
   function openShortcutsModal(): void {
@@ -8913,7 +9279,7 @@ export function createJsonWorkbenchState(
     return true;
   }
 
-  function exportActiveTable(format: TableExportFormat): void {
+  function exportActiveTable(formatOrId: string): void {
     const tableId = activeTableIdSignal.peek();
     if (tableId === null) {
       ui.notify(
@@ -8924,61 +9290,55 @@ export function createJsonWorkbenchState(
       );
       return;
     }
+    const needle = formatOrId.trim().toLowerCase();
+    const exporters = tableExportersSignal.peek();
+    const exporter =
+      exporters.find((entry) => entry.id === formatOrId) ??
+      exporters.find((entry) => {
+        const idLower = entry.id.toLowerCase();
+        const extLower = entry.extension.toLowerCase();
+        return (
+          idLower.endsWith(`.${needle}`) ||
+          extLower.replace(/^\./, '') === needle ||
+          (needle === 'markdown' && extLower === '.md')
+        );
+      });
+    if (exporter === undefined) {
+      ui.notify(
+        i18n.locale.peek().toLowerCase().startsWith('en')
+          ? `Table exporter "${formatOrId}" is unavailable`
+          : `表格导出器 "${formatOrId}" 不可用`,
+        { hue: 'amber' },
+      );
+      return;
+    }
     const store = storeSignal.peek();
     const schemaColumns = inferSchemaColumns(store.reader, tableId);
     const meta = buildJsonDataTableMeta(store.reader, tableId, {
       viewState: delegatingViewState,
       ...(schemaColumns !== undefined ? { schemaColumns } : {}),
     });
-    let text: string;
-    let extension: string;
-    let mime: string;
-    let label: string;
-    switch (format) {
-      case 'csv':
-        text = exportTableToCsv(store.reader, meta);
-        extension = 'csv';
-        mime = 'text/csv;charset=utf-8';
-        label = 'CSV';
-        break;
-      case 'tsv':
-        text = exportTableToTsv(store.reader, meta);
-        extension = 'tsv';
-        mime = 'text/tab-separated-values;charset=utf-8';
-        label = 'TSV';
-        break;
-      case 'markdown':
-        text = exportTableToMarkdown(store.reader, meta);
-        extension = 'md';
-        mime = 'text/markdown;charset=utf-8';
-        label = 'Markdown';
-        break;
-      case 'json':
-        text = exportTableToJson(store.reader, meta);
-        extension = 'json';
-        mime = 'application/json;charset=utf-8';
-        label = 'JSON';
-        break;
-      case 'ndjson': {
-        const jsonText = exportTableToJson(store.reader, meta);
-        let rows: readonly unknown[] = [];
-        try {
-          const parsed: unknown = JSON.parse(jsonText);
-          if (Array.isArray(parsed)) rows = parsed;
-        } catch {
-          rows = [];
-        }
-        text = rows.map((row) => JSON.stringify(row)).join('\n');
-        extension = 'ndjson';
-        mime = 'application/x-ndjson;charset=utf-8';
-        label = 'NDJSON';
-        break;
-      }
-    }
+    const output = exporter.exportTable({
+      reader: store.reader,
+      tableId,
+      columns: meta.columns.map((column) => ({
+        key: column.key,
+        title: column.title,
+      })),
+      rowIds: meta.rowIds,
+    });
+    const extension = exporter.extension.replace(/^\./, '');
     const activeName =
       activeTabRuntime?.session.fileName.replace(/\.[^.]+$/, '') || 'table';
-    const fileName = `${activeName}.${extension}`;
-    downloadTextFile(fileName, text, mime);
+    const fileName =
+      extension.length > 0 ? `${activeName}.${extension}` : activeName;
+    if (output instanceof Uint8Array) {
+      downloadBytesFile(fileName, output, exporter.mimeType);
+    } else {
+      downloadTextFile(fileName, output, exporter.mimeType);
+    }
+    const label =
+      typeof exporter.label === 'function' ? exporter.label() : exporter.label;
     const notifyMessage =
       i18n.locale.peek().toLowerCase().startsWith('en')
         ? `Exported ${label}: ${fileName}`
@@ -9115,7 +9475,7 @@ export function createJsonWorkbenchState(
         let restoredByCodec = false;
         if (rawTab.codecId !== undefined && rawTab.codecId !== JSON_CODEC_ID) {
           const codec = facets
-            .query(CodecFacet, NodeKind.Mapping)
+            .queryGlobal(CodecFacet)
             .find((entry) => entry.id === rawTab.codecId);
           if (codec !== undefined) {
             try {
@@ -9855,7 +10215,7 @@ export function createJsonWorkbenchState(
       const codec =
         session.codecId !== undefined && session.codecId !== JSON_CODEC_ID
           ? facets
-              .query(CodecFacet, NodeKind.Mapping)
+              .queryGlobal(CodecFacet)
               .find((entry) => entry.id === session.codecId)
           : undefined;
       let formatBadge: string;
@@ -10197,8 +10557,8 @@ export function createJsonWorkbenchState(
   const shortcutsSignal = computed<readonly ShortcutEntry[]>(() => {
     facets.version();
     return buildShortcutsCatalog(i18n.locale(), {
-      bindings: facets.query(KeymapFacet, NodeKind.None),
-      commands: facets.query(CommandFacet, NodeKind.None),
+      bindings: facets.queryGlobal(KeymapFacet),
+      commands: facets.queryGlobal(CommandFacet),
       resolveLabel: (cmd) => {
         const t = i18n.t(cmd.titleKey);
         return t !== cmd.titleKey ? t : cmd.id;
@@ -10312,7 +10672,10 @@ export function createJsonWorkbenchState(
     locale: i18n.locale,
     io: {
       async openFiles() {
-        const picked = await openFilesWithPicker(platformHost);
+        const picked = await openFilesWithPicker(platformHost, {
+          codecs: getActiveCodecFilterDescriptors(),
+          locale: i18n.locale.peek(),
+        });
         return picked.map((file) => ({
           fileName: file.name,
           ...(file.filePath !== undefined ? { filePath: file.filePath } : {}),
@@ -10327,6 +10690,8 @@ export function createJsonWorkbenchState(
             : {}),
           bytes: opts.bytes,
           host: platformHost,
+          codecs: getActiveCodecFilterDescriptors(),
+          locale: i18n.locale.peek(),
         });
         return {
           saved: result.saved,
@@ -10373,12 +10738,15 @@ export function createJsonWorkbenchState(
       const targetCodecId = codecId ?? tab.session.codecId ?? JSON_CODEC_ID;
       if (targetCodecId !== JSON_CODEC_ID) {
         const codec = facets
-          .query(CodecFacet, NodeKind.Mapping)
+          .queryGlobal(CodecFacet)
           .find((entry) => entry.id === targetCodecId);
         if (codec !== undefined) {
-          const text = serializeCodecToText(codec, tab.session.store.reader);
-          if (text !== null) return encoder.encode(text);
+          const encoded = encodeCodecToBytesSync(codec, tab.session.store.reader);
+          if (encoded !== null) return encoded;
         }
+        throw new Error(
+          `Codec "${targetCodecId}" is unavailable; cannot export "${tab.session.fileName}" safely`,
+        );
       }
       return encoder.encode(exportTabText(tab));
     },
@@ -10526,15 +10894,18 @@ export function createJsonWorkbenchState(
     commandDeps: buildCommandDeps(),
   }).mount(kernelCtx);
 
+  const builtinModules: Record<string, () => Promise<unknown>> = {
+    '@typetree/plugin-csv': () => import('@typetree/plugin-csv'),
+    '@typetree/plugin-inspector-extras': () =>
+      import('@typetree/plugin-inspector-extras'),
+    '@typetree/plugin-json-stats': () => import('@typetree/plugin-json-stats'),
+  };
+  if (import.meta.env?.DEV === true) {
+    builtinModules['@typetree/plugin-dev-fixtures'] = () =>
+      import('@typetree/plugin-dev-fixtures');
+  }
   const webPluginAdapter = createWebPluginHostAdapter({
-    builtinModules: {
-      '@typetree/plugin-csv': () => import('@typetree/plugin-csv'),
-      '@typetree/plugin-dev-fixtures': () =>
-        import('@typetree/plugin-dev-fixtures'),
-      '@typetree/plugin-inspector-extras': () =>
-        import('@typetree/plugin-inspector-extras'),
-      '@typetree/plugin-json-stats': () => import('@typetree/plugin-json-stats'),
-    },
+    builtinModules,
   });
   const pluginAdapter =
     platformHost.isDesktop && platformHost.plugins !== undefined
@@ -10599,7 +10970,6 @@ export function createJsonWorkbenchState(
     if (ui.internal.modal.peek() !== null) return true;
     if (
       settingsModalOpenSignal.peek() ||
-      pluginManagerModalOpenSignal.peek() ||
       jsTransformModalOpenSignal.peek()
     ) {
       return true;
@@ -10802,8 +11172,14 @@ export function createJsonWorkbenchState(
       titleKey: 'workbench.cmd.view.plugins',
       category: 'View',
       execute: () => {
-        if (pluginManagerModalOpenSignal.peek()) closePluginManagerModal();
-        else openPluginManagerModal();
+        if (
+          ui.sidebarOpen.peek() &&
+          ui.activeActivityId.peek() === 'extensions'
+        ) {
+          ui.setSidebarOpen(false);
+        } else {
+          openExtensionsSidebar();
+        }
       },
     },
     {
@@ -11552,7 +11928,7 @@ export function createJsonWorkbenchState(
         if (existing === undefined) {
           await pluginManager.install({
             kind: 'index',
-            indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
+            indexUrl: BUILTIN_DEV_INDEX_URL,
             pluginId: '@typetree/plugin-dev-fixtures',
           });
         } else if (!existing.enabled) {
@@ -11593,6 +11969,12 @@ export function createJsonWorkbenchState(
     },
     pluginManager,
     extensionHost,
+    supportedExtensions: supportedExtensionsSignal,
+    tableExporters: tableExportersSignal,
+    recommendedPlugin: recommendedPluginSignal,
+    extensionsRequestedTab: extensionsRequestedTabSignal,
+    extensionsRequestedTabNonce: extensionsRequestedTabNonceSignal,
+    extensionsHighlightPluginId: extensionsHighlightPluginIdSignal,
     outputLog: outputLogSignal,
     availableContainerLenses: availableContainerLensesSignal,
     collapsedPanes: collapsedPanesSignal,
@@ -11669,7 +12051,6 @@ export function createJsonWorkbenchState(
     diffCurrentText: diffCurrentTextSignal,
     settings: settingsSignal,
     settingsModalOpen: settingsModalOpenSignal,
-    pluginManagerModalOpen: pluginManagerModalOpenSignal,
     jsTransformModalOpen: jsTransformModalOpenSignal,
     jsTransformExpression: jsTransformExpressionSignal,
     jsTransformPreview: jsTransformPreviewSignal,
@@ -11852,8 +12233,9 @@ export function createJsonWorkbenchState(
     closeSettingsModal,
     updateSettings,
     resetSettings,
-    openPluginManagerModal,
-    closePluginManagerModal,
+    openExtensionsSidebar,
+    installRecommendedPlugin,
+    dismissRecommendedPlugin,
     openShortcutsModal,
 
     setZoomPercent,

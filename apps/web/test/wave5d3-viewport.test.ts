@@ -136,13 +136,20 @@ describe('createEffectiveViewportPalette density & legacy parity', () => {
       );
       expect(comfortable.lineHeightPx).toBeGreaterThan(compact.lineHeightPx);
     }
-    // 14px comfortable (24) differs from legacy 1.5x (21).
+    // Unified SSOT formula: compact = fontSizePx + 9, comfortable = fontSizePx + 13.
     expect(
-      createEffectiveViewportPalette(base, 14, 'comfortable').lineHeightPx,
-    ).toBe(24);
+      createEffectiveViewportPalette(base, 12, 'compact').lineHeightPx,
+    ).toBe(21);
+    expect(
+      createEffectiveViewportPalette(base, 12, 'comfortable').lineHeightPx,
+    ).toBe(25);
     expect(
       createEffectiveViewportPalette(base, 14, 'compact').lineHeightPx,
-    ).toBe(20);
+    ).toBe(23);
+    expect(
+      createEffectiveViewportPalette(base, 14, 'comfortable').lineHeightPx,
+    ).toBe(27);
+    // Legacy 2-arg behavior remains Math.round(fontSizePx * 1.5).
     expect(createEffectiveViewportPalette(base, 14).lineHeightPx).toBe(21);
   });
 });

@@ -1,3 +1,11 @@
+import type {
+  DialogFilter,
+  HostPluginInstallOptions,
+  HostWindowState,
+  OpenDialogOptions,
+  SaveDialogOptions,
+} from '@typetree/node-host/ipc-protocol';
+
 export interface PlatformFileFingerprint {
   readonly size: number;
   readonly mtimeMs: number;
@@ -11,30 +19,22 @@ export interface PlatformWatchEvent {
   readonly message?: string;
 }
 
-export interface PlatformOpenDialogOptions {
-  readonly title?: string;
+export type PlatformDialogFilter = DialogFilter;
+
+export interface PlatformOpenDialogOptions extends OpenDialogOptions {
   readonly multiple?: boolean;
-  readonly filters?: readonly { readonly name: string; readonly extensions: readonly string[] }[];
 }
 
-export interface PlatformSaveDialogOptions {
-  readonly title?: string;
-  readonly defaultPath?: string;
-  readonly filters?: readonly { readonly name: string; readonly extensions: readonly string[] }[];
-}
+export type PlatformSaveDialogOptions = SaveDialogOptions;
 
-export interface PlatformWindowState {
-  readonly isMaximized: boolean;
-  readonly isFocused: boolean;
-  readonly isFullScreen: boolean;
-}
+export type PlatformWindowState = HostWindowState;
 
 export interface PlatformHostPluginsBridge {
   list(): Promise<readonly unknown[]>;
   install(
     manifest: Record<string, unknown>,
     files: Readonly<Record<string, string | Uint8Array>> | ReadonlyMap<string, string | Uint8Array>,
-    options?: { readonly installSource?: Record<string, unknown> },
+    options?: HostPluginInstallOptions,
   ): Promise<unknown>;
   remove(id: string): Promise<boolean>;
   readFile(id: string, relativePath: string): Promise<Uint8Array>;
@@ -129,7 +129,7 @@ interface RawHostBridge {
       files:
         | Readonly<Record<string, string | Uint8Array>>
         | ReadonlyMap<string, string | Uint8Array>,
-      options?: { readonly installSource?: Record<string, unknown> },
+      options?: HostPluginInstallOptions,
     ): Promise<unknown>;
     remove(id: string): Promise<boolean>;
     readFile(id: string, relativePath: string): Promise<Uint8Array>;

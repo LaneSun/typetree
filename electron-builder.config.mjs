@@ -36,36 +36,22 @@ const config = {
       role: 'Editor',
       mimeType: 'application/json',
     },
-    {
-      ext: 'csv',
-      name: 'CSV Table',
-      role: 'Editor',
-      mimeType: 'text/csv',
-    },
-    {
-      ext: 'tsv',
-      name: 'TSV Table',
-      role: 'Editor',
-      mimeType: 'text/tab-separated-values',
-    },
   ],
   linux: {
     executableName: 'typetree',
     syncDesktopName: true,
     icon: 'res/icons',
     category: 'Development;Utility;',
-    synopsis: 'High-density structural JSON, JSONC, and CSV data workbench',
+    synopsis:
+      'High-density structural data workbench (JSON/JSONC built-in, extensible via codec plugins)',
     description:
-      'High-density structural data workbench for JSON, JSONC, and CSV with virtualized Tree & DataTable lenses, JSON Schema validation, Monaco source editing, and extensible plugins.',
-    mimeTypes: [
-      'application/json',
-      'text/csv',
-      'text/tab-separated-values',
-    ],
+      'High-density structural data workbench with built-in JSON and JSONC support, virtualized Tree & DataTable lenses, JSON Schema validation, Monaco source editing, and extensible codec plugins.',
+    mimeTypes: ['application/json'],
     desktop: {
       entry: {
         Name: 'TypeTree',
-        Comment: 'High-density structural data workbench for JSON, JSONC, and CSV',
+        Comment:
+          'High-density structural data workbench (JSON/JSONC built-in, extensible via codec plugins)',
         StartupWMClass: 'TypeTree',
       },
     },

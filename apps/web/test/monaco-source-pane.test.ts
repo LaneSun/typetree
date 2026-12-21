@@ -1,16 +1,19 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   TYPETREE_MONACO_DARK_THEME,
   TYPETREE_MONACO_LIGHT_THEME,
   buildTypeTreeMonacoThemeData,
   createMonacoSourcePane,
   normalizeSourceEditorLanguage,
+  registerMonacoLanguages,
   resolveMonacoLanguageId,
   resolveMonacoModelExtension,
   resolveMonacoThemeName,
+  type MonacoApi,
+  type MonacoLanguageRegistration,
 } from '../src/editor/index.js';
 
 const WEB_SRC = fileURLToPath(new URL('../src/', import.meta.url));
@@ -71,23 +74,53 @@ describe('Monaco TypeTree themes and language mapping', () => {
   });
 
   it('maps codec languages and extensions cleanly', () => {
-    expect(normalizeSourceEditorLanguage('json', 'JSON')).toBe('jsonc');
+    expect(normalizeSourceEditorLanguage('json', 'JSON')).toBe('json');
     expect(normalizeSourceEditorLanguage('jsonc', 'JSONC')).toBe('jsonc');
-    expect(normalizeSourceEditorLanguage('csv', 'CSV')).toBe('plain');
-    expect(normalizeSourceEditorLanguage(undefined, 'TSV')).toBe('plain');
+    expect(normalizeSourceEditorLanguage('csv', 'CSV')).toBe('csv');
+    expect(normalizeSourceEditorLanguage('tsv', 'TSV')).toBe('tsv');
+    expect(normalizeSourceEditorLanguage(undefined, 'TSV')).toBe('tsv');
     expect(normalizeSourceEditorLanguage('yaml', 'YAML')).toBe('yaml');
     expect(normalizeSourceEditorLanguage('xml', 'XML')).toBe('xml');
     expect(normalizeSourceEditorLanguage('markdown', 'MD')).toBe('markdown');
+    expect(normalizeSourceEditorLanguage('toml', 'TOML')).toBe('toml');
+    expect(normalizeSourceEditorLanguage(undefined, 'UNKNOWN FMT')).toBe(
+      'plaintext',
+    );
+    expect(normalizeSourceEditorLanguage(undefined, undefined)).toBe(
+      'plaintext',
+    );
 
     expect(resolveMonacoLanguageId('jsonc')).toBe('json');
     expect(resolveMonacoLanguageId('json')).toBe('json');
     expect(resolveMonacoLanguageId('plain')).toBe('plaintext');
+    expect(resolveMonacoLanguageId('plaintext')).toBe('plaintext');
     expect(resolveMonacoLanguageId('yaml')).toBe('yaml');
+    expect(resolveMonacoLanguageId('csv')).toBe('csv');
+    expect(resolveMonacoLanguageId('tsv')).toBe('tsv');
+    expect(resolveMonacoLanguageId('toml')).toBe('toml');
 
     expect(resolveMonacoModelExtension('jsonc')).toBe('jsonc');
     expect(resolveMonacoModelExtension('json')).toBe('json');
     expect(resolveMonacoModelExtension('plain')).toBe('txt');
     expect(resolveMonacoModelExtension('markdown')).toBe('md');
+    expect(resolveMonacoModelExtension('csv')).toBe('csv');
+    expect(resolveMonacoModelExtension('tsv')).toBe('tsv');
+  });
+
+  it('decodes light/dark theme comments upright without italic drift', () => {
+    const dark = buildTypeTreeMonacoThemeData('dark');
+    const light = buildTypeTreeMonacoThemeData('light');
+    for (const theme of [dark, light]) {
+      const comments = theme.rules.filter((rule) =>
+        rule.token.startsWith('comment'),
+      );
+      expect(comments.length).toBeGreaterThan(0);
+      for (const rule of comments) {
+        expect(rule.fontStyle).toBeUndefined();
+      }
+    }
+    expect(light.colors['editor.foreground']).toBe('#1b1b1b');
+    expect(light.colors['editorLineNumber.foreground']).toBe('#555555');
   });
 
   it('buffers per-tab values, options, and cleanup safely in non-browser environments', () => {
@@ -121,6 +154,27 @@ describe('Monaco TypeTree themes and language mapping', () => {
 
     pane.syncThemeAndTypography('light', 14, 21);
     pane.syncSchema({ type: 'object' }, 'inmemory://schema.json');
+    pane.syncLanguages([
+      {
+        id: 'csv',
+        aliases: ['CSV'],
+        extensions: ['.csv'],
+        mimeTypes: ['text/csv'],
+        monarchTokensProvider: { tokenizer: { root: [] } },
+        configuration: {},
+      },
+    ]);
+    pane.setDiagnosticsMarkers('typetree-csv', [
+      {
+        severity: 'warning',
+        message: 'column count mismatch',
+        startLineNumber: 1,
+        startColumn: 1,
+        endLineNumber: 1,
+        endColumn: 4,
+        code: 'csv.col-count',
+      },
+    ]);
     pane.setSelectionRange(1, 4);
     pane.revealLine(1, 2);
     pane.setVisible(true);
@@ -128,6 +182,105 @@ describe('Monaco TypeTree themes and language mapping', () => {
     pane.layout();
     pane.disposeTab('tab-2');
     pane.dispose();
+  });
+});
+
+describe('Dynamic Monaco language registration', () => {
+  function createMockRuntime() {
+    const disposed: string[] = [];
+    const register = vi.fn(() => ({
+      dispose: () => {
+        disposed.push('register');
+      },
+    }));
+    const setTokens = vi.fn(() => ({
+      dispose: () => {
+        disposed.push('tokens');
+      },
+    }));
+    const setConfig = vi.fn(() => ({
+      dispose: () => {
+        disposed.push('config');
+      },
+    }));
+    const extraDispose = vi.fn();
+    const ensureJsonLanguage = vi.fn(async () => ({
+      setDiagnosticsOptions: vi.fn(),
+      setModeConfiguration: vi.fn(),
+    }));
+    const monaco = {
+      languages: {
+        register,
+        setMonarchTokensProvider: setTokens,
+        setLanguageConfiguration: setConfig,
+      },
+    } as unknown as MonacoApi;
+    return {
+      runtime: { monaco, ensureJsonLanguage },
+      disposed,
+      register,
+      setTokens,
+      setConfig,
+      extraDispose,
+      ensureJsonLanguage,
+    };
+  }
+
+  it('registers custom language contributions and disposes cleanly on re-sync/uninstall', async () => {
+    const mock = createMockRuntime();
+    const first: MonacoLanguageRegistration = {
+      id: 'csv',
+      aliases: ['CSV'],
+      extensions: ['.csv'],
+      mimeTypes: ['text/csv'],
+      monarchTokensProvider: { tokenizer: { root: [] } },
+      configuration: { comments: { lineComment: '#' } },
+      registerWithMonaco: () => mock.extraDispose,
+    };
+
+    await registerMonacoLanguages(mock.runtime, [first]);
+    expect(mock.register).toHaveBeenCalledWith({
+      id: 'csv',
+      aliases: ['CSV'],
+      extensions: ['.csv'],
+      mimetypes: ['text/csv'],
+    });
+    expect(mock.setTokens).toHaveBeenCalledWith(
+      'csv',
+      first.monarchTokensProvider,
+    );
+    expect(mock.setConfig).toHaveBeenCalledWith('csv', first.configuration);
+    expect(mock.disposed).toEqual([]);
+
+    const second: MonacoLanguageRegistration = {
+      id: 'csv',
+      extensions: ['.csv'],
+      monarchTokensProvider: { tokenizer: { root: [['x', 'keyword']] } },
+      configuration: {},
+    };
+    await registerMonacoLanguages(mock.runtime, [second]);
+    expect(mock.disposed).toEqual(['register', 'tokens', 'config']);
+    expect(mock.extraDispose).toHaveBeenCalledTimes(1);
+    expect(mock.register).toHaveBeenCalledTimes(2);
+
+    await registerMonacoLanguages(mock.runtime, []);
+    expect(mock.disposed).toHaveLength(6);
+  });
+
+  it('lazily ensures built-in JSON only when a language declares it', async () => {
+    const mock = createMockRuntime();
+    const plain: MonacoLanguageRegistration = { id: 'toml' };
+    await registerMonacoLanguages(mock.runtime, [plain]);
+    expect(mock.ensureJsonLanguage).not.toHaveBeenCalled();
+
+    const jsonLanguage: MonacoLanguageRegistration = {
+      id: 'json',
+      builtinMonacoLanguage: 'json',
+    };
+    const before = mock.register.mock.calls.length;
+    await registerMonacoLanguages(mock.runtime, [plain, jsonLanguage]);
+    expect(mock.ensureJsonLanguage).toHaveBeenCalledTimes(1);
+    expect(mock.register.mock.calls.length).toBe(before);
   });
 });
 
@@ -158,14 +311,6 @@ describe('Circular indicator dots & Monaco sharp-corner harmonization', () => {
     );
     expect(extSidebar).toMatch(
       /\.tt-ext-dot\s*\{[^}]*border-radius:\s*var\(--tt-radius-dot,\s*9999px\)/,
-    );
-
-    const pluginModal = readFileSync(
-      join(WEB_SRC, 'components/PluginManagerModal.svelte'),
-      'utf8',
-    );
-    expect(pluginModal).toMatch(
-      /\.tt-pm-status-dot\s*\{[^}]*border-radius:\s*var\(--tt-radius-dot,\s*9999px\)/,
     );
 
     const viewport = readFileSync(join(WEB_SRC, 'json-viewport.ts'), 'utf8');

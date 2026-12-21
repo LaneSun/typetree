@@ -10,8 +10,15 @@ import { installTypeTreeRuntimeBridge } from '@typetree/plugin-manager';
 import { loadWorkbenchSettings } from './workspace/settings.js';
 import JsonWorkbenchApp from './JsonWorkbenchApp.svelte';
 
+declare const __TYPETREE_VERSION__: string | undefined;
+
+const appVersion =
+  typeof __TYPETREE_VERSION__ === 'string'
+    ? __TYPETREE_VERSION__
+    : '2.0.0-alpha.1';
+
 installTypeTreeRuntimeBridge({
-  version: '2.0.0-alpha.1',
+  version: appVersion,
   kernel,
   core,
   pluginSdk,

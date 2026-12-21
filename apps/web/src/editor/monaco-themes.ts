@@ -1,11 +1,4 @@
-export type SourceEditorLanguage =
-  | 'jsonc'
-  | 'json'
-  | 'plain'
-  | 'yaml'
-  | 'xml'
-  | 'ini'
-  | 'markdown';
+export type SourceEditorLanguage = string;
 
 export const TYPETREE_MONACO_DARK_THEME = 'typetree-dark' as const;
 export const TYPETREE_MONACO_LIGHT_THEME = 'typetree-light' as const;
@@ -30,43 +23,47 @@ export function resolveMonacoThemeName(mode: 'dark' | 'light'): string {
 }
 
 export function resolveMonacoLanguageId(language: SourceEditorLanguage): string {
-  switch (language) {
-    case 'jsonc':
-    case 'json':
-      return 'json';
-    case 'yaml':
-      return 'yaml';
-    case 'xml':
-      return 'xml';
-    case 'ini':
-      return 'ini';
-    case 'markdown':
-      return 'markdown';
-    case 'plain':
-    default:
-      return 'plaintext';
+  const normalized = (language ?? '').trim().toLowerCase();
+  if (normalized.length === 0) return 'plaintext';
+  if (normalized === 'jsonc' || normalized === 'json') return 'json';
+  if (normalized === 'plain' || normalized === 'plaintext' || normalized === 'text') {
+    return 'plaintext';
   }
+  return language;
 }
 
 export function resolveMonacoModelExtension(
   language: SourceEditorLanguage,
 ): string {
-  switch (language) {
+  const normalized = (language ?? '').trim().toLowerCase();
+  switch (normalized) {
     case 'jsonc':
       return 'jsonc';
     case 'json':
       return 'json';
     case 'yaml':
+    case 'yml':
       return 'yaml';
     case 'xml':
       return 'xml';
     case 'ini':
       return 'ini';
+    case 'toml':
+      return 'toml';
     case 'markdown':
+    case 'md':
       return 'md';
+    case 'csv':
+      return 'csv';
+    case 'tsv':
+      return 'tsv';
     case 'plain':
-    default:
+    case 'plaintext':
+    case 'text':
+    case '':
       return 'txt';
+    default:
+      return normalized.replace(/[^a-z0-9]+/g, '') || 'txt';
   }
 }
 
@@ -75,28 +72,45 @@ export function normalizeSourceEditorLanguage(
   formatLabel: string | undefined,
 ): SourceEditorLanguage {
   const raw = (editorLanguage ?? '').trim().toLowerCase();
+  if (raw.length > 0) {
+    if (raw === 'plain' || raw === 'plaintext' || raw === 'text') {
+      return 'plaintext';
+    }
+    if (raw === 'yml') return 'yaml';
+    if (raw === 'md') return 'markdown';
+    return raw;
+  }
+
   const label = (formatLabel ?? '').trim().toUpperCase();
-  if (raw === 'jsonc') return 'jsonc';
-  if (raw === 'json') {
-    return label === 'JSON' ? 'jsonc' : 'jsonc';
+  switch (label) {
+    case 'JSON':
+      return 'json';
+    case 'JSONC':
+      return 'jsonc';
+    case 'YAML':
+    case 'YML':
+      return 'yaml';
+    case 'XML':
+      return 'xml';
+    case 'INI':
+      return 'ini';
+    case 'TOML':
+      return 'toml';
+    case 'CSV':
+      return 'csv';
+    case 'TSV':
+      return 'tsv';
+    case 'MD':
+    case 'MARKDOWN':
+      return 'markdown';
+    case 'TXT':
+    case 'TEXT':
+    case 'PLAIN':
+    case 'PLAINTEXT':
+      return 'plaintext';
+    default:
+      return 'plaintext';
   }
-  if (raw === 'yaml' || raw === 'yml' || label === 'YAML' || label === 'YML') {
-    return 'yaml';
-  }
-  if (raw === 'xml' || label === 'XML') return 'xml';
-  if (raw === 'ini' || raw === 'toml' || label === 'INI') return 'ini';
-  if (raw === 'markdown' || raw === 'md' || label === 'MD') return 'markdown';
-  if (
-    raw === 'plain' ||
-    raw === 'plaintext' ||
-    raw === 'csv' ||
-    raw === 'tsv' ||
-    label === 'CSV' ||
-    label === 'TSV'
-  ) {
-    return 'plain';
-  }
-  return 'jsonc';
 }
 
 /**
@@ -119,9 +133,9 @@ export function buildTypeTreeMonacoThemeData(
         { token: 'number', foreground: '25753d' },
         { token: 'keyword.json', foreground: '245ca8' },
         { token: 'keyword', foreground: '245ca8' },
-        { token: 'comment', foreground: '4d695f', fontStyle: 'italic' },
-        { token: 'comment.line', foreground: '4d695f', fontStyle: 'italic' },
-        { token: 'comment.block', foreground: '4d695f', fontStyle: 'italic' },
+        { token: 'comment', foreground: '4d695f' },
+        { token: 'comment.line', foreground: '4d695f' },
+        { token: 'comment.block', foreground: '4d695f' },
         { token: 'delimiter.bracket.json', foreground: '5a4e73' },
         { token: 'delimiter.array.json', foreground: '684588' },
         { token: 'delimiter.colon.json', foreground: '747474' },
@@ -133,10 +147,10 @@ export function buildTypeTreeMonacoThemeData(
       ],
       colors: {
         'editor.background': '#fcfcfc',
-        'editor.foreground': '#323232',
+        'editor.foreground': '#1b1b1b',
         'editorGutter.background': '#f4f4f4',
-        'editorLineNumber.foreground': '#858585',
-        'editorLineNumber.activeForeground': '#0b0b0b',
+        'editorLineNumber.foreground': '#555555',
+        'editorLineNumber.activeForeground': '#1b1b1b',
         'editorCursor.foreground': '#1f5fd9',
         'editor.lineHighlightBackground': '#f2f2f2',
         'editor.lineHighlightBorder': '#00000000',
@@ -155,7 +169,7 @@ export function buildTypeTreeMonacoThemeData(
         'editorBracketHighlight.foreground3': '#8f5c14',
         'editorBracketHighlight.foreground4': '#245ca8',
         'editorWidget.background': '#f2f2f2',
-        'editorWidget.foreground': '#323232',
+        'editorWidget.foreground': '#1b1b1b',
         'editorWidget.border': '#bebebe',
         'editorSuggestWidget.background': '#f6f6f6',
         'editorSuggestWidget.border': '#bebebe',
@@ -172,7 +186,7 @@ export function buildTypeTreeMonacoThemeData(
         'scrollbarSlider.activeBackground': '#7474748c',
         'input.background': '#fcfcfc',
         'input.border': '#bebebe',
-        'input.foreground': '#323232',
+        'input.foreground': '#1b1b1b',
         'focusBorder': '#1f5fd9',
         'editorError.foreground': '#c43c35',
         'editorWarning.foreground': '#a66b0a',
@@ -192,9 +206,9 @@ export function buildTypeTreeMonacoThemeData(
       { token: 'number', foreground: '72c287' },
       { token: 'keyword.json', foreground: '73ace8' },
       { token: 'keyword', foreground: '73ace8' },
-      { token: 'comment', foreground: '789088', fontStyle: 'italic' },
-      { token: 'comment.line', foreground: '789088', fontStyle: 'italic' },
-      { token: 'comment.block', foreground: '789088', fontStyle: 'italic' },
+      { token: 'comment', foreground: '789088' },
+      { token: 'comment.line', foreground: '789088' },
+      { token: 'comment.block', foreground: '789088' },
       { token: 'delimiter.bracket.json', foreground: '9c8fb8' },
       { token: 'delimiter.array.json', foreground: 'ae8fd0' },
       { token: 'delimiter.colon.json', foreground: '6e6e6e' },

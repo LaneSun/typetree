@@ -655,7 +655,7 @@ describe('dev-fixtures extension', () => {
     expect(createDevFixturesPluginExtension().id).toBe(
       '@typetree/plugin-dev-fixtures',
     );
-    expect(devFixturesPluginExtension.version).toBe('2.0.0-alpha.0');
+    expect(devFixturesPluginExtension.version).toBe('2.0.0-alpha.1');
     expect(Object.isFrozen(DEV_FIXTURES_I18N_EN)).toBe(true);
     expect(Object.isFrozen(DEV_FIXTURES_I18N_ZH)).toBe(true);
     expect(Object.keys(DEV_FIXTURES_I18N_EN).sort()).toEqual(

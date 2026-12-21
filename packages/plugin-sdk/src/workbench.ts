@@ -1,14 +1,13 @@
 import type { Context, Disposer } from '@typetree/kernel';
 import { createServiceKey } from '@typetree/kernel';
 import type {
-  Facet,
   FacetRegistry,
+  GlobalFacet,
   ReadonlySignal,
 } from '@typetree/core';
 import {
-  NodeKind,
   computed,
-  defineFacet,
+  defineGlobalFacet,
   signal,
 } from '@typetree/core';
 
@@ -132,19 +131,19 @@ export interface ExtensionMenuItemDescriptor {
   readonly run?: (ctx?: unknown) => void | Promise<void>;
 }
 
-export const ViewContainerFacet = defineFacet<ViewContainerDescriptor>(
+export const ViewContainerFacet = defineGlobalFacet<ViewContainerDescriptor>(
   'typetree.viewContainer',
 );
-export const ViewFacet = defineFacet<ExtensionViewDescriptor>(
+export const ViewFacet = defineGlobalFacet<ExtensionViewDescriptor>(
   'typetree.view',
 );
-export const MenuFacet = defineFacet<ExtensionMenuItemDescriptor>(
+export const MenuFacet = defineGlobalFacet<ExtensionMenuItemDescriptor>(
   'typetree.menu',
 );
-export const SidebarPanelFacet = defineFacet<ExtensionSidebarPanel>(
+export const SidebarPanelFacet = defineGlobalFacet<ExtensionSidebarPanel>(
   'typetree.sidebarPanel',
 );
-export const StatusBarFacet = defineFacet<ExtensionStatusBarItem>(
+export const StatusBarFacet = defineGlobalFacet<ExtensionStatusBarItem>(
   'typetree.statusBar',
 );
 
@@ -287,13 +286,13 @@ export function createWorkbenchExtensionHost(
   );
 
   const computedFacet = <T extends { readonly order?: number }>(
-    facet: Facet<T>,
+    facet: GlobalFacet<T>,
   ): ReadonlySignal<readonly T[]> =>
     computed(() => {
       const registry = facetRegistrySignal();
       if (registry === undefined) return EMPTY as readonly T[];
       registry.version();
-      return sortByOrder(registry.query(facet, NodeKind.None));
+      return sortByOrder(registry.queryGlobal(facet));
     });
 
   const viewContainers = computedFacet(ViewContainerFacet);

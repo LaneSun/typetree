@@ -1,43 +1,29 @@
 import { createRequire } from 'node:module';
+import { IPC_CHANNELS } from '@typetree/node-host';
 import type {
   AtomicChunk,
   FileFingerprint,
   FileFingerprintEvent,
+  HostPluginInstallOptions,
+  HostWindowState,
   LocalPluginEntry,
   LocalPluginManifest,
+  OpenDialogOptions,
+  SaveDialogOptions,
   WatchFileOptions,
   WriteAtomicOptions,
   WriteAtomicResult,
 } from '@typetree/node-host';
 
-const ELECTRON_MODULE = 'electron';
+export type {
+  DialogFilter,
+  HostPluginInstallOptions,
+  HostWindowState,
+  OpenDialogOptions,
+  SaveDialogOptions,
+} from '@typetree/node-host';
 
-const FS_READ_BYTES_CHANNEL = 'typetree:fs:readBytes';
-const FS_WRITE_ATOMIC_CHANNEL = 'typetree:fs:writeAtomic';
-const FS_STAT_FINGERPRINT_CHANNEL = 'typetree:fs:statFingerprint';
-const FS_OPEN_DIALOG_CHANNEL = 'typetree:fs:openDialog';
-const FS_SAVE_DIALOG_CHANNEL = 'typetree:fs:saveDialog';
-const SHELL_OPEN_EXTERNAL_CHANNEL = 'typetree:shell:openExternal';
-const SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL = 'typetree:shell:showItemInFolder';
-const WATCHER_WATCH_CHANNEL = 'typetree:watcher:watch';
-const WATCHER_UNWATCH_CHANNEL = 'typetree:watcher:unwatch';
-const WATCHER_CHANGE_CHANNEL = 'typetree:watcher:change';
-const WINDOW_MINIMIZE_CHANNEL = 'typetree:window:minimize';
-const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'typetree:window:toggleMaximize';
-const WINDOW_CLOSE_CHANNEL = 'typetree:window:close';
-const WINDOW_GET_STATE_CHANNEL = 'typetree:window:getState';
-const WINDOW_STATE_CHANGE_CHANNEL = 'typetree:window:stateChange';
-const WINDOW_SET_TITLE_CHANNEL = 'typetree:window:setTitle';
-const WINDOW_SET_DOCUMENT_EDITED_CHANNEL = 'typetree:window:setDocumentEdited';
-const WINDOW_REQUEST_CLOSE_CHANNEL = 'typetree:window:requestClose';
-const WINDOW_CONFIRM_CLOSE_CHANNEL = 'typetree:window:confirmClose';
-const APP_RENDERER_READY_CHANNEL = 'typetree:app:rendererReady';
-const APP_OPEN_FILES_CHANNEL = 'typetree:app:openFiles';
-const APP_MENU_COMMAND_CHANNEL = 'typetree:app:menuCommand';
-const PLUGINS_LIST_CHANNEL = 'typetree:plugins:list';
-const PLUGINS_INSTALL_CHANNEL = 'typetree:plugins:install';
-const PLUGINS_REMOVE_CHANNEL = 'typetree:plugins:remove';
-const PLUGINS_READ_FILE_CHANNEL = 'typetree:plugins:readFile';
+const ELECTRON_MODULE = 'electron';
 
 export interface ElectronIpcRendererEvent {
   readonly sender: unknown;
@@ -69,32 +55,6 @@ export interface ElectronPreloadRuntime {
   readonly webUtils?: ElectronWebUtils;
 }
 
-export interface DialogFilter {
-  readonly name: string;
-  readonly extensions: readonly string[];
-}
-
-export interface OpenDialogOptions {
-  readonly title?: string;
-  readonly defaultPath?: string;
-  readonly buttonLabel?: string;
-  readonly filters?: readonly DialogFilter[];
-  readonly properties?: readonly string[];
-  readonly message?: string;
-  readonly securityScopedBookmarks?: boolean;
-}
-
-export interface SaveDialogOptions {
-  readonly title?: string;
-  readonly defaultPath?: string;
-  readonly buttonLabel?: string;
-  readonly filters?: readonly DialogFilter[];
-  readonly message?: string;
-  readonly nameFieldLabel?: string;
-  readonly showsTagField?: boolean;
-  readonly properties?: readonly string[];
-}
-
 export type UnwatchFile = () => Promise<void>;
 
 export interface HostFsBridge {
@@ -123,12 +83,6 @@ export interface HostWatcherBridge {
   ): Promise<UnwatchFile>;
 }
 
-export interface HostWindowState {
-  readonly isMaximized: boolean;
-  readonly isFocused: boolean;
-  readonly isFullScreen: boolean;
-}
-
 export interface HostWindowBridge {
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
@@ -145,10 +99,6 @@ export interface HostAppBridge {
   signalReady(): Promise<void>;
   onOpenFiles(callback: (filePaths: readonly string[]) => void): () => void;
   onMenuCommand?(callback: (commandId: string) => void): () => void;
-}
-
-export interface HostPluginInstallOptions {
-  readonly installSource?: Record<string, unknown>;
 }
 
 export interface HostPluginsBridge {
@@ -222,7 +172,7 @@ export function createHostBridge(
 
   const fs: HostFsBridge = {
     async readBytes(filePath: string): Promise<Uint8Array> {
-      const result = await ipcRenderer.invoke(FS_READ_BYTES_CHANNEL, filePath);
+      const result = await ipcRenderer.invoke(IPC_CHANNELS.fsReadBytes, filePath);
       if (result instanceof Uint8Array) return result;
       if (result instanceof ArrayBuffer) return new Uint8Array(result);
       throw new TypeError('Invalid byte payload returned from host');
@@ -246,7 +196,7 @@ export function createHostBridge(
         serializedChunks = collected;
       }
       const result = await ipcRenderer.invoke(
-        FS_WRITE_ATOMIC_CHANNEL,
+        IPC_CHANNELS.fsWriteAtomic,
         filePath,
         serializedChunks,
         options,
@@ -255,12 +205,12 @@ export function createHostBridge(
     },
 
     async statFingerprint(filePath: string): Promise<FileFingerprint> {
-      const result = await ipcRenderer.invoke(FS_STAT_FINGERPRINT_CHANNEL, filePath);
+      const result = await ipcRenderer.invoke(IPC_CHANNELS.fsStatFingerprint, filePath);
       return result as FileFingerprint;
     },
 
     async openDialog(options?: OpenDialogOptions): Promise<string[]> {
-      const result = await ipcRenderer.invoke(FS_OPEN_DIALOG_CHANNEL, options);
+      const result = await ipcRenderer.invoke(IPC_CHANNELS.fsOpenDialog, options);
       if (!Array.isArray(result)) {
         throw new TypeError('Invalid open dialog result returned from host');
       }
@@ -268,7 +218,7 @@ export function createHostBridge(
     },
 
     async saveDialog(options?: SaveDialogOptions): Promise<string | null> {
-      const result = await ipcRenderer.invoke(FS_SAVE_DIALOG_CHANNEL, options);
+      const result = await ipcRenderer.invoke(IPC_CHANNELS.fsSaveDialog, options);
       if (result === null || result === undefined) return null;
       if (typeof result !== 'string') {
         throw new TypeError('Invalid save dialog result returned from host');
@@ -295,11 +245,11 @@ export function createHostBridge(
 
   const shell: HostShellBridge = {
     async openExternal(url: string): Promise<void> {
-      await invokeVoid(SHELL_OPEN_EXTERNAL_CHANNEL, url);
+      await invokeVoid(IPC_CHANNELS.shellOpenExternal, url);
     },
 
     async showItemInFolder(filePath: string): Promise<void> {
-      await invokeVoid(SHELL_SHOW_ITEM_IN_FOLDER_CHANNEL, filePath);
+      await invokeVoid(IPC_CHANNELS.shellShowItemInFolder, filePath);
     },
   };
 
@@ -310,7 +260,7 @@ export function createHostBridge(
       options?: WatchFileOptions,
     ): Promise<UnwatchFile> {
       const watchId = await ipcRenderer.invoke(
-        WATCHER_WATCH_CHANNEL,
+        IPC_CHANNELS.watcherWatch,
         filePath,
         options,
       );
@@ -320,7 +270,7 @@ export function createHostBridge(
 
       watchListeners.set(watchId, onChange);
       if (!changeListenerAttached) {
-        ipcRenderer.on(WATCHER_CHANGE_CHANNEL, handleWatcherChange);
+        ipcRenderer.on(IPC_CHANNELS.watcherChange, handleWatcherChange);
         changeListenerAttached = true;
       }
 
@@ -331,30 +281,30 @@ export function createHostBridge(
 
         watchListeners.delete(watchId);
         if (watchListeners.size === 0 && changeListenerAttached) {
-          ipcRenderer.removeListener(WATCHER_CHANGE_CHANNEL, handleWatcherChange);
+          ipcRenderer.removeListener(IPC_CHANNELS.watcherChange, handleWatcherChange);
           changeListenerAttached = false;
         }
 
-        await ipcRenderer.invoke(WATCHER_UNWATCH_CHANNEL, watchId);
+        await ipcRenderer.invoke(IPC_CHANNELS.watcherUnwatch, watchId);
       };
     },
   };
 
   const windowBridge: HostWindowBridge = {
     minimize(): Promise<void> {
-      return invokeVoid(WINDOW_MINIMIZE_CHANNEL);
+      return invokeVoid(IPC_CHANNELS.windowMinimize);
     },
 
     toggleMaximize(): Promise<void> {
-      return invokeVoid(WINDOW_TOGGLE_MAXIMIZE_CHANNEL);
+      return invokeVoid(IPC_CHANNELS.windowToggleMaximize);
     },
 
     close(): Promise<void> {
-      return invokeVoid(WINDOW_CLOSE_CHANNEL);
+      return invokeVoid(IPC_CHANNELS.windowClose);
     },
 
     async getState(): Promise<HostWindowState> {
-      const result = await ipcRenderer.invoke(WINDOW_GET_STATE_CHANNEL);
+      const result = await ipcRenderer.invoke(IPC_CHANNELS.windowGetState);
       return (
         normalizeHostWindowState(result) ?? {
           isMaximized: false,
@@ -372,44 +322,44 @@ export function createHostBridge(
         const next = normalizeHostWindowState(args[0]);
         if (next !== null) callback(next);
       };
-      ipcRenderer.on(WINDOW_STATE_CHANGE_CHANNEL, handler);
+      ipcRenderer.on(IPC_CHANNELS.windowStateChange, handler);
       let disposed = false;
       return () => {
         if (disposed) return;
         disposed = true;
-        ipcRenderer.removeListener(WINDOW_STATE_CHANGE_CHANNEL, handler);
+        ipcRenderer.removeListener(IPC_CHANNELS.windowStateChange, handler);
       };
     },
 
     setTitle(title: string): Promise<void> {
-      return invokeVoid(WINDOW_SET_TITLE_CHANNEL, title);
+      return invokeVoid(IPC_CHANNELS.windowSetTitle, title);
     },
 
     setDocumentEdited(edited: boolean): Promise<void> {
-      return invokeVoid(WINDOW_SET_DOCUMENT_EDITED_CHANNEL, edited);
+      return invokeVoid(IPC_CHANNELS.windowSetDocumentEdited, edited);
     },
 
     onRequestClose(callback: () => void): () => void {
       const handler = (): void => {
         callback();
       };
-      ipcRenderer.on(WINDOW_REQUEST_CLOSE_CHANNEL, handler);
+      ipcRenderer.on(IPC_CHANNELS.windowRequestClose, handler);
       let disposed = false;
       return () => {
         if (disposed) return;
         disposed = true;
-        ipcRenderer.removeListener(WINDOW_REQUEST_CLOSE_CHANNEL, handler);
+        ipcRenderer.removeListener(IPC_CHANNELS.windowRequestClose, handler);
       };
     },
 
     confirmClose(allow: boolean): Promise<void> {
-      return invokeVoid(WINDOW_CONFIRM_CLOSE_CHANNEL, allow);
+      return invokeVoid(IPC_CHANNELS.windowConfirmClose, allow);
     },
   };
 
   const app: HostAppBridge = {
     signalReady(): Promise<void> {
-      return invokeVoid(APP_RENDERER_READY_CHANNEL);
+      return invokeVoid(IPC_CHANNELS.appRendererReady);
     },
 
     onOpenFiles(callback: (filePaths: readonly string[]) => void): () => void {
@@ -424,12 +374,12 @@ export function createHostBridge(
         );
         callback(filePaths);
       };
-      ipcRenderer.on(APP_OPEN_FILES_CHANNEL, handler);
+      ipcRenderer.on(IPC_CHANNELS.appOpenFiles, handler);
       let disposed = false;
       return () => {
         if (disposed) return;
         disposed = true;
-        ipcRenderer.removeListener(APP_OPEN_FILES_CHANNEL, handler);
+        ipcRenderer.removeListener(IPC_CHANNELS.appOpenFiles, handler);
       };
     },
 
@@ -442,19 +392,19 @@ export function createHostBridge(
         if (typeof commandId !== 'string' || commandId.length === 0) return;
         callback(commandId);
       };
-      ipcRenderer.on(APP_MENU_COMMAND_CHANNEL, handler);
+      ipcRenderer.on(IPC_CHANNELS.appMenuCommand, handler);
       let disposed = false;
       return () => {
         if (disposed) return;
         disposed = true;
-        ipcRenderer.removeListener(APP_MENU_COMMAND_CHANNEL, handler);
+        ipcRenderer.removeListener(IPC_CHANNELS.appMenuCommand, handler);
       };
     },
   };
 
   const plugins: HostPluginsBridge = {
     async list(): Promise<readonly LocalPluginEntry[]> {
-      const result = await ipcRenderer.invoke(PLUGINS_LIST_CHANNEL);
+      const result = await ipcRenderer.invoke(IPC_CHANNELS.pluginsList);
       if (!Array.isArray(result)) {
         throw new TypeError('Invalid plugin list returned from host');
       }
@@ -471,12 +421,12 @@ export function createHostBridge(
       const result =
         options === undefined
           ? await ipcRenderer.invoke(
-              PLUGINS_INSTALL_CHANNEL,
+              IPC_CHANNELS.pluginsInstall,
               manifest,
               files,
             )
           : await ipcRenderer.invoke(
-              PLUGINS_INSTALL_CHANNEL,
+              IPC_CHANNELS.pluginsInstall,
               manifest,
               files,
               options,
@@ -488,7 +438,7 @@ export function createHostBridge(
     },
 
     async remove(id: string): Promise<boolean> {
-      const result = await ipcRenderer.invoke(PLUGINS_REMOVE_CHANNEL, id);
+      const result = await ipcRenderer.invoke(IPC_CHANNELS.pluginsRemove, id);
       if (typeof result !== 'boolean') {
         throw new TypeError('Invalid plugin removal result returned from host');
       }
@@ -497,7 +447,7 @@ export function createHostBridge(
 
     async readFile(id: string, relativePath: string): Promise<Uint8Array> {
       const result = await ipcRenderer.invoke(
-        PLUGINS_READ_FILE_CHANNEL,
+        IPC_CHANNELS.pluginsReadFile,
         id,
         relativePath,
       );

@@ -1,11 +1,21 @@
 <script module lang="ts">
+  import type { IconName } from '@typetree/ui-shell';
+
   export interface TableColumnOption {
     readonly key: string;
     readonly title: string;
     readonly hidden: boolean;
     readonly width?: number;
   }
-  export type TableExportFormat = 'csv' | 'tsv' | 'markdown' | 'json' | 'ndjson';
+  export interface TableExporterOption {
+    readonly id: string;
+    readonly label: string;
+    readonly extension: string;
+    readonly mimeType: string;
+    readonly detail?: string;
+    readonly icon?: IconName;
+  }
+  export type TableExportFormat = string;
   export interface TableToolbarSort {
     readonly colKey: string;
     readonly dir: 'asc' | 'desc';
@@ -21,7 +31,6 @@
     renderIconSvg,
     resolveMenuEntries,
     type AnchorRect,
-    type IconName,
     type MenuRegistry,
     type OverlayPortalManager,
     type PortalHandle,
@@ -43,6 +52,7 @@
     menuContext?: unknown | (() => unknown);
     focusStack?: FocusStack;
     locale?: string;
+    exporters?: readonly TableExporterOption[];
     onFilterChange: (query: string) => void;
     onFilterColumnChange?: (colKey: string | undefined, query: string) => void;
     onAddColumn?: (colKey: string) => void;
@@ -76,6 +86,7 @@
     menuContext,
     focusStack,
     locale,
+    exporters = [],
     onFilterChange,
     onFilterColumnChange,
     onAddColumn,
@@ -181,62 +192,30 @@
   });
 
   const exportMenuEntries = $derived.by((): readonly ResolvedMenuEntry[] => {
-    const builtins: ExtensionMenuItemDescriptor[] = [
-      {
-        id: 'table.export.json',
+    const exporterItems: ExtensionMenuItemDescriptor[] = exporters.map(
+      (exporter, index) => ({
+        id: `table.export.${exporter.id}`,
         location: 'table/toolbar',
         group: '1_builtin_export',
-        order: 10,
-        label: 'JSON (.json)',
-        detail: isEn ? 'Array of objects' : '对象数组',
-        icon: 'brackets',
-        run: () => onExport('json'),
-      },
-      {
-        id: 'table.export.ndjson',
-        location: 'table/toolbar',
-        group: '1_builtin_export',
-        order: 20,
-        label: 'NDJSON (.ndjson)',
-        detail: isEn ? 'Line-delimited JSON' : '按行分隔 JSON',
-        icon: 'code',
-        run: () => onExport('ndjson'),
-      },
-      {
-        id: 'table.export.markdown',
-        location: 'table/toolbar',
-        group: '1_builtin_export',
-        order: 30,
-        label: 'Markdown (.md)',
-        detail: isEn ? 'GFM Table' : 'GFM 表格',
-        icon: 'code',
-        run: () => onExport('markdown'),
-      },
-      {
-        id: 'table.export.csv',
-        location: 'table/toolbar',
-        group: '1_builtin_export',
-        order: 40,
-        label: 'CSV (.csv)',
-        detail: 'RFC 4180',
-        icon: 'table',
-        run: () => onExport('csv'),
-      },
-      {
-        id: 'table.export.tsv',
-        location: 'table/toolbar',
-        group: '1_builtin_export',
-        order: 50,
-        label: 'TSV (.tsv)',
-        detail: isEn ? 'Tab-separated' : '制表符分隔',
-        icon: 'table',
-        run: () => onExport('tsv'),
-      },
-    ];
+        order: (index + 1) * 10,
+        label: exporter.extension
+          ? `${exporter.label} (${exporter.extension})`
+          : exporter.label,
+        ...(exporter.detail ? { detail: exporter.detail } : {}),
+        icon:
+          exporter.icon ??
+          (exporter.extension === '.csv' || exporter.extension === '.tsv'
+            ? 'table'
+            : exporter.extension === '.json'
+              ? 'brackets'
+              : 'code'),
+        run: () => onExport(exporter.id),
+      }),
+    );
     const registryItems =
       menuRegistry !== undefined ? readRegistryItems(menuRegistry) : [];
     return resolveMenuEntries(
-      [...builtins, ...registryItems],
+      [...exporterItems, ...registryItems],
       'table/toolbar',
       exportMenuContext,
     );

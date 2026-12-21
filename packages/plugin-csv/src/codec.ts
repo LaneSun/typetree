@@ -1,4 +1,5 @@
 import {
+  FLAG_AUX_RAW,
   KeyInternTable,
   NodeKind,
   TapeBuilder,
@@ -6,6 +7,7 @@ import {
   type NodeId,
 } from '@typetree/core';
 import type {
+  CodecFileInfo,
   CodecFormatOptions,
   CodecParseResult,
   CodecPlugin,
@@ -26,6 +28,8 @@ export interface CsvParseOptions {
 export interface CsvCodecPlugin extends CodecPlugin {
   parse(bytes: Uint8Array, options?: CsvParseOptions): CodecParseResult;
   serialize(reader: DocReader, options?: CsvSerializeOptions): Uint8Array;
+  encode(reader: DocReader, options?: CodecFormatOptions): Uint8Array;
+  resolveFileInfo(fileName: string): CodecFileInfo;
 }
 
 export interface CsvDocumentMeta {
@@ -94,7 +98,9 @@ export function getRawCsvSourceText(
   sourceBytes: Uint8Array | undefined,
 ): string | undefined {
   if (sourceBytes === undefined) return undefined;
-  return csvDocumentMetaBySourceBytes.get(sourceBytes)?.rawCsvText;
+  const staged = csvDocumentMetaBySourceBytes.get(sourceBytes)?.rawCsvText;
+  if (staged !== undefined) return staged;
+  return sharedDecoder.decode(sourceBytes);
 }
 
 export function stageRawCsvSourceTextForBytes(
@@ -122,67 +128,50 @@ export function parseCsvToTape(
     Math.max(64, parsed.rows.length * (parsed.headers.length * 2 + 1) + 8),
   );
   const keys = new KeyInternTable();
-  const chunks: Uint8Array[] = [];
-  let cursor = 0;
 
-  const append = (chunkText: string): { start: number; end: number } => {
-    const encoded = sharedEncoder.encode(chunkText);
-    const start = cursor;
-    chunks.push(encoded);
-    cursor += encoded.byteLength;
-    return { start, end: cursor };
-  };
-
-  const rootId = builder.addContainer(NodeKind.Sequence, 0, 0);
-  append('[');
+  const rootId = builder.addContainer(
+    NodeKind.Sequence,
+    0,
+    bytes.byteLength,
+  );
 
   for (let r = 0; r < parsed.rows.length; r += 1) {
-    if (r > 0) append(',');
     const row = parsed.rows[r]!;
-    const rowOpen = append('{');
+    const rowSpan = parsed.rowSpans[r];
     const rowId = builder.addContainer(
       NodeKind.Mapping,
-      rowOpen.start,
-      rowOpen.end,
+      rowSpan?.start ?? 0,
+      rowSpan?.end ?? 0,
     );
+    const cellSpans = parsed.cellSpans[r];
     for (let c = 0; c < parsed.headers.length; c += 1) {
-      if (c > 0) append(',');
       const header = parsed.headers[c]!;
-      const keyToken = append(JSON.stringify(header));
+      const headerSpan = parsed.headerSpans[c];
       const keyNode = builder.addKey(
         keys.intern(header),
-        keyToken.start,
-        keyToken.end,
+        headerSpan?.start ?? 0,
+        headerSpan?.end ?? 0,
       );
       builder.appendChild(rowId, keyNode);
-      append(':');
       const cell = row[c] ?? '';
       const inferred = inferCsvCellValue(cell);
-      const valueToken = append(inferred.raw);
+      const cellSpan = cellSpans?.[c];
+      const auxIdx = builder.appendAuxString(inferred.raw);
       const valueNode = builder.addScalar(
         inferred.subKind,
-        valueToken.start,
-        valueToken.end,
+        cellSpan?.start ?? 0,
+        cellSpan?.end ?? 0,
+        FLAG_AUX_RAW,
+        0,
+        auxIdx,
       );
       builder.appendChild(rowId, valueNode);
     }
-    const rowClose = append('}');
-    builder.setSpan(rowId, rowOpen.start, rowClose.end);
     builder.appendChild(rootId, rowId);
   }
 
-  append(']');
-  builder.setSpan(rootId, 0, cursor);
-
-  const sourceBytes = new Uint8Array(cursor);
-  let writeOffset = 0;
-  for (const chunk of chunks) {
-    sourceBytes.set(chunk, writeOffset);
-    writeOffset += chunk.byteLength;
-  }
-
   const finished = builder.finish(rootId);
-  csvDocumentMetaBySourceBytes.set(sourceBytes, {
+  csvDocumentMetaBySourceBytes.set(bytes, {
     delimiter,
     rawCsvText: stagedRawCsvText ?? text,
   });
@@ -190,7 +179,8 @@ export function parseCsvToTape(
     tape: finished.tape,
     rootId: finished.rootId,
     keys,
-    sourceBytes,
+    sourceBytes: bytes,
+    auxBytes: finished.auxBytes,
     diagnostics: parsed.diagnostics,
   };
 }
@@ -260,9 +250,34 @@ export const csvCodecPlugin: CsvCodecPlugin = {
   mimeTypes: ['text/csv', 'text/tab-separated-values'],
   badgeLabel: 'CSV',
   editorLanguage: 'csv',
+  binary: false,
+  defaultViewMode: 'table',
   detect,
+  resolveFileInfo(fileName: string): CodecFileInfo {
+    if (fileName.toLowerCase().endsWith('.tsv')) {
+      return {
+        formatLabel: 'TSV',
+        editorLanguage: 'tsv',
+        mimeType: 'text/tab-separated-values',
+      };
+    }
+    return {
+      formatLabel: 'CSV',
+      editorLanguage: 'csv',
+      mimeType: 'text/csv',
+    };
+  },
   parse(bytes: Uint8Array, options?: CsvParseOptions): CodecParseResult {
     return parseCsvToTape(bytes, options);
+  },
+  encode(
+    reader: DocReader,
+    options?: CodecFormatOptions,
+  ): Uint8Array {
+    return csvCodecPlugin.serialize(
+      reader,
+      options as CsvSerializeOptions | undefined,
+    );
   },
   serialize(reader: DocReader, options?: CsvSerializeOptions): Uint8Array {
     return sharedEncoder.encode(

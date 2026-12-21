@@ -7,7 +7,10 @@ import {
   type NodeId,
 } from '@typetree/core';
 import { readJsonKey } from '@typetree/plugin-json';
-import { BUILTIN_OFFICIAL_INDEX_URL } from '@typetree/plugin-manager';
+import {
+  BUILTIN_DEV_INDEX_URL,
+  BUILTIN_OFFICIAL_INDEX_URL,
+} from '@typetree/plugin-manager';
 import { CommandFacet, ensureWorkbenchExtensionHost } from '@typetree/plugin-sdk';
 import {
   createThemeService,
@@ -129,9 +132,13 @@ async function installBuiltinPlugin(
   wb: JsonWorkbenchState,
   pluginId: string,
 ): Promise<void> {
+  const indexUrl =
+    pluginId === '@typetree/plugin-dev-fixtures'
+      ? BUILTIN_DEV_INDEX_URL
+      : BUILTIN_OFFICIAL_INDEX_URL;
   const record = await wb.pluginManager.install({
     kind: 'index',
-    indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
+    indexUrl,
     pluginId,
   });
   expect(record.status).toBe('active');
@@ -267,6 +274,19 @@ describe('ExtensionHost bridge and showcase plugin lifecycle', () => {
     );
     expect(viewIds).toHaveLength(8);
     expect(viewIds).not.toContain('explorer.samples');
+  });
+
+  it('keeps @typetree/plugin-dev-fixtures out of the official builtin index', async () => {
+    const wb = await createWorkbench();
+    const official = wb.pluginManager.indexes
+      .peek()
+      .find((index) => index.url === BUILTIN_OFFICIAL_INDEX_URL);
+    expect(official).toBeDefined();
+    expect(
+      official!.plugins.some(
+        (plugin) => plugin.id === '@typetree/plugin-dev-fixtures',
+      ),
+    ).toBe(false);
   });
 
   it('installs, reveals, updates, disables and uninstalls @typetree/plugin-json-stats', async () => {

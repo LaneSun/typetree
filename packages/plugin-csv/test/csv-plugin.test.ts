@@ -18,10 +18,12 @@ import {
   CodecFacet,
   CommandFacet,
   DocStoreKey,
+  EditorLanguageFacet,
   FacetRegistryKey,
   I18nRegistryKey,
   MenuFacet,
   StatusBarFacet,
+  TableExporterFacet,
   UiShellHostKey,
   WorkbenchServiceKey,
   ensureWorkbenchExtensionHost,
@@ -193,6 +195,9 @@ function storeFromCsv(text: string, delimiter?: ',' | '\t' | ';'): DocStore {
     parsed.rootId,
     parsed.sourceBytes,
     parsed.keys,
+    undefined,
+    undefined,
+    parsed.auxBytes,
   );
 }
 
@@ -620,7 +625,7 @@ describe('escapeCsvField', () => {
 });
 
 describe('csvCodecPlugin parse and serialization', () => {
-  it('builds exact UTF-8 byte spans in canonical sourceBytes for multibyte text', () => {
+  it('keeps raw CSV bytes in sourceBytes and stores canonical scalar tokens in auxBytes with exact UTF-8 spans', () => {
     const text =
       '名称,备注,数量,启用\n' +
       '北京,"你好,世界 🚀",12,true\n' +
@@ -628,34 +633,58 @@ describe('csvCodecPlugin parse and serialization', () => {
     const bytes = encode(text);
     const parsed = csvCodecPlugin.parse(bytes);
     expect(parsed.diagnostics).toEqual([]);
+    expect(parsed.sourceBytes).toBe(bytes);
+    expect(parsed.auxBytes).toBeInstanceOf(Uint8Array);
     const reader = DocStore.fromTape(
       parsed.tape,
       parsed.rootId,
       parsed.sourceBytes,
       parsed.keys,
+      undefined,
+      undefined,
+      parsed.auxBytes,
     ).reader;
 
     expect(reader.kind(parsed.rootId)).toBe(NodeKind.Sequence);
     expect(reader.spanStart(parsed.rootId)).toBe(0);
     expect(reader.spanEnd(parsed.rootId)).toBe(parsed.sourceBytes.byteLength);
-    expect(JSON.parse(decode(parsed.sourceBytes))).toEqual([
-      { 名称: '北京', 备注: '你好,世界 🚀', 数量: 12, 启用: true },
-      { 名称: '上海', 备注: '"引号" 与\n换行', 数量: -3.5, 启用: false },
-    ]);
+    expect(decode(parsed.sourceBytes)).toBe(text);
 
     const rows = Array.from(reader.childrenOf(parsed.rootId));
     expect(rows).toHaveLength(2);
+    const expectedRowSource = [
+      '北京,"你好,世界 🚀",12,true',
+      '上海,"""引号"" 与\n换行",-3.5,false',
+    ];
+    const expectedRawFields = [
+      ['北京', '"你好,世界 🚀"', '12', 'true'],
+      ['上海', '"""引号"" 与\n换行"', '-3.5', 'false'],
+    ];
+    const expectedRawText = [
+      [
+        JSON.stringify('北京'),
+        JSON.stringify('你好,世界 🚀'),
+        '12',
+        'true',
+      ],
+      [
+        JSON.stringify('上海'),
+        JSON.stringify('"引号" 与\n换行'),
+        '-3.5',
+        'false',
+      ],
+    ];
     for (let r = 0; r < rows.length; r += 1) {
       const rowId = rows[r]!;
       expect(reader.kind(rowId)).toBe(NodeKind.Mapping);
-      const rowSlice = decode(
-        parsed.sourceBytes.subarray(
-          reader.spanStart(rowId),
-          reader.spanEnd(rowId),
+      expect(
+        decode(
+          parsed.sourceBytes.subarray(
+            reader.spanStart(rowId),
+            reader.spanEnd(rowId),
+          ),
         ),
-      );
-      expect(rowSlice.startsWith('{')).toBe(true);
-      expect(rowSlice.endsWith('}')).toBe(true);
+      ).toBe(expectedRowSource[r]);
       const pairs = mappingPairs(reader, rowId);
       expect(pairs.map((p) => p.key)).toEqual([
         '名称',
@@ -663,36 +692,24 @@ describe('csvCodecPlugin parse and serialization', () => {
         '数量',
         '启用',
       ]);
-      for (const pair of pairs) {
+      for (let c = 0; c < pairs.length; c += 1) {
+        const pair = pairs[c]!;
         expect((reader.flags(pair.keyId) & FLAG_IS_KEY) !== 0).toBe(true);
-        const keySlice = decode(
-          parsed.sourceBytes.subarray(
-            reader.spanStart(pair.keyId),
-            reader.spanEnd(pair.keyId),
-          ),
-        );
-        expect(keySlice).toBe(JSON.stringify(pair.key));
         expect(reader.keyOf(pair.keyId)).toBe(pair.key);
-        expect(reader.rawText(pair.keyId)).toBe(JSON.stringify(pair.key));
-        expect(reader.spanStart(pair.valueId)).toBeGreaterThanOrEqual(
-          reader.spanEnd(pair.keyId),
-        );
-        expect(reader.spanEnd(pair.valueId)).toBeLessThanOrEqual(
-          reader.spanEnd(rowId),
-        );
         expect(reader.rawText(pair.valueId)).toBe(
-          decode(
-            parsed.sourceBytes.subarray(
-              reader.spanStart(pair.valueId),
-              reader.spanEnd(pair.valueId),
-            ),
-          ),
+          expectedRawText[r]![c],
         );
+        expect(reader.auxText(pair.valueId)).toBe(
+          expectedRawText[r]![c],
+        );
+        const spanStart = reader.spanStart(pair.valueId);
+        const spanEnd = reader.spanEnd(pair.valueId);
+        expect(spanStart).toBeLessThan(spanEnd);
+        expect(spanEnd).toBeLessThanOrEqual(parsed.sourceBytes.byteLength);
+        expect(
+          decode(parsed.sourceBytes.subarray(spanStart, spanEnd)),
+        ).toBe(expectedRawFields[r]![c]);
       }
-      const notePair = pairs[1]!;
-      expect(reader.rawText(notePair.valueId)).toBe(
-        r === 0 ? '"你好,世界 🚀"' : JSON.stringify('"引号" 与\n换行'),
-      );
     }
   });
 
@@ -709,6 +726,9 @@ describe('csvCodecPlugin parse and serialization', () => {
       parsed.rootId,
       parsed.sourceBytes,
       parsed.keys,
+      undefined,
+      undefined,
+      parsed.auxBytes,
     );
     const reader = store.reader;
 
@@ -721,6 +741,7 @@ describe('csvCodecPlugin parse and serialization', () => {
     expect(serialized).toContain('"say ""hi"""');
 
     expect(csvCodecPlugin.serialize(reader)).toEqual(encode(serialized));
+    expect(csvCodecPlugin.encode(reader)).toEqual(encode(serialized));
     expect(csvCodecPlugin.serialize(reader, { delimiter: '\t' })).toEqual(
       encode(serializeCsv(reader, { delimiter: '\t' })),
     );
@@ -811,6 +832,9 @@ describe('csvCodecPlugin parse and serialization', () => {
       parsed.rootId,
       parsed.sourceBytes,
       parsed.keys,
+      undefined,
+      undefined,
+      parsed.auxBytes,
     ).reader;
     const rows = Array.from(reader.childrenOf(parsed.rootId));
     expect(rows).toHaveLength(1);
@@ -830,6 +854,57 @@ describe('csvCodecPlugin metadata and detect', () => {
       'text/csv',
       'text/tab-separated-values',
     ]);
+    expect(csvCodecPlugin.binary).toBe(false);
+    expect(csvCodecPlugin.defaultViewMode).toBe('table');
+    expect(csvCodecPlugin.resolveFileInfo('data.tsv')).toEqual({
+      formatLabel: 'TSV',
+      editorLanguage: 'tsv',
+      mimeType: 'text/tab-separated-values',
+    });
+    expect(csvCodecPlugin.resolveFileInfo('DATA.TSV')).toEqual({
+      formatLabel: 'TSV',
+      editorLanguage: 'tsv',
+      mimeType: 'text/tab-separated-values',
+    });
+    expect(csvCodecPlugin.resolveFileInfo('data.csv')).toEqual({
+      formatLabel: 'CSV',
+      editorLanguage: 'csv',
+      mimeType: 'text/csv',
+    });
+    expect(csvCodecPlugin.resolveFileInfo('data.txt')).toEqual({
+      formatLabel: 'CSV',
+      editorLanguage: 'csv',
+      mimeType: 'text/csv',
+    });
+  });
+
+  it('keeps raw input bytes and auxBytes round-trip without fake JSON', () => {
+    const bytes = encode('name,age\nAda,36\nBob,true');
+    const parsed = csvCodecPlugin.parse(bytes);
+    expect(parsed.sourceBytes).toBe(bytes);
+    expect(decode(parsed.sourceBytes)).toBe('name,age\nAda,36\nBob,true');
+    expect(parsed.auxBytes).toBeInstanceOf(Uint8Array);
+    const reader = DocStore.fromTape(
+      parsed.tape,
+      parsed.rootId,
+      parsed.sourceBytes,
+      parsed.keys,
+      undefined,
+      undefined,
+      parsed.auxBytes,
+    ).reader;
+    expect(reader.spanStart(parsed.rootId)).toBe(0);
+    expect(reader.spanEnd(parsed.rootId)).toBe(bytes.byteLength);
+    const rowIds = Array.from(reader.childrenOf(parsed.rootId));
+    expect(rowIds).toHaveLength(2);
+    const firstPairs = mappingPairs(reader, rowIds[0]!);
+    expect(reader.rawText(firstPairs[0]!.valueId)).toBe('"Ada"');
+    expect(reader.rawText(firstPairs[1]!.valueId)).toBe('36');
+    const secondPairs = mappingPairs(reader, rowIds[1]!);
+    expect(reader.rawText(secondPairs[1]!.valueId)).toBe('true');
+    expect(decode(csvCodecPlugin.serialize(reader))).toBe(
+      'name,age\nAda,36\nBob,true',
+    );
   });
 
   it('scores extensions, delimited plain text, JSON, and binary negatives', () => {
@@ -916,6 +991,9 @@ describe('TEST_CSV_DATA', () => {
       tape.rootId,
       tape.sourceBytes,
       tape.keys,
+      undefined,
+      undefined,
+      tape.auxBytes,
     ).reader;
     const rowIds = Array.from(reader.childrenOf(tape.rootId));
     expect(rowIds).toHaveLength(12);
@@ -950,7 +1028,7 @@ describe('createCsvPluginExtension lifecycle', () => {
     const host = createHost({ workbench });
     const extension = createCsvPluginExtension();
     expect(extension.id).toBe('@typetree/plugin-csv');
-    expect(extension.version).toBe('2.0.0-alpha.0');
+    expect(extension.version).toBe('2.0.0-alpha.1');
     expect(csvPluginExtension.id).toBe('@typetree/plugin-csv');
     expect(csvPluginDefault).toBe(csvPluginExtension);
 
@@ -1035,6 +1113,42 @@ describe('createCsvPluginExtension lifecycle', () => {
       'Export as CSV…',
     ]);
     expect(workbenchHost.getMenuItemsForLocation('table/toolbar')).toEqual([]);
+
+    expect(host.facets.queryGlobal(EditorLanguageFacet).map((lang) => lang.id)).toEqual([
+      'csv',
+      'tsv',
+    ]);
+    expect(
+      host.facets
+        .queryGlobal(EditorLanguageFacet)
+        .every((lang) => lang.monarchTokensProvider !== undefined),
+    ).toBe(true);
+    const exporters = host.facets.queryGlobal(TableExporterFacet);
+    expect(exporters.map((exporter) => exporter.extension)).toEqual([
+      '.csv',
+      '.tsv',
+    ]);
+    expect(exporters.map((exporter) => exporter.order)).toEqual([10, 20]);
+    expect(exporters.map((exporter) => exporter.mimeType)).toEqual([
+      'text/csv',
+      'text/tab-separated-values',
+    ]);
+    const csvStore = storeFromCsv('a,b\n1,2');
+    const csvRoot = csvStore.reader.rootId;
+    const csvRows = Array.from(csvStore.reader.childrenOf(csvRoot));
+    const exportCtx = {
+      reader: csvStore.reader,
+      tableId: csvRoot,
+      columns: [
+        { key: 'a', title: 'a' },
+        { key: 'b', title: 'b' },
+      ],
+      rowIds: csvRows,
+    };
+    expect(exporters[0]!.exportTable(exportCtx)).toBe('a,b\n1,2');
+    expect(exporters[1]!.exportTable(exportCtx)).toBe('a\tb\n1\t2');
+    expect(mounted.capabilities.editorLanguages).toBe(2);
+    expect(mounted.capabilities.exporters).toBe(2);
 
     expect(host.statusItems.size).toBe(1);
     const statusItem = host.statusItems.get('csv.delimiter');
@@ -1912,12 +2026,18 @@ describe('multi-tab CSV delimiter isolation', () => {
       tsvParsed.rootId,
       tsvParsed.sourceBytes,
       tsvParsed.keys,
+      undefined,
+      undefined,
+      tsvParsed.auxBytes,
     );
     const semicolonStore = DocStore.fromTape(
       csvParsed.tape,
       csvParsed.rootId,
       csvParsed.sourceBytes,
       csvParsed.keys,
+      undefined,
+      undefined,
+      csvParsed.auxBytes,
     );
     const tsvReader = tsvStore.reader;
     const semicolonReader = semicolonStore.reader;
@@ -1958,6 +2078,53 @@ describe('multi-tab CSV delimiter isolation', () => {
     expect(decode(csvCodecPlugin.serialize(semicolonReader))).toBe(
       'name;city\nAda;Paris',
     );
+    mounted.dispose();
+  });
+
+  it('TableExporterFacet honors ctx.tableId, subset/reordered columns, $key, and filtered rowIds', () => {
+    const store = storeFromValue({
+      services: {
+        us: { name: 'Gateway', latency: 12, region: 'us-east' },
+        eu: { name: 'Edge', latency: 34, region: 'eu-west' },
+      },
+      unrelated: [1, 2, 3],
+    });
+    const host = createHost({ store });
+    const mounted = createCsvPluginExtension().mount(host.rootCtx);
+    const exporters = host.facets.queryGlobal(TableExporterFacet);
+    const csvExporter = exporters.find((e) => e.id === 'typetree.tableExporter.csv');
+    const tsvExporter = exporters.find((e) => e.id === 'typetree.tableExporter.tsv');
+    expect(csvExporter).toBeDefined();
+    expect(tsvExporter).toBeDefined();
+
+    const rootPairs = mappingPairs(store.reader, store.reader.rootId);
+    const servicesId = rootPairs.find((p) => p.key === 'services')!.valueId;
+    const serviceRows = mappingPairs(store.reader, servicesId);
+    const euRowId = serviceRows.find((p) => p.key === 'eu')!.valueId;
+
+    const csvOut = csvExporter!.exportTable({
+      reader: store.reader,
+      tableId: servicesId,
+      columns: [
+        { key: '$key', title: 'Key' },
+        { key: 'latency', title: 'Latency' },
+        { key: 'name', title: 'Service' },
+      ],
+      rowIds: [euRowId],
+    });
+    expect(csvOut).toBe('Key,Latency,Service\neu,34,Edge');
+
+    const tsvOut = tsvExporter!.exportTable({
+      reader: store.reader,
+      tableId: servicesId,
+      columns: [
+        { key: '$key', title: 'Key' },
+        { key: 'region', title: 'Region' },
+      ],
+      rowIds: serviceRows.map((p) => p.valueId),
+    });
+    expect(tsvOut).toBe('Key\tRegion\nus\tus-east\neu\teu-west');
+
     mounted.dispose();
   });
 });

@@ -84,7 +84,12 @@ import {
   type JsonQuickInsertKind,
   type JsonViewStateStore,
 } from '@typetree/plugin-json';
-import { CodecFacet, SchemaFacet, WorkbenchServiceKey } from '@typetree/plugin-sdk';
+import {
+  CodecFacet,
+  EditorLanguageFacet,
+  SchemaFacet,
+  WorkbenchServiceKey,
+} from '@typetree/plugin-sdk';
 import { computeRowHeightPx } from './workspace/settings.js';
 import {
   registerAllElements,
@@ -94,6 +99,7 @@ import {
 import {
   createMonacoSourcePane,
   normalizeSourceEditorLanguage,
+  type MonacoDiagnosticMarker,
 } from './editor/index.js';
 import type {
   JsonWorkbenchState,
@@ -4382,7 +4388,7 @@ export function mountJsonWorkbenchViewport(
     }
     rawEditor.setVisible(true);
     const label = wb.formatLabel.peek().toUpperCase();
-    const codecs = wb.facets.query(CodecFacet, NodeKind.Mapping);
+    const codecs = wb.facets.queryGlobal(CodecFacet);
     const activeCodecId = wb.kernelCtx
       .getService(WorkbenchServiceKey)
       ?.activeCodecId.peek();
@@ -4399,7 +4405,9 @@ export function mountJsonWorkbenchViewport(
       codecs.find(
         (codec) => (codec.editorLanguage ?? '').toUpperCase() === label,
       );
-    const editorLanguage = activeCodec?.editorLanguage;
+    const editorLanguage =
+      activeCodec?.resolveFileInfo?.(wb.fileName.peek())?.editorLanguage ??
+      activeCodec?.editorLanguage;
     const resolvedLanguage = normalizeSourceEditorLanguage(editorLanguage, label);
     if (resolvedLanguage === 'jsonc') {
       rawEditor.language = 'jsonc';
@@ -4442,6 +4450,42 @@ export function mountJsonWorkbenchViewport(
     updateRawPaneInfo();
   });
 
+  const stopEditorLanguagesEffect = runEffect(() => {
+    wb.facets.version();
+    rawEditor.syncLanguages(wb.facets.queryGlobal(EditorLanguageFacet));
+  });
+
+  const stopRawDiagnosticsEffect = runEffect(() => {
+    const hasOpen = wb.hasOpenDocument();
+    const mode = wb.viewMode();
+    wb.activeTabId();
+    const diagnostics = wb.diagnostics();
+    if (!hasOpen || (mode !== 'raw' && mode !== 'split')) {
+      rawEditor.setDiagnosticsMarkers('typetree-schema', []);
+      return;
+    }
+    const markers: MonacoDiagnosticMarker[] = [];
+    for (const diagnostic of diagnostics) {
+      if (
+        diagnostic.source !== 'schema' &&
+        diagnostic.source !== 'duplicate'
+      ) {
+        continue;
+      }
+      if (typeof diagnostic.line !== 'number' || diagnostic.line < 1) continue;
+      markers.push({
+        severity: diagnostic.severity === 'hint' ? 'info' : diagnostic.severity,
+        message: diagnostic.message,
+        startLineNumber: diagnostic.line,
+        startColumn: Math.max(1, diagnostic.column ?? 1),
+        endLineNumber: diagnostic.line,
+        endColumn: Math.max(1, (diagnostic.column ?? 1) + 1),
+        ...(diagnostic.code !== undefined ? { code: diagnostic.code } : {}),
+      });
+    }
+    rawEditor.setDiagnosticsMarkers('typetree-schema', markers);
+  });
+
   // Font reload cache invalidation (keeps JetBrains Mono metrics pixel-exact)
   const refreshFonts = (): void => {
     if (disposed) return;
@@ -4474,6 +4518,8 @@ export function mountJsonWorkbenchViewport(
     stopOverlayEffect();
     stopPaletteSyncEffect();
     stopRawPaneEffect();
+    stopEditorLanguagesEffect();
+    stopRawDiagnosticsEffect();
     closeHoverCard();
     const pendingExtraPopover = extraPopoverHandle;
     extraPopoverHandle = null;

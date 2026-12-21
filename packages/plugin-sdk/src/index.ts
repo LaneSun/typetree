@@ -27,10 +27,19 @@ import {
   batchSignals,
   computed,
   defineFacet,
+  defineGlobalFacet,
   effect,
   signal,
 } from '@typetree/core';
 import { CodecFacet, CodecServiceKey, type CodecPlugin } from './codec.js';
+import {
+  EditorLanguageFacet,
+  type EditorLanguageContribution,
+} from './editor-language.js';
+import {
+  TableExporterFacet,
+  type TableExporterContribution,
+} from './exporter.js';
 import { LensFacet, type LensPlugin } from './lens.js';
 import { SchemaFacet, SchemaServiceKey, type SchemaProvider } from './schema.js';
 import { TransformFacet, type TransformPlugin } from './transform.js';
@@ -65,6 +74,8 @@ export * from './schema.js';
 export * from './transform.js';
 export * from './workbench.js';
 export * from './keymap-dispatcher.js';
+export * from './editor-language.js';
+export * from './exporter.js';
 
 export interface OpenDocumentOptions {
   readonly fileName: string;
@@ -184,10 +195,10 @@ export interface KeymapBinding {
   readonly when?: (cmdCtx: CommandContext) => boolean;
 }
 
-export const CommandFacet = defineFacet<CommandDefinition>(
+export const CommandFacet = defineGlobalFacet<CommandDefinition>(
   'typetree.command',
 );
-export const KeymapFacet = defineFacet<KeymapBinding>('typetree.keymap');
+export const KeymapFacet = defineGlobalFacet<KeymapBinding>('typetree.keymap');
 
 const registeredKeymapPrecs = new WeakMap<KeymapBinding, Prec>();
 
@@ -209,6 +220,8 @@ export interface ExtensionCapabilities {
   readonly menus?: number;
   readonly viewContainers?: number;
   readonly i18n?: number;
+  readonly editorLanguages?: number;
+  readonly exporters?: number;
 }
 
 export interface ExtensionSdkHelpers {
@@ -220,6 +233,7 @@ export interface ExtensionSdkHelpers {
   readonly KeyInternTable: typeof KeyInternTableValue;
   readonly DocStore: typeof DocStoreValue;
   readonly defineFacet: typeof defineFacet;
+  readonly defineGlobalFacet: typeof defineGlobalFacet;
   readonly createServiceKey: typeof createServiceKey;
   readonly signal: typeof signal;
   readonly computed: typeof computed;
@@ -244,6 +258,8 @@ export interface ExtensionSdkHelpers {
   readonly MenuFacet: typeof MenuFacet;
   readonly SidebarPanelFacet: typeof SidebarPanelFacet;
   readonly StatusBarFacet: typeof StatusBarFacet;
+  readonly EditorLanguageFacet: typeof EditorLanguageFacet;
+  readonly TableExporterFacet: typeof TableExporterFacet;
   readonly UiShellHostKey: typeof UiShellHostKey;
   readonly WorkbenchExtensionHostKey: typeof WorkbenchExtensionHostKey;
   readonly LEGACY_SIDEBAR_CONTAINER_ID: typeof LEGACY_SIDEBAR_CONTAINER_ID;
@@ -260,6 +276,7 @@ export const extensionSdkHelpers: ExtensionSdkHelpers = Object.freeze({
   KeyInternTable: KeyInternTableValue,
   DocStore: DocStoreValue,
   defineFacet,
+  defineGlobalFacet,
   createServiceKey,
   signal,
   computed,
@@ -284,6 +301,8 @@ export const extensionSdkHelpers: ExtensionSdkHelpers = Object.freeze({
   MenuFacet,
   SidebarPanelFacet,
   StatusBarFacet,
+  EditorLanguageFacet,
+  TableExporterFacet,
   UiShellHostKey,
   WorkbenchExtensionHostKey,
   LEGACY_SIDEBAR_CONTAINER_ID,
@@ -307,6 +326,14 @@ export interface ExtensionAPI {
     options?: { kinds?: readonly NodeKind[]; prec?: Prec },
   ): Disposer;
   registerCodec(codec: CodecPlugin, prec?: Prec): Disposer;
+  registerEditorLanguage(
+    language: EditorLanguageContribution,
+    prec?: Prec,
+  ): Disposer;
+  registerTableExporter(
+    exporter: TableExporterContribution,
+    prec?: Prec,
+  ): Disposer;
   registerSchema(
     schema: SchemaProvider,
     options?: { kinds?: readonly NodeKind[]; prec?: Prec },
@@ -408,6 +435,8 @@ function capabilityForFacet(facetId: number): CapabilityKey | null {
   if (facetId === ViewFacet.id) return 'panels';
   if (facetId === SidebarPanelFacet.id) return 'panels';
   if (facetId === StatusBarFacet.id) return 'statusItems';
+  if (facetId === EditorLanguageFacet.id) return 'editorLanguages';
+  if (facetId === TableExporterFacet.id) return 'exporters';
   if (facetId === TransformFacet.id) return 'transforms';
   if (facetId === SchemaFacet.id) return 'schemas';
   if (facetId === KeymapFacet.id) return 'keymaps';
@@ -442,6 +471,8 @@ function createExtensionApi(childCtx: Context): {
     menus: 0,
     viewContainers: 0,
     i18n: 0,
+    editorLanguages: 0,
+    exporters: 0,
   };
   const activeStatusItems = new Map<string, ManagedStatusItem[]>();
 
@@ -495,6 +526,8 @@ function createExtensionApi(childCtx: Context): {
     'menus',
     'viewContainers',
     'i18n',
+    'editorLanguages',
+    'exporters',
   ] as const) {
     Object.defineProperty(capabilityTarget, key, {
       enumerable: false,
@@ -568,6 +601,26 @@ function createExtensionApi(childCtx: Context): {
       return registerFacet(
         CodecFacet,
         codec,
+        prec !== undefined ? { prec } : undefined,
+      );
+    },
+    registerEditorLanguage(
+      language: EditorLanguageContribution,
+      prec?: Prec,
+    ): Disposer {
+      return registerFacet(
+        EditorLanguageFacet,
+        language,
+        prec !== undefined ? { prec } : undefined,
+      );
+    },
+    registerTableExporter(
+      exporter: TableExporterContribution,
+      prec?: Prec,
+    ): Disposer {
+      return registerFacet(
+        TableExporterFacet,
+        exporter,
         prec !== undefined ? { prec } : undefined,
       );
     },

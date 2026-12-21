@@ -3,7 +3,6 @@ import { Context as ContextValue } from '@typetree/kernel';
 import type { DocStore, FacetRegistry, FocusStack } from '@typetree/core';
 import {
   FocusLayer,
-  NodeKind,
   Prec,
 } from '@typetree/core';
 import {
@@ -656,7 +655,7 @@ export class KeymapDispatcher {
   }
 
   private collectBindings(): readonly KeymapBinding[] {
-    const queried = this.facets.query(KeymapFacet, NodeKind.None);
+    const queried = this.facets.queryGlobal(KeymapFacet);
     if (queried.length <= 1) return queried;
     return queried
       .map((binding, index) => ({ binding, index }))
@@ -674,7 +673,7 @@ export class KeymapDispatcher {
 
   private collectCommands(): ReadonlyMap<string, CommandDefinition> {
     const commands = new Map<string, CommandDefinition>();
-    for (const command of this.facets.query(CommandFacet, NodeKind.None)) {
+    for (const command of this.facets.queryGlobal(CommandFacet)) {
       if (!commands.has(command.id)) commands.set(command.id, command);
     }
     return commands;

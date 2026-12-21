@@ -39,6 +39,7 @@ export interface PluginContributesSummary {
   readonly panels?: readonly string[];
   readonly statusItems?: readonly string[];
   readonly schemas?: readonly string[];
+  readonly fileExtensions?: readonly string[];
 }
 
 export interface PluginManifest {
@@ -185,6 +186,7 @@ const CONTRIBUTES_FIELDS = [
   'panels',
   'statusItems',
   'schemas',
+  'fileExtensions',
 ] as const;
 
 const CONTRIBUTES_FIELD_SET = new Set<string>(CONTRIBUTES_FIELDS);
@@ -214,6 +216,7 @@ function validateContributes(
   const panels = readField('panels');
   const statusItems = readField('statusItems');
   const schemas = readField('schemas');
+  const fileExtensions = readField('fileExtensions');
 
   return {
     ...(codecs !== undefined ? { codecs } : {}),
@@ -223,6 +226,7 @@ function validateContributes(
     ...(panels !== undefined ? { panels } : {}),
     ...(statusItems !== undefined ? { statusItems } : {}),
     ...(schemas !== undefined ? { schemas } : {}),
+    ...(fileExtensions !== undefined ? { fileExtensions } : {}),
   };
 }
 

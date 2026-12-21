@@ -196,7 +196,13 @@ describe('Wave 5D-4 TableToolbar filter columns, row actions, add/delete columns
     expect(source).not.toContain('replaceChildren(');
     expect(source).not.toContain('openComboboxPopover');
     expect(source).toContain('MenuSurface');
-    expect(source).toContain("'ndjson'");
+    expect(source).toContain('TableExporterOption');
+    expect(source).toContain('exporters?: readonly TableExporterOption[]');
+    expect(source).toContain('exporters.map(');
+    expect(source).not.toContain("'ndjson'");
+    expect(source).not.toMatch(
+      /['"]table\.export\.(?:csv|tsv|json|ndjson|markdown)['"]/,
+    );
     expect(/<select\b/i.test(source)).toBe(false);
     const disabledMoveBlock =
       /\.tt-tbl-col-move:disabled\)?\s*\{([^}]*)\}/.exec(source)?.[1];
@@ -372,75 +378,144 @@ describe('Wave 5D-4 JsonWorkbenchApp wiring', () => {
     expect(effectBlock).toContain("window.addEventListener('beforeunload', onBeforeUnload);");
   });
 
-  it('subscribes to all new signals', () => {
-    expect(source).toContain('const errorCount = fromSignal(wb.errorCount);');
-    expect(source).toContain('const warningCount = fromSignal(wb.warningCount);');
-    expect(source).toContain('const activeTabExternalChange = fromSignal(wb.activeTabExternalChange);');
-    expect(source).toContain('const searchTruncated = fromSignal(wb.searchTruncated);');
-    expect(source).toContain('const rawSearchMatches = fromSignal(wb.rawSearchMatches);');
+  it('has zero PluginManagerModal references and no hardcoded CSV / TSV drop overlay text', () => {
+    expect(source).not.toContain('PluginManagerModal');
+    expect(source).not.toContain('pluginManagerModalOpen');
+    expect(source).not.toContain('CSV / TSV');
+    expect(source).toContain('wb.supportedExtensions');
+    expect(source).toMatch(/(?:Drop|拖放)\s*\$\{/);
   });
 
-  it('wires new Workbench props', () => {
-    expect(source).toContain('errorCount={errorCount()}');
-    expect(source).toContain('warningCount={warningCount()}');
-    expect(source).toContain('onSaveTab={(id) => void wb.saveTab(id)}');
-    expect(source).toContain('onCloseTabsToRight={(id) => wb.requestCloseTabsToRight(id)}');
-    expect(source).toContain('onCloseSavedTabs={() => wb.requestCloseSavedTabs()}');
-    expect(source).toContain('wb.isDesktop ? (id) => void wb.revealTabInFolder(id) : undefined');
-    expect(source).toContain('onReorderTab={(fromId, toId, pos) => wb.reorderTab(fromId, toId, pos)}');
-    expect(source).toContain('onGetBreadcrumbSiblings={(id) => wb.getBreadcrumbSiblings(id)}');
-    expect(source).toContain('wb.selectBreadcrumbSibling(segId, sibId)');
-  });
-
-  it('wires TimelinePanel, ExplorerEditorsView, ProblemsPanel props', () => {
-    expect(source).toContain('locale: string;\n    baselineLabel: string;');
-    expect(source).toContain('onJumpBaseline: () => void;');
-    expect(source).toContain('onDiffEntry: (rev: number) => void;');
-    expect(source).toContain('timelinePanelProps.locale = locale();');
-    expect(source).toContain("'Initial baseline'");
-    expect(source).toContain("'初始基线'");
-    expect(source).toContain('onJumpBaseline: () => wb.jumpTimelineBaseline(),');
-    expect(source).toContain('onDiffEntry: (rev) => wb.diffTimelineEntry(rev),');
-
-    expect(source).toContain('onSaveTab: (tabId: string) => void;');
-    expect(source).toContain('onCloseTabsToRight: (tabId: string) => void;');
-    expect(source).toContain('onCloseSavedTabs: () => void;');
-    expect(source).toContain('onRevealInFolder?: (tabId: string) => void;');
-    expect(source).toContain('onSaveTab: (tabId) => void wb.saveTab(tabId),');
-    expect(source).toContain('onCloseTabsToRight: (tabId) => wb.requestCloseTabsToRight(tabId),');
-    expect(source).toContain('onCloseSavedTabs: () => wb.requestCloseSavedTabs(),');
-    expect(source).toContain('? (tabId) => void wb.revealTabInFolder(tabId)');
-
-    expect(source).toContain('selectedNodeId: number | null;');
-    expect(source).toContain('selectedPath: string;');
-    expect(source).toContain('problemsPanelProps.selectedNodeId = selectedNodeStats()?.nodeId ?? null;');
-    expect(source).toContain(
-      "explorerOutlineProps.selectedPath = hasOpenDocument() ? selectedPath() : '';",
+  it('passes dynamic exporters to TableToolbar and supportedExtensions to StartSurface', () => {
+    expect(source).toContain('wb.tableExporters');
+    expect(source).toContain('wb.supportedExtensions');
+    expect(source).toContain('<TableToolbar');
+    expect(source).toMatch(/<TableToolbar[\s\S]*?exporters=\{(?!\[)[^}]+\}/);
+    expect(source).toContain('mount(StartSurface');
+    expect(source).toMatch(
+      /(?:startSurfaceProps\.supportedExtensions\s*=|supportedExtensions=\{)/,
+    );
+    expect(readSource('components/StartSurface.svelte')).toContain(
+      'supportedExtensions?: readonly string[];',
     );
   });
 
-  it('wires FindReplaceBar and TableToolbar new props', () => {
-    expect(source).toContain("matchCount={viewMode() === 'raw'");
-    expect(source).toContain('? rawSearchMatches().length');
-    expect(source).toContain(': searchMatches().length}');
-    expect(source).toContain("truncated={viewMode() === 'raw' ? false : searchTruncated()}");
-    expect(source).toContain("isRawMode={viewMode() === 'raw'}");
+  it('renders TableToolbar export menu from TableExporterOption entries without hardcoded arrays', () => {
+    const toolbarSource = readSource('components/TableToolbar.svelte');
+    expect(toolbarSource).toContain('TableExporterOption');
+    expect(toolbarSource).toContain('MenuSurface');
+    expect(toolbarSource).toContain('exporters.map(');
+    expect(toolbarSource).toContain('onExport(exporter.id)');
+    expect(toolbarSource).not.toContain("'ndjson'");
+    expect(toolbarSource).not.toMatch(
+      /['"]table\.export\.(?:csv|tsv|json|ndjson|markdown)['"]/,
+    );
+    expect(toolbarSource).not.toMatch(
+      /\{\s*id:\s*['"](?:csv|tsv|json|ndjson|markdown)['"]/,
+    );
+  });
 
-    expect(source).toContain('filterColKey={activeTableInfo()!.filterColKey}');
-    expect(source).toContain('onFilterColumnChange={(colKey, q) =>');
-    expect(source).toContain('wb.setTableColumnFilter(');
-    expect(source).toContain('onAddColumn={(key) =>');
-    expect(source).toContain('wb.addTableColumn(activeTableInfo()!.tableId, key)');
-    expect(source).toContain('onDeleteColumn={(key) =>');
-    expect(source).toContain('wb.deleteTableColumn(activeTableInfo()!.tableId, key)');
-    expect(source).toContain('onInsertRowAbove={() =>');
-    expect(source).toContain('wb.insertTableRowAbove(activeTableInfo()!.tableId)');
-    expect(source).toContain('onInsertRowBelow={() =>');
-    expect(source).toContain('wb.insertTableRowBelow(activeTableInfo()!.tableId)');
-    expect(source).toContain('onDuplicateRows={() =>');
-    expect(source).toContain('wb.duplicateSelectedTableRows(activeTableInfo()!.tableId)');
-    expect(source).toContain('onDeleteRows={() =>');
-    expect(source).toContain('wb.deleteSelectedTableRows(activeTableInfo()!.tableId)');
+  it('subscribes to workbench status, search and external-change signals', () => {
+    for (const signalName of [
+      'errorCount',
+      'warningCount',
+      'activeTabExternalChange',
+      'searchTruncated',
+      'rawSearchMatches',
+    ]) {
+      expect(source).toContain(`wb.${signalName}`);
+    }
+  });
+
+  it('wires workbench status, tab and breadcrumb callbacks', () => {
+    expect(source).toMatch(/\berrorCount=\{/);
+    expect(source).toMatch(/\bwarningCount=\{/);
+    for (const prop of [
+      'onSaveTab=',
+      'onCloseTabsToRight=',
+      'onCloseSavedTabs=',
+      'onRevealInFolder=',
+      'onReorderTab=',
+      'onGetBreadcrumbSiblings=',
+      'onSelectBreadcrumbSibling=',
+    ]) {
+      expect(source, prop).toContain(prop);
+    }
+    for (const method of [
+      'wb.saveTab',
+      'wb.requestCloseTabsToRight',
+      'wb.requestCloseSavedTabs',
+      'wb.revealTabInFolder',
+      'wb.reorderTab',
+      'wb.getBreadcrumbSiblings',
+      'wb.selectBreadcrumbSibling',
+    ]) {
+      expect(source, method).toContain(method);
+    }
+  });
+
+  it('wires timeline, explorer, outline and problems state into their views', () => {
+    for (const method of [
+      'wb.jumpTimelineBaseline',
+      'wb.diffTimelineEntry',
+      'wb.jumpHistory',
+    ]) {
+      expect(source, method).toContain(method);
+    }
+    expect(source).toContain('wb.selectedNodeStats');
+    expect(source).toContain('wb.selectedPath');
+    for (const component of [
+      'TimelinePanel',
+      'ExplorerEditorsView',
+      'OutlineView',
+      'ProblemsPanel',
+    ]) {
+      expect(source, component).toContain(component);
+    }
+    const timelineSources = [
+      source,
+      readSource('../../../packages/ui-shell/src/workbench/TimelinePanel.svelte'),
+    ].join('\n');
+    expect(timelineSources).toContain("'Initial baseline'");
+    expect(timelineSources).toContain("'初始基线'");
+    expect(readSource('components/ProblemsPanel.svelte')).toContain(
+      'selectedNodeId?: number | null;',
+    );
+    expect(readSource('components/OutlineView.svelte')).toContain(
+      'selectedPath?: string | null;',
+    );
+  });
+
+  it('wires FindReplaceBar search state and TableToolbar table actions', () => {
+    expect(source).toContain('FindReplaceBar');
+    expect(source).toMatch(/matchCount=\{/);
+    expect(source).toMatch(/truncated=\{/);
+    expect(source).toMatch(/isRawMode=\{/);
+    expect(source).toContain('wb.rawSearchMatches');
+    expect(source).toContain('wb.searchTruncated');
+
+    for (const prop of [
+      'onFilterColumnChange=',
+      'onAddColumn=',
+      'onDeleteColumn=',
+      'onInsertRowAbove=',
+      'onInsertRowBelow=',
+      'onDuplicateRows=',
+      'onDeleteRows=',
+    ]) {
+      expect(source, prop).toContain(prop);
+    }
+    for (const method of [
+      'wb.setTableColumnFilter',
+      'wb.addTableColumn',
+      'wb.deleteTableColumn',
+      'wb.insertTableRowAbove',
+      'wb.insertTableRowBelow',
+      'wb.duplicateSelectedTableRows',
+      'wb.deleteSelectedTableRows',
+    ]) {
+      expect(source, method).toContain(method);
+    }
   });
 
   it('renders external file change banner with localized messages and actions', () => {

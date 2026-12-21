@@ -3,6 +3,7 @@ import * as coreRuntime from '@typetree/core';
 import * as pluginSdkRuntime from '@typetree/plugin-sdk';
 
 export const TYPETREE_RUNTIME_GLOBAL = '__TYPETREE_RUNTIME__' as const;
+export const TYPETREE_BRIDGE_VERSION = '2.0.0-alpha.1' as const;
 
 export interface TypeTreeRuntimeBridge {
   readonly version: string;
@@ -55,7 +56,7 @@ export function ensureDefaultRuntimeBridge(): TypeTreeRuntimeBridge {
     return existing;
   }
   installTypeTreeRuntimeBridge({
-    version: '2.0.0-alpha.0',
+    version: TYPETREE_BRIDGE_VERSION,
     kernel: kernelRuntime,
     core: coreRuntime,
     pluginSdk: pluginSdkRuntime,

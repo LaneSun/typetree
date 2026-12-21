@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
@@ -6,8 +7,26 @@ import { defineConfig } from 'vite';
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../..');
 
+function readRootPackageVersion(): string {
+  try {
+    const raw = readFileSync(resolve(repoRoot, 'package.json'), 'utf8');
+    const parsed = JSON.parse(raw) as { readonly version?: unknown };
+    if (typeof parsed.version === 'string' && parsed.version.length > 0) {
+      return parsed.version;
+    }
+  } catch {
+    // Fall back to the release default if package.json cannot be read.
+  }
+  return '2.0.0-alpha.1';
+}
+
+const rootPackageVersion = readRootPackageVersion();
+
 export default defineConfig({
   base: process.env.VITE_BASE_PATH || './',
+  define: {
+    __TYPETREE_VERSION__: JSON.stringify(rootPackageVersion),
+  },
   plugins: [svelte()],
   resolve: {
     alias: [
@@ -42,6 +61,10 @@ export default defineConfig({
       {
         find: /^@typetree\/worker-engine$/,
         replacement: resolve(repoRoot, 'packages/worker-engine/src/index.ts'),
+      },
+      {
+        find: '@typetree/node-host/ipc-protocol',
+        replacement: resolve(repoRoot, 'packages/node-host/src/ipc-protocol.ts'),
       },
       {
         find: /^@typetree\/plugin-sdk$/,

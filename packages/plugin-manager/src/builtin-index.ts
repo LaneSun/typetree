@@ -1,6 +1,8 @@
+import { TYPETREE_BRIDGE_VERSION } from './bridge.js';
 import type { PluginIndexDocument } from './schema.js';
 
 export const BUILTIN_OFFICIAL_INDEX_URL = 'builtin://official' as const;
+export const BUILTIN_DEV_INDEX_URL = 'builtin://dev' as const;
 
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === 'object') {
@@ -21,7 +23,7 @@ export const OFFICIAL_BUILTIN_INDEX: PluginIndexDocument = deepFreeze<PluginInde
     {
       id: '@typetree/plugin-csv',
       name: 'CSV / TSV DataTable Codec',
-      version: '2.0.0-alpha.0',
+      version: TYPETREE_BRIDGE_VERSION,
       description:
         'Import, inspect, and export CSV / TSV tabular data in TypeTree.',
       entry: 'builtin://@typetree/plugin-csv',
@@ -30,6 +32,7 @@ export const OFFICIAL_BUILTIN_INDEX: PluginIndexDocument = deepFreeze<PluginInde
         codecs: ['csv', 'tsv'],
         commands: ['csv.importCsv', 'csv.exportCsv', 'csv.exportTsv'],
         statusItems: ['csv.delimiter'],
+        fileExtensions: ['.csv', '.tsv'],
       },
       builtin: true,
       featured: true,
@@ -37,13 +40,13 @@ export const OFFICIAL_BUILTIN_INDEX: PluginIndexDocument = deepFreeze<PluginInde
         kind: 'index',
         indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
         pluginId: '@typetree/plugin-csv',
-        version: '2.0.0-alpha.0',
+        version: TYPETREE_BRIDGE_VERSION,
       },
     },
     {
       id: '@typetree/plugin-inspector-extras',
       name: 'Smart Value Inspector & Decoders',
-      version: '2.0.0-alpha.0',
+      version: TYPETREE_BRIDGE_VERSION,
       description:
         'Additional smart value inspection panels and decoding transforms for JWT, Base64, Unix timestamps, and colors.',
       entry: 'builtin://@typetree/plugin-inspector-extras',
@@ -58,13 +61,13 @@ export const OFFICIAL_BUILTIN_INDEX: PluginIndexDocument = deepFreeze<PluginInde
         kind: 'index',
         indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
         pluginId: '@typetree/plugin-inspector-extras',
-        version: '2.0.0-alpha.0',
+        version: TYPETREE_BRIDGE_VERSION,
       },
     },
     {
       id: '@typetree/plugin-json-stats',
       name: 'Document Topology & Stats Analyzer',
-      version: '2.0.0-alpha.0',
+      version: TYPETREE_BRIDGE_VERSION,
       description:
         'Analyze document topology with summary statistics and audit panels.',
       entry: 'builtin://@typetree/plugin-json-stats',
@@ -79,13 +82,22 @@ export const OFFICIAL_BUILTIN_INDEX: PluginIndexDocument = deepFreeze<PluginInde
         kind: 'index',
         indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
         pluginId: '@typetree/plugin-json-stats',
-        version: '2.0.0-alpha.0',
+        version: TYPETREE_BRIDGE_VERSION,
       },
     },
+  ],
+});
+
+export const DEV_BUILTIN_INDEX: PluginIndexDocument = deepFreeze<PluginIndexDocument>({
+  schemaVersion: 1,
+  name: 'TypeTree Development Plugin Index',
+  url: BUILTIN_DEV_INDEX_URL,
+  updatedAt: '2026-01-01T00:00:00.000Z',
+  plugins: [
     {
       id: '@typetree/plugin-dev-fixtures',
       name: 'Dev Fixtures & Stress Benchmarks',
-      version: '2.0.0-alpha.0',
+      version: TYPETREE_BRIDGE_VERSION,
       description:
         'Optional sample datasets, 5k/20k stress benchmarks, and frame-timing HUD for development and QA',
       entry: 'builtin://@typetree/plugin-dev-fixtures',
@@ -107,9 +119,9 @@ export const OFFICIAL_BUILTIN_INDEX: PluginIndexDocument = deepFreeze<PluginInde
       featured: false,
       source: {
         kind: 'index',
-        indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
+        indexUrl: BUILTIN_DEV_INDEX_URL,
         pluginId: '@typetree/plugin-dev-fixtures',
-        version: '2.0.0-alpha.0',
+        version: TYPETREE_BRIDGE_VERSION,
       },
     },
   ],

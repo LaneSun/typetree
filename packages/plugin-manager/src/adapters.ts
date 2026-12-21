@@ -1,5 +1,10 @@
 import type { ExtensionDefinition } from '@typetree/plugin-sdk';
-import { BUILTIN_OFFICIAL_INDEX_URL, OFFICIAL_BUILTIN_INDEX } from './builtin-index.js';
+import {
+  BUILTIN_DEV_INDEX_URL,
+  BUILTIN_OFFICIAL_INDEX_URL,
+  DEV_BUILTIN_INDEX,
+  OFFICIAL_BUILTIN_INDEX,
+} from './builtin-index.js';
 import { loadEsmFromCode, normalizePluginModule } from './esm-loader.js';
 import type {
   InstalledPluginRecord,
@@ -400,6 +405,9 @@ export function createWebPluginHostAdapter(
   async function fetchIndex(url: string): Promise<PluginIndexDocument> {
     if (url === BUILTIN_OFFICIAL_INDEX_URL) {
       return OFFICIAL_BUILTIN_INDEX;
+    }
+    if (url === BUILTIN_DEV_INDEX_URL) {
+      return DEV_BUILTIN_INDEX;
     }
     let response: Response;
     try {

@@ -2,6 +2,7 @@ export {
   default as TableToolbar,
   type TableColumnOption,
   type TableExportFormat,
+  type TableExporterOption,
   type TableToolbarSort,
 } from './TableToolbar.svelte';
 
@@ -28,7 +29,6 @@ export {
   type SettingsModalValues,
 } from './SettingsModal.svelte';
 
-export { default as PluginManagerModal } from './PluginManagerModal.svelte';
 
 export { default as JsTransformModal } from './JsTransformModal.svelte';
 

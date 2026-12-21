@@ -14,6 +14,18 @@ export {
 export {
   createMonacoSourcePane,
   type MonacoCursorPosition,
+  type MonacoDiagnosticMarker,
   type MonacoSourcePane,
   type MonacoSourcePaneOptions,
 } from './monaco-source-pane.js';
+
+export {
+  registerMonacoLanguageContributions,
+  registerMonacoLanguages,
+  type MonacoApi,
+  type MonacoLanguageConfiguration,
+  type MonacoLanguageMonarchTokensProvider,
+  type MonacoLanguageRegistration,
+  type MonacoLanguageRegistrationDisposer,
+  type MonacoLanguageRuntime,
+} from './monaco-languages.js';

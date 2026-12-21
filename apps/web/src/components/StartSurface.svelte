@@ -2,11 +2,14 @@
   import type { IconName } from '@typetree/ui-shell';
   import { renderIconSvg } from '@typetree/ui-shell';
   import type { RecentFileEntry } from '../workspace/index.js';
+  import { formatShortcutForPlatform } from '../workspace/shortcuts-catalog.js';
   import { appLogoUrl } from '../assets/app-logo.js';
 
   interface Props {
     recentFiles: readonly RecentFileEntry[];
     locale?: string;
+    supportedExtensions?: readonly string[];
+    isMac?: boolean;
     onNewDocument: () => void;
     onOpenFile: () => void;
     onNewFromClipboard: () => void;
@@ -19,6 +22,8 @@
   let {
     recentFiles,
     locale,
+    supportedExtensions = [],
+    isMac,
     onNewDocument,
     onOpenFile,
     onNewFromClipboard,
@@ -29,6 +34,54 @@
   }: Props = $props();
 
   const isEn = $derived((locale ?? 'zh-CN').toLowerCase().startsWith('en'));
+
+  const normalizedExtensions = $derived.by((): readonly string[] => {
+    const result: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of supportedExtensions) {
+      const ext = String(raw).trim().toLowerCase();
+      if (ext.length === 0) continue;
+      const withDot = ext.startsWith('.') ? ext : `.${ext}`;
+      if (seen.has(withDot)) continue;
+      seen.add(withDot);
+      result.push(withDot);
+    }
+    return result;
+  });
+
+  const dropHintText = $derived.by((): string => {
+    const extensions = normalizedExtensions;
+    if (extensions.length === 0) {
+      return isEn
+        ? 'Drop files anywhere — or click to browse'
+        : '拖拽文件到窗口任意位置，或点击选择文件';
+    }
+    const first = extensions[0] ?? '';
+    const second = extensions[1] ?? '';
+    const last = extensions[extensions.length - 1] ?? '';
+    let listed: string;
+    if (extensions.length === 1) {
+      listed = first;
+    } else if (extensions.length === 2) {
+      listed = isEn ? `${first} or ${second}` : `${first} 或 ${second}`;
+    } else {
+      const head = extensions.slice(0, -1).join(isEn ? ', ' : '、');
+      listed = isEn ? `${head}, or ${last}` : `${head} 或 ${last}`;
+    }
+    return isEn
+      ? `Drop ${listed} files anywhere — or click to browse`
+      : `拖拽 ${listed} 文件到窗口任意位置，或点击选择文件`;
+  });
+
+  const newDocumentShortcut = $derived(
+    formatShortcutForPlatform('Ctrl+Alt+N', isMac),
+  );
+  const openFileShortcut = $derived(
+    formatShortcutForPlatform('Ctrl+O', isMac),
+  );
+  const newFromClipboardShortcut = $derived(
+    formatShortcutForPlatform('Ctrl+Shift+V', isMac),
+  );
 
   function formatBytes(byteSize: number): string {
     if (!Number.isFinite(byteSize) || byteSize < 0) return '0 B';
@@ -62,9 +115,7 @@
       <div class="tt-ss-heading">
         <h1 class="tt-ss-title">TypeTree</h1>
         <p class="tt-ss-subtitle">
-          {isEn
-            ? 'Structured JSON & Data Workbench'
-            : '结构化 JSON 与数据工作台'}
+          {isEn ? 'Structured Data Workbench' : '结构化数据工作台'}
         </p>
       </div>
     </header>
@@ -81,7 +132,7 @@
         <span class="tt-ss-action-label">
           {isEn ? 'New JSON Document' : '新建 JSON 文档'}
         </span>
-        <kbd class="tt-ss-kbd">Ctrl+Alt+N</kbd>
+        <kbd class="tt-ss-kbd">{newDocumentShortcut}</kbd>
       </button>
 
       <button type="button" class="tt-ss-action" onclick={onOpenFile}>
@@ -91,7 +142,7 @@
         <span class="tt-ss-action-label">
           {isEn ? 'Open File…' : '打开文件…'}
         </span>
-        <kbd class="tt-ss-kbd">Ctrl+O</kbd>
+        <kbd class="tt-ss-kbd">{openFileShortcut}</kbd>
       </button>
 
       <button type="button" class="tt-ss-action" onclick={onNewFromClipboard}>
@@ -101,7 +152,7 @@
         <span class="tt-ss-action-label">
           {isEn ? 'New from Clipboard' : '从剪贴板新建'}
         </span>
-        <kbd class="tt-ss-kbd">Ctrl+Shift+V</kbd>
+        <kbd class="tt-ss-kbd">{newFromClipboardShortcut}</kbd>
       </button>
     </div>
 
@@ -113,11 +164,7 @@
       <span class="tt-ss-drop-icon" aria-hidden="true">
         {@html icon('upload', 12)}
       </span>
-      <span>
-        {isEn
-          ? 'Drop .json, .jsonc, .csv, or .tsv files anywhere — or click to browse'
-          : '拖拽 .json、.jsonc、.csv 或 .tsv 文件到窗口任意位置，或点击选择文件'}
-      </span>
+      <span>{dropHintText}</span>
     </button>
 
     {#if recentFiles.length > 0}
@@ -178,9 +225,7 @@
         class="tt-ss-footer-link"
         onclick={onOpenExtensions}
       >
-        {isEn
-          ? 'Need sample datasets or stress benchmarks? Enable Dev Fixtures in Extensions →'
-          : '需要示例数据或压测工具？可在扩展中启用开发夹具 →'}
+        {isEn ? 'Manage Extensions →' : '浏览格式与功能扩展 →'}
       </button>
     </footer>
   </div>

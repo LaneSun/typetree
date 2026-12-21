@@ -46,6 +46,7 @@ export const FLAG_HAS_DUP_KEY = 1 << 10;
 export const FLAG_LAZY = 1 << 11;
 export const FLAG_HAS_ERROR = 1 << 12;
 export const FLAG_IS_KEY = 1 << 13;
+export const FLAG_AUX_RAW = 1 << 14;
 export const FLAG_TOMBSTONE = 1 << 15;
 export const META_FLAGS_MASK = 0x0000_ff00;
 

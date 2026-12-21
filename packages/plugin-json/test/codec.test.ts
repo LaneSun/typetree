@@ -1050,6 +1050,12 @@ describe('jsonCodecPlugin contract', () => {
     expect(
       decode(jsonCodecPlugin.formatDocument!(reader, { indent: 0 })),
     ).toBe('{"a":1,"b":2}');
+    expect(decode(jsonCodecPlugin.encode!(reader, { indent: 4 }))).toBe(
+      '{\n    "a": 1,\n    "b": 2\n}',
+    );
+    expect(
+      decode(jsonCodecPlugin.encode!(reader, { preserveTrivia: true })),
+    ).toBe(source);
 
     const pairA = findPair(store.reader, rootId, 'a');
     dispatchScalar(store, pairA.valueId, '9');
@@ -1060,5 +1066,38 @@ describe('jsonCodecPlugin contract', () => {
         }),
       ),
     ).toBe('{\n  // keep\n  "a": 9,\n  "b": 2\n}');
+  });
+
+  it('exposes byte-first metadata, resolveFileInfo, and encode', () => {
+    expect(jsonCodecPlugin.binary).toBe(false);
+    expect(jsonCodecPlugin.defaultViewMode).toBe('tree');
+    expect(jsonCodecPlugin.resolveFileInfo?.('config.jsonc')).toEqual({
+      formatLabel: 'JSONC',
+      editorLanguage: 'jsonc',
+      mimeType: 'application/json',
+    });
+    expect(jsonCodecPlugin.resolveFileInfo?.('DATA.JSONC')).toEqual({
+      formatLabel: 'JSONC',
+      editorLanguage: 'jsonc',
+      mimeType: 'application/json',
+    });
+    expect(jsonCodecPlugin.resolveFileInfo?.('data.json')).toEqual({
+      formatLabel: 'JSON',
+      editorLanguage: 'json',
+      mimeType: 'application/json',
+    });
+    expect(jsonCodecPlugin.resolveFileInfo?.('data.geojson')).toEqual({
+      formatLabel: 'JSON',
+      editorLanguage: 'json',
+      mimeType: 'application/json',
+    });
+
+    const { reader } = parseText('{\n  "a": 1\n}');
+    expect(decode(jsonCodecPlugin.encode!(reader, { indent: 0 }))).toBe(
+      '{"a":1}',
+    );
+    expect(
+      decode(jsonCodecPlugin.encode!(reader, { preserveTrivia: true })),
+    ).toBe('{\n  "a": 1\n}');
   });
 });

@@ -1,5 +1,4 @@
-:root,
-.tt-viewport-host {
+:where(:root, .tt-viewport-host) {
   --tt-radius: 0px;
   --border-radius: var(--tt-radius);
   --tt-micro-gutter: 1px;
@@ -8,24 +7,24 @@
   --tt-font-size: 12px;
   --tt-line-height: 18px;
 
-  /* Dark mode (default) */
+  /* Dark mode (default), aligned with @typetree/ui-shell tokens.css */
   --c-bg: oklch(0.22 0 0);
   --tt-bg: oklch(0.22 0 0);
   --tt-bg-sunken: oklch(0.19 0 0);
   --tt-bg-elevated: oklch(0.25 0 0);
-  --tt-border: oklch(0.30 0 0);
-  --tt-border-strong: oklch(0.38 0 0);
-  --c-b: oklch(0.30 0 0);
+  --tt-border: oklch(0.28 0 0);
+  --tt-border-strong: oklch(0.37 0 0);
+  --c-b: oklch(0.28 0 0);
   --c-fg: oklch(0.78 0 0);
   --tt-fg: oklch(0.78 0 0);
-  --tt-fg-bright: oklch(0.92 0 0);
-  --tt-fg-muted: oklch(0.56 0 0);
-  --tt-selection: oklch(0.68 0.16 240);
-  --tt-accent: var(--tt-selection);
-  --tt-selection-fill: oklch(0.62 0.16 240 / 0.22);
-  --tt-cursor-accent: oklch(0.74 0.20 240);
-  --tt-search-highlight: oklch(0.78 0.15 85 / 0.28);
-  --tt-search-active: oklch(0.80 0.19 75 / 0.55);
+  --tt-fg-bright: oklch(0.95 0 0);
+  --tt-fg-muted: oklch(0.54 0 0);
+  --tt-selection: oklch(0.58 0.14 240);
+  --tt-accent: var(--tt-cursor-accent);
+  --tt-selection-fill: oklch(0.58 0.14 240 / 0.22);
+  --tt-cursor-accent: oklch(0.66 0.18 240);
+  --tt-search-highlight: oklch(0.68 0.14 82 / 0.28);
+  --tt-search-active: oklch(0.72 0.17 82 / 0.52);
   --tt-comment-fg: oklch(0.62 0.032 165);
   --tt-comment-sigil: oklch(0.48 0.028 165);
   --tt-comment-bg: oklch(0.205 0.006 165);
@@ -35,25 +34,25 @@
 }
 
 @media (prefers-color-scheme: light) {
-  :root,
-  .tt-viewport-host {
-    /* Light mode */
-    --c-bg: oklch(0.985 0 0);
-    --tt-bg: oklch(0.985 0 0);
-    --tt-bg-sunken: oklch(0.945 0 0);
-    --tt-bg-elevated: oklch(0.995 0 0);
-    --tt-border: oklch(0.78 0 0);
-    --tt-border-strong: oklch(0.58 0 0);
-    --c-b: oklch(0.78 0 0);
+  :where(:root, .tt-viewport-host) {
+    /* Light mode, aligned with @typetree/ui-shell tokens.css */
+    --c-bg: oklch(0.99 0 0);
+    --tt-bg: oklch(0.99 0 0);
+    --tt-bg-sunken: oklch(0.935 0 0);
+    --tt-bg-elevated: oklch(0.96 0 0);
+    --tt-border: oklch(0.80 0 0);
+    --tt-border-strong: oklch(0.62 0 0);
+    --c-b: oklch(0.80 0 0);
     --c-fg: oklch(0.22 0 0);
     --tt-fg: oklch(0.22 0 0);
     --tt-fg-bright: oklch(0.10 0 0);
     --tt-fg-muted: oklch(0.45 0 0);
     --tt-selection: oklch(0.48 0.17 250);
+    --tt-accent: oklch(0.48 0.17 250);
     --tt-selection-fill: oklch(0.48 0.17 250 / 0.18);
     --tt-cursor-accent: oklch(0.46 0.19 250);
-    --tt-search-highlight: oklch(0.82 0.16 85 / 0.35);
-    --tt-search-active: oklch(0.74 0.20 75 / 0.55);
+    --tt-search-highlight: oklch(0.53 0.14 82 / 0.28);
+    --tt-search-active: oklch(0.49 0.17 82 / 0.52);
     --tt-comment-fg: oklch(0.46 0.038 165);
     --tt-comment-sigil: oklch(0.60 0.028 165);
     --tt-comment-bg: oklch(0.962 0.006 165);
@@ -63,26 +62,25 @@
   }
 }
 
-[data-theme='dark'],
-.tt-viewport-host[data-theme='dark'],
-[data-theme='dark'] .tt-viewport-host {
-  /* Explicit dark mode override */
+:where([data-theme='dark'], .tt-viewport-host[data-theme='dark'], [data-theme='dark'] .tt-viewport-host) {
+  /* Explicit dark mode override, aligned with @typetree/ui-shell tokens.css */
   --c-bg: oklch(0.22 0 0);
   --tt-bg: oklch(0.22 0 0);
   --tt-bg-sunken: oklch(0.19 0 0);
   --tt-bg-elevated: oklch(0.25 0 0);
-  --tt-border: oklch(0.30 0 0);
-  --tt-border-strong: oklch(0.38 0 0);
-  --c-b: oklch(0.30 0 0);
+  --tt-border: oklch(0.28 0 0);
+  --tt-border-strong: oklch(0.37 0 0);
+  --c-b: oklch(0.28 0 0);
   --c-fg: oklch(0.78 0 0);
   --tt-fg: oklch(0.78 0 0);
-  --tt-fg-bright: oklch(0.92 0 0);
-  --tt-fg-muted: oklch(0.56 0 0);
-  --tt-selection: oklch(0.68 0.16 240);
-  --tt-selection-fill: oklch(0.62 0.16 240 / 0.22);
-  --tt-cursor-accent: oklch(0.74 0.20 240);
-  --tt-search-highlight: oklch(0.78 0.15 85 / 0.28);
-  --tt-search-active: oklch(0.80 0.19 75 / 0.55);
+  --tt-fg-bright: oklch(0.95 0 0);
+  --tt-fg-muted: oklch(0.54 0 0);
+  --tt-selection: oklch(0.58 0.14 240);
+  --tt-accent: var(--tt-cursor-accent);
+  --tt-selection-fill: oklch(0.58 0.14 240 / 0.22);
+  --tt-cursor-accent: oklch(0.66 0.18 240);
+  --tt-search-highlight: oklch(0.68 0.14 82 / 0.28);
+  --tt-search-active: oklch(0.72 0.17 82 / 0.52);
   --tt-comment-fg: oklch(0.62 0.032 165);
   --tt-comment-sigil: oklch(0.48 0.028 165);
   --tt-comment-bg: oklch(0.205 0.006 165);
@@ -91,26 +89,25 @@
   --tt-comment-marker: oklch(0.66 0.09 165);
 }
 
-[data-theme='light'],
-.tt-viewport-host[data-theme='light'],
-[data-theme='light'] .tt-viewport-host {
-  /* Explicit light mode override */
-  --c-bg: oklch(0.985 0 0);
-  --tt-bg: oklch(0.985 0 0);
-  --tt-bg-sunken: oklch(0.945 0 0);
-  --tt-bg-elevated: oklch(0.995 0 0);
-  --tt-border: oklch(0.78 0 0);
-  --tt-border-strong: oklch(0.58 0 0);
-  --c-b: oklch(0.78 0 0);
+:where([data-theme='light'], .tt-viewport-host[data-theme='light'], [data-theme='light'] .tt-viewport-host) {
+  /* Explicit light mode override, aligned with @typetree/ui-shell tokens.css */
+  --c-bg: oklch(0.99 0 0);
+  --tt-bg: oklch(0.99 0 0);
+  --tt-bg-sunken: oklch(0.935 0 0);
+  --tt-bg-elevated: oklch(0.96 0 0);
+  --tt-border: oklch(0.80 0 0);
+  --tt-border-strong: oklch(0.62 0 0);
+  --c-b: oklch(0.80 0 0);
   --c-fg: oklch(0.22 0 0);
   --tt-fg: oklch(0.22 0 0);
   --tt-fg-bright: oklch(0.10 0 0);
   --tt-fg-muted: oklch(0.45 0 0);
   --tt-selection: oklch(0.48 0.17 250);
+  --tt-accent: oklch(0.48 0.17 250);
   --tt-selection-fill: oklch(0.48 0.17 250 / 0.18);
   --tt-cursor-accent: oklch(0.46 0.19 250);
-  --tt-search-highlight: oklch(0.82 0.16 85 / 0.35);
-  --tt-search-active: oklch(0.74 0.20 75 / 0.55);
+  --tt-search-highlight: oklch(0.53 0.14 82 / 0.28);
+  --tt-search-active: oklch(0.49 0.17 82 / 0.52);
   --tt-comment-fg: oklch(0.46 0.038 165);
   --tt-comment-sigil: oklch(0.60 0.028 165);
   --tt-comment-bg: oklch(0.962 0.006 165);

@@ -186,10 +186,10 @@ function defineRowProperty(
   });
 }
 
-export function exportTableToJson(
+function collectExportRows(
   reader: DocReader,
   tableMeta: DataTableMeta,
-): string {
+): Record<string, unknown>[] {
   const columns = getVisibleColumns(tableMeta);
   const rows: Record<string, unknown>[] = [];
 
@@ -232,6 +232,24 @@ export function exportTableToJson(
     }
     rows.push(row);
   }
+  return rows;
+}
 
-  return stringifyJsonValueLossless(rows, 2);
+export function exportTableToJson(
+  reader: DocReader,
+  tableMeta: DataTableMeta,
+): string {
+  return stringifyJsonValueLossless(
+    collectExportRows(reader, tableMeta),
+    2,
+  );
+}
+
+export function exportTableToNdjson(
+  reader: DocReader,
+  tableMeta: DataTableMeta,
+): string {
+  return collectExportRows(reader, tableMeta)
+    .map((row) => stringifyJsonValueLossless(row))
+    .join('\n');
 }

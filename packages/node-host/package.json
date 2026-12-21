@@ -6,6 +6,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./ipc-protocol": {
+      "types": "./dist/ipc-protocol.d.ts",
+      "import": "./dist/ipc-protocol.js"
     }
   },
   "scripts": {

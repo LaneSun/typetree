@@ -1,16 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   attachWindowFileDrop,
+  buildFileFiltersFromCodecs,
   buildShortcutsCatalog,
   createElectronPlatformHost,
   createRecentFilesStore,
   createWebPlatformHost,
   createWorkspaceSessionStore,
+  decodeTextBytesWithBom,
+  detectTextBom,
   extractBasename,
   formatShortcutForPlatform,
   getDefaultWorkbenchLayout,
   getWindowTypeTreeHost,
   getWorkbenchShortcuts,
+  isBinaryFile,
   loadWorkbenchLayout,
   MAX_SESSION_SOURCE_CHARS,
   openFilesFromHostPaths,
@@ -19,6 +23,7 @@ import {
   saveFileWithPicker,
   saveWorkbenchLayout,
   WORKBENCH_LAYOUT_STORAGE_KEY,
+  type CodecFilterDescriptor,
   type PersistedTabSnapshot,
   type PersistedWorkbenchLayout,
   type PlatformHost,
@@ -1002,5 +1007,164 @@ describe('Workspace persistence extensions', () => {
       (entry) => entry.keys === 'e / )' && entry.group === 'Editing',
     );
     expect(winExtract).toBeDefined();
+  });
+});
+
+function utf16BytesWithBom(text: string, littleEndian: boolean): Uint8Array {
+  const out = new Uint8Array(2 + text.length * 2);
+  out[0] = littleEndian ? 0xff : 0xfe;
+  out[1] = littleEndian ? 0xfe : 0xff;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const offset = 2 + i * 2;
+    out[offset] = littleEndian ? code & 0xff : (code >>> 8) & 0xff;
+    out[offset + 1] = littleEndian ? (code >>> 8) & 0xff : code & 0xff;
+  }
+  return out;
+}
+
+function utf32BytesWithBom(text: string, littleEndian: boolean): Uint8Array {
+  const codePoints = [...text].map((char) => char.codePointAt(0)!);
+  const out = new Uint8Array(4 + codePoints.length * 4);
+  if (littleEndian) {
+    out.set([0xff, 0xfe, 0x00, 0x00]);
+  } else {
+    out.set([0x00, 0x00, 0xfe, 0xff]);
+  }
+  for (let i = 0; i < codePoints.length; i++) {
+    const codePoint = codePoints[i]!;
+    const offset = 4 + i * 4;
+    if (littleEndian) {
+      out[offset] = codePoint & 0xff;
+      out[offset + 1] = (codePoint >>> 8) & 0xff;
+      out[offset + 2] = (codePoint >>> 16) & 0xff;
+      out[offset + 3] = (codePoint >>> 24) & 0xff;
+    } else {
+      out[offset] = (codePoint >>> 24) & 0xff;
+      out[offset + 1] = (codePoint >>> 16) & 0xff;
+      out[offset + 2] = (codePoint >>> 8) & 0xff;
+      out[offset + 3] = codePoint & 0xff;
+    }
+  }
+  return out;
+}
+
+describe('Wave 1A file-io SSOT contracts', () => {
+  const jsonDescriptor: CodecFilterDescriptor = {
+    id: 'json',
+    name: 'JSON',
+    extensions: ['.json', '.jsonc'],
+    mimeTypes: ['application/json'],
+  };
+  const csvDescriptor: CodecFilterDescriptor = {
+    id: 'csv',
+    name: 'CSV / TSV',
+    extensions: ['.csv', '.tsv'],
+    mimeTypes: ['text/csv'],
+  };
+
+  it('builds file filters dynamically from codec descriptors', () => {
+    const jsonOnly = buildFileFiltersFromCodecs([jsonDescriptor], 'en-US');
+    expect(jsonOnly.supportedExtensions).toEqual(['.json', '.jsonc']);
+    expect(jsonOnly.inputAccept).toBe('.json,.jsonc');
+    expect(jsonOnly.desktopOpenFilters).toEqual([
+      { name: 'Supported Files', extensions: ['json', 'jsonc'] },
+      { name: 'JSON', extensions: ['json', 'jsonc'] },
+      { name: 'All Files', extensions: ['*'] },
+    ]);
+    expect(JSON.stringify(jsonOnly)).not.toMatch(/csv|tsv/i);
+
+    const withCsv = buildFileFiltersFromCodecs(
+      [jsonDescriptor, csvDescriptor],
+      'en-US',
+    );
+    expect(withCsv.supportedExtensions).toEqual([
+      '.json',
+      '.jsonc',
+      '.csv',
+      '.tsv',
+    ]);
+    expect(withCsv.inputAccept).toContain('.csv');
+    expect(withCsv.inputAccept).toContain('.tsv');
+    expect(
+      withCsv.desktopOpenFilters.some((filter) =>
+        filter.extensions.includes('csv'),
+      ),
+    ).toBe(true);
+    expect(
+      withCsv.desktopSaveFilters.some((filter) =>
+        filter.extensions.includes('tsv'),
+      ),
+    ).toBe(true);
+    expect(withCsv.resolveMimeType('sales.CSV')).toBe('text/csv');
+
+    const empty = buildFileFiltersFromCodecs([], 'en-US');
+    expect(empty.supportedExtensions).toEqual([]);
+    expect(empty.inputAccept).toBe('');
+    expect(empty.pickerTypes).toEqual([]);
+    expect(empty.desktopOpenFilters).toEqual([
+      { name: 'All Files', extensions: ['*'] },
+    ]);
+    expect(empty.desktopSaveFilters).toEqual([
+      { name: 'All Files', extensions: ['*'] },
+    ]);
+    expect(JSON.stringify(empty)).not.toMatch(/json|csv|tsv/i);
+    expect(empty.resolveMimeType('sample.json')).toBe(
+      'text/plain;charset=utf-8',
+    );
+    expect(empty.resolveMimeType('sales.csv')).toBe(
+      'text/plain;charset=utf-8',
+    );
+  });
+
+  it('detects and decodes UTF-8, UTF-16 and UTF-32 BOM byte orderings', () => {
+    const text = '{"city":"東京"}';
+    const expectedUtf8 = Array.from(bytesOf(text));
+
+    const utf8Bom = new Uint8Array([
+      0xef,
+      0xbb,
+      0xbf,
+      ...bytesOf(text),
+    ]);
+    expect(detectTextBom(utf8Bom)).toBe('utf-8');
+    const decodedUtf8 = decodeTextBytesWithBom(utf8Bom);
+    expect(decodedUtf8.encoding).toBe('utf-8');
+    expect(decodedUtf8.text).toBe(text);
+    expect(decodedUtf8.utf8Bytes).toBe(utf8Bom);
+
+    const cases: readonly (readonly [
+      'utf-16le' | 'utf-16be' | 'utf-32le' | 'utf-32be',
+      Uint8Array,
+    ])[] = [
+      ['utf-16le', utf16BytesWithBom(text, true)],
+      ['utf-16be', utf16BytesWithBom(text, false)],
+      ['utf-32le', utf32BytesWithBom(text, true)],
+      ['utf-32be', utf32BytesWithBom(text, false)],
+    ];
+    for (const [encoding, bytes] of cases) {
+      expect(detectTextBom(bytes)).toBe(encoding);
+      const decoded = decodeTextBytesWithBom(bytes);
+      expect(decoded.encoding, encoding).toBe(encoding);
+      expect(decoded.text, encoding).toBe(text);
+      expect(Array.from(decoded.utf8Bytes), encoding).toEqual(expectedUtf8);
+    }
+
+    expect(detectTextBom(bytesOf('plain'))).toBeNull();
+    const plain = decodeTextBytesWithBom(bytesOf('plain'));
+    expect(plain.encoding).toBe('utf-8');
+    expect(plain.text).toBe('plain');
+  });
+
+  it('respects BOMs and binary codec extension opt-ins in isBinaryFile', () => {
+    const utf16Json = utf16BytesWithBom('{"a":1}', true);
+    expect(Array.from(utf16Json.subarray(2))).toContain(0);
+    expect(isBinaryFile('data.json', utf16Json)).toBe(false);
+
+    const parquetBytes = bytesOf('PAR1-not-text');
+    expect(isBinaryFile('data.parquet', parquetBytes)).toBe(true);
+    expect(
+      isBinaryFile('data.parquet', parquetBytes, new Set(['.parquet'])),
+    ).toBe(false);
   });
 });

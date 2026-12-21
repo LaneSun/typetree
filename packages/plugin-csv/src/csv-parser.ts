@@ -9,11 +9,19 @@ import type { CodecDiagnostic } from '@typetree/plugin-sdk';
 
 export type CsvDelimiter = ',' | '\t' | ';';
 
+export interface CsvByteSpan {
+  readonly start: number;
+  readonly end: number;
+}
+
 export interface CsvParseRowsResult {
   readonly headers: readonly string[];
   readonly rows: readonly (readonly string[])[];
   readonly delimiter: string;
   readonly diagnostics: readonly CodecDiagnostic[];
+  readonly headerSpans: readonly CsvByteSpan[];
+  readonly rowSpans: readonly CsvByteSpan[];
+  readonly cellSpans: readonly (readonly CsvByteSpan[])[];
 }
 
 export interface InferredCsvCell {
@@ -40,30 +48,6 @@ function utf8CodePointBytes(codePoint: number): number {
   if (codePoint < 0x800) return 2;
   if (codePoint < 0x10000) return 3;
   return 4;
-}
-
-/** Maps every UTF-16 index of `text` to its UTF-8 byte offset. */
-function buildByteOffsets(text: string): Uint32Array {
-  const offsets = new Uint32Array(text.length + 1);
-  let byteOffset = 0;
-  let i = 0;
-  while (i < text.length) {
-    offsets[i] = byteOffset;
-    const code = text.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        offsets[i + 1] = byteOffset;
-        byteOffset += 4;
-        i += 2;
-        continue;
-      }
-    }
-    byteOffset += utf8CodePointBytes(code);
-    i += 1;
-  }
-  offsets[text.length] = byteOffset;
-  return offsets;
 }
 
 export function detectDelimiter(text: string): ',' | '\t' | ';' {
@@ -184,13 +168,35 @@ export function parseCsvRows(
   input: string,
   delimiter?: string,
 ): CsvParseRowsResult {
-  const text = stripBom(input);
-  const offsets = buildByteOffsets(text);
-  const byteAt = (index: number): number => {
-    if (index <= 0) return 0;
-    if (index >= text.length) return offsets[text.length]!;
-    return offsets[index]!;
+  const hasBom = input.charCodeAt(0) === 0xfeff;
+  const text = hasBom ? input.slice(1) : input;
+  const len = text.length;
+  let i = 0;
+  let bytePos = hasBom ? 3 : 0;
+
+  const unitBytes = (index: number): number => {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = index + 1 < len ? text.charCodeAt(index + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) return 4;
+      return 3;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      const prev = index > 0 ? text.charCodeAt(index - 1) : 0;
+      if (prev >= 0xd800 && prev <= 0xdbff) return 0;
+      return 3;
+    }
+    return utf8CodePointBytes(code);
   };
+
+  const advance = (count: number): void => {
+    const target = i + count;
+    while (i < target) {
+      bytePos += unitBytes(i);
+      i += 1;
+    }
+  };
+
   const resolvedDelimiter =
     delimiter !== undefined && delimiter.length === 1
       ? delimiter
@@ -203,60 +209,62 @@ export function parseCsvRows(
       rows: [],
       delimiter: resolvedDelimiter,
       diagnostics,
+      headerSpans: [],
+      rowSpans: [],
+      cellSpans: [],
     };
   }
 
   const records: ParsedRecord[] = [];
-  let i = 0;
-  const len = text.length;
 
   let fields: string[] = [];
   let fieldSpans: FieldSpan[] = [];
   let fieldChars: string[] = [];
-  let fieldStart = 0;
+  let fieldStartByte = bytePos;
   let fieldStarted = false;
   let inQuotes = false;
   let afterClosingQuote = false;
-  let quoteOpenIndex = -1;
-  let trailingStart = -1;
-  let recordStart = 0;
+  let quoteOpenByte = -1;
+  let trailingStartByte = -1;
+  let recordStartByte = bytePos;
   let recordHasContent = false;
 
-  const emitTrailingWarning = (endIndex: number): void => {
-    if (trailingStart < 0) return;
+  const emitTrailingWarning = (endByte: number): void => {
+    if (trailingStartByte < 0) return;
     diagnostics.push({
       severity: 'warning',
       message: 'Unexpected characters after closing quote',
-      spanStart: byteAt(trailingStart),
-      spanEnd: byteAt(endIndex),
+      spanStart: trailingStartByte,
+      spanEnd: endByte,
       code: 'csv.trailing-chars',
     });
-    trailingStart = -1;
+    trailingStartByte = -1;
   };
 
-  const finalizeField = (endIndex: number): void => {
-    emitTrailingWarning(endIndex);
+  const finalizeField = (): void => {
+    const endByte = bytePos;
+    emitTrailingWarning(endByte);
     const value = fieldChars.join('');
     fields.push(value);
     fieldSpans.push({
       value,
-      start: fieldStart,
-      end: endIndex,
+      start: fieldStartByte,
+      end: endByte,
     });
     fieldChars = [];
     fieldStarted = false;
     afterClosingQuote = false;
     inQuotes = false;
-    quoteOpenIndex = -1;
-    trailingStart = -1;
+    quoteOpenByte = -1;
+    trailingStartByte = -1;
   };
 
-  const finalizeRecord = (endIndex: number): void => {
+  const finalizeRecord = (endByte: number): void => {
     records.push({
       fields,
       fieldSpans,
-      start: recordStart,
-      end: endIndex,
+      start: recordStartByte,
+      end: endByte,
     });
     fields = [];
     fieldSpans = [];
@@ -264,10 +272,10 @@ export function parseCsvRows(
     fieldStarted = false;
     afterClosingQuote = false;
     inQuotes = false;
-    quoteOpenIndex = -1;
-    trailingStart = -1;
+    quoteOpenByte = -1;
+    trailingStartByte = -1;
     recordHasContent = false;
-    recordStart = endIndex;
+    recordStartByte = bytePos;
   };
 
   while (i < len) {
@@ -279,17 +287,17 @@ export function parseCsvRows(
       if (ch === '"') {
         if (text[i + 1] === '"') {
           fieldChars.push('"');
-          i += 2;
+          advance(2);
           continue;
         }
         inQuotes = false;
         afterClosingQuote = true;
-        trailingStart = -1;
-        i += 1;
+        trailingStartByte = -1;
+        advance(1);
         continue;
       }
       fieldChars.push(ch);
-      i += 1;
+      advance(1);
       continue;
     }
 
@@ -298,68 +306,65 @@ export function parseCsvRows(
         inQuotes = true;
         fieldStarted = true;
         recordHasContent = true;
-        quoteOpenIndex = i;
-        i += 1;
+        quoteOpenByte = bytePos;
+        advance(1);
         continue;
       }
       recordHasContent = true;
       fieldStarted = true;
-      if (afterClosingQuote && trailingStart < 0) {
-        trailingStart = i;
+      if (afterClosingQuote && trailingStartByte < 0) {
+        trailingStartByte = bytePos;
       }
       fieldChars.push('"');
-      i += 1;
+      advance(1);
       continue;
     }
 
     if (ch === resolvedDelimiter) {
       recordHasContent = true;
-      finalizeField(i);
-      fieldStart = i + 1;
-      i += 1;
+      finalizeField();
+      advance(1);
+      fieldStartByte = bytePos;
       continue;
     }
 
     if (ch === '\r' || ch === '\n') {
       if (recordHasContent || fields.length > 0 || fieldStarted) {
-        finalizeField(i);
-        finalizeRecord(i);
-      } else {
-        recordStart = i;
-        fieldStart = i;
+        finalizeField();
+        finalizeRecord(bytePos);
       }
       if (ch === '\r' && text[i + 1] === '\n') {
-        i += 2;
+        advance(2);
       } else {
-        i += 1;
+        advance(1);
       }
-      recordStart = i;
-      fieldStart = i;
+      recordStartByte = bytePos;
+      fieldStartByte = bytePos;
       continue;
     }
 
     recordHasContent = true;
     fieldStarted = true;
-    if (afterClosingQuote && trailingStart < 0) {
-      trailingStart = i;
+    if (afterClosingQuote && trailingStartByte < 0) {
+      trailingStartByte = bytePos;
     }
     fieldChars.push(ch);
-    i += 1;
+    advance(1);
   }
 
   if (inQuotes) {
     diagnostics.push({
       severity: 'warning',
       message: 'Unclosed quoted field at end of input',
-      spanStart: byteAt(quoteOpenIndex),
-      spanEnd: byteAt(len),
+      spanStart: quoteOpenByte,
+      spanEnd: bytePos,
       code: 'csv.unclosed-quote',
     });
-    finalizeField(len);
-    finalizeRecord(len);
+    finalizeField();
+    finalizeRecord(bytePos);
   } else if (recordHasContent || fields.length > 0 || fieldStarted) {
-    finalizeField(len);
-    finalizeRecord(len);
+    finalizeField();
+    finalizeRecord(bytePos);
   }
 
   if (records.length === 0) {
@@ -368,11 +373,15 @@ export function parseCsvRows(
       rows: [],
       delimiter: resolvedDelimiter,
       diagnostics,
+      headerSpans: [],
+      rowSpans: [],
+      cellSpans: [],
     };
   }
 
   const used = new Set<string>();
   const headers: string[] = [];
+  const headerSpans: CsvByteSpan[] = [];
   const headerRecord = records[0]!;
   for (let col = 0; col < headerRecord.fields.length; col++) {
     const raw = headerRecord.fields[col]!;
@@ -385,34 +394,45 @@ export function parseCsvRows(
       diagnostics.push({
         severity: 'warning',
         message: `Duplicate header "${base}" disambiguated to "${name}"`,
-        spanStart: byteAt(span.start),
-        spanEnd: byteAt(span.end),
+        spanStart: span.start,
+        spanEnd: span.end,
         code: 'csv.duplicate-header',
       });
     }
     used.add(name);
     headers.push(name);
+    headerSpans.push({ start: span.start, end: span.end });
   }
 
   const rows: string[][] = [];
+  const rowSpans: CsvByteSpan[] = [];
+  const cellSpans: CsvByteSpan[][] = [];
   for (let ri = 1; ri < records.length; ri++) {
     const record = records[ri]!;
     const row = record.fields.slice();
+    const spans: CsvByteSpan[] = record.fieldSpans.map((span) => ({
+      start: span.start,
+      end: span.end,
+    }));
+    rowSpans.push({ start: record.start, end: record.end });
     if (row.length < headers.length) {
       diagnostics.push({
         severity: 'warning',
         message: `Short row ${ri}: expected ${headers.length} cells, found ${row.length}`,
-        spanStart: byteAt(record.start),
-        spanEnd: byteAt(record.end),
+        spanStart: record.start,
+        spanEnd: record.end,
         code: 'csv.short-row',
       });
-      while (row.length < headers.length) row.push('');
+      while (row.length < headers.length) {
+        row.push('');
+        spans.push({ start: 0, end: 0 });
+      }
     } else if (row.length > headers.length) {
       diagnostics.push({
         severity: 'warning',
         message: `Long row ${ri}: expected ${headers.length} cells, found ${row.length}`,
-        spanStart: byteAt(record.start),
-        spanEnd: byteAt(record.end),
+        spanStart: record.start,
+        spanEnd: record.end,
         code: 'csv.long-row',
       });
       for (let col = headers.length; col < row.length; col++) {
@@ -420,12 +440,19 @@ export function parseCsvRows(
         const name = uniqueHeaderName(base, used);
         used.add(name);
         headers.push(name);
+        headerSpans.push({ start: 0, end: 0 });
       }
       for (const previous of rows) {
         while (previous.length < headers.length) previous.push('');
       }
+      for (const previousSpans of cellSpans) {
+        while (previousSpans.length < headers.length) {
+          previousSpans.push({ start: 0, end: 0 });
+        }
+      }
     }
     rows.push(row);
+    cellSpans.push(spans);
   }
 
   return {
@@ -433,6 +460,9 @@ export function parseCsvRows(
     rows,
     delimiter: resolvedDelimiter,
     diagnostics,
+    headerSpans,
+    rowSpans,
+    cellSpans,
   };
 }
 
@@ -713,6 +743,103 @@ export function serializeNodeToCsv(
   }
 
   return '';
+}
+
+export interface CsvTableColumn {
+  readonly key: string;
+  readonly title: string;
+}
+
+export function serializeTableToCsv(
+  reader: DocReader,
+  tableId: NodeId,
+  columns: readonly CsvTableColumn[],
+  rowIds: readonly NodeId[],
+  options?: CsvSerializeOptions,
+): string {
+  const delimiter = options?.delimiter ?? ',';
+  const lineEnding = options?.lineEnding ?? '\n';
+  if (columns.length === 0) {
+    return serializeNodeToCsv(reader, tableId, options);
+  }
+
+  let parentKeyByRow: Map<NodeId, string> | undefined;
+  const needsParentKey = columns.some((col) => col.key === '$key');
+  if (needsParentKey && tableId !== NONE_ID && reader.exists(tableId) && reader.kind(tableId) === NodeKind.Mapping) {
+    parentKeyByRow = new Map<NodeId, string>();
+    for (const pair of readMappingPairs(reader, tableId)) {
+      parentKeyByRow.set(pair.valueId, pair.key);
+    }
+  }
+
+  const lines: string[] = [
+    columns
+      .map((col) =>
+        escapeCsvField(col.title.length > 0 ? col.title : col.key, delimiter),
+      )
+      .join(delimiter),
+  ];
+
+  for (const rowId of rowIds) {
+    if (rowId === NONE_ID || !reader.exists(rowId)) {
+      lines.push(columns.map(() => '').join(delimiter));
+      continue;
+    }
+    const rowKind = reader.kind(rowId);
+    let rowMap: Map<string, NodeId> | undefined;
+    if (rowKind === NodeKind.Mapping) {
+      rowMap = new Map<string, NodeId>();
+      for (const pair of readMappingPairs(reader, rowId)) {
+        if (!rowMap.has(pair.key)) {
+          rowMap.set(pair.key, pair.valueId);
+        }
+      }
+    }
+
+    const cells: string[] = [];
+    for (const col of columns) {
+      let text = '';
+      if (col.key === '$key') {
+        const direct = parentKeyByRow?.get(rowId);
+        if (direct !== undefined) {
+          text = direct;
+        } else {
+          const parentId = reader.parent(rowId);
+          if (
+            parentId !== NONE_ID &&
+            reader.exists(parentId) &&
+            reader.kind(parentId) === NodeKind.Mapping
+          ) {
+            for (const pair of readMappingPairs(reader, parentId)) {
+              if (pair.valueId === rowId) {
+                text = pair.key;
+                break;
+              }
+            }
+          }
+        }
+      } else if (rowMap !== undefined) {
+        const valueId = rowMap.get(col.key);
+        if (valueId !== undefined) {
+          text = cellText(reader, valueId);
+        }
+      } else if (rowKind === NodeKind.Sequence) {
+        const idx = Number(col.key);
+        if (Number.isInteger(idx) && idx >= 0) {
+          const cellId = reader.childAt(rowId, idx);
+          if (cellId !== NONE_ID) {
+            text = cellText(reader, cellId);
+          }
+        }
+      } else if (col.key === 'value' || col.key === '$value') {
+        text = cellText(reader, rowId);
+      }
+      cells.push(escapeCsvField(text, delimiter));
+    }
+    lines.push(cells.join(delimiter));
+  }
+
+  return lines.join(lineEnding);
 }
 
 export function serializeCsv(

@@ -3823,11 +3823,11 @@ describe('Wave 4A-2 — Sharp 0px Swiss geometry, zero alpha-stacking & semantic
     expect(css).not.toContain(":root[data-theme='light']");
     expect(css).toContain("[data-theme='light']");
     for (const token of [
-      'oklch(0.985 0 0)',
-      'oklch(0.945 0 0)',
-      'oklch(0.995 0 0)',
-      'oklch(0.78 0 0)',
-      'oklch(0.58 0 0)',
+      'oklch(0.99 0 0)',
+      'oklch(0.935 0 0)',
+      'oklch(0.96 0 0)',
+      'oklch(0.80 0 0)',
+      'oklch(0.62 0 0)',
       'oklch(0.22 0 0)',
       'oklch(0.10 0 0)',
       'oklch(0.45 0 0)',

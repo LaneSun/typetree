@@ -322,7 +322,7 @@ function makeElement<K extends keyof HTMLElementTagNameMap>(
 export function createDevFixturesPluginExtension(): ExtensionDefinition {
   return defineExtension({
     id: '@typetree/plugin-dev-fixtures',
-    version: '2.0.0-alpha.0',
+    version: '2.0.0-alpha.1',
     activate(api: ExtensionAPI): void {
       const t: Translate = (key, fallback, params) =>
         translate(api, key, fallback, params);
