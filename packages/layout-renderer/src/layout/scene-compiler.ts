@@ -3,6 +3,7 @@ import type { DocReader } from '@typetree/core';
 import type {
   FrameCamera,
   Rect,
+  RenderHoverState,
   SceneDecor,
   SceneFrameRect,
   SceneGridLine,
@@ -76,6 +77,7 @@ export function compileSceneIR(
   camera: FrameCamera,
   reader: DocReader,
   rev: number,
+  hover?: RenderHoverState,
 ): SceneIRPacket {
   const frames: SceneFrameRect[] = [];
   const decors: SceneDecor[] = [];
@@ -106,6 +108,11 @@ export function compileSceneIR(
     if (!box || !rectsIntersect(box.rect, cullRect)) return;
 
     const descriptor = box.descriptor;
+    const isCollapsed = extras?.isCollapsed === true;
+    const isHovered =
+      hover?.hoveredFoldNodeId !== undefined &&
+      hover.hoveredFoldNodeId !== null &&
+      hover.hoveredFoldNodeId === box.nodeId;
 
     // 1. Widget Slot
     if (
@@ -143,15 +150,33 @@ export function compileSceneIR(
     // 3. Frame
     const effectiveSurface =
       descriptor.surface === 'none' &&
-      (extras?.isEmptyContainer === true || extras?.isCollapsed === true)
+      !isCollapsed &&
+      extras?.isEmptyContainer === true
         ? 'placeholder'
         : descriptor.surface;
-    if (
+    if (isCollapsed) {
+      frames.push({
+        nodeId: box.nodeId,
+        rect: box.rect,
+        surface: 'fill',
+        hue: descriptor.hue,
+        isCollapsedChip: true,
+        ...(isHovered ? { isHovered: true } : {}),
+        ...(descriptor.badgeText !== undefined &&
+        descriptor.badgeText.length > 0
+          ? { badgeText: descriptor.badgeText }
+          : {}),
+        ...(descriptor.showArrow === true || descriptor.decor === 'arrow'
+          ? { showArrow: true }
+          : {}),
+        ...(stickyY !== undefined ? { badgeAnchorY: stickyY } : {}),
+      });
+    } else if (
       descriptor.surface !== 'none' ||
       descriptor.customPainterId !== undefined ||
       descriptor.diagnosticSeverity !== undefined ||
       extras?.isEmptyContainer === true ||
-      extras?.isCollapsed === true
+      (descriptor.badgeText !== undefined && descriptor.badgeText.length > 0)
     ) {
       frames.push({
         nodeId: box.nodeId,
@@ -165,62 +190,96 @@ export function compileSceneIR(
         ...(descriptor.customPainterId !== undefined
           ? { customPainterId: descriptor.customPainterId }
           : {}),
+        ...(descriptor.badgeText !== undefined &&
+        descriptor.badgeText.length > 0
+          ? { badgeText: descriptor.badgeText }
+          : {}),
+        ...(descriptor.showArrow === true || descriptor.decor === 'arrow'
+          ? { showArrow: true }
+          : {}),
+        ...(stickyY !== undefined ? { badgeAnchorY: stickyY } : {}),
       });
     }
 
     // 4. Decor
-    if (descriptor.decor !== 'none') {
-      let decorRect = box.rect;
-      if (
-        descriptor.decor === 'arrow' &&
-        stickyY !== undefined &&
-        extras?.kvLabelHeight !== undefined
-      ) {
-        decorRect = {
-          x: box.rect.x,
-          y: stickyY,
-          width: box.rect.width,
-          height: extras.kvLabelHeight,
-        };
-      }
-      if (descriptor.decor === 'fold-chevron') {
-        decorRect = extras?.foldRect ?? decorRect;
-      }
-      const quoteEndX =
-        descriptor.decor === 'quotes' ? extras?.lastLineEndX : undefined;
-      const quoteBaselineY =
-        descriptor.decor === 'quotes' ? extras?.lastLineBaselineY : undefined;
-      decors.push({
-        nodeId: box.nodeId,
-        kind: descriptor.decor,
-        rect: decorRect,
-        hue: descriptor.hue,
-        ...(quoteEndX !== undefined && quoteBaselineY !== undefined
-          ? {
-              lastLineEndX: quoteEndX,
-              lastLineBaselineY: quoteBaselineY + (stickyDeltaY ?? 0),
-            }
-          : {}),
-        ...(descriptor.decor === 'tag-pill' && descriptor.tagText !== undefined
-          ? { label: descriptor.tagText }
-          : {}),
-        ...(descriptor.decor === 'fold-chevron'
-          ? { collapsed: descriptor.collapsed === true }
-          : {}),
-      });
-    }
-    if (extras?.foldRect !== undefined && descriptor.decor !== 'fold-chevron') {
+    if (isCollapsed) {
       decors.push({
         nodeId: box.nodeId,
         kind: 'fold-chevron',
-        rect: extras.foldRect,
+        rect: extras?.foldRect ?? box.rect,
         hue: descriptor.hue,
-        collapsed: descriptor.collapsed === true,
+        collapsed: true,
+        ...(isHovered ? { isHovered: true } : {}),
       });
+    } else {
+      if (descriptor.decor !== 'none') {
+        let decorRect = box.rect;
+        if (
+          descriptor.decor === 'arrow' &&
+          stickyY !== undefined &&
+          extras?.kvLabelHeight !== undefined
+        ) {
+          decorRect = {
+            x: box.rect.x,
+            y: stickyY,
+            width: box.rect.width,
+            height: extras.kvLabelHeight,
+          };
+        }
+        if (descriptor.decor === 'fold-chevron') {
+          decorRect = extras?.foldRect ?? decorRect;
+        }
+        if (
+          extras?.foldRect !== undefined &&
+          descriptor.decor !== 'fold-chevron' &&
+          descriptor.decor !== 'arrow'
+        ) {
+          decorRect = {
+            x: decorRect.x + extras.foldRect.width,
+            y: decorRect.y,
+            width: Math.max(0, decorRect.width - extras.foldRect.width),
+            height: decorRect.height,
+          };
+        }
+        const quoteEndX =
+          descriptor.decor === 'quotes' ? extras?.lastLineEndX : undefined;
+        const quoteBaselineY =
+          descriptor.decor === 'quotes' ? extras?.lastLineBaselineY : undefined;
+        decors.push({
+          nodeId: box.nodeId,
+          kind: descriptor.decor,
+          rect: decorRect,
+          hue: descriptor.hue,
+          ...(quoteEndX !== undefined && quoteBaselineY !== undefined
+            ? {
+                lastLineEndX: quoteEndX,
+                lastLineBaselineY: quoteBaselineY + (stickyDeltaY ?? 0),
+              }
+            : {}),
+          ...(descriptor.decor === 'tag-pill' && descriptor.tagText !== undefined
+            ? { label: descriptor.tagText }
+            : {}),
+          ...(descriptor.decor === 'fold-chevron'
+            ? {
+                collapsed: descriptor.collapsed === true,
+                ...(isHovered ? { isHovered: true } : {}),
+              }
+            : {}),
+        });
+      }
+      if (extras?.foldRect !== undefined && descriptor.decor !== 'fold-chevron') {
+        decors.push({
+          nodeId: box.nodeId,
+          kind: 'fold-chevron',
+          rect: extras.foldRect,
+          hue: descriptor.hue,
+          collapsed: descriptor.collapsed === true,
+          ...(isHovered ? { isHovered: true } : {}),
+        });
+      }
     }
 
     // 5. Text Run
-    const isCollapsed = extras?.isCollapsed === true;
     if (
       isCollapsed ||
       (descriptor.domSlotId === undefined &&
@@ -252,11 +311,12 @@ export function compileSceneIR(
               }
             : baseTextRect;
         if (rectsIntersect(runRect, cullRect)) {
-          const multiline =
-            Boolean(descriptor.multiline) ||
-            text.includes('\n') ||
-            (extras?.textMetrics !== undefined &&
-              extras.textMetrics.lineCount > 1);
+          const multiline = isCollapsed
+            ? false
+            : Boolean(descriptor.multiline) ||
+              text.includes('\n') ||
+              (extras?.textMetrics !== undefined &&
+                extras.textMetrics.lineCount > 1);
           textRuns.push({
             nodeId: box.nodeId,
             rect: runRect,
@@ -265,9 +325,16 @@ export function compileSceneIR(
             mono: descriptor.mono ?? true,
             align: descriptor.align ?? 'left',
             multiline,
-            ...(effectiveSurface === 'placeholder'
-              ? { isPlaceholder: true }
-              : {}),
+            ...(isCollapsed
+              ? {
+                  isCollapsedChip: true,
+                  ...(extras?.collapsedPreview !== undefined
+                    ? { collapsedPreview: extras.collapsedPreview }
+                    : {}),
+                }
+              : effectiveSurface === 'placeholder'
+                ? { isPlaceholder: true }
+                : {}),
             ...(isStickyActive ? { isSticky: true } : {}),
             ...(descriptor.surface === 'error' ||
             descriptor.diagnosticSeverity === 'error'
@@ -412,13 +479,18 @@ export function compileSceneIR(
               if ((cell.extraCount ?? 0) > 0) {
                 frames.push({
                   nodeId: table.tableId,
-                  rect: cell.rect,
+                  rect: {
+                    x: cell.rect.x + 2,
+                    y: cell.rect.y + 1,
+                    width: Math.max(4, cell.rect.width - 4),
+                    height: Math.max(4, cell.rect.height - 2),
+                  },
                   surface: 'badge',
                   hue: 'amber',
                 });
                 textRuns.push({
                   nodeId: table.tableId,
-                  rect: cell.rect,
+                  rect: paddedRect(cell.rect),
                   text: cell.text,
                   badgeText: cell.text,
                   hue: 'amber',
@@ -539,14 +611,6 @@ export function compileSceneIR(
             });
           }
         };
-
-        if (
-          table.visibleRowCount > 0 ||
-          table.footerRect !== undefined ||
-          table.drillDownRect !== undefined
-        ) {
-          addHorizontalLine(table.rect.y + table.headerHeight);
-        }
 
         let lineRowStart = 0;
         let lineRowEnd = 0;

@@ -46,18 +46,20 @@ export const JSON_WIDGET_STYLE_CSS: string = `
 .tt-json-widget {
   --tt-radius: 2px;
   box-sizing: border-box;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 3px;
-  height: 18px;
+  width: 100%;
+  height: 100%;
+  margin: 0;
   padding: 0 4px;
   border: 1px solid var(--tt-border, oklch(0.30 0 0));
   border-radius: var(--tt-radius, 2px);
   background-color: var(--tt-bg-elevated, oklch(0.25 0 0));
   color: var(--tt-fg-bright, oklch(0.92 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: var(--tt-slot-font, 11px);
+  line-height: 1;
   white-space: nowrap;
   overflow: hidden;
   box-shadow: none;
@@ -78,20 +80,23 @@ export const JSON_WIDGET_STYLE_CSS: string = `
 }
 .tt-json-widget svg {
   display: block;
+  flex: none;
   box-shadow: none;
 }
 .tt-json-widget-enum {
   justify-content: space-between;
   gap: 2px;
-  height: 18px;
+  width: 100%;
+  height: 100%;
+  margin: 0;
   padding: 0 2px;
   border: 1px solid var(--tt-border, oklch(0.30 0 0));
   border-radius: var(--tt-radius, 2px);
   background-color: var(--tt-bg-sunken, oklch(0.19 0 0));
   color: var(--tt-fg-bright, oklch(0.92 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: var(--tt-slot-font, 11px);
+  line-height: 1;
   box-shadow: none;
   cursor: pointer;
 }
@@ -114,8 +119,8 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   text-align: left;
   color: var(--tt-fg-bright, oklch(0.92 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: inherit;
+  line-height: 1;
 }
 .tt-json-enum-chevron {
   color: var(--tt-fg-muted, oklch(0.56 0 0));
@@ -125,11 +130,12 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   padding: 0 2px 0 4px;
 }
 .tt-json-color-trigger {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 3px;
   flex: 1 1 auto;
   min-width: 0;
+  width: 100%;
   height: 100%;
   margin: 0;
   padding: 0;
@@ -138,8 +144,8 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   background-color: transparent;
   color: inherit;
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: inherit;
+  line-height: 1;
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -171,21 +177,23 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   white-space: nowrap;
   color: var(--tt-fg, oklch(0.78 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: inherit;
+  line-height: 1;
 }
 .tt-json-widget-datetime {
   justify-content: flex-start;
   gap: 3px;
-  height: 18px;
+  width: 100%;
+  height: 100%;
+  margin: 0;
   padding: 0 4px;
   border: 1px solid var(--tt-border, oklch(0.30 0 0));
   border-radius: var(--tt-radius, 2px);
   background-color: var(--tt-bg-elevated, oklch(0.25 0 0));
   color: var(--tt-fg-bright, oklch(0.92 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: var(--tt-slot-font, 11px);
+  line-height: 1;
   box-shadow: none;
   cursor: pointer;
 }
@@ -203,11 +211,12 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   white-space: nowrap;
   color: var(--tt-fg-bright, oklch(0.92 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: inherit;
+  line-height: 1;
 }
 .tt-json-widget-slider {
   width: 100%;
+  height: 100%;
   gap: 0;
   padding: 0;
   border: 0;
@@ -218,6 +227,14 @@ export const JSON_WIDGET_STYLE_CSS: string = `
 }
 .tt-json-widget-slider .tt-num {
   width: 100%;
+  height: 100%;
+  font-size: inherit;
+  line-height: 1;
+}
+.tt-json-widget-slider .tt-num-edit {
+  height: 100%;
+  font-size: inherit;
+  line-height: 1;
 }
 .tt-json-widget-url {
   gap: 3px;
@@ -225,9 +242,9 @@ export const JSON_WIDGET_STYLE_CSS: string = `
 }
 .tt-json-url-dot {
   display: block;
-  width: 5px;
-  height: 5px;
-  flex: 0 0 5px;
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
   border-radius: 50%;
   background-color: var(--tt-fg-muted, oklch(0.56 0 0));
   box-shadow: none;
@@ -250,15 +267,16 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   white-space: nowrap;
   color: var(--tt-fg, oklch(0.78 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
-  font-size: 11px;
-  line-height: 16px;
+  font-size: inherit;
+  line-height: 1;
 }
 .tt-json-multiline-badge {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex: none;
-  height: 13px;
+  height: 14px;
   padding: 0 3px;
   border: 1px solid var(--tt-border, oklch(0.30 0 0));
   border-radius: var(--tt-radius, 2px);
@@ -266,7 +284,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   color: var(--tt-fg-muted, oklch(0.56 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
   font-size: 9px;
-  line-height: 11px;
+  line-height: 12px;
   box-shadow: none;
 }
 .tt-json-widget-multiline {
@@ -276,6 +294,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
 .tt-json-widget-copy,
 .tt-json-url-open,
 .tt-json-multiline-expand {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -290,7 +309,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   color: var(--tt-fg-muted, oklch(0.56 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
   font-size: 10px;
-  line-height: 10px;
+  line-height: 1;
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -634,24 +653,29 @@ function unmountWidget(el: HTMLElement): void {
   clearElement(el);
 }
 
+const WIDGET_ICON_SIZE = 12;
+const WIDGET_FONT_SIZE_TOKEN = 'var(--tt-slot-font, 11px)';
+
 function applyWidgetRootStyle(
   el: HTMLElement,
   background: string,
 ): void {
   const style = el.style;
   style.boxSizing = 'border-box';
-  style.display = 'inline-flex';
+  style.display = 'flex';
   style.alignItems = 'center';
   style.gap = '3px';
-  style.height = '18px';
+  style.width = '100%';
+  style.height = '100%';
+  style.margin = '0';
   style.padding = '0 4px';
   style.border = BORDER_TOKEN;
   style.borderRadius = RADIUS_TOKEN;
   style.backgroundColor = background;
   style.color = 'var(--tt-fg-bright, oklch(0.92 0 0))';
   style.fontFamily = MONO_TOKEN;
-  style.fontSize = '11px';
-  style.lineHeight = '16px';
+  style.fontSize = WIDGET_FONT_SIZE_TOKEN;
+  style.lineHeight = '1';
   style.whiteSpace = 'nowrap';
   style.overflow = 'hidden';
   style.boxShadow = 'none';
@@ -660,6 +684,7 @@ function applyWidgetRootStyle(
 
 function applyIconButtonStyle(el: HTMLElement): void {
   const style = el.style;
+  style.boxSizing = 'border-box';
   style.display = 'inline-flex';
   style.alignItems = 'center';
   style.justifyContent = 'center';
@@ -674,7 +699,7 @@ function applyIconButtonStyle(el: HTMLElement): void {
   style.color = 'var(--tt-fg-muted, oklch(0.56 0 0))';
   style.fontFamily = MONO_TOKEN;
   style.fontSize = '10px';
-  style.lineHeight = '10px';
+  style.lineHeight = '1';
   style.boxShadow = 'none';
   style.outline = 'none';
   style.cursor = 'pointer';
@@ -698,8 +723,8 @@ function applyEllipsisTextStyle(el: HTMLElement): void {
   style.textOverflow = 'ellipsis';
   style.whiteSpace = 'nowrap';
   style.fontFamily = MONO_TOKEN;
-  style.fontSize = '11px';
-  style.lineHeight = '16px';
+  style.fontSize = 'inherit';
+  style.lineHeight = '1';
   style.boxShadow = 'none';
 }
 
@@ -758,11 +783,11 @@ function attachCopyButtonBehavior(
       }
       clearFeedbackTimer();
       icon.setAttribute('data-icon', 'check');
-      icon.innerHTML = renderIconSvg('check', 10);
+      icon.innerHTML = renderIconSvg('check', WIDGET_ICON_SIZE);
       feedbackTimer = setTimeout(() => {
         feedbackTimer = null;
         icon.setAttribute('data-icon', 'copy');
-        icon.innerHTML = renderIconSvg('copy', 10);
+        icon.innerHTML = renderIconSvg('copy', WIDGET_ICON_SIZE);
       }, 1000);
     },
     cleanups,
@@ -770,7 +795,10 @@ function attachCopyButtonBehavior(
 }
 
 function clampSize(value: number, min: number, maxWidth: number): number {
-  return Math.min(Math.max(value, min), maxWidth);
+  const upper = Number.isFinite(maxWidth)
+    ? Math.max(0, Math.floor(maxWidth))
+    : maxWidth;
+  return Math.ceil(Math.min(Math.max(value, min), upper));
 }
 
 function readScalarText(reader: DocReader, nodeId: NodeId): string {
@@ -1069,21 +1097,13 @@ function mountEnumWidget(
 
   const label = doc.createElement('span') as HTMLSpanElement;
   label.className = 'tt-json-enum-label';
-  label.style.flex = '1 1 auto';
-  label.style.minWidth = '0';
-  label.style.overflow = 'hidden';
-  label.style.textOverflow = 'ellipsis';
-  label.style.whiteSpace = 'nowrap';
-  label.style.fontFamily = MONO_TOKEN;
-  label.style.fontSize = '11px';
-  label.style.lineHeight = '16px';
-  label.style.boxShadow = 'none';
+  applyEllipsisTextStyle(label);
 
   const chevron = createIconSpan(
     doc,
     'tt-json-enum-chevron',
     'chevron-down',
-    10,
+    WIDGET_ICON_SIZE,
   );
 
   trigger.appendChild(label);
@@ -1300,19 +1320,21 @@ function mountColorWidget(
   trigger.setAttribute('type', 'button');
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
-  trigger.style.display = 'inline-flex';
+  trigger.style.display = 'flex';
   trigger.style.alignItems = 'center';
   trigger.style.gap = '3px';
   trigger.style.flex = '1 1 auto';
   trigger.style.minWidth = '0';
+  trigger.style.width = '100%';
   trigger.style.height = '100%';
+  trigger.style.margin = '0';
   trigger.style.padding = '0';
   trigger.style.border = '0';
   trigger.style.backgroundColor = 'transparent';
   trigger.style.color = 'inherit';
   trigger.style.fontFamily = MONO_TOKEN;
-  trigger.style.fontSize = '11px';
-  trigger.style.lineHeight = '16px';
+  trigger.style.fontSize = 'inherit';
+  trigger.style.lineHeight = '1';
   trigger.style.boxShadow = 'none';
   trigger.style.outline = 'none';
   trigger.style.cursor = 'pointer';
@@ -1349,8 +1371,8 @@ function mountColorWidget(
   label.style.whiteSpace = 'nowrap';
   label.style.color = 'var(--tt-fg, oklch(0.78 0 0))';
   label.style.fontFamily = MONO_TOKEN;
-  label.style.fontSize = '11px';
-  label.style.lineHeight = '16px';
+  label.style.fontSize = 'inherit';
+  label.style.lineHeight = '1';
   label.style.boxShadow = 'none';
 
   trigger.appendChild(frame);
@@ -1367,7 +1389,7 @@ function mountColorWidget(
     doc,
     'tt-json-widget-copy-icon',
     'copy',
-    10,
+    WIDGET_ICON_SIZE,
   );
   copyButton.appendChild(copyIcon);
 
@@ -1583,7 +1605,7 @@ function mountDatetimeWidget(
     doc,
     'tt-json-datetime-icon',
     'calendar',
-    11,
+    WIDGET_ICON_SIZE,
   );
   icon.style.color = 'var(--tt-fg-muted, oklch(0.56 0 0))';
 
@@ -1778,6 +1800,9 @@ function createScrubberForState(
     ),
   );
   scrubber.el.style.width = '100%';
+  scrubber.el.style.height = '100%';
+  scrubber.el.style.fontSize = 'inherit';
+  scrubber.el.style.lineHeight = '1';
   state.root.appendChild(scrubber.el);
   state.scrubber = scrubber;
 }
@@ -1924,9 +1949,9 @@ function mountUrlWidget(
   dot.setAttribute('data-protocol', 'other');
   dot.setAttribute('aria-hidden', 'true');
   dot.style.display = 'block';
-  dot.style.width = '5px';
-  dot.style.height = '5px';
-  dot.style.flex = '0 0 5px';
+  dot.style.width = '6px';
+  dot.style.height = '6px';
+  dot.style.flex = '0 0 6px';
   dot.style.borderRadius = '50%';
   dot.style.backgroundColor = URL_DOT_COLORS.other;
   dot.style.boxShadow = 'none';
@@ -1947,7 +1972,7 @@ function mountUrlWidget(
     doc,
     'tt-json-widget-copy-icon',
     'copy',
-    10,
+    WIDGET_ICON_SIZE,
   );
   copyButton.appendChild(copyIcon);
 
@@ -1962,7 +1987,7 @@ function mountUrlWidget(
     doc,
     'tt-json-url-open-icon',
     'external-link',
-    10,
+    WIDGET_ICON_SIZE,
   );
   openButton.appendChild(openIcon);
 
@@ -2088,11 +2113,12 @@ function mountMultilineWidget(
 
   const badge = doc.createElement('span') as HTMLSpanElement;
   badge.className = 'tt-json-multiline-badge';
+  badge.style.boxSizing = 'border-box';
   badge.style.display = 'inline-flex';
   badge.style.alignItems = 'center';
   badge.style.justifyContent = 'center';
   badge.style.flex = 'none';
-  badge.style.height = '13px';
+  badge.style.height = '14px';
   badge.style.padding = '0 3px';
   badge.style.border = BORDER_TOKEN;
   badge.style.borderRadius = RADIUS_TOKEN;
@@ -2100,7 +2126,7 @@ function mountMultilineWidget(
   badge.style.color = 'var(--tt-fg-muted, oklch(0.56 0 0))';
   badge.style.fontFamily = MONO_TOKEN;
   badge.style.fontSize = '9px';
-  badge.style.lineHeight = '11px';
+  badge.style.lineHeight = '12px';
   badge.style.boxShadow = 'none';
 
   const preview = doc.createElement('span') as HTMLSpanElement;
@@ -2119,7 +2145,7 @@ function mountMultilineWidget(
     doc,
     'tt-json-multiline-expand-icon',
     'maximize',
-    10,
+    WIDGET_ICON_SIZE,
   );
   expandButton.appendChild(expandIcon);
 

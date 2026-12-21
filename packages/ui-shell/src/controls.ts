@@ -10,3 +10,4 @@ export * from './editors/highlighters.js';
 export * from './diff/myers-diff.js';
 export * from './overlays/fuzzy.js';
 export * from './overlays/focus-bridge.js';
+export * from './menus/menu-registry.js';

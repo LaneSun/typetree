@@ -517,15 +517,18 @@ describe('block-lens P0 perf gates, folding & booleanPill', () => {
     );
     expect(mappingDesc).toMatchObject({
       nodeId: mappingRoot,
+      decor: 'fold-chevron',
       container: 'kv-grid',
       collapsible: true,
       collapsed: true,
       collapsedSummary: '{ 3 keys }',
+      collapsedPreview: 'a, b, c',
     });
     const expandedMapping = createJsonNodeDescriber()(
       mappingReader,
       mappingRoot,
     );
+    expect(expandedMapping.decor).toBe('hint-bar');
     expect(expandedMapping.collapsible).toBe(true);
     expect(expandedMapping.collapsed).toBeUndefined();
 
@@ -539,10 +542,12 @@ describe('block-lens P0 perf gates, folding & booleanPill', () => {
       createJsonNodeDescriber({ viewState: seqView })(seqReader, seqRoot),
     ).toMatchObject({
       nodeId: seqRoot,
+      decor: 'fold-chevron',
       container: 'matrix-grid',
       collapsible: true,
       collapsed: true,
       collapsedSummary: '[ 4 items ]',
+      collapsedPreview: '1, 2, 3…',
     });
 
     // Collapsed object-array table.
@@ -561,10 +566,12 @@ describe('block-lens P0 perf gates, folding & booleanPill', () => {
       ),
     ).toMatchObject({
       nodeId: arrTableRoot,
+      decor: 'fold-chevron',
       container: 'data-table',
       collapsible: true,
       collapsed: true,
-      collapsedSummary: '[ 2 rows · 2 cols ]',
+      collapsedSummary: '⊞ 2 rows · 2 cols',
+      collapsedPreview: 'a, b',
     });
 
     // Collapsed homogeneous-map table (includes synthetic Key column).
@@ -584,10 +591,12 @@ describe('block-lens P0 perf gates, folding & booleanPill', () => {
       ),
     ).toMatchObject({
       nodeId: mapTableRoot,
+      decor: 'fold-chevron',
       container: 'data-table',
       collapsible: true,
       collapsed: true,
-      collapsedSummary: '[ 3 rows · 2 cols ]',
+      collapsedSummary: '⊞ 3 rows · 2 cols',
+      collapsedPreview: 'Key, a',
     });
 
     // Empty {} and [] are never collapsible.
@@ -612,6 +621,149 @@ describe('block-lens P0 perf gates, folding & booleanPill', () => {
     });
     expect(describeWithEmptyView(emptyReader, emptyObjId).collapsible).toBeUndefined();
     expect(describeWithEmptyView(emptyReader, emptyArrId).collapsible).toBeUndefined();
+  });
+
+  it('produces rich bounded collapsed previews for 2D matrices, jagged matrices, singular counts, tables, and multiline strings', () => {
+    // 9x9 rectangular multiplication table.
+    const grid9x9 = Array.from({ length: 9 }, (_, r) =>
+      Array.from({ length: 9 }, (_, c) => (r + 1) * (c + 1)),
+    );
+    const matrixStore = createStoreFromValue(grid9x9);
+    const matrixView = createJsonViewStateStore();
+    matrixView.setCollapsed(matrixStore.reader.rootId, true);
+    const matrixDesc = createJsonNodeDescriber({ viewState: matrixView })(
+      matrixStore.reader,
+      matrixStore.reader.rootId,
+    );
+    expect(matrixDesc).toMatchObject({
+      decor: 'fold-chevron',
+      container: 'matrix-grid',
+      collapsed: true,
+      collapsedSummary: '[ 9×9 ]',
+      collapsedPreview: '1, 2, 3 … 81',
+    });
+    expect(matrixDesc.scalableRight).toBeUndefined();
+
+    // Jagged 2D matrix.
+    const jaggedStore = createStoreFromValue([
+      [1, 2],
+      [3, 4, 5],
+    ]);
+    const jaggedView = createJsonViewStateStore();
+    jaggedView.setCollapsed(jaggedStore.reader.rootId, true);
+    expect(
+      createJsonNodeDescriber({ viewState: jaggedView })(
+        jaggedStore.reader,
+        jaggedStore.reader.rootId,
+      ),
+    ).toMatchObject({
+      decor: 'fold-chevron',
+      collapsedSummary: '[ 2×3 max ]',
+      collapsedPreview: '1, 2 … 5',
+    });
+
+    // Array with empty child array is not treated as a non-empty 2D matrix.
+    const emptySubStore = createStoreFromValue([[], [1]]);
+    const emptySubView = createJsonViewStateStore();
+    emptySubView.setCollapsed(emptySubStore.reader.rootId, true);
+    expect(
+      createJsonNodeDescriber({ viewState: emptySubView })(
+        emptySubStore.reader,
+        emptySubStore.reader.rootId,
+      ),
+    ).toMatchObject({
+      decor: 'fold-chevron',
+      collapsedSummary: '[ 2 items ]',
+      collapsedPreview: '[], [1]',
+    });
+
+    // Singular key & singular item + scalar previews.
+    const singularStore = createStoreFromValue({
+      oneObj: { solo: 1 },
+      oneArr: ['TypeTree'],
+      bools: [true, false],
+      words: ['TypeTree', 'vNext', 'oklch', 'extra'],
+      multiline: ['first line\nsecond line', 'tab\there'],
+    });
+    const singularView = createJsonViewStateStore();
+    const sReader = singularStore.reader;
+    for (const k of ['oneObj', 'oneArr', 'bools', 'words', 'multiline']) {
+      singularView.setCollapsed(valueIdForKey(sReader, sReader.rootId, k), true);
+    }
+    const describeSingular = createJsonNodeDescriber({ viewState: singularView });
+    expect(
+      describeSingular(sReader, valueIdForKey(sReader, sReader.rootId, 'oneObj')),
+    ).toMatchObject({
+      decor: 'fold-chevron',
+      collapsedSummary: '{ 1 key }',
+      collapsedPreview: 'solo',
+    });
+    expect(
+      describeSingular(sReader, valueIdForKey(sReader, sReader.rootId, 'oneArr')),
+    ).toMatchObject({
+      decor: 'fold-chevron',
+      collapsedSummary: '[ 1 item ]',
+      collapsedPreview: '"TypeTree"',
+    });
+    expect(
+      describeSingular(sReader, valueIdForKey(sReader, sReader.rootId, 'bools')),
+    ).toMatchObject({
+      decor: 'fold-chevron',
+      collapsedSummary: '[ 2 items ]',
+      collapsedPreview: 'true, false',
+    });
+    expect(
+      describeSingular(sReader, valueIdForKey(sReader, sReader.rootId, 'words')),
+    ).toMatchObject({
+      decor: 'fold-chevron',
+      collapsedSummary: '[ 4 items ]',
+      collapsedPreview: '"TypeTree", "vNext", "oklch"…',
+    });
+    const multilineDesc = describeSingular(
+      sReader,
+      valueIdForKey(sReader, sReader.rootId, 'multiline'),
+    );
+    expect(multilineDesc.collapsedPreview).toBeDefined();
+    expect(multilineDesc.collapsedPreview).not.toMatch(/[\r\n\t]/);
+    expect([...(multilineDesc.collapsedPreview ?? '')].length).toBeLessThanOrEqual(40);
+
+    // Table with 5 data columns + extra column excludes _extra and caps preview.
+    const servicesStore = createStoreFromValue([
+      { id: 'svc-0', service: 'gateway', status: 'healthy', latencyMs: 12, tier: 'edge' },
+      { id: 'svc-1', service: 'auth', status: 'healthy', latencyMs: 24, tier: 'core', canary: true },
+    ]);
+    const servicesView = createJsonViewStateStore();
+    servicesView.setCollapsed(servicesStore.reader.rootId, true);
+    const servicesDesc = createJsonNodeDescriber({
+      viewState: servicesView,
+      schemaColumnsResolver: () => ['id', 'service', 'status', 'latencyMs', 'tier'],
+    })(servicesStore.reader, servicesStore.reader.rootId);
+    expect(servicesDesc).toMatchObject({
+      decor: 'fold-chevron',
+      container: 'data-table',
+      collapsed: true,
+      collapsedSummary: '⊞ 2 rows · 5 cols',
+      collapsedPreview: 'id, service, status, latencyMs…',
+    });
+
+    // Very long object keys are single-line sanitized and capped to <= 40 chars with ellipsis.
+    const longKeysStore = createStoreFromValue({
+      superLongConfigurationPropertyNameOne: 1,
+      anotherExtremelyLongPropertyKeyTwo: 2,
+      thirdKey: 3,
+      fourthKey: 4,
+      fifthKey: 5,
+    });
+    const longKeysView = createJsonViewStateStore();
+    longKeysView.setCollapsed(longKeysStore.reader.rootId, true);
+    const longKeysDesc = createJsonNodeDescriber({ viewState: longKeysView })(
+      longKeysStore.reader,
+      longKeysStore.reader.rootId,
+    );
+    expect(longKeysDesc.collapsedSummary).toBe('{ 5 keys }');
+    expect(longKeysDesc.collapsedPreview).toBeDefined();
+    expect(longKeysDesc.collapsedPreview?.endsWith('…')).toBe(true);
+    expect([...(longKeysDesc.collapsedPreview ?? '')].length).toBeLessThanOrEqual(40);
   });
 
   it('collapsed containers produce foldRect and short-circuit child layout in LayoutArena.compute', () => {
@@ -805,7 +957,7 @@ describe('block-lens P0 perf gates, folding & booleanPill', () => {
     })(reader, rootId);
     expect(withSummary.tableMeta?.footerSummary?.a?.text).toBe('Σ 4');
     expect(withSummary.tableMeta?.footerSummary?.b?.text).toBe('Σ 6');
-    expect(withSummary.tableMeta?.footerHeight).toBe(18);
+    expect(withSummary.tableMeta?.footerHeight).toBeUndefined();
 
     const view = createJsonViewStateStore();
     view.updateTableConfig(rootId, (prev) => ({
@@ -2003,7 +2155,7 @@ describe('5,000-row performance benchmark', () => {
     expect(meta.getCellText?.(row0, 'tag')).toBe('');
 
     expect(meta.footerSummary).toBeDefined();
-    expect(meta.footerHeight).toBe(18);
+    expect(meta.footerHeight).toBeUndefined();
     expect(meta.footerSummary?.['id']?.text).toBe('5000 rows');
     expect(meta.footerSummary?.['score']?.text).toBe('Σ 12497500');
     expect(meta.footerSummary?.['name']?.text).toBe('4995/5000');

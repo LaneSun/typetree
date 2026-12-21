@@ -3244,4 +3244,117 @@ describe('keymap.ts — end-to-end command execution', () => {
       expect(afterRedo.focusId).toBe(ids[2]!);
     }
   });
+
+  it('uses clean Restructure labels, generic JSONPath Filter i18n, normalized shortcuts, and context-sensitive when guards', () => {
+    // 1. No "Restruct " typo in transaction labels or English i18n.
+    expect(JSON_I18N_EN['json.cmd.restructRows']).toBe('Restructure Matrix Rows');
+    expect(JSON_I18N_EN['json.search.jsonpathFilter']).toBe('JSONPath Filter…');
+    for (const value of Object.values(JSON_I18N_EN)) {
+      expect(value).not.toMatch(/\bRestruct\b/);
+      expect(value).not.toContain('$.services');
+    }
+
+    const seqStore = createStoreFromJson([1, 2, 3, 4]);
+    const seqKids = childIdsOf(seqStore.reader, seqStore.reader.rootId);
+    const restructTx = buildRestructTransaction(
+      seqStore,
+      nodeSel(seqKids[0]!),
+      'array',
+    );
+    expect(restructTx?.label).toBe('Restructure to array');
+    const rowsTx = buildRestructRowsTransaction(
+      seqStore,
+      seqStore.reader.rootId,
+      2,
+    );
+    expect(rowsTx?.label).toBe('Restructure Matrix Rows (×2)');
+
+    // 2. Normalized shortcut formatting matching ui-shell standards.
+    const bindingByCmd = new Map<string, string[]>();
+    for (const b of JSON_KEYMAP_BINDINGS) {
+      const list = bindingByCmd.get(b.commandId) ?? [];
+      list.push(b.key);
+      bindingByCmd.set(b.commandId, list);
+      // Modifier chords should never end in lowercase letter (e.g. Ctrl+c).
+      if (b.key.includes('+')) {
+        const last = b.key.split('+').at(-1) ?? '';
+        expect(last).not.toMatch(/^[a-z]$/);
+        expect(last).not.toMatch(/^Arrow/);
+      }
+    }
+    expect(bindingByCmd.get('json.matrix.increaseCols')).toContain('Alt+Right');
+    expect(bindingByCmd.get('json.matrix.decreaseCols')).toContain('Alt+Left');
+    expect(bindingByCmd.get('json.ui.jsTransform')).toContain('Ctrl+Shift+T');
+    expect(bindingByCmd.get('json.clipboard.copyJsonPath')).toContain(
+      'Ctrl+Shift+C',
+    );
+
+    // 3. Context-sensitive `when` guards prevent nonsensical commands on wrong node types.
+    const { ctx, store, byId } = createCommandKit({
+      title: 'TypeTree',
+      active: true,
+      nested: { a: 1 },
+      matrix: [1, 2, 3],
+    });
+    const r = store.reader;
+    const root = r.rootId;
+    const titleVal = findPair(r, root, 'title').valueId;
+    const activeVal = findPair(r, root, 'active').valueId;
+    const activeKey = findPair(r, root, 'active').keyId;
+    const nestedVal = findPair(r, root, 'nested').valueId;
+    const matrixVal = findPair(r, root, 'matrix').valueId;
+    const matrixElem0 = childIdsOf(r, matrixVal)[0]!;
+
+    const checkWhen = (id: string): boolean => {
+      const cmd = byId.get(id);
+      if (cmd === undefined) throw new Error(`Missing command: ${id}`);
+      return cmd.when ? cmd.when({ ctx, store }) : true;
+    };
+
+    // No selection: context-sensitive edits/matrix/toggle are disabled.
+    store.setSelection(null);
+    expect(checkWhen('json.edit.toggleBoolean')).toBe(false);
+    expect(checkWhen('json.matrix.increaseCols')).toBe(false);
+    expect(checkWhen('json.matrix.decreaseCols')).toBe(false);
+    expect(checkWhen('json.edit.restructRows')).toBe(false);
+    expect(checkWhen('json.edit.extract')).toBe(false);
+    expect(checkWhen('json.edit.delete')).toBe(false);
+    expect(checkWhen('json.history.undo')).toBe(false);
+    expect(checkWhen('json.history.redo')).toBe(false);
+
+    // String node inside object: toggleBoolean, matrix, and extract are NOT applicable.
+    store.setSelection(nodeSel(titleVal));
+    expect(checkWhen('json.edit.toggleBoolean')).toBe(false);
+    expect(checkWhen('json.matrix.increaseCols')).toBe(false);
+    expect(checkWhen('json.edit.extract')).toBe(false);
+    expect(checkWhen('json.edit.delete')).toBe(true);
+    expect(checkWhen('json.clipboard.copyJsonPath')).toBe(true);
+
+    // Boolean value (and its key): toggleBoolean IS applicable.
+    store.setSelection(nodeSel(activeVal));
+    expect(checkWhen('json.edit.toggleBoolean')).toBe(true);
+    store.setSelection(nodeSel(activeKey));
+    expect(checkWhen('json.edit.toggleBoolean')).toBe(true);
+
+    // Nested object: extract IS applicable, matrix is NOT.
+    store.setSelection(nodeSel(nestedVal));
+    expect(checkWhen('json.edit.extract')).toBe(true);
+    expect(checkWhen('json.matrix.increaseCols')).toBe(false);
+
+    // Root object: cannot extract or delete root.
+    store.setSelection(nodeSel(root));
+    expect(checkWhen('json.edit.extract')).toBe(false);
+    expect(checkWhen('json.edit.delete')).toBe(false);
+
+    // Array and element inside array: matrix column commands ARE applicable.
+    store.setSelection(nodeSel(matrixVal));
+    expect(checkWhen('json.matrix.increaseCols')).toBe(true);
+    expect(checkWhen('json.matrix.decreaseCols')).toBe(true);
+    expect(checkWhen('json.edit.restructRows')).toBe(true);
+    expect(checkWhen('json.edit.extract')).toBe(true);
+
+    store.setSelection(nodeSel(matrixElem0));
+    expect(checkWhen('json.matrix.increaseCols')).toBe(true);
+    expect(checkWhen('json.edit.extract')).toBe(false);
+  });
 });

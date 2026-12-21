@@ -153,7 +153,7 @@
         title={copyLabel}
         onclick={handleCopy}
       >
-        {@html renderIconSvg(copied ? 'check' : 'copy', 11)}
+        {@html renderIconSvg(copied ? 'check' : 'copy', 12)}
       </button>
     {/if}
   </div>
@@ -172,8 +172,8 @@
     justify-content: space-between;
     gap: 6px;
     flex: 0 0 auto;
-    height: 22px;
-    min-height: 22px;
+    height: var(--tt-breadcrumb-h, 23px);
+    min-height: var(--tt-breadcrumb-h, 23px);
     padding: 0 6px;
     box-sizing: border-box;
     background: var(--tt-bg-sunken);
@@ -202,7 +202,7 @@
     flex: 0 1 auto;
     max-width: 220px;
     min-width: 0;
-    height: 16px;
+    height: 18px;
     padding: 0 5px;
     margin: 0;
     box-sizing: border-box;
@@ -212,7 +212,7 @@
     color: var(--tt-hue-amber-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: 10px;
-    line-height: 14px;
+    line-height: 16px;
     white-space: nowrap;
     cursor: pointer;
     box-shadow: none;
@@ -348,8 +348,8 @@
 
   .tt-bc-copy :global(svg) {
     display: block;
-    width: 11px;
-    height: 11px;
+    width: 12px;
+    height: 12px;
   }
 
   .tt-bc-right {
@@ -358,5 +358,16 @@
     gap: 3px;
     flex: 0 0 auto;
     height: 100%;
+  }
+
+  .tt-bc-right :global(button) {
+    height: 18px;
+    box-sizing: border-box;
+  }
+
+  .tt-bc-right :global(svg) {
+    display: block;
+    width: 12px;
+    height: 12px;
   }
 </style>

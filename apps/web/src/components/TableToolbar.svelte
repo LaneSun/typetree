@@ -5,7 +5,7 @@
     readonly hidden: boolean;
     readonly width?: number;
   }
-  export type TableExportFormat = 'csv' | 'tsv' | 'markdown' | 'json';
+  export type TableExportFormat = 'csv' | 'tsv' | 'markdown' | 'json' | 'ndjson';
   export interface TableToolbarSort {
     readonly colKey: string;
     readonly dir: 'asc' | 'desc';
@@ -13,15 +13,19 @@
 </script>
 
 <script lang="ts">
-  import { FocusStack } from '@typetree/core';
+  import type { FocusStack } from '@typetree/core';
+  import type { ExtensionMenuItemDescriptor } from '@typetree/plugin-sdk';
   import {
-    createOverlayPortalManager,
-    openComboboxPopover,
+    MenuSurface,
+    fromSignal,
     renderIconSvg,
-    type ComboboxOption,
+    resolveMenuEntries,
+    type AnchorRect,
     type IconName,
+    type MenuRegistry,
     type OverlayPortalManager,
     type PortalHandle,
+    type ResolvedMenuEntry,
   } from '@typetree/ui-shell';
 
   interface Props {
@@ -33,6 +37,10 @@
     columns: readonly TableColumnOption[];
     showSummaryRow: boolean;
     portal?: OverlayPortalManager;
+    tableId?: number;
+    menuRegistry?: MenuRegistry;
+    menuContext?: unknown | (() => unknown);
+    focusStack?: FocusStack;
     locale?: string;
     onFilterChange: (query: string) => void;
     onAddRow: () => void;
@@ -42,7 +50,7 @@
     onCommitSort?: () => void;
     onClearSort?: () => void;
     onToggleSummaryRow: () => void;
-    onExport: (format: 'csv' | 'tsv' | 'markdown' | 'json') => void;
+    onExport: (format: TableExportFormat) => void;
   }
 
   let {
@@ -54,6 +62,10 @@
     columns,
     showSummaryRow,
     portal,
+    tableId,
+    menuRegistry,
+    menuContext,
+    focusStack,
     locale,
     onFilterChange,
     onAddRow,
@@ -70,7 +82,6 @@
   const hiddenCount = $derived(
     columns.reduce((count, col) => count + (col.hidden ? 1 : 0), 0),
   );
-  const visibleColumnCount = $derived(columns.length - hiddenCount);
   const isFiltered = $derived(visibleRows < totalRows);
 
   let colsOpen = $state(false);
@@ -79,11 +90,125 @@
   let colsPortalPanel = $state<HTMLElement | null>(null);
   let exportOpen = $state(false);
   let exportBtnEl = $state<HTMLButtonElement | null>(null);
+  let exportAnchor = $state<AnchorRect | null>(null);
 
   let colsHandle: PortalHandle | null = null;
-  let exportHandle: PortalHandle | null = null;
-  let lazyPortal: OverlayPortalManager | null = null;
   let unmounted = false;
+
+  interface ColsRowDom {
+    rowEl: HTMLDivElement;
+    toggleBtn: HTMLButtonElement;
+    titleEl: HTMLSpanElement;
+    widthEl: HTMLSpanElement | null;
+    upBtn: HTMLButtonElement;
+    downBtn: HTMLButtonElement;
+  }
+
+  interface ColsPanelDom {
+    titleEl: HTMLSpanElement;
+    resetBtnEl: HTMLButtonElement;
+    listEl: HTMLDivElement;
+    rowsByKey: Map<string, ColsRowDom>;
+  }
+
+  const colsDomCache = new WeakMap<HTMLElement, ColsPanelDom>();
+
+  const registryReaders = new WeakMap<
+    MenuRegistry,
+    () => readonly ExtensionMenuItemDescriptor[]
+  >();
+
+  function readRegistryItems(
+    registry: MenuRegistry,
+  ): readonly ExtensionMenuItemDescriptor[] {
+    let reader = registryReaders.get(registry);
+    if (reader === undefined) {
+      reader = fromSignal(registry.items);
+      registryReaders.set(registry, reader);
+    }
+    return reader();
+  }
+
+  function resolveBaseContext(): unknown {
+    if (typeof menuContext === 'function') {
+      return (menuContext as () => unknown)();
+    }
+    return menuContext;
+  }
+
+  const exportMenuContext = $derived.by((): unknown => {
+    const base = resolveBaseContext();
+    const baseObject: Record<string, unknown> =
+      typeof base === 'object' && base !== null
+        ? { ...(base as Record<string, unknown>) }
+        : {};
+    return {
+      ...baseObject,
+      ...(tableId !== undefined ? { tableId, nodeId: tableId } : {}),
+    };
+  });
+
+  const exportMenuEntries = $derived.by((): readonly ResolvedMenuEntry[] => {
+    const builtins: ExtensionMenuItemDescriptor[] = [
+      {
+        id: 'table.export.json',
+        location: 'table/toolbar',
+        group: '1_builtin_export',
+        order: 10,
+        label: 'JSON (.json)',
+        detail: isEn ? 'Array of objects' : '对象数组',
+        icon: 'brackets',
+        run: () => onExport('json'),
+      },
+      {
+        id: 'table.export.ndjson',
+        location: 'table/toolbar',
+        group: '1_builtin_export',
+        order: 20,
+        label: 'NDJSON (.ndjson)',
+        detail: isEn ? 'Line-delimited JSON' : '按行分隔 JSON',
+        icon: 'code',
+        run: () => onExport('ndjson'),
+      },
+      {
+        id: 'table.export.markdown',
+        location: 'table/toolbar',
+        group: '1_builtin_export',
+        order: 30,
+        label: 'Markdown (.md)',
+        detail: isEn ? 'GFM Table' : 'GFM 表格',
+        icon: 'code',
+        run: () => onExport('markdown'),
+      },
+      {
+        id: 'table.export.csv',
+        location: 'table/toolbar',
+        group: '1_builtin_export',
+        order: 40,
+        label: 'CSV (.csv)',
+        detail: 'RFC 4180',
+        icon: 'table',
+        run: () => onExport('csv'),
+      },
+      {
+        id: 'table.export.tsv',
+        location: 'table/toolbar',
+        group: '1_builtin_export',
+        order: 50,
+        label: 'TSV (.tsv)',
+        detail: isEn ? 'Tab-separated' : '制表符分隔',
+        icon: 'table',
+        run: () => onExport('tsv'),
+      },
+    ];
+    const registryItems =
+      menuRegistry !== undefined ? readRegistryItems(menuRegistry) : [];
+    return resolveMenuEntries(
+      [...builtins, ...registryItems],
+      'table/toolbar',
+      exportMenuContext,
+    );
+  });
 
   function onFilterKeydown(ev: KeyboardEvent): void {
     ev.stopPropagation();
@@ -104,14 +229,6 @@
     onFilterChange(input.value);
   }
 
-  function ensurePortal(): OverlayPortalManager {
-    if (portal !== undefined) return portal;
-    if (lazyPortal === null) {
-      lazyPortal = createOverlayPortalManager(new FocusStack());
-    }
-    return lazyPortal;
-  }
-
   function makeColsIcon(
     doc: Document,
     name: IconName,
@@ -124,6 +241,45 @@
     return span;
   }
 
+  function createColsRow(doc: Document, key: string): ColsRowDom {
+    const row = doc.createElement('div');
+    row.className = 'tt-tbl-col-row';
+
+    const toggle = doc.createElement('button');
+    toggle.type = 'button';
+    toggle.setAttribute('role', 'checkbox');
+    toggle.appendChild(makeColsIcon(doc, 'eye', 12));
+    toggle.addEventListener('click', () => onToggleColumnHidden(key));
+    row.appendChild(toggle);
+
+    const label = doc.createElement('span');
+    label.className = 'tt-tbl-col-title';
+    row.appendChild(label);
+
+    const up = doc.createElement('button');
+    up.type = 'button';
+    up.className = 'tt-tbl-col-move';
+    up.textContent = '↑';
+    up.addEventListener('click', () => onMoveColumn(key, -1));
+    row.appendChild(up);
+
+    const down = doc.createElement('button');
+    down.type = 'button';
+    down.className = 'tt-tbl-col-move';
+    down.textContent = '↓';
+    down.addEventListener('click', () => onMoveColumn(key, 1));
+    row.appendChild(down);
+
+    return {
+      rowEl: row,
+      toggleBtn: toggle,
+      titleEl: label,
+      widthEl: null,
+      upBtn: up,
+      downBtn: down,
+    };
+  }
+
   function renderColsPanel(panelEl: HTMLElement): void {
     const doc = panelEl.ownerDocument;
     const cols = columns;
@@ -131,93 +287,158 @@
     const hidden = cols.reduce((count, col) => count + (col.hidden ? 1 : 0), 0);
     const visible = cols.length - hidden;
 
-    panelEl.replaceChildren();
     panelEl.classList.add('tt-tbl-cols-pop');
     panelEl.setAttribute('role', 'dialog');
-    panelEl.setAttribute('aria-label', en ? 'Columns' : '列');
+    panelEl.setAttribute('aria-label', 'Table columns');
 
-    const head = doc.createElement('div');
-    head.className = 'tt-tbl-cols-head';
+    let dom = colsDomCache.get(panelEl);
+    if (dom === undefined) {
+      const head = doc.createElement('div');
+      head.className = 'tt-tbl-cols-head';
 
-    const title = doc.createElement('span');
-    title.className = 'tt-tbl-cols-title';
-    title.textContent = en
+      const titleEl = doc.createElement('span');
+      titleEl.className = 'tt-tbl-cols-title';
+      head.appendChild(titleEl);
+
+      const resetBtnEl = doc.createElement('button');
+      resetBtnEl.type = 'button';
+      resetBtnEl.className = 'tt-tbl-cols-reset';
+      resetBtnEl.addEventListener('click', () => onResetColumnWidths());
+      head.appendChild(resetBtnEl);
+
+      const listEl = doc.createElement('div');
+      listEl.className = 'tt-tbl-cols-list tt-scrollbar';
+
+      panelEl.append(head, listEl);
+      dom = {
+        titleEl,
+        resetBtnEl,
+        listEl,
+        rowsByKey: new Map<string, ColsRowDom>(),
+      };
+      colsDomCache.set(panelEl, dom);
+    }
+
+    dom.titleEl.textContent = en
       ? `Columns (${visible}/${cols.length})`
       : `列 (${visible}/${cols.length})`;
-    head.appendChild(title);
+    dom.resetBtnEl.textContent = en ? 'Reset widths' : '重置列宽';
 
-    const reset = doc.createElement('button');
-    reset.type = 'button';
-    reset.className = 'tt-tbl-cols-reset';
-    reset.textContent = en ? 'Reset widths' : '重置列宽';
-    reset.addEventListener('click', () => onResetColumnWidths());
-    head.appendChild(reset);
-    panelEl.appendChild(head);
+    const activeEl = doc.activeElement;
+    let focusedKey: string | null = null;
+    let focusedPart: 'toggle' | 'up' | 'down' | null = null;
+    for (const [key, row] of dom.rowsByKey) {
+      if (row.toggleBtn === activeEl) {
+        focusedKey = key;
+        focusedPart = 'toggle';
+        break;
+      }
+      if (row.upBtn === activeEl) {
+        focusedKey = key;
+        focusedPart = 'up';
+        break;
+      }
+      if (row.downBtn === activeEl) {
+        focusedKey = key;
+        focusedPart = 'down';
+        break;
+      }
+    }
+    const scrollTop = dom.listEl.scrollTop;
 
-    const list = doc.createElement('div');
-    list.className = 'tt-tbl-cols-list tt-scrollbar';
+    const nextKeys = new Set(cols.map((col) => col.key));
+    for (const [key, row] of Array.from(dom.rowsByKey)) {
+      if (!nextKeys.has(key)) {
+        row.rowEl.remove();
+        dom.rowsByKey.delete(key);
+      }
+    }
 
-    cols.forEach((col, index) => {
-      const row = doc.createElement('div');
-      row.className = 'tt-tbl-col-row';
+    for (let index = 0; index < cols.length; index++) {
+      const col = cols[index];
+      if (col === undefined) continue;
+      let row = dom.rowsByKey.get(col.key);
+      if (row === undefined) {
+        row = createColsRow(doc, col.key);
+        dom.rowsByKey.set(col.key, row);
+      }
 
-      const toggle = doc.createElement('button');
-      toggle.type = 'button';
-      toggle.className = `tt-tbl-col-toggle${col.hidden ? ' tt-tbl-col-toggle--hidden' : ''}`;
-      toggle.setAttribute('role', 'checkbox');
-      toggle.setAttribute('aria-checked', col.hidden ? 'false' : 'true');
-      toggle.setAttribute('title', col.title);
-      toggle.setAttribute(
+      row.toggleBtn.className =
+        `tt-tbl-col-toggle${col.hidden ? ' tt-tbl-col-toggle--hidden' : ''}`;
+      row.toggleBtn.setAttribute('aria-checked', col.hidden ? 'false' : 'true');
+      row.toggleBtn.setAttribute('title', col.title);
+      row.toggleBtn.setAttribute(
         'aria-label',
         `${en ? 'Toggle column' : '切换列'} ${col.title}`,
       );
-      toggle.appendChild(makeColsIcon(doc, 'eye', 11));
-      toggle.addEventListener('click', () => onToggleColumnHidden(col.key));
-      row.appendChild(toggle);
 
-      const label = doc.createElement('span');
-      label.className = 'tt-tbl-col-title';
-      label.textContent = col.title;
-      label.setAttribute('title', col.title);
-      row.appendChild(label);
+      row.titleEl.textContent = col.title;
+      row.titleEl.setAttribute('title', col.title);
 
       if (col.width !== undefined) {
-        const width = doc.createElement('span');
-        width.className = 'tt-tbl-col-width';
-        width.textContent = `${col.width}px`;
-        row.appendChild(width);
+        if (row.widthEl === null) {
+          const widthEl = doc.createElement('span');
+          widthEl.className = 'tt-tbl-col-width';
+          row.rowEl.insertBefore(widthEl, row.upBtn);
+          row.widthEl = widthEl;
+        }
+        row.widthEl.textContent = `${col.width}px`;
+      } else if (row.widthEl !== null) {
+        row.widthEl.remove();
+        row.widthEl = null;
       }
 
-      const up = doc.createElement('button');
-      up.type = 'button';
-      up.className = 'tt-tbl-col-move';
-      up.textContent = '↑';
-      up.disabled = index === 0;
-      up.setAttribute(
+      row.upBtn.disabled = index === 0;
+      row.upBtn.setAttribute(
         'aria-label',
         `${en ? 'Move up' : '上移'} ${col.title}`,
       );
-      up.setAttribute('title', en ? 'Move up' : '上移');
-      up.addEventListener('click', () => onMoveColumn(col.key, -1));
-      row.appendChild(up);
+      row.upBtn.setAttribute('title', en ? 'Move up' : '上移');
 
-      const down = doc.createElement('button');
-      down.type = 'button';
-      down.className = 'tt-tbl-col-move';
-      down.textContent = '↓';
-      down.disabled = index === cols.length - 1;
-      down.setAttribute(
+      row.downBtn.disabled = index === cols.length - 1;
+      row.downBtn.setAttribute(
         'aria-label',
         `${en ? 'Move down' : '下移'} ${col.title}`,
       );
-      down.setAttribute('title', en ? 'Move down' : '下移');
-      down.addEventListener('click', () => onMoveColumn(col.key, 1));
-      row.appendChild(down);
+      row.downBtn.setAttribute('title', en ? 'Move down' : '下移');
 
-      list.appendChild(row);
-    });
+      const currentAt = dom.listEl.children[index] ?? null;
+      if (currentAt !== row.rowEl) {
+        dom.listEl.insertBefore(row.rowEl, currentAt);
+      }
+    }
 
-    panelEl.appendChild(list);
+    if (focusedKey !== null && focusedPart !== null) {
+      const row = dom.rowsByKey.get(focusedKey);
+      let target: HTMLButtonElement | null = null;
+      if (row !== undefined) {
+        if (focusedPart === 'toggle') {
+          target = row.toggleBtn;
+        } else if (focusedPart === 'up') {
+          target = !row.upBtn.disabled
+            ? row.upBtn
+            : !row.downBtn.disabled
+              ? row.downBtn
+              : row.toggleBtn;
+        } else {
+          target = !row.downBtn.disabled
+            ? row.downBtn
+            : !row.upBtn.disabled
+              ? row.upBtn
+              : row.toggleBtn;
+        }
+      }
+      if (target === null) {
+        const firstCol = cols[0];
+        const firstRow =
+          firstCol !== undefined ? dom.rowsByKey.get(firstCol.key) : undefined;
+        target = firstRow?.toggleBtn ?? null;
+      }
+      if (target !== null && doc.activeElement !== target) {
+        target.focus({ preventScroll: true });
+      }
+    }
+    dom.listEl.scrollTop = scrollTop;
   }
 
   function toggleColsPopover(): void {
@@ -263,78 +484,40 @@
     }
   }
 
-  function toggleExportPopover(): void {
-    if (exportHandle !== null && exportHandle.isOpen) {
-      const handle = exportHandle;
-      exportHandle = null;
-      handle.close('programmatic');
-      exportOpen = false;
+  function closeExportMenu(): void {
+    exportOpen = false;
+    exportAnchor = null;
+  }
+
+  function toggleExportMenu(): void {
+    if (exportOpen) {
+      closeExportMenu();
       return;
     }
     const btn = exportBtnEl;
     if (btn === null) return;
-    const manager = ensurePortal();
-    const options: ComboboxOption<TableExportFormat>[] = [
-      {
-        id: 'csv',
-        value: 'csv',
-        label: 'CSV (.csv)',
-        detail: 'RFC 4180',
-        icon: 'table',
-      },
-      {
-        id: 'tsv',
-        value: 'tsv',
-        label: 'TSV (.tsv)',
-        detail: isEn ? 'Tab-separated' : '制表符分隔',
-        icon: 'table',
-      },
-      {
-        id: 'markdown',
-        value: 'markdown',
-        label: 'Markdown (.md)',
-        detail: isEn ? 'GFM Table' : 'GFM 表格',
-        icon: 'code',
-      },
-      {
-        id: 'json',
-        value: 'json',
-        label: 'JSON (.json)',
-        detail: isEn ? 'Array of objects' : '对象数组',
-        icon: 'brackets',
-      },
-    ];
+    const rect = btn.getBoundingClientRect();
+    exportAnchor = {
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
     exportOpen = true;
-    exportHandle = openComboboxPopover<TableExportFormat>(manager, {
-      id: 'tt-table-export-popover',
-      anchor: { kind: 'dom', el: btn },
-      options,
-      searchable: false,
-      preferredPlacement: 'bottom-end',
-      minWidth: 168,
-      maxWidth: 240,
-      maxHeight: 220,
-      restoreFocusEl: btn,
-      outsideClick: 'swallow',
-      onSelect: (option) => {
-        exportHandle = null;
-        if (!unmounted) exportOpen = false;
-        onExport(option.value);
-      },
-      onCancel: () => {
-        exportHandle = null;
-        if (!unmounted) exportOpen = false;
-      },
-    });
   }
 
-  // Keep portal-rendered column panel in sync with reactive prop changes.
+  // Keep the portal/local column panel in sync in place with reactive props.
   $effect(() => {
-    if (!colsOpen || colsPortalPanel === null) return;
-    // Explicitly track the reactive inputs that affect the panel contents.
+    if (!colsOpen) return;
     void columns;
     void isEn;
-    renderColsPanel(colsPortalPanel);
+    const portalPanel = colsPortalPanel;
+    const localPanel = colsPopEl;
+    if (portalPanel !== null) {
+      renderColsPanel(portalPanel);
+    } else if (localPanel !== null) {
+      renderColsPanel(localPanel);
+    }
   });
 
   // Local (non-portal) popover outside-click + Escape handling.
@@ -374,73 +557,9 @@
         colsHandle = null;
         handle.dispose();
       }
-      if (exportHandle !== null) {
-        const handle = exportHandle;
-        exportHandle = null;
-        handle.dispose();
-      }
-      if (lazyPortal !== null) {
-        const manager = lazyPortal;
-        lazyPortal = null;
-        manager.dispose();
-      }
     };
   });
 </script>
-
-{#snippet colsContent()}
-  <div class="tt-tbl-cols-head">
-    <span class="tt-tbl-cols-title">
-      {isEn
-        ? `Columns (${visibleColumnCount}/${columns.length})`
-        : `列 (${visibleColumnCount}/${columns.length})`}
-    </span>
-    <button
-      type="button"
-      class="tt-tbl-cols-reset"
-      onclick={onResetColumnWidths}
-    >{isEn ? 'Reset widths' : '重置列宽'}</button>
-  </div>
-  <div class="tt-tbl-cols-list tt-scrollbar">
-    {#each columns as col, index (col.key)}
-      <div class="tt-tbl-col-row">
-        <button
-          type="button"
-          class={`tt-tbl-col-toggle${col.hidden ? ' tt-tbl-col-toggle--hidden' : ''}`}
-          role="checkbox"
-          aria-checked={!col.hidden}
-          aria-label={`${isEn ? 'Toggle column' : '切换列'} ${col.title}`}
-          title={col.title}
-          onclick={() => onToggleColumnHidden(col.key)}
-        >
-          <span class="tt-tbl-cols-icon" aria-hidden="true">
-            {@html renderIconSvg('eye', 11)}
-          </span>
-        </button>
-        <span class="tt-tbl-col-title" title={col.title}>{col.title}</span>
-        {#if col.width !== undefined}
-          <span class="tt-tbl-col-width">{col.width}px</span>
-        {/if}
-        <button
-          type="button"
-          class="tt-tbl-col-move"
-          disabled={index === 0}
-          aria-label={`${isEn ? 'Move up' : '上移'} ${col.title}`}
-          title={isEn ? 'Move up' : '上移'}
-          onclick={() => onMoveColumn(col.key, -1)}
-        >↑</button>
-        <button
-          type="button"
-          class="tt-tbl-col-move"
-          disabled={index === columns.length - 1}
-          aria-label={`${isEn ? 'Move down' : '下移'} ${col.title}`}
-          title={isEn ? 'Move down' : '下移'}
-          onclick={() => onMoveColumn(col.key, 1)}
-        >↓</button>
-      </div>
-    {/each}
-  </div>
-{/snippet}
 
 <div class="tt-toolbar" role="toolbar" aria-label={tableLabel}>
   <div class="tt-toolbar-left">
@@ -454,7 +573,7 @@
     >{visibleRows}/{totalRows}</span>
     <span class="tt-toolbar-filter">
       <span class="tt-toolbar-filter-icon" aria-hidden="true">
-        {@html renderIconSvg('search', 10)}
+        {@html renderIconSvg('search', 12)}
       </span>
       <input
         type="text"
@@ -514,7 +633,7 @@
       onclick={onAddRow}
     >
       <span class="tt-toolbar-icon" aria-hidden="true">
-        {@html renderIconSvg('plus', 11)}
+        {@html renderIconSvg('plus', 12)}
       </span>
       <span>{isEn ? 'Row' : '行'}</span>
     </button>
@@ -530,7 +649,7 @@
       onclick={toggleColsPopover}
     >
       <span class="tt-toolbar-icon" aria-hidden="true">
-        {@html renderIconSvg('sliders', 11)}
+        {@html renderIconSvg('sliders', 12)}
       </span>
       <span>{isEn ? 'Cols' : '列'}</span>
       {#if hiddenCount > 0}
@@ -554,18 +673,18 @@
       type="button"
       class={`tt-toolbar-btn${exportOpen ? ' tt-toolbar-btn--active' : ''}`}
       bind:this={exportBtnEl}
-      aria-haspopup="listbox"
+      aria-haspopup="menu"
       aria-expanded={exportOpen}
       aria-label={isEn ? 'Export' : '导出'}
       title={isEn ? 'Export' : '导出'}
-      onclick={toggleExportPopover}
+      onclick={toggleExportMenu}
     >
       <span class="tt-toolbar-icon" aria-hidden="true">
-        {@html renderIconSvg('download', 11)}
+        {@html renderIconSvg('download', 12)}
       </span>
       <span>{isEn ? 'Export' : '导出'}</span>
       <span class="tt-toolbar-chevron" aria-hidden="true">
-        {@html renderIconSvg('chevron-down', 10)}
+        {@html renderIconSvg('chevron-down', 12)}
       </span>
     </button>
   </div>
@@ -574,12 +693,25 @@
     <div
       class="tt-tbl-cols-pop tt-tbl-cols-pop--local"
       role="dialog"
-      aria-label={isEn ? 'Columns' : '列'}
+      aria-label="Table columns"
       bind:this={colsPopEl}
-    >
-      {@render colsContent()}
-    </div>
+    ></div>
   {/if}
+
+  <MenuSurface
+    open={exportOpen}
+    entries={exportMenuEntries}
+    anchor={exportAnchor}
+    placement="bottom-end"
+    minWidth={210}
+    maxWidth={300}
+    ariaLabel={isEn ? 'Export table' : '导出表格'}
+    context={exportMenuContext}
+    {focusStack}
+    ignoreElements={[exportBtnEl]}
+    onClose={closeExportMenu}
+    onCloseAll={closeExportMenu}
+  />
 </div>
 
 <style>
@@ -589,8 +721,9 @@
     align-items: center;
     gap: 4px;
     flex: 0 0 auto;
-    height: 22px;
-    min-height: 22px;
+    height: 23px;
+    min-height: 23px;
+    min-width: 0;
     padding: 0 4px;
     box-sizing: border-box;
     border-bottom: 1px solid var(--tt-border);
@@ -599,7 +732,7 @@
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
     font-size: 11px;
     line-height: 22px;
-    box-shadow: none;
+    overflow: visible;
     white-space: nowrap;
   }
 
@@ -607,14 +740,16 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    flex: 0 1 auto;
+    flex: 1 1 auto;
     min-width: 0;
     height: 100%;
+    overflow: hidden;
   }
 
   .tt-toolbar-label {
-    min-width: 0;
-    max-width: 160px;
+    flex: 0 1 auto;
+    min-width: 24px;
+    max-width: 140px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -642,16 +777,16 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    flex: 0 0 10px;
-    width: 10px;
-    height: 10px;
+    flex: 0 0 12px;
+    width: 12px;
+    height: 12px;
     color: var(--tt-fg-muted);
   }
 
   .tt-toolbar-chevron :global(svg) {
     display: block;
-    width: 10px;
-    height: 10px;
+    width: 12px;
+    height: 12px;
   }
 
   .tt-toolbar-count {
@@ -671,7 +806,6 @@
     line-height: 14px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
-    box-shadow: none;
   }
 
   .tt-toolbar-count--filtered {
@@ -683,8 +817,10 @@
   .tt-toolbar-filter {
     display: inline-flex;
     align-items: center;
-    flex: 0 0 140px;
-    width: 140px;
+    flex: 1 1 88px;
+    min-width: 56px;
+    max-width: 148px;
+    width: auto;
     height: 18px;
     min-height: 18px;
     box-sizing: border-box;
@@ -692,7 +828,6 @@
     border-radius: var(--tt-radius, 2px);
     background: var(--tt-bg-sunken);
     overflow: hidden;
-    box-shadow: none;
   }
 
   .tt-toolbar-filter:focus-within {
@@ -703,9 +838,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    flex: 0 0 14px;
-    width: 14px;
-    height: 14px;
+    flex: 0 0 12px;
+    width: 12px;
+    height: 12px;
     margin-left: 2px;
     color: var(--tt-fg-muted);
     pointer-events: none;
@@ -713,8 +848,8 @@
 
   .tt-toolbar-filter-icon :global(svg) {
     display: block;
-    width: 10px;
-    height: 10px;
+    width: 12px;
+    height: 12px;
   }
 
   .tt-toolbar-filter-input {
@@ -733,7 +868,6 @@
     font-size: 11px;
     line-height: 16px;
     outline: none;
-    box-shadow: none;
   }
 
   .tt-toolbar-filter-input::placeholder {
@@ -758,7 +892,6 @@
     line-height: 16px;
     cursor: pointer;
     outline: none;
-    box-shadow: none;
   }
 
   .tt-toolbar-filter-clear:hover {
@@ -775,8 +908,12 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 180px;
+    overflow: hidden;
     height: 18px;
+    min-height: 18px;
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
@@ -785,7 +922,6 @@
     color: var(--tt-fg);
     font-size: 10px;
     line-height: 16px;
-    box-shadow: none;
   }
 
   .tt-toolbar-sort-dir {
@@ -826,7 +962,6 @@
     white-space: nowrap;
     cursor: pointer;
     outline: none;
-    box-shadow: none;
   }
 
   .tt-toolbar-sort-clear {
@@ -849,7 +984,7 @@
   .tt-toolbar-right {
     display: flex;
     align-items: center;
-    gap: 3px;
+    gap: 2px;
     margin-left: auto;
     flex: 0 0 auto;
     height: 100%;
@@ -876,7 +1011,6 @@
     white-space: nowrap;
     cursor: pointer;
     outline: none;
-    box-shadow: none;
     user-select: none;
   }
 
@@ -939,7 +1073,6 @@
     color: var(--tt-fg);
     border: 1px solid var(--tt-border-strong);
     border-radius: var(--tt-radius, 2px);
-    box-shadow: none;
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
     font-size: 11px;
     line-height: 16px;
@@ -987,7 +1120,8 @@
     align-items: center;
     justify-content: center;
     flex: 0 0 auto;
-    height: 16px;
+    height: 18px;
+    min-height: 18px;
     margin: 0;
     padding: 0 4px;
     box-sizing: border-box;
@@ -997,11 +1131,10 @@
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
     font-size: 10px;
-    line-height: 14px;
+    line-height: 16px;
     white-space: nowrap;
     cursor: pointer;
     outline: none;
-    box-shadow: none;
   }
 
   :global(.tt-tbl-cols-reset:hover) {
@@ -1047,9 +1180,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 11px;
-    height: 11px;
-    flex: 0 0 11px;
+    width: 12px;
+    height: 12px;
+    flex: 0 0 12px;
   }
 
   :global(.tt-tbl-cols-icon svg) {
@@ -1074,7 +1207,6 @@
     color: var(--tt-fg-bright);
     cursor: pointer;
     outline: none;
-    box-shadow: none;
   }
 
   :global(.tt-tbl-col-toggle:hover) {
@@ -1115,9 +1247,10 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    flex: 0 0 16px;
-    width: 16px;
-    height: 16px;
+    flex: 0 0 18px;
+    width: 18px;
+    height: 18px;
+    min-height: 18px;
     margin: 0;
     padding: 0;
     box-sizing: border-box;
@@ -1130,7 +1263,6 @@
     line-height: 16px;
     cursor: pointer;
     outline: none;
-    box-shadow: none;
   }
 
   :global(.tt-tbl-col-move:hover:not(:disabled)) {
@@ -1145,6 +1277,7 @@
 
   :global(.tt-tbl-col-move:disabled) {
     color: var(--tt-fg-disabled);
-    cursor: default;
+    opacity: 0.28;
+    cursor: not-allowed;
   }
 </style>

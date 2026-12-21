@@ -167,6 +167,7 @@
 
 {#if open}
   <aside class="tt-sidebar" style:width={`${width}px`} aria-label="Sidebar">
+    <div class="tt-sb-inner tt-scrollbar">
     <section
       class={`tt-sb-section tt-sb-section--timeline${timelineExpanded ? ' tt-sb-section--expanded' : ''}`}
     >
@@ -254,6 +255,7 @@
         </div>
       {/if}
     </section>
+    </div>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div
@@ -284,16 +286,23 @@
     height: 100%;
     min-height: 0;
     box-sizing: border-box;
-    padding-right: 4px;
-    overflow-y: auto;
-    overflow-x: hidden;
-    scrollbar-width: thin;
+    overflow: visible;
     background: var(--tt-bg-sunken);
     border-right: 1px solid var(--tt-border);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: var(--tt-font-size-xs, 11px);
     box-shadow: none;
+  }
+
+  .tt-sb-inner {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: thin;
   }
 
   .tt-sb-section {
@@ -427,10 +436,10 @@
   .tt-sb-resizer {
     position: absolute;
     top: 0;
-    right: 0;
+    right: -2px;
     bottom: 0;
-    z-index: 5;
-    width: 4px;
+    z-index: 20;
+    width: 5px;
     background: transparent;
     cursor: col-resize;
     touch-action: none;

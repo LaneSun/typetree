@@ -8,6 +8,7 @@ import {
   type NodeId,
 } from '@typetree/core';
 import type {
+  DataTableMeta,
   NodeDescriber,
   PrimitiveDescriptor,
 } from '@typetree/layout-renderer';
@@ -46,6 +47,273 @@ export interface JsonDescriberOptions {
   readonly rootViewMode?: JsonLensMode;
   readonly tableFilterMatcher?: (tableId: NodeId, rowId: NodeId) => boolean;
   readonly showTableSummaryRow?: boolean;
+}
+
+const COLLAPSED_PREVIEW_MAX_CHARS = 40;
+const COLLAPSED_PREVIEW_MAX_KEYS = 4;
+const COLLAPSED_PREVIEW_KEY_SCAN_LIMIT = 16;
+const COLLAPSED_PREVIEW_MAX_ITEMS = 3;
+const COLLAPSED_PREVIEW_MAX_SEGMENT_CHARS = 20;
+const COLLAPSED_PREVIEW_MAX_STR_CHARS = 16;
+
+function sanitizePreviewText(raw: string): string {
+  return raw
+    .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function takeCodePoints(
+  text: string,
+  maxChars: number,
+): { readonly text: string; readonly truncated: boolean } {
+  if (maxChars <= 0) return { text: '', truncated: text.length > 0 };
+  let count = 0;
+  let endIndex = text.length;
+  let truncated = false;
+  for (let i = 0; i < text.length; ) {
+    if (count >= maxChars) {
+      endIndex = i;
+      truncated = true;
+      break;
+    }
+    const cp = text.codePointAt(i);
+    i += cp !== undefined && cp > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return { text: text.slice(0, endIndex), truncated };
+}
+
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i);
+    i += cp !== undefined && cp > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return count;
+}
+
+function capCollapsedPreview(
+  raw: string,
+  hasMore = false,
+  maxChars = COLLAPSED_PREVIEW_MAX_CHARS,
+): string | undefined {
+  const clean = sanitizePreviewText(raw);
+  if (clean.length === 0) return undefined;
+  const totalChars = countCodePoints(clean);
+  if (!hasMore && totalChars <= maxChars) {
+    return clean;
+  }
+  if (hasMore && totalChars + 1 <= maxChars) {
+    return clean.endsWith('…') ? clean : `${clean}…`;
+  }
+  const budget = Math.max(1, maxChars - 1);
+  const sliced = takeCodePoints(clean, budget).text;
+  const trimmed = sliced.replace(/[\s,]+$/g, '');
+  return `${trimmed.length > 0 ? trimmed : sliced}…`;
+}
+
+function formatPreviewKey(rawKey: string): string {
+  const clean = sanitizePreviewText(rawKey);
+  if (clean.length === 0) return '""';
+  const taken = takeCodePoints(clean, COLLAPSED_PREVIEW_MAX_SEGMENT_CHARS);
+  if (!taken.truncated) return taken.text;
+  const trimmed = taken.text.replace(/\s+$/g, '');
+  return `${trimmed.length > 0 ? trimmed : taken.text}…`;
+}
+
+function formatPreviewElement(reader: DocReader, nodeId: NodeId): string {
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return '∅';
+  if (isJsonError(reader, nodeId)) return 'ERR';
+  if (reader.kind(nodeId) === NodeKind.Scalar) {
+    const sub = reader.subKind(nodeId);
+    switch (sub) {
+      case ScalarSubKind.Null:
+        return 'null';
+      case ScalarSubKind.BoolTrue:
+        return 'true';
+      case ScalarSubKind.BoolFalse:
+        return 'false';
+      case ScalarSubKind.Number:
+      case ScalarSubKind.BigInt: {
+        const rawNum = sanitizePreviewText(readJsonNumberRaw(reader, nodeId));
+        const taken = takeCodePoints(
+          rawNum,
+          COLLAPSED_PREVIEW_MAX_SEGMENT_CHARS,
+        );
+        return taken.truncated ? `${taken.text}…` : taken.text;
+      }
+      case ScalarSubKind.String:
+      default: {
+        const clean = sanitizePreviewText(readJsonString(reader, nodeId));
+        const taken = takeCodePoints(clean, COLLAPSED_PREVIEW_MAX_STR_CHARS);
+        const body = taken.truncated
+          ? `${taken.text.replace(/\s+$/g, '')}…`
+          : taken.text;
+        return `"${body}"`;
+      }
+    }
+  }
+  if (isJsonObject(reader, nodeId)) {
+    const count = Math.floor(reader.childCount(nodeId) / 2);
+    return count === 0 ? '{}' : `{${count}}`;
+  }
+  if (isJsonArray(reader, nodeId)) {
+    const count = reader.childCount(nodeId);
+    return count === 0 ? '[]' : `[${count}]`;
+  }
+  return sanitizePreviewText(reader.rawText(nodeId));
+}
+
+function buildCollapsedObjectPreview(
+  reader: DocReader,
+  objectId: NodeId,
+): string | undefined {
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  let hasMore = false;
+  let scanned = 0;
+  let keyId = reader.firstChild(objectId);
+  while (keyId !== NONE_ID && scanned < COLLAPSED_PREVIEW_KEY_SCAN_LIMIT) {
+    const valueId = reader.nextSibling(keyId);
+    if (valueId === NONE_ID) break;
+    scanned += 1;
+    const rawKey = readJsonKey(reader, keyId);
+    if (!seen.has(rawKey)) {
+      if (keys.length < COLLAPSED_PREVIEW_MAX_KEYS) {
+        seen.add(rawKey);
+        keys.push(formatPreviewKey(rawKey));
+      } else {
+        hasMore = true;
+        break;
+      }
+    }
+    keyId = reader.nextSibling(valueId);
+  }
+  if (!hasMore && keyId !== NONE_ID) {
+    hasMore = true;
+  }
+  if (keys.length === 0) return undefined;
+  return capCollapsedPreview(keys.join(', '), hasMore);
+}
+
+function buildCollapsedTableSummaryAndPreview(tableMeta: DataTableMeta): {
+  readonly summary: string;
+  readonly preview: string | undefined;
+} {
+  const dataCols = tableMeta.columns.filter((c) => !c.isExtra);
+  const rowWord = tableMeta.totalRows === 1 ? 'row' : 'rows';
+  const colWord = dataCols.length === 1 ? 'col' : 'cols';
+  const summary = `⊞ ${tableMeta.totalRows} ${rowWord} · ${dataCols.length} ${colWord}`;
+  if (dataCols.length === 0) {
+    return { summary, preview: undefined };
+  }
+  const head = dataCols
+    .slice(0, COLLAPSED_PREVIEW_MAX_KEYS)
+    .map((c) => formatPreviewKey(c.title.length > 0 ? c.title : c.key));
+  const hasMore = dataCols.length > COLLAPSED_PREVIEW_MAX_KEYS;
+  return {
+    summary,
+    preview: capCollapsedPreview(head.join(', '), hasMore),
+  };
+}
+
+function lastDirectChildOf(reader: DocReader, parentId: NodeId): NodeId {
+  let childId = reader.firstChild(parentId);
+  let lastId = NONE_ID;
+  while (childId !== NONE_ID) {
+    lastId = childId;
+    childId = reader.nextSibling(childId);
+  }
+  return lastId;
+}
+
+function buildCollapsedArraySummaryAndPreview(
+  reader: DocReader,
+  arrayId: NodeId,
+  childCount: number,
+): {
+  readonly summary: string;
+  readonly preview: string | undefined;
+} {
+  let is2DMatrix = childCount > 0;
+  let minCols = Number.POSITIVE_INFINITY;
+  let maxCols = 0;
+  let firstRowId: NodeId = NONE_ID;
+  let lastRowId: NodeId = NONE_ID;
+
+  let rowId = reader.firstChild(arrayId);
+  while (rowId !== NONE_ID) {
+    if (!isJsonArray(reader, rowId)) {
+      is2DMatrix = false;
+      break;
+    }
+    const rowLen = reader.childCount(rowId);
+    if (rowLen === 0) {
+      is2DMatrix = false;
+      break;
+    }
+    if (firstRowId === NONE_ID) firstRowId = rowId;
+    lastRowId = rowId;
+    if (rowLen < minCols) minCols = rowLen;
+    if (rowLen > maxCols) maxCols = rowLen;
+    rowId = reader.nextSibling(rowId);
+  }
+
+  if (is2DMatrix && firstRowId !== NONE_ID && lastRowId !== NONE_ID) {
+    const isJagged = minCols !== maxCols;
+    const summary = isJagged
+      ? `[ ${childCount}×${maxCols} max ]`
+      : `[ ${childCount}×${maxCols} ]`;
+
+    const headItems: string[] = [];
+    let elemId = reader.firstChild(firstRowId);
+    while (elemId !== NONE_ID && headItems.length < COLLAPSED_PREVIEW_MAX_ITEMS) {
+      headItems.push(formatPreviewElement(reader, elemId));
+      elemId = reader.nextSibling(elemId);
+    }
+
+    const firstRowCount = reader.childCount(firstRowId);
+    const hasTail = childCount > 1 || firstRowCount > headItems.length;
+    if (!hasTail) {
+      return {
+        summary,
+        preview: capCollapsedPreview(headItems.join(', '), false),
+      };
+    }
+
+    const lastElemId = lastDirectChildOf(reader, lastRowId);
+    const lastText =
+      lastElemId !== NONE_ID
+        ? formatPreviewElement(reader, lastElemId)
+        : '';
+    const headStr = headItems.join(', ');
+    if (lastText.length > 0) {
+      const candidate = `${headStr} … ${lastText}`;
+      if (countCodePoints(candidate) <= COLLAPSED_PREVIEW_MAX_CHARS) {
+        return { summary, preview: candidate };
+      }
+    }
+    return {
+      summary,
+      preview: capCollapsedPreview(headStr, true),
+    };
+  }
+
+  const summary =
+    childCount === 1 ? '[ 1 item ]' : `[ ${childCount} items ]`;
+  const items: string[] = [];
+  let childId = reader.firstChild(arrayId);
+  while (childId !== NONE_ID && items.length < COLLAPSED_PREVIEW_MAX_ITEMS) {
+    items.push(formatPreviewElement(reader, childId));
+    childId = reader.nextSibling(childId);
+  }
+  const hasMore = childCount > COLLAPSED_PREVIEW_MAX_ITEMS;
+  return {
+    summary,
+    preview: capCollapsedPreview(items.join(', '), hasMore),
+  };
 }
 
 export function createJsonNodeDescriber(
@@ -222,19 +490,19 @@ export function createJsonNodeDescriber(
       if (useTable) {
         const tableMeta = buildTableMeta(collapsed);
         if (collapsed) {
-          const dataColCount = tableMeta.columns.filter(
-            (c) => !c.isExtra,
-          ).length;
+          const { summary, preview } =
+            buildCollapsedTableSummaryAndPreview(tableMeta);
           return {
             nodeId,
             surface: 'none',
-            decor: 'hint-bar',
+            decor: 'fold-chevron',
             hue: 'cyan',
             container: 'data-table',
             tableMeta,
             collapsible: true,
             collapsed: true,
-            collapsedSummary: `[ ${tableMeta.totalRows} rows · ${dataColCount} cols ]`,
+            collapsedSummary: summary,
+            ...(preview !== undefined ? { collapsedPreview: preview } : {}),
             ...diagProp,
           };
         }
@@ -250,15 +518,20 @@ export function createJsonNodeDescriber(
         };
       }
       if (collapsed) {
+        const keyCount = Math.floor(childCount / 2);
+        const collapsedSummary =
+          keyCount === 1 ? '{ 1 key }' : `{ ${keyCount} keys }`;
+        const collapsedPreview = buildCollapsedObjectPreview(reader, nodeId);
         return {
           nodeId,
           surface: 'none',
-          decor: 'hint-bar',
+          decor: 'fold-chevron',
           hue: 'cyan',
           container: 'kv-grid',
           collapsible: true,
           collapsed: true,
-          collapsedSummary: `{ ${Math.floor(childCount / 2)} keys }`,
+          collapsedSummary,
+          ...(collapsedPreview !== undefined ? { collapsedPreview } : {}),
           ...diagProp,
         };
       }
@@ -296,19 +569,19 @@ export function createJsonNodeDescriber(
       if (useTable) {
         const tableMeta = buildTableMeta(collapsed);
         if (collapsed) {
-          const dataColCount = tableMeta.columns.filter(
-            (c) => !c.isExtra,
-          ).length;
+          const { summary, preview } =
+            buildCollapsedTableSummaryAndPreview(tableMeta);
           return {
             nodeId,
             surface: 'none',
-            decor: 'sbracket',
+            decor: 'fold-chevron',
             hue: 'purple',
             container: 'data-table',
             tableMeta,
             collapsible: true,
             collapsed: true,
-            collapsedSummary: `[ ${tableMeta.totalRows} rows · ${dataColCount} cols ]`,
+            collapsedSummary: summary,
+            ...(preview !== undefined ? { collapsedPreview: preview } : {}),
             ...diagProp,
           };
         }
@@ -327,17 +600,22 @@ export function createJsonNodeDescriber(
         options?.viewState?.getMatrixColumns(nodeId) ??
         computeAutoMatrixColumns(reader, nodeId);
       if (collapsed) {
+        const { summary, preview } = buildCollapsedArraySummaryAndPreview(
+          reader,
+          nodeId,
+          childCount,
+        );
         return {
           nodeId,
           surface: 'none',
-          decor: 'sbracket',
+          decor: 'fold-chevron',
           hue: 'purple',
           container: 'matrix-grid',
           columns,
-          scalableRight: true,
           collapsible: true,
           collapsed: true,
-          collapsedSummary: `[ ${childCount} items ]`,
+          collapsedSummary: summary,
+          ...(preview !== undefined ? { collapsedPreview: preview } : {}),
           ...diagProp,
         };
       }

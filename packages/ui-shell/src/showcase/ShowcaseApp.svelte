@@ -1140,7 +1140,7 @@
       disabled={!canUndo}
       onclick={handleUndo}
     >
-      {@html renderIconSvg('arrow-back', 14)}
+      {@html renderIconSvg('arrow-back', 12)}
     </button>
     <button
       type="button"
@@ -1150,7 +1150,7 @@
       disabled={!canRedo}
       onclick={handleRedo}
     >
-      {@html renderIconSvg('arrow-forward', 14)}
+      {@html renderIconSvg('arrow-forward', 12)}
     </button>
   </div>
 {/snippet}
@@ -1165,7 +1165,7 @@
       aria-label={toolbarLabels.command}
       onclick={handleQuickCommand}
     >
-      {@html renderIconSvg('sparkles', 14)}
+      {@html renderIconSvg('sparkles', 12)}
     </button>
     <button
       type="button"
@@ -1174,7 +1174,7 @@
       aria-label={toolbarLabels.paste}
       onclick={() => showcase.openPasteModal()}
     >
-      {@html renderIconSvg('clipboard', 14)}
+      {@html renderIconSvg('clipboard', 12)}
     </button>
     <button
       type="button"
@@ -1184,7 +1184,7 @@
       aria-pressed={slowPlugin() !== null}
       onclick={() => showcase.toggleSlowPluginDemo()}
     >
-      {@html renderIconSvg('sliders', 14)}
+      {@html renderIconSvg('sliders', 12)}
     </button>
   </div>
 {/snippet}
@@ -1305,8 +1305,8 @@
 
   .tt-showcase-icon-btn :global(svg) {
     display: block;
-    width: 14px;
-    height: 14px;
+    width: 12px;
+    height: 12px;
   }
 
   .tt-showcase-icon-btn:hover:not(:disabled) {

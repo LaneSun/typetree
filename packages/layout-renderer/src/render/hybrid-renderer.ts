@@ -1,4 +1,4 @@
-import type { DocReader } from '@typetree/core';
+import type { DocReader, NodeId } from '@typetree/core';
 import type {
   ColResizeGuide,
   CustomPainter,
@@ -11,6 +11,7 @@ import type {
   OverlayState,
   Rect,
   SceneIRPacket,
+  SceneTextRun,
   ThemePaletteSnapshot,
 } from '../contracts.js';
 import {
@@ -19,6 +20,12 @@ import {
   type PainterErrorCallback,
 } from './bg-canvas.js';
 import { FlatDomPool } from './dom-pool.js';
+import {
+  snapCameraToDevicePixels,
+  snapFillPx,
+  snapStrokePx,
+  strokeWidthForCssPx,
+} from './pixel-snap.js';
 
 export interface OverlayPainterHooks {
   paintRange?(
@@ -117,8 +124,21 @@ export class HybridRenderer implements IRenderer {
 
   private width = 0;
   private height = 0;
+  private physWidth = 0;
+  private physHeight = 0;
   private dpr = 1;
   private lastOverflowCount = 0;
+  private palette: ThemePaletteSnapshot | null = null;
+  private lastPaletteFontSig = '';
+  private hoveredFoldNodeId: NodeId | null = null;
+  private hoverChangedCursor = false;
+  private lastCommitted: {
+    readonly renderCamera: FrameCamera;
+    readonly packet: SceneIRPacket;
+    readonly palette: ThemePaletteSnapshot;
+    readonly reader: DocReader | undefined;
+    readonly overflowRuns: readonly SceneTextRun[];
+  } | null = null;
 
   constructor(options?: HybridRendererOptions) {
     this.id = options?.id ?? DEFAULT_RENDERER_ID;
@@ -151,7 +171,7 @@ export class HybridRenderer implements IRenderer {
     domLayer.className = 'tt-dom-layer';
     domLayer.style.position = 'absolute';
     domLayer.style.inset = '0';
-    domLayer.style.overflow = 'hidden';
+    domLayer.style.overflow = 'clip';
     domLayer.style.pointerEvents = 'none';
 
     const overlayCanvas = doc.createElement('canvas');
@@ -172,27 +192,58 @@ export class HybridRenderer implements IRenderer {
       this.maxActiveDom !== undefined ? { maxActiveDom: this.maxActiveDom } : undefined,
     );
     this.layers = { host, bgCanvas, domLayer, overlayCanvas };
+    this.physWidth = 0;
+    this.physHeight = 0;
+    this.lastPaletteFontSig = '';
+
+    if (typeof host.addEventListener === 'function') {
+      host.addEventListener('pointermove', this.onHoverPointerMove);
+      host.addEventListener('pointerleave', this.onHoverPointerLeave);
+    }
+
+    if (this.palette !== null) {
+      this.syncPaletteFontVars(host, this.palette);
+    }
 
     this.resize(host.clientWidth || 0, host.clientHeight || 0, resolveInitialDpr());
   }
 
   resize(width: number, height: number, dpr: number): void {
-    const w = Math.max(0, Math.floor(Number.isFinite(width) ? width : 0));
-    const h = Math.max(0, Math.floor(Number.isFinite(height) ? height : 0));
+    const rawW = Number.isFinite(width) ? width : 0;
+    const rawH = Number.isFinite(height) ? height : 0;
     const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    const physW = Math.max(0, Math.round(rawW * safeDpr));
+    const physH = Math.max(0, Math.round(rawH * safeDpr));
+    const cssW = physW / safeDpr;
+    const cssH = physH / safeDpr;
 
-    this.width = w;
-    this.height = h;
+    const prevPhysW = this.physWidth;
+    const prevPhysH = this.physHeight;
+    const prevDpr = this.dpr;
+
+    this.width = cssW;
+    this.height = cssH;
+    this.physWidth = physW;
+    this.physHeight = physH;
     this.dpr = safeDpr;
 
     const layers = this.layers;
     if (layers === null) return;
+    if (
+      physW === prevPhysW &&
+      physH === prevPhysH &&
+      safeDpr === prevDpr &&
+      layers.bgCanvas.width === physW &&
+      layers.bgCanvas.height === physH
+    ) {
+      return;
+    }
 
     for (const canvas of [layers.bgCanvas, layers.overlayCanvas]) {
-      canvas.width = Math.round(w * safeDpr);
-      canvas.height = Math.round(h * safeDpr);
-      canvas.style.width = `${w}px`;
-      canvas.style.height = `${h}px`;
+      canvas.width = physW;
+      canvas.height = physH;
+      canvas.style.width = cssW + 'px';
+      canvas.style.height = cssH + 'px';
     }
   }
 
@@ -207,50 +258,84 @@ export class HybridRenderer implements IRenderer {
       return;
     }
 
+    this.palette = palette;
+    this.syncPaletteFontVars(this.layers.host, palette);
+
     if (
-      (camera.viewportWidth !== this.width || camera.viewportHeight !== this.height) &&
+      (Math.round(camera.viewportWidth * this.dpr) !== this.physWidth ||
+        Math.round(camera.viewportHeight * this.dpr) !== this.physHeight) &&
       camera.viewportWidth > 0 &&
       camera.viewportHeight > 0
     ) {
       this.resize(camera.viewportWidth, camera.viewportHeight, this.dpr);
     }
 
+    const renderCamera = snapCameraToDevicePixels(camera, this.dpr);
+    const effectiveHoveredFoldId =
+      overlay.hoveredFoldNodeId !== undefined
+        ? overlay.hoveredFoldNodeId
+        : this.hoveredFoldNodeId;
+
+    // Guard against browser focus/scrollIntoView mutating scroll offsets on overlay/DOM containers.
+    if (this.layers.domLayer.scrollTop !== 0) this.layers.domLayer.scrollTop = 0;
+    if (this.layers.domLayer.scrollLeft !== 0) this.layers.domLayer.scrollLeft = 0;
+    if (this.layers.host.scrollTop !== 0) this.layers.host.scrollTop = 0;
+    if (this.layers.host.scrollLeft !== 0) this.layers.host.scrollLeft = 0;
+
     // Layer 1 — Background canvas.
     if (this.bgCtx !== null) {
       this.bgCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       paintBackgroundCanvas(
         this.bgCtx,
-        camera,
+        renderCamera,
         packet,
         palette,
         this.customPainters,
         reader,
         this.onPainterError,
+        this.dpr,
+        effectiveHoveredFoldId,
       );
     }
 
     // Layer 2 — Pooled DOM layer.
     const syncResult = this.domPool.sync(
-      camera,
+      renderCamera,
       packet,
       palette,
       this.domSlots,
       reader,
+      this.dpr,
     );
-    this.lastOverflowCount = syncResult.overflowTextRuns.length;
-    if (syncResult.overflowTextRuns.length > 0 && this.bgCtx !== null) {
+    const overflowRuns = syncResult.overflowTextRuns;
+    this.lastOverflowCount = overflowRuns.length;
+    if (overflowRuns.length > 0 && this.bgCtx !== null) {
       paintOverflowTextRuns(
         this.bgCtx,
-        camera,
-        syncResult.overflowTextRuns,
+        renderCamera,
+        overflowRuns,
         palette,
+        this.dpr,
       );
     }
+
+    this.lastCommitted = {
+      renderCamera,
+      packet,
+      palette,
+      reader,
+      overflowRuns,
+    };
 
     // Layer 3 — Overlay canvas.
     if (this.overlayCtx !== null) {
       this.overlayCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-      this.overlayCtx.clearRect(0, 0, camera.viewportWidth, camera.viewportHeight);
+      this.overlayCtx.clearRect(
+        0,
+        0,
+        renderCamera.viewportWidth,
+        renderCamera.viewportHeight,
+      );
       this.overlayCtx.shadowBlur = 0;
 
       if (
@@ -259,7 +344,7 @@ export class HybridRenderer implements IRenderer {
       ) {
         this.overlayHooks.paintSearch?.(
           this.overlayCtx,
-          camera,
+          renderCamera,
           overlay.searchHighlights,
           overlay.activeSearchHighlight,
           palette,
@@ -268,7 +353,7 @@ export class HybridRenderer implements IRenderer {
       if (overlay.range !== null) {
         this.overlayHooks.paintRange?.(
           this.overlayCtx,
-          camera,
+          renderCamera,
           overlay.range,
           palette,
           overlay.hoveredHandle,
@@ -278,7 +363,7 @@ export class HybridRenderer implements IRenderer {
       if (overlay.cursor !== null) {
         this.overlayHooks.paintCursor?.(
           this.overlayCtx,
-          camera,
+          renderCamera,
           overlay.cursor,
           palette,
         );
@@ -291,22 +376,35 @@ export class HybridRenderer implements IRenderer {
         if (this.overlayHooks.paintColResizeGuide !== undefined) {
           this.overlayHooks.paintColResizeGuide(
             this.overlayCtx,
-            camera,
+            renderCamera,
             guide,
             palette,
           );
         } else {
           const zoom =
-            camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+            renderCamera.zoom > 0 && Number.isFinite(renderCamera.zoom)
+              ? renderCamera.zoom
+              : 1;
           const ctx = this.overlayCtx;
-          const x = Math.round((guide.x - camera.x) * zoom) + 0.5;
-          const y1 = Math.round((guide.y1 - camera.y) * zoom);
-          const y2 = Math.round((guide.y2 - camera.y) * zoom);
+          const { lineWidth, devPx } = strokeWidthForCssPx(1, this.dpr);
+          const x = snapStrokePx(
+            (guide.x - renderCamera.x) * zoom,
+            devPx,
+            this.dpr,
+          );
+          const y1 = snapFillPx(
+            (guide.y1 - renderCamera.y) * zoom,
+            this.dpr,
+          );
+          const y2 = snapFillPx(
+            (guide.y2 - renderCamera.y) * zoom,
+            this.dpr,
+          );
           ctx.save();
           try {
             ctx.globalAlpha = 1;
             ctx.strokeStyle = palette.selection;
-            ctx.lineWidth = 1;
+            ctx.lineWidth = lineWidth;
             ctx.setLineDash?.([3, 2]);
             ctx.beginPath();
             ctx.moveTo(x, y1);
@@ -323,6 +421,20 @@ export class HybridRenderer implements IRenderer {
 
   detach(): void {
     const layers = this.layers;
+    const host = layers?.host;
+    if (host !== undefined && typeof host.removeEventListener === 'function') {
+      host.removeEventListener('pointermove', this.onHoverPointerMove);
+      host.removeEventListener('pointerleave', this.onHoverPointerLeave);
+      if (this.hoverChangedCursor && host.style.cursor === 'pointer') {
+        host.style.cursor = 'default';
+      }
+    }
+    this.hoverChangedCursor = false;
+    this.hoveredFoldNodeId = null;
+    this.lastCommitted = null;
+    this.physWidth = 0;
+    this.physHeight = 0;
+    this.lastPaletteFontSig = '';
 
     if (this.domPool !== null) {
       this.domPool.dispose();
@@ -339,6 +451,38 @@ export class HybridRenderer implements IRenderer {
     this.bgCtx = null;
     this.overlayCtx = null;
     this.lastOverflowCount = 0;
+  }
+
+  setPalette(palette: ThemePaletteSnapshot): void {
+    const changed = this.palette !== palette;
+    this.palette = palette;
+    this.syncPaletteFontVars(this.layers?.host, palette);
+    if (changed && this.lastCommitted !== null && this.domPool !== null) {
+      const prev = this.lastCommitted;
+      const syncResult = this.domPool.sync(
+        prev.renderCamera,
+        prev.packet,
+        palette,
+        this.domSlots,
+        prev.reader,
+        this.dpr,
+      );
+      this.lastOverflowCount = syncResult.overflowTextRuns.length;
+      this.lastCommitted = {
+        ...prev,
+        palette,
+        overflowRuns: syncResult.overflowTextRuns,
+      };
+      this.repaintForHover();
+    }
+  }
+
+  setHoveredFoldNodeId(nodeId: NodeId | null): void {
+    this.updateHoveredFoldNodeId(nodeId);
+  }
+
+  getHoveredFoldNodeId(): NodeId | null {
+    return this.hoveredFoldNodeId;
   }
 
   getLayers(): HybridRendererLayers | null {
@@ -362,6 +506,150 @@ export class HybridRenderer implements IRenderer {
   setOnPainterError(cb: PainterErrorCallback | undefined): void {
     this.onPainterError = cb;
   }
+
+  private syncPaletteFontVars(
+    host: HTMLElement | undefined,
+    palette: ThemePaletteSnapshot,
+  ): void {
+    if (host === undefined) return;
+    const sig = [
+      palette.fontSizePx,
+      palette.lineHeightPx,
+      palette.fontMono,
+      palette.fontSans,
+    ].join('|');
+    if (sig === this.lastPaletteFontSig) return;
+    const style = host.style;
+    if (style === undefined) return;
+    try {
+      const fontSize = palette.fontSizePx + 'px';
+      const lineHeight = palette.lineHeightPx + 'px';
+      if (typeof style.setProperty === 'function') {
+        style.setProperty('--tt-font-size', fontSize);
+        style.setProperty('--tt-line-height', lineHeight);
+        style.setProperty('--tt-font-mono', palette.fontMono);
+        style.setProperty('--tt-font-sans', palette.fontSans);
+      } else {
+        const record = style as unknown as Record<string, string>;
+        record['--tt-font-size'] = fontSize;
+        record['--tt-line-height'] = lineHeight;
+        record['--tt-font-mono'] = palette.fontMono;
+        record['--tt-font-sans'] = palette.fontSans;
+      }
+      this.lastPaletteFontSig = sig;
+    } catch {
+      // Ignore style sync failures on restricted or detached hosts.
+    }
+  }
+
+  private hitTestHoverFold(worldX: number, worldY: number): NodeId | null {
+    const committed = this.lastCommitted;
+    if (committed === null) return null;
+    for (const frame of committed.packet.frames) {
+      if (frame.isCollapsedChip !== true) continue;
+      const r = frame.rect;
+      if (
+        worldX >= r.x &&
+        worldX <= r.x + r.width &&
+        worldY >= r.y &&
+        worldY <= r.y + r.height
+      ) {
+        return frame.nodeId;
+      }
+    }
+    for (const decor of committed.packet.decors) {
+      if (decor.kind !== 'fold-chevron') continue;
+      const r = decor.rect;
+      if (
+        worldX >= r.x &&
+        worldX <= r.x + r.width &&
+        worldY >= r.y &&
+        worldY <= r.y + r.height
+      ) {
+        return decor.nodeId;
+      }
+    }
+    return null;
+  }
+
+  private updateHoveredFoldNodeId(next: NodeId | null): void {
+    if (next === this.hoveredFoldNodeId) return;
+    this.hoveredFoldNodeId = next;
+    const host = this.layers?.host;
+    if (host !== undefined) {
+      try {
+        if (next !== null) {
+          const currentCursor = host.style.cursor;
+          if (!currentCursor || currentCursor === 'default') {
+            host.style.cursor = 'pointer';
+            this.hoverChangedCursor = true;
+          }
+        } else if (this.hoverChangedCursor) {
+          if (host.style.cursor === 'pointer') {
+            host.style.cursor = 'default';
+          }
+          this.hoverChangedCursor = false;
+        }
+      } catch {
+        // Ignore cursor update failures on restricted hosts.
+      }
+    }
+    this.repaintForHover();
+  }
+
+  private repaintForHover(): void {
+    const committed = this.lastCommitted;
+    const bgCtx = this.bgCtx;
+    if (committed === null || bgCtx === null) return;
+    bgCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    paintBackgroundCanvas(
+      bgCtx,
+      committed.renderCamera,
+      committed.packet,
+      committed.palette,
+      this.customPainters,
+      committed.reader,
+      this.onPainterError,
+      this.dpr,
+      this.hoveredFoldNodeId,
+    );
+    if (committed.overflowRuns.length > 0) {
+      paintOverflowTextRuns(
+        bgCtx,
+        committed.renderCamera,
+        committed.overflowRuns,
+        committed.palette,
+        this.dpr,
+      );
+    }
+  }
+
+  private readonly onHoverPointerMove = (e: PointerEvent): void => {
+    const layers = this.layers;
+    const committed = this.lastCommitted;
+    if (layers === null || committed === null) return;
+    const host = layers.host;
+    let left = 0;
+    let top = 0;
+    if (typeof host.getBoundingClientRect === 'function') {
+      const rect = host.getBoundingClientRect();
+      left = rect.left;
+      top = rect.top;
+    }
+    const zoom =
+      committed.renderCamera.zoom > 0 &&
+      Number.isFinite(committed.renderCamera.zoom)
+        ? committed.renderCamera.zoom
+        : 1;
+    const worldX = committed.renderCamera.x + (e.clientX - left) / zoom;
+    const worldY = committed.renderCamera.y + (e.clientY - top) / zoom;
+    const next = this.hitTestHoverFold(worldX, worldY);
+    this.updateHoveredFoldNodeId(next);
+  };
+
+  private readonly onHoverPointerLeave = (): void => {
+    this.updateHoveredFoldNodeId(null);
+  };
 
   getDomPoolActiveCount(): number {
     return this.domPool?.getActiveCount() ?? 0;

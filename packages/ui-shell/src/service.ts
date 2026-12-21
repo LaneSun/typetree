@@ -1,5 +1,21 @@
-import { signal, type FocusStack, type ReadonlySignal } from '@typetree/core';
+import {
+  computed,
+  signal,
+  type FocusStack,
+  type ReadonlySignal,
+} from '@typetree/core';
 import type { Disposer } from '@typetree/kernel';
+import {
+  LEGACY_SIDEBAR_CONTAINER_ID,
+  mergeStatusBarItem,
+  sidebarPanelToViewDescriptor,
+  type ExtensionMenuItemDescriptor,
+  type ExtensionStatusBarItem,
+  type ExtensionStatusBarItemPatch,
+  type ExtensionViewDescriptor,
+  type ViewContainerDescriptor,
+  type WorkbenchExtensionHost,
+} from '@typetree/plugin-sdk';
 import type {
   CommanderItem,
   CommanderOptions,
@@ -12,6 +28,7 @@ import type {
   ToastNotice,
   UiShellService,
 } from './contracts.js';
+import { createMenuRegistry, type MenuRegistry } from './menus/menu-registry.js';
 import { createOverlayPortalManager } from './portal/overlay-portal.js';
 
 export const SIDEBAR_DEFAULT_WIDTH = 220;
@@ -21,6 +38,9 @@ export const INSPECTOR_DEFAULT_WIDTH = 264;
 export const INSPECTOR_MIN_WIDTH = 200;
 export const INSPECTOR_MAX_WIDTH = 440;
 export const DEFAULT_TOAST_DURATION_MS = 3200;
+export const BOTTOM_PANEL_DEFAULT_HEIGHT = 180;
+export const BOTTOM_PANEL_MIN_HEIGHT = 100;
+export const BOTTOM_PANEL_MAX_HEIGHT = 600;
 
 const MAX_TOASTS = 5;
 
@@ -44,6 +64,16 @@ export interface UiShellInternalState {
   readonly inspectorActiveTab: ReadonlySignal<string>;
   readonly inspectorTabs: ReadonlySignal<readonly InspectorTabDescriptor[]>;
   readonly statusItems: ReadonlySignal<readonly StatusBarItem[]>;
+  readonly activeActivityId: ReadonlySignal<string>;
+  readonly bottomPanelOpen: ReadonlySignal<boolean>;
+  readonly bottomPanelHeight: ReadonlySignal<number>;
+  readonly bottomPanelMaximized: ReadonlySignal<boolean>;
+  readonly activeBottomViewId: ReadonlySignal<string>;
+  readonly viewContainers: ReadonlySignal<readonly ViewContainerDescriptor[]>;
+  readonly views: ReadonlySignal<readonly ExtensionViewDescriptor[]>;
+  readonly menuItems: ReadonlySignal<readonly ExtensionMenuItemDescriptor[]>;
+  readonly menuRegistry: MenuRegistry;
+  readonly lastRevealedViewId: ReadonlySignal<string | null>;
   resolveCommander(item: CommanderItem | null): void;
   clearContextMenu(): void;
   dismissToast(id: string): void;
@@ -76,9 +106,64 @@ export function clampInspectorWidth(width: number): number {
   return Math.min(INSPECTOR_MAX_WIDTH, Math.max(INSPECTOR_MIN_WIDTH, rounded));
 }
 
+export function clampBottomPanelHeight(
+  height: number,
+  maxHeight = BOTTOM_PANEL_MAX_HEIGHT,
+): number {
+  const rounded = Math.round(height);
+  const upper = Math.max(BOTTOM_PANEL_MIN_HEIGHT, maxHeight);
+  return Math.min(upper, Math.max(BOTTOM_PANEL_MIN_HEIGHT, rounded));
+}
+
 interface OrderedRegistration<T> {
-  readonly item: T;
+  item: T;
   readonly seq: number;
+}
+
+interface HostAttachment {
+  readonly host: WorkbenchExtensionHost;
+}
+
+interface PrioritizedItem<T> {
+  readonly item: T;
+  readonly priority: number;
+}
+
+function mergeDedupedByOrder<T extends { readonly id: string; readonly order?: number }>(
+  entries: readonly PrioritizedItem<T>[],
+): readonly T[] {
+  const slotIds: string[] = [];
+  const slots = new Map<
+    string,
+    { item: T; readonly seq: number; priority: number }
+  >();
+  let seq = 0;
+  for (const entry of entries) {
+    const existing = slots.get(entry.item.id);
+    if (existing === undefined) {
+      const nextSeq = ++seq;
+      slotIds.push(entry.item.id);
+      slots.set(entry.item.id, {
+        item: entry.item,
+        seq: nextSeq,
+        priority: entry.priority,
+      });
+    } else if (entry.priority <= existing.priority) {
+      existing.item = entry.item;
+      existing.priority = entry.priority;
+    }
+  }
+  const merged: { item: T; seq: number }[] = [];
+  for (const id of slotIds) {
+    const slot = slots.get(id);
+    if (slot !== undefined) merged.push({ item: slot.item, seq: slot.seq });
+  }
+  merged.sort((a, b) => {
+    const orderA = a.item.order ?? 0;
+    const orderB = b.item.order ?? 0;
+    return orderA - orderB || a.seq - b.seq;
+  });
+  return merged.map((entry) => entry.item);
 }
 
 function sortedItems<T extends { readonly order?: number }>(
@@ -110,7 +195,18 @@ export function createUiShellService(
   const modal = signal<ModalRequest | null>(null);
   const toasts = signal<readonly ToastNotice[]>([]);
   const sidebarPanels = signal<readonly SidebarPanel[]>([]);
-  const statusItems = signal<readonly StatusBarItem[]>([]);
+  const activeActivityId = signal<string>(LEGACY_SIDEBAR_CONTAINER_ID);
+  const bottomPanelOpen = signal(false);
+  const bottomPanelHeight = signal(BOTTOM_PANEL_DEFAULT_HEIGHT);
+  const bottomPanelMaximized = signal(false);
+  const activeBottomViewId = signal('');
+  const lastRevealedViewId = signal<string | null>(null);
+  const menuRegistry = createMenuRegistry();
+  const menuItems = menuRegistry.items;
+  const hostAttachments = signal<readonly HostAttachment[]>([]);
+  const viewContainerVersion = signal(0);
+  const viewVersion = signal(0);
+  const statusVersion = signal(0);
 
   let commanderSeq = 0;
   let menuToken = 0;
@@ -119,12 +215,77 @@ export function createUiShellService(
   let panelSeq = 0;
   let inspectorTabSeq = 0;
   let statusSeq = 0;
+  let viewContainerSeq = 0;
+  let viewSeq = 0;
+  let revealListenerSeq = 0;
   let disposed = false;
+  let revealingView = false;
 
   const panelRegistrations: OrderedRegistration<SidebarPanel>[] = [];
   const inspectorTabRegistrations: OrderedRegistration<InspectorTabDescriptor>[] = [];
   const statusRegistrations: OrderedRegistration<StatusBarItem>[] = [];
+  const viewContainerRegistrations: OrderedRegistration<ViewContainerDescriptor>[] = [];
+  const viewRegistrations: OrderedRegistration<ExtensionViewDescriptor>[] = [];
+  const revealListeners = new Map<number, (viewId: string) => void>();
+  const hostCleanups = new Set<Disposer>();
   const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  const viewContainers = computed<readonly ViewContainerDescriptor[]>(() => {
+    viewContainerVersion();
+    const entries: PrioritizedItem<ViewContainerDescriptor>[] = [];
+    for (const registration of viewContainerRegistrations) {
+      entries.push({ item: registration.item, priority: 0 });
+    }
+    for (const attachment of hostAttachments()) {
+      for (const item of attachment.host.viewContainers()) {
+        entries.push({ item, priority: 1 });
+      }
+    }
+    return mergeDedupedByOrder(entries);
+  });
+
+  const adaptedPanelViews = new WeakMap<SidebarPanel, ExtensionViewDescriptor>();
+
+  function adaptSidebarPanel(panel: SidebarPanel): ExtensionViewDescriptor {
+    let adapted = adaptedPanelViews.get(panel);
+    if (adapted === undefined) {
+      adapted = sidebarPanelToViewDescriptor(panel);
+      adaptedPanelViews.set(panel, adapted);
+    }
+    return adapted;
+  }
+
+  const views = computed<readonly ExtensionViewDescriptor[]>(() => {
+    viewVersion();
+    const legacyPanels = sidebarPanels();
+    const entries: PrioritizedItem<ExtensionViewDescriptor>[] = [];
+    for (const registration of viewRegistrations) {
+      entries.push({ item: registration.item, priority: 0 });
+    }
+    for (const attachment of hostAttachments()) {
+      for (const item of attachment.host.views()) {
+        entries.push({ item, priority: 1 });
+      }
+    }
+    for (const panel of legacyPanels) {
+      entries.push({ item: adaptSidebarPanel(panel), priority: 2 });
+    }
+    return mergeDedupedByOrder(entries);
+  });
+
+  const statusItems = computed<readonly StatusBarItem[]>(() => {
+    statusVersion();
+    const entries: PrioritizedItem<StatusBarItem>[] = [];
+    for (const registration of statusRegistrations) {
+      entries.push({ item: registration.item, priority: 0 });
+    }
+    for (const attachment of hostAttachments()) {
+      for (const item of attachment.host.statusItems()) {
+        entries.push({ item, priority: 1 });
+      }
+    }
+    return mergeDedupedByOrder(entries);
+  });
 
   const openCommander = (
     items: readonly CommanderItem[],
@@ -252,7 +413,7 @@ export function createUiShellService(
       seq: ++statusSeq,
     };
     statusRegistrations.push(registration);
-    statusItems.set(sortedItems(statusRegistrations));
+    statusVersion.set(statusVersion.peek() + 1);
     let activeDisposer = true;
     return () => {
       if (!activeDisposer) return;
@@ -260,8 +421,225 @@ export function createUiShellService(
       const index = statusRegistrations.indexOf(registration);
       if (index < 0) return;
       statusRegistrations.splice(index, 1);
-      statusItems.set(sortedItems(statusRegistrations));
+      statusVersion.set(statusVersion.peek() + 1);
     };
+  }
+
+  function registerViewContainer(desc: ViewContainerDescriptor): Disposer {
+    const registration: OrderedRegistration<ViewContainerDescriptor> = {
+      item: desc,
+      seq: ++viewContainerSeq,
+    };
+    viewContainerRegistrations.push(registration);
+    viewContainerVersion.set(viewContainerVersion.peek() + 1);
+    if (desc.location === 'sidebar') {
+      const activeId = activeActivityId.peek();
+      const hasActiveSidebar = viewContainers
+        .peek()
+        .some(
+          (container) =>
+            container.id === activeId && container.location === 'sidebar',
+        );
+      if (!hasActiveSidebar) {
+        activeActivityId.set(desc.id);
+      }
+    }
+    let activeDisposer = true;
+    return () => {
+      if (!activeDisposer) return;
+      activeDisposer = false;
+      const index = viewContainerRegistrations.indexOf(registration);
+      if (index < 0) return;
+      viewContainerRegistrations.splice(index, 1);
+      viewContainerVersion.set(viewContainerVersion.peek() + 1);
+    };
+  }
+
+  function registerView(desc: ExtensionViewDescriptor): Disposer {
+    const registration: OrderedRegistration<ExtensionViewDescriptor> = {
+      item: desc,
+      seq: ++viewSeq,
+    };
+    viewRegistrations.push(registration);
+    viewVersion.set(viewVersion.peek() + 1);
+    const container = viewContainers
+      .peek()
+      .find((item) => item.id === desc.containerId);
+    const isBottom =
+      desc.containerId === 'bottom' || container?.location === 'bottom';
+    if (isBottom && activeBottomViewId.peek() === '') {
+      activeBottomViewId.set(desc.id);
+    }
+    let activeDisposer = true;
+    return () => {
+      if (!activeDisposer) return;
+      activeDisposer = false;
+      const index = viewRegistrations.indexOf(registration);
+      if (index < 0) return;
+      viewRegistrations.splice(index, 1);
+      viewVersion.set(viewVersion.peek() + 1);
+      if (activeBottomViewId.peek() === desc.id) {
+        const nextBottom = views.peek().find((view) => {
+          const c = viewContainers
+            .peek()
+            .find((item) => item.id === view.containerId);
+          return view.containerId === 'bottom' || c?.location === 'bottom';
+        });
+        activeBottomViewId.set(nextBottom?.id ?? '');
+      }
+    };
+  }
+
+  function registerMenuItem(desc: ExtensionMenuItemDescriptor): Disposer {
+    return menuRegistry.register(desc);
+  }
+
+  function setActiveActivityId(id: string): void {
+    if (id.length === 0) return;
+    activeActivityId.set(id);
+  }
+
+  function selectActivity(id: string): void {
+    if (id.length === 0) return;
+    if (activeActivityId.peek() === id && sidebarOpen.peek()) {
+      sidebarOpen.set(false);
+      return;
+    }
+    activeActivityId.set(id);
+    sidebarOpen.set(true);
+  }
+
+  function setBottomPanelOpen(open: boolean): void {
+    bottomPanelOpen.set(open);
+  }
+
+  function toggleBottomPanel(): void {
+    bottomPanelOpen.set(!bottomPanelOpen.peek());
+  }
+
+  function setBottomPanelHeight(height: number): void {
+    if (!Number.isFinite(height)) return;
+    bottomPanelHeight.set(clampBottomPanelHeight(height));
+  }
+
+  function setBottomPanelMaximized(maximized: boolean): void {
+    bottomPanelMaximized.set(maximized);
+  }
+
+  function toggleBottomPanelMaximized(): void {
+    bottomPanelMaximized.set(!bottomPanelMaximized.peek());
+  }
+
+  function setActiveBottomViewId(viewId: string): void {
+    if (viewId.length === 0) return;
+    activeBottomViewId.set(viewId);
+  }
+
+  function revealView(viewId: string): void {
+    if (disposed) return;
+    if (typeof viewId !== 'string' || viewId.trim().length === 0) return;
+    if (revealingView) return;
+    revealingView = true;
+    try {
+      const view = views.peek().find((item) => item.id === viewId);
+      if (view !== undefined) {
+        const container = viewContainers
+          .peek()
+          .find((item) => item.id === view.containerId);
+        if (container?.location === 'bottom' || view.containerId === 'bottom') {
+          activeBottomViewId.set(view.id);
+          bottomPanelOpen.set(true);
+        } else if (
+          container?.location === 'secondary' ||
+          view.containerId === 'secondary' ||
+          view.containerId === 'inspector'
+        ) {
+          inspectorOpen.set(true);
+        } else {
+          activeActivityId.set(view.containerId);
+          sidebarOpen.set(true);
+        }
+      } else {
+        const tab = inspectorTabs.peek().find((item) => item.id === viewId);
+        if (tab !== undefined) {
+          inspectorActiveTab.set(viewId);
+          inspectorOpen.set(true);
+        } else {
+          const container = viewContainers
+            .peek()
+            .find((item) => item.id === viewId);
+          if (container !== undefined) {
+            if (container.location === 'sidebar') {
+              activeActivityId.set(container.id);
+              sidebarOpen.set(true);
+            } else if (container.location === 'secondary') {
+              inspectorOpen.set(true);
+            } else if (container.location === 'bottom') {
+              bottomPanelOpen.set(true);
+            }
+          }
+        }
+      }
+      lastRevealedViewId.set(viewId);
+      for (const listener of [...revealListeners.values()]) {
+        listener(viewId);
+      }
+    } finally {
+      revealingView = false;
+    }
+  }
+
+  function onRevealView(listener: (viewId: string) => void): Disposer {
+    if (disposed) return () => {};
+    const token = ++revealListenerSeq;
+    revealListeners.set(token, listener);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      revealListeners.delete(token);
+    };
+  }
+
+  function updateStatusItem(
+    id: string,
+    patch: ExtensionStatusBarItemPatch,
+    _item?: ExtensionStatusBarItem,
+  ): void {
+    for (let index = statusRegistrations.length - 1; index >= 0; index--) {
+      const registration = statusRegistrations[index];
+      if (registration === undefined) continue;
+      if (registration.item.id !== id) continue;
+      registration.item = mergeStatusBarItem(registration.item, patch);
+      statusVersion.set(statusVersion.peek() + 1);
+      return;
+    }
+  }
+
+  function attachExtensionHost(host: WorkbenchExtensionHost): Disposer {
+    if (disposed) return () => {};
+    const disposeMenu = menuRegistry.attachHost(host);
+    const attachment: HostAttachment = { host };
+    hostAttachments.set([...hostAttachments.peek(), attachment]);
+    const disposeReveal = host.onRevealView((id) => {
+      revealView(id);
+    });
+    let active = true;
+    const cleanup: Disposer = () => {
+      if (!active) return;
+      active = false;
+      hostCleanups.delete(cleanup);
+      disposeReveal();
+      disposeMenu();
+      const current = hostAttachments.peek();
+      const index = current.indexOf(attachment);
+      if (index < 0) return;
+      const next = current.slice();
+      next.splice(index, 1);
+      hostAttachments.set(next);
+    };
+    hostCleanups.add(cleanup);
+    return cleanup;
   }
 
   function clearToastTimer(id: string): void {
@@ -309,6 +687,9 @@ export function createUiShellService(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    for (const cleanup of [...hostCleanups]) cleanup();
+    hostCleanups.clear();
+    revealListeners.clear();
     for (const timer of toastTimers.values()) clearTimeout(timer);
     toastTimers.clear();
     if (toasts.peek().length > 0) toasts.set([]);
@@ -331,6 +712,16 @@ export function createUiShellService(
     toasts,
     sidebarPanels,
     statusItems,
+    activeActivityId,
+    bottomPanelOpen,
+    bottomPanelHeight,
+    bottomPanelMaximized,
+    activeBottomViewId,
+    viewContainers,
+    views,
+    menuItems,
+    menuRegistry,
+    lastRevealedViewId,
     resolveCommander,
     clearContextMenu,
     dismissToast,
@@ -346,6 +737,16 @@ export function createUiShellService(
     inspectorOpen,
     inspectorWidth,
     inspectorActiveTab,
+    activeActivityId,
+    bottomPanelOpen,
+    bottomPanelHeight,
+    bottomPanelMaximized,
+    activeBottomViewId,
+    viewContainers,
+    views,
+    menuItems,
+    menuRegistry,
+    lastRevealedViewId,
     setSidebarOpen(open: boolean): void {
       sidebarOpen.set(open);
     },
@@ -370,6 +771,14 @@ export function createUiShellService(
       if (tabId.length === 0) return;
       inspectorActiveTab.set(tabId);
     },
+    setActiveActivityId,
+    selectActivity,
+    setBottomPanelOpen,
+    toggleBottomPanel,
+    setBottomPanelHeight,
+    setBottomPanelMaximized,
+    toggleBottomPanelMaximized,
+    setActiveBottomViewId,
     openCommander,
     openContextMenu,
     closeContextMenu,
@@ -378,6 +787,13 @@ export function createUiShellService(
     registerSidebarPanel,
     registerInspectorTab,
     registerStatusItem,
+    registerViewContainer,
+    registerView,
+    registerMenuItem,
+    revealView,
+    onRevealView,
+    updateStatusItem,
+    attachExtensionHost,
     notify,
     internal,
   };

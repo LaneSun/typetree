@@ -18,7 +18,7 @@
       onclick={() => action.onSelect()}
     >
       <span class="tt-fm-icon" aria-hidden="true">
-        {@html renderIconSvg(action.icon, 13)}
+        {@html renderIconSvg(action.icon, 12)}
       </span>
       <span class="tt-fm-label">{action.label}</span>
       {#if action.shortcut}
@@ -86,9 +86,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    flex: 0 0 13px;
-    width: 13px;
-    height: 13px;
+    flex: 0 0 12px;
+    width: 12px;
+    height: 12px;
     color: var(--tt-fg-muted);
   }
 
@@ -98,8 +98,8 @@
 
   .tt-fm-icon :global(svg) {
     display: block;
-    width: 13px;
-    height: 13px;
+    width: 12px;
+    height: 12px;
   }
 
   .tt-fm-label {

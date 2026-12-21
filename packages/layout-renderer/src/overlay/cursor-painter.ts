@@ -554,29 +554,29 @@ export function paintOverlayCursor(
     const primary = cursor.focused ? palette.cursorAccent : palette.borderStrong;
 
     if (cursor.orientation === 'vertical') {
-      // Layer 1: 4px background knockout backing.
+      // Layer 1: 4px background knockout backing + 8px T-cap outlines.
       ctx.fillStyle = palette.bg;
       ctx.fillRect(sx - 2, sy - 1, 4, len + 2);
-      ctx.fillRect(sx - 3.5, sy - 1, 7, 4);
-      ctx.fillRect(sx - 3.5, sy + len - 3, 7, 4);
+      ctx.fillRect(sx - 4, sy - 1, 8, 4);
+      ctx.fillRect(sx - 4, sy + len - 3, 8, 4);
 
-      // Layer 2: 2px primary line + 5px T-shaped end caps.
+      // Layer 2: 2px primary line + 6px T-shaped end caps.
       ctx.fillStyle = primary;
       ctx.fillRect(sx - 1, sy, 2, len);
-      ctx.fillRect(sx - 2.5, sy, 5, 2);
-      ctx.fillRect(sx - 2.5, sy + len - 2, 5, 2);
+      ctx.fillRect(sx - 3, sy, 6, 2);
+      ctx.fillRect(sx - 3, sy + len - 2, 6, 2);
     } else {
-      // Layer 1: 4px background knockout backing.
+      // Layer 1: 4px background knockout backing + 8px T-cap outlines.
       ctx.fillStyle = palette.bg;
       ctx.fillRect(sx - 1, sy - 2, len + 2, 4);
-      ctx.fillRect(sx - 1, sy - 3.5, 4, 7);
-      ctx.fillRect(sx + len - 3, sy - 3.5, 4, 7);
+      ctx.fillRect(sx - 1, sy - 4, 4, 8);
+      ctx.fillRect(sx + len - 3, sy - 4, 4, 8);
 
-      // Layer 2: 2px primary line + 5px T-shaped end caps.
+      // Layer 2: 2px primary line + 6px T-shaped end caps.
       ctx.fillStyle = primary;
       ctx.fillRect(sx, sy - 1, len, 2);
-      ctx.fillRect(sx, sy - 2.5, 2, 5);
-      ctx.fillRect(sx + len - 2, sy - 2.5, 2, 5);
+      ctx.fillRect(sx, sy - 3, 2, 6);
+      ctx.fillRect(sx + len - 2, sy - 3, 2, 6);
     }
   } finally {
     ctx.restore();

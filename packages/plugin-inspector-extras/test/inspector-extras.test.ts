@@ -3,6 +3,7 @@ import {
   CommandFacet,
   Context,
   DocStore,
+  DocStoreKey,
   FacetRegistry,
   FacetRegistryKey,
   FocusStack,
@@ -13,28 +14,37 @@ import {
   NodeKind,
   ScalarSubKind,
   TapeBuilder,
-  DocStoreKey,
+  TransformFacet,
+  UiShellHostKey,
   WorkbenchServiceKey,
-  createServiceKey,
+  ensureWorkbenchExtensionHost,
+  extensionSdkHelpers,
   signal,
   type CommandDefinition,
   type CellSelection,
   type Disposer,
+  type ExtensionAPI,
   type ExtensionHostElement,
+  type ExtensionMenuItemDescriptor,
   type ExtensionNotifyOptions,
   type ExtensionSidebarPanel,
+  type ExtensionUiShellHost,
+  type ExtensionViewDescriptor,
   type MountedExtension,
   type NodeId,
   type NodeSelection,
   type SemanticSelection,
   type TransformPlugin,
+  type WorkbenchExtensionHost,
   type WorkbenchService,
 } from '@typetree/plugin-sdk';
 import {
   ALL_INSPECTOR_EXTRAS_TRANSFORMS,
   INSPECTOR_EXTRAS_I18N_EN,
   INSPECTOR_EXTRAS_I18N_ZH,
+  INSPECTOR_EXTRAS_STRING_TRANSFORMS,
   analyzeSelectedValue,
+  buildScalarStringTransformTransaction,
   createInspectorExtrasExtension,
   decodeBase64Utf8,
   decodeColorInsight,
@@ -44,9 +54,14 @@ import {
   encodeBase64Utf8,
   inspectorExtrasBase64DecodeTransform,
   inspectorExtrasBase64EncodeTransform,
+  inspectorExtrasLowercaseTransform,
   inspectorExtrasTimestampToggleTransform,
+  inspectorExtrasTrimTransform,
+  inspectorExtrasUppercaseTransform,
   inspectorExtrasPluginExtension,
+  resolveSelectedNodeId,
   resolveSelectedScalarNodeId,
+  serializeNodeToJson,
   unquoteScalarString,
 } from '@typetree/plugin-inspector-extras';
 
@@ -111,6 +126,127 @@ function makeMappingStore(): {
     alphaValueId: val1,
     betaValueId: val2,
     keyId: key1,
+  };
+}
+
+function makeSequenceStore(): { store: DocStore; rootId: NodeId } {
+  const segments = ['"hello"', '42', 'true', 'false', 'null', '[]', '{}'];
+  const starts: number[] = [];
+  let offset = 0;
+  for (const segment of segments) {
+    starts.push(offset);
+    offset += segment.length;
+  }
+  const source = encoder.encode(segments.join(''));
+  const builder = new TapeBuilder();
+  const rootId = builder.addContainer(NodeKind.Sequence, 0, source.length);
+  const addLeaf = (
+    subKind: ScalarSubKind,
+    index: number,
+  ): NodeId =>
+    builder.addScalar(
+      subKind,
+      starts[index]!,
+      starts[index]! + segments[index]!.length,
+    );
+  builder.appendChild(rootId, addLeaf(ScalarSubKind.String, 0));
+  builder.appendChild(rootId, addLeaf(ScalarSubKind.Number, 1));
+  builder.appendChild(rootId, addLeaf(ScalarSubKind.BoolTrue, 2));
+  builder.appendChild(rootId, addLeaf(ScalarSubKind.BoolFalse, 3));
+  builder.appendChild(rootId, addLeaf(ScalarSubKind.Null, 4));
+  builder.appendChild(
+    rootId,
+    builder.addContainer(
+      NodeKind.Sequence,
+      starts[5]!,
+      starts[5]! + segments[5]!.length,
+    ),
+  );
+  builder.appendChild(
+    rootId,
+    builder.addContainer(
+      NodeKind.Mapping,
+      starts[6]!,
+      starts[6]! + segments[6]!.length,
+    ),
+  );
+  const finished = builder.finish(rootId);
+  return {
+    store: DocStore.fromTape(finished.tape, finished.rootId, source),
+    rootId,
+  };
+}
+
+function makeUnpairedMappingStore(): {
+  store: DocStore;
+  rootId: NodeId;
+  alphaValueId: NodeId;
+  trailingKeyId: NodeId;
+} {
+  const keys = new KeyInternTable();
+  const source = encoder.encode('"value"');
+  const builder = new TapeBuilder();
+  const rootId = builder.addContainer(NodeKind.Mapping, 0, source.length);
+  const alphaKey = builder.addKey(keys.intern('alpha'), 0, 0);
+  const alphaValue = builder.addScalar(
+    ScalarSubKind.String,
+    0,
+    source.length,
+  );
+  const trailingKey = builder.addKey(keys.intern('trailing'), 0, 0);
+  builder.appendChild(rootId, alphaKey);
+  builder.appendChild(rootId, alphaValue);
+  builder.appendChild(rootId, trailingKey);
+  const finished = builder.finish(rootId);
+  return {
+    store: DocStore.fromTape(
+      finished.tape,
+      finished.rootId,
+      source,
+      keys,
+    ),
+    rootId,
+    alphaValueId: alphaValue,
+    trailingKeyId: trailingKey,
+  };
+}
+
+function makeDeepMappingStore(depth: number): {
+  store: DocStore;
+  rootId: NodeId;
+  leafId: NodeId;
+} {
+  const keys = new KeyInternTable();
+  const keyId = keys.intern('a');
+  const source = encoder.encode('"leaf"');
+  const builder = new TapeBuilder(depth * 2 + 4);
+  const mappings: NodeId[] = [];
+  for (let i = 0; i < depth; i += 1) {
+    mappings.push(builder.addContainer(NodeKind.Mapping, 0, source.length));
+  }
+  const leafId = builder.addScalar(
+    ScalarSubKind.String,
+    0,
+    source.length,
+  );
+  for (let i = 0; i < depth; i += 1) {
+    const mapping = mappings[i]!;
+    const key = builder.addKey(keyId, 0, 0);
+    const value = i === depth - 1 ? leafId : mappings[i + 1]!;
+    builder.appendChild(mapping, key);
+    builder.appendChild(mapping, value);
+  }
+  const rootId = mappings[0]!;
+  const finished = builder.finish(rootId);
+  return {
+    store: DocStore.fromTape(
+      finished.tape,
+      finished.rootId,
+      source,
+      keys,
+    ),
+    rootId,
+    leafId,
   };
 }
 
@@ -762,6 +898,94 @@ describe('resolveSelectedScalarNodeId', () => {
   });
 });
 
+describe('resolveSelectedNodeId', () => {
+  it('resolves any existing node from nodes, text, and cells selections', () => {
+    const mapping = makeMappingStore();
+    const reader = mapping.store.reader;
+    expect(resolveSelectedNodeId(reader, nodeSelection(mapping.rootId))).toBe(
+      mapping.rootId,
+    );
+    expect(resolveSelectedNodeId(reader, nodeSelection(mapping.keyId))).toBe(
+      mapping.keyId,
+    );
+    expect(
+      resolveSelectedNodeId(reader, nodeSelection(mapping.alphaValueId)),
+    ).toBe(mapping.alphaValueId);
+
+    const fallbackNodes: NodeSelection = {
+      type: 'nodes',
+      anchorId: mapping.rootId,
+      focusId: 0xffff_ffff >>> 0,
+      nodeIds: [mapping.rootId],
+    };
+    expect(resolveSelectedNodeId(reader, fallbackNodes)).toBe(mapping.rootId);
+
+    const textSelection: SemanticSelection = {
+      type: 'text',
+      nodeId: mapping.betaValueId,
+      anchorOffset: 0,
+      focusOffset: 0,
+    };
+    expect(resolveSelectedNodeId(reader, textSelection)).toBe(
+      mapping.betaValueId,
+    );
+
+    const explicitCell: CellSelection = {
+      type: 'cells',
+      containerId: mapping.rootId,
+      anchor: {
+        rowId: mapping.rootId,
+        colKey: 'alpha',
+        cellNodeId: mapping.alphaValueId,
+      },
+      focus: {
+        rowId: mapping.rootId,
+        colKey: 'alpha',
+        cellNodeId: mapping.alphaValueId,
+      },
+    };
+    expect(resolveSelectedNodeId(reader, explicitCell)).toBe(
+      mapping.alphaValueId,
+    );
+
+    const lookedUpCell: CellSelection = {
+      type: 'cells',
+      containerId: mapping.rootId,
+      anchor: { rowId: mapping.rootId, colKey: 'beta' },
+      focus: { rowId: mapping.rootId, colKey: 'beta' },
+    };
+    expect(resolveSelectedNodeId(reader, lookedUpCell)).toBe(
+      mapping.betaValueId,
+    );
+  });
+
+  it('returns NONE_ID for null, slot, and nonexistent node selections', () => {
+    const mapping = makeMappingStore();
+    const reader = mapping.store.reader;
+    expect(resolveSelectedNodeId(reader, null)).toBe(0xffff_ffff >>> 0);
+    expect(resolveSelectedNodeId(reader, nodeSelection(9999))).toBe(
+      0xffff_ffff >>> 0,
+    );
+    const slotSelection: SemanticSelection = {
+      type: 'slot',
+      parentId: mapping.rootId,
+      index: 0,
+    };
+    expect(resolveSelectedNodeId(reader, slotSelection)).toBe(
+      0xffff_ffff >>> 0,
+    );
+    const missingCell: CellSelection = {
+      type: 'cells',
+      containerId: mapping.rootId,
+      anchor: { rowId: mapping.rootId, colKey: 'missing' },
+      focus: { rowId: mapping.rootId, colKey: 'missing' },
+    };
+    expect(resolveSelectedNodeId(reader, missingCell)).toBe(
+      0xffff_ffff >>> 0,
+    );
+  });
+});
+
 describe('TransformPlugins', () => {
   function runTransform(
     store: DocStore,
@@ -1027,14 +1251,306 @@ describe('TransformPlugins', () => {
   });
 });
 
+describe('String transforms and JSON serialization', () => {
+  it('exports string transforms with stable ids, labels, canApply, and transforms', () => {
+    expect(ALL_INSPECTOR_EXTRAS_TRANSFORMS).toHaveLength(3);
+    expect(INSPECTOR_EXTRAS_STRING_TRANSFORMS).toHaveLength(3);
+    expect(Object.isFrozen(INSPECTOR_EXTRAS_STRING_TRANSFORMS)).toBe(true);
+    expect(inspectorExtrasUppercaseTransform.id).toBe(
+      'typetree.inspector-extras.uppercase',
+    );
+    expect(inspectorExtrasUppercaseTransform.labelKey).toBe(
+      'inspectorExtras.transform.uppercase',
+    );
+    expect(inspectorExtrasLowercaseTransform.id).toBe(
+      'typetree.inspector-extras.lowercase',
+    );
+    expect(inspectorExtrasLowercaseTransform.labelKey).toBe(
+      'inspectorExtras.transform.lowercase',
+    );
+    expect(inspectorExtrasTrimTransform.id).toBe(
+      'typetree.inspector-extras.trim',
+    );
+    expect(inspectorExtrasTrimTransform.labelKey).toBe(
+      'inspectorExtras.transform.trim',
+    );
+
+    const { store, nodeId } = makeScalarStore('"  Hello World  "');
+    const baseSelection = selectionAt(nodeId);
+    for (const transform of INSPECTOR_EXTRAS_STRING_TRANSFORMS) {
+      expect(
+        transform.canApply({
+          reader: store.reader,
+          store,
+          selection: baseSelection,
+        }),
+      ).toBe(true);
+      const tx = transform.buildTransaction({
+        reader: store.reader,
+        store,
+        selection: baseSelection,
+      });
+      expect(tx).not.toBeNull();
+      expect(tx!.steps).toHaveLength(1);
+      expect(tx!.steps[0]).toMatchObject({
+        type: 'SetScalar',
+        nodeId,
+        subKind: ScalarSubKind.String,
+      });
+      expect(tx!.origin).toBe('inspector-extras');
+    }
+
+    const numberStore = makeScalarStore('42', ScalarSubKind.Number);
+    const mapping = makeMappingStore();
+    for (const transform of INSPECTOR_EXTRAS_STRING_TRANSFORMS) {
+      expect(
+        transform.canApply({
+          reader: numberStore.store.reader,
+          store: numberStore.store,
+          selection: selectionAt(numberStore.nodeId),
+        }),
+      ).toBe(false);
+      expect(
+        transform.canApply({
+          reader: store.reader,
+          store,
+          selection: null,
+        }),
+      ).toBe(false);
+      expect(
+        transform.canApply({
+          reader: mapping.store.reader,
+          store: mapping.store,
+          selection: selectionAt(mapping.rootId),
+        }),
+      ).toBe(false);
+      expect(
+        transform.canApply({
+          reader: mapping.store.reader,
+          store: mapping.store,
+          selection: selectionAt(mapping.keyId),
+        }),
+      ).toBe(false);
+      expect(
+        transform.buildTransaction({
+          reader: numberStore.store.reader,
+          store: numberStore.store,
+          selection: selectionAt(numberStore.nodeId),
+        }),
+      ).toBeNull();
+    }
+  });
+
+  it('validates targets in buildScalarStringTransformTransaction', () => {
+    const mapping = makeMappingStore();
+    const valid = buildScalarStringTransformTransaction(
+      mapping.store.reader,
+      mapping.alphaValueId,
+      (value) => value.toUpperCase(),
+      'Uppercase',
+    );
+    expect(valid).not.toBeNull();
+    expect(valid!.label).toBe('Uppercase');
+    expect(valid!.origin).toBe('inspector-extras');
+    expect(valid!.steps).toHaveLength(1);
+    expect(valid!.steps[0]).toMatchObject({
+      type: 'SetScalar',
+      nodeId: mapping.alphaValueId,
+      value: JSON.stringify('HELLO WORLD'),
+      subKind: ScalarSubKind.String,
+    });
+
+    expect(
+      buildScalarStringTransformTransaction(
+        mapping.store.reader,
+        0xffff_ffff >>> 0,
+        (value) => value,
+        'Noop',
+      ),
+    ).toBeNull();
+    expect(
+      buildScalarStringTransformTransaction(
+        mapping.store.reader,
+        9999,
+        (value) => value,
+        'Noop',
+      ),
+    ).toBeNull();
+    expect(
+      buildScalarStringTransformTransaction(
+        mapping.store.reader,
+        mapping.rootId,
+        (value) => value,
+        'Noop',
+      ),
+    ).toBeNull();
+    expect(
+      buildScalarStringTransformTransaction(
+        mapping.store.reader,
+        mapping.keyId,
+        (value) => value,
+        'Noop',
+      ),
+    ).toBeNull();
+
+    const numeric = makeScalarStore('42', ScalarSubKind.Number);
+    expect(
+      buildScalarStringTransformTransaction(
+        numeric.store.reader,
+        numeric.nodeId,
+        (value) => value,
+        'Noop',
+      ),
+    ).toBeNull();
+  });
+
+  it('applies uppercase, lowercase, and trim transforms with undo and redo', () => {
+    const { store, nodeId } = makeScalarStore('"  Hello World  "');
+    const selection = selectionAt(nodeId);
+    const run = (transform: TransformPlugin): void => {
+      const tx = transform.buildTransaction({
+        reader: store.reader,
+        store,
+        selection,
+      });
+      expect(tx).not.toBeNull();
+      store.dispatch(tx!);
+    };
+
+    run(inspectorExtrasUppercaseTransform);
+    expect(store.reader.rawText(nodeId)).toBe(
+      JSON.stringify('  HELLO WORLD  '),
+    );
+    expect(store.history.undo()).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe('"  Hello World  "');
+    expect(store.history.redo()).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe(
+      JSON.stringify('  HELLO WORLD  '),
+    );
+    expect(store.history.undo()).toBe(true);
+
+    run(inspectorExtrasLowercaseTransform);
+    expect(store.reader.rawText(nodeId)).toBe(
+      JSON.stringify('  hello world  '),
+    );
+    expect(store.history.undo()).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe('"  Hello World  "');
+
+    run(inspectorExtrasTrimTransform);
+    expect(store.reader.rawText(nodeId)).toBe(JSON.stringify('Hello World'));
+    expect(store.history.undo()).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe('"  Hello World  "');
+    expect(store.history.redo()).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe(JSON.stringify('Hello World'));
+  });
+
+  it('serializes scalar nodes and keys to JSON', () => {
+    const stringStore = makeScalarStore('"hello \\"world\\""');
+    expect(
+      serializeNodeToJson(stringStore.store.reader, stringStore.nodeId),
+    ).toBe('"hello \\"world\\""');
+
+    const numberStore = makeScalarStore('42', ScalarSubKind.Number);
+    expect(
+      serializeNodeToJson(numberStore.store.reader, numberStore.nodeId),
+    ).toBe('42');
+
+    const bigIntStore = makeScalarStore(
+      '1700000000000',
+      ScalarSubKind.BigInt,
+    );
+    expect(
+      serializeNodeToJson(bigIntStore.store.reader, bigIntStore.nodeId),
+    ).toBe('1700000000000');
+
+    const emptyNumber = makeScalarStore('   ', ScalarSubKind.Number);
+    expect(
+      serializeNodeToJson(emptyNumber.store.reader, emptyNumber.nodeId),
+    ).toBe('0');
+
+    const boolTrue = makeScalarStore('true', ScalarSubKind.BoolTrue);
+    expect(serializeNodeToJson(boolTrue.store.reader, boolTrue.nodeId)).toBe(
+      'true',
+    );
+    const boolFalse = makeScalarStore('false', ScalarSubKind.BoolFalse);
+    expect(serializeNodeToJson(boolFalse.store.reader, boolFalse.nodeId)).toBe(
+      'false',
+    );
+    const nullStore = makeScalarStore('null', ScalarSubKind.Null);
+    expect(serializeNodeToJson(nullStore.store.reader, nullStore.nodeId)).toBe(
+      'null',
+    );
+
+    const mapping = makeMappingStore();
+    expect(
+      serializeNodeToJson(mapping.store.reader, mapping.keyId),
+    ).toBe('"alpha"');
+    expect(
+      serializeNodeToJson(mapping.store.reader, 0xffff_ffff >>> 0),
+    ).toBeNull();
+    expect(
+      serializeNodeToJson(mapping.store.reader, 9999),
+    ).toBeNull();
+  });
+
+  it('serializes sequences and mappings with 2-space pretty JSON and ignores trailing keys', () => {
+    const sequence = makeSequenceStore();
+    expect(
+      serializeNodeToJson(sequence.store.reader, sequence.rootId),
+    ).toBe(
+      JSON.stringify(
+        ['hello', 42, true, false, null, [], {}],
+        null,
+        2,
+      ),
+    );
+
+    const mapping = makeMappingStore();
+    expect(
+      serializeNodeToJson(mapping.store.reader, mapping.rootId),
+    ).toBe(
+      JSON.stringify(
+        { alpha: 'hello world', beta: 1700000000 },
+        null,
+        2,
+      ),
+    );
+
+    const unpaired = makeUnpairedMappingStore();
+    expect(
+      serializeNodeToJson(unpaired.store.reader, unpaired.rootId),
+    ).toBe(JSON.stringify({ alpha: 'value' }, null, 2));
+    expect(
+      serializeNodeToJson(unpaired.store.reader, unpaired.trailingKeyId),
+    ).toBe('"trailing"');
+  });
+
+  it('serializes deep nested trees iteratively without stack overflow', () => {
+    const depth = 1600;
+    const deep = makeDeepMappingStore(depth);
+    const json = serializeNodeToJson(deep.store.reader, deep.rootId);
+    expect(json).not.toBeNull();
+    expect(json!.startsWith('{\n  "a": {\n    "a": {')).toBe(true);
+    expect(json!.match(/"a":/g)).toHaveLength(depth);
+    expect(json).toContain('"leaf"');
+    const parsed = JSON.parse(json!) as unknown;
+    let cursor: unknown = parsed;
+    for (let i = 0; i < depth - 1; i += 1) {
+      cursor = (cursor as Record<string, unknown>)['a'];
+    }
+    expect(cursor).toEqual({ a: 'leaf' });
+  });
+});
+
 interface TestHarness {
   readonly rootCtx: Context;
   readonly facets: FacetRegistry;
   readonly i18n: I18nRegistry;
   readonly mounted: MountedExtension;
   readonly notifications: string[];
-  readonly panel: ExtensionSidebarPanel;
-  wasPanelUnregistered(): boolean;
+  readonly host: WorkbenchExtensionHost;
+  readonly view: ExtensionViewDescriptor;
+  wasViewUnregistered(): boolean;
 }
 
 interface WorkbenchSignalsOverride {
@@ -1079,40 +1595,49 @@ function setupExtension(
     rootCtx.provideService(WorkbenchServiceKey, workbench);
   }
 
-  const uiKey = createServiceKey<{
-    registerSidebarPanel(panel: ExtensionSidebarPanel): Disposer;
-    notify(message: string, opts?: ExtensionNotifyOptions): void;
-  }>('typetree.ui');
   const notifications: string[] = [];
-  let registeredPanel: ExtensionSidebarPanel | undefined;
-  let panelUnregistered = false;
-  rootCtx.provideService(uiKey, {
-    registerSidebarPanel(panel) {
-      registeredPanel = panel;
+  let registeredView: ExtensionViewDescriptor | undefined;
+  let viewUnregistered = false;
+  const registeredMenuItems = new Map<string, ExtensionMenuItemDescriptor>();
+  const ui: ExtensionUiShellHost = {
+    registerView(desc) {
+      registeredView = desc;
       return () => {
-        panelUnregistered = true;
+        if (registeredView === desc) registeredView = undefined;
+        viewUnregistered = true;
       };
     },
-    notify(message) {
+    registerMenuItem(desc) {
+      registeredMenuItems.set(desc.id, desc);
+      return () => {
+        if (registeredMenuItems.get(desc.id) === desc) {
+          registeredMenuItems.delete(desc.id);
+        }
+      };
+    },
+    notify(message: string, _opts?: ExtensionNotifyOptions) {
       notifications.push(message);
     },
-  });
+  };
+  rootCtx.provideService(UiShellHostKey, ui);
 
   const mounted = createInspectorExtrasExtension().mount(rootCtx);
+  const host = ensureWorkbenchExtensionHost(rootCtx);
   return {
     rootCtx,
     facets,
     i18n,
     mounted,
     notifications,
-    get panel(): ExtensionSidebarPanel {
-      if (registeredPanel === undefined) {
-        throw new Error('Panel was not registered');
+    host,
+    get view(): ExtensionViewDescriptor {
+      if (registeredView === undefined) {
+        throw new Error('View was not registered');
       }
-      return registeredPanel;
+      return registeredView;
     },
-    wasPanelUnregistered() {
-      return panelUnregistered;
+    wasViewUnregistered() {
+      return viewUnregistered;
     },
   };
 }
@@ -1318,7 +1843,7 @@ function fieldText(root: MockElement, field: string): string | null {
 }
 
 function panelRoot(host: MockElement): MockElement {
-  const root = findOne(host, (el) => el.className === 'tt-ie');
+  const root = findOne(host, (el) => el.className === 'tt-pane-root tt-ie');
   if (root === null) throw new Error('Panel root not found');
   return root;
 }
@@ -1328,7 +1853,7 @@ function mountPanel(
 ): { host: MockElement; dispose: () => void } {
   const doc = new MockDocument();
   const host = new MockElement(doc, 'div');
-  const result = harness.panel.mount?.(
+  const result = harness.view.mount(
     host as unknown as ExtensionHostElement,
   );
   expect(typeof result).toBe('function');
@@ -1343,17 +1868,74 @@ function attachStoreSelection(
 }
 
 describe('Extension registration and commands', () => {
-  it('registers transforms, commands, i18n, and the sidebar panel', () => {
+  it('registers transforms, commands, i18n, view, and context menu items', () => {
     const { store } = makeScalarStore('"hello"');
     const harness = setupExtension(store);
+    const view = harness.view;
     expect(harness.mounted.id).toBe('@typetree/plugin-inspector-extras');
     expect(harness.mounted.version).toBe('2.0.0-alpha.0');
-    expect(harness.mounted.capabilities.commands).toBe(3);
+    expect(harness.mounted.capabilities.commands).toBe(7);
     expect(harness.mounted.capabilities.panels).toBe(1);
-    expect(harness.panel.id).toBe('inspector-extras');
-    expect(harness.panel.title).toBe('Value Decoders');
-    expect(harness.panel.icon).toBe('sparkles');
-    expect(harness.panel.order).toBe(40);
+    expect(view.id).toBe('inspector-extras.tools');
+    expect(view.containerId).toBe('inspector');
+    expect(view.title).toBe('Inspector Extras');
+    expect(view.icon).toBe('sparkles');
+    expect(view.order).toBe(20);
+    expect(view.collapsible).toBe(true);
+    expect(view.defaultCollapsed).toBe(false);
+    expect(view.keepAlive).toBe(true);
+    expect(harness.host.getViewsForContainer('inspector')).toContain(view);
+    expect(harness.host.views()).toHaveLength(1);
+
+    const transforms = harness.facets.query(TransformFacet, NodeKind.None);
+    expect(transforms).toHaveLength(6);
+    const transformIds = transforms.map((transform) => transform.id);
+    expect(transformIds).toContain(
+      'typetree.inspector-extras.base64-decode',
+    );
+    expect(transformIds).toContain(
+      'typetree.inspector-extras.base64-encode',
+    );
+    expect(transformIds).toContain(
+      'typetree.inspector-extras.timestamp-toggle',
+    );
+    expect(transformIds).toContain('typetree.inspector-extras.uppercase');
+    expect(transformIds).toContain('typetree.inspector-extras.lowercase');
+    expect(transformIds).toContain('typetree.inspector-extras.trim');
+
+    const menuItems = harness.host.getMenuItemsForLocation('editor/context');
+    expect(menuItems.map((item) => item.id).sort()).toEqual(
+      [
+        'inspector-extras.transform.uppercase',
+        'inspector-extras.transform.lowercase',
+        'inspector-extras.transform.trim',
+        'inspector-extras.decodeBase64',
+        'inspector-extras.toggleTimestamp',
+        'inspector-extras.copyNodeJson',
+      ].sort(),
+    );
+    expect(menuItems.every((item) => item.group === '5_plugin_transform')).toBe(
+      true,
+    );
+    const byId = new Map(menuItems.map((item) => [item.id, item]));
+    expect(byId.get('inspector-extras.transform.uppercase')?.order).toBe(10);
+    expect(byId.get('inspector-extras.transform.lowercase')?.order).toBe(20);
+    expect(byId.get('inspector-extras.transform.trim')?.order).toBe(30);
+    expect(byId.get('inspector-extras.decodeBase64')?.order).toBe(35);
+    expect(byId.get('inspector-extras.toggleTimestamp')?.order).toBe(36);
+    expect(byId.get('inspector-extras.copyNodeJson')?.order).toBe(40);
+    expect(byId.get('inspector-extras.transform.uppercase')?.icon).toBe(
+      'sparkles',
+    );
+    expect(byId.get('inspector-extras.toggleTimestamp')?.icon).toBe('clock');
+    expect(byId.get('inspector-extras.copyNodeJson')?.icon).toBe('copy');
+    expect(byId.get('inspector-extras.transform.uppercase')?.label?.()).toBe(
+      'Transform → UPPERCASE',
+    );
+
+    expect(harness.i18n.t('inspectorExtras.panel.title')).toBe(
+      'Inspector Extras',
+    );
     expect(harness.i18n.t('inspectorExtras.transform.base64Decode')).toBe(
       'Decode Base64',
     );
@@ -1363,17 +1945,86 @@ describe('Extension registration and commands', () => {
     expect(harness.i18n.t('inspectorExtras.transform.timestampToggle')).toBe(
       'Toggle Timestamp',
     );
+    expect(harness.i18n.t('inspectorExtras.transform.uppercase')).toBe(
+      'UPPERCASE',
+    );
+    expect(harness.i18n.t('inspectorExtras.transform.lowercase')).toBe(
+      'lowercase',
+    );
+    expect(harness.i18n.t('inspectorExtras.transform.trim')).toBe(
+      'Trim Whitespace',
+    );
     harness.i18n.setLocale('zh-CN');
+    expect(harness.i18n.t('inspectorExtras.panel.title')).toBe('检查器扩展');
     expect(harness.i18n.t('inspectorExtras.transform.base64Decode')).toBe(
       '解码 Base64',
     );
+    expect(harness.i18n.t('inspectorExtras.menu.uppercase')).toBe('转换 → 大写');
     expect(INSPECTOR_EXTRAS_I18N_EN['inspectorExtras.command.decodeBase64']).toBeTruthy();
-    expect(INSPECTOR_EXTRAS_I18N_ZH['inspectorExtras.panel.title']).toBe('值解码器');
+    expect(INSPECTOR_EXTRAS_I18N_ZH['inspectorExtras.panel.title']).toBe('检查器扩展');
     expect(inspectorExtrasPluginExtension.id).toBe(
       '@typetree/plugin-inspector-extras',
     );
     harness.mounted.dispose();
-    expect(harness.wasPanelUnregistered()).toBe(true);
+    expect(harness.wasViewUnregistered()).toBe(true);
+    expect(harness.host.views()).toHaveLength(0);
+    expect(harness.host.menuItems()).toHaveLength(0);
+    expect(getCommands(harness.facets)).toHaveLength(0);
+    expect(harness.facets.query(TransformFacet, NodeKind.None)).toHaveLength(0);
+    expect(harness.i18n.t('inspectorExtras.panel.title')).toBe(
+      'inspectorExtras.panel.title',
+    );
+  });
+
+  it('falls back to registerSidebarPanel when registerView is unavailable', () => {
+    const rootCtx = new Context('legacy-host');
+    const facets = new FacetRegistry(rootCtx);
+    const i18n = new I18nRegistry();
+    rootCtx.provideService(FacetRegistryKey, facets);
+    rootCtx.provideService(I18nRegistryKey, i18n);
+    const panels: ExtensionSidebarPanel[] = [];
+    let disposedPanel = false;
+    const api = {
+      ctx: rootCtx,
+      scope: rootCtx.scope,
+      registerI18n(
+        locale: string,
+        dict: Readonly<Record<string, string>>,
+      ): Disposer {
+        return i18n.register(locale, dict);
+      },
+      registerTransform(transform: TransformPlugin): Disposer {
+        return facets.register(TransformFacet, transform);
+      },
+      registerCommand(command: CommandDefinition): Disposer {
+        return facets.register(CommandFacet, command);
+      },
+      registerSidebarPanel(panel: ExtensionSidebarPanel): Disposer {
+        panels.push(panel);
+        return rootCtx.scope.effect(() => {
+          disposedPanel = true;
+          const index = panels.indexOf(panel);
+          if (index >= 0) panels.splice(index, 1);
+        });
+      },
+      registerMenuItem(): Disposer {
+        return () => {};
+      },
+      notify(): void {},
+      effect(disposer: Disposer): Disposer {
+        return rootCtx.scope.effect(disposer);
+      },
+    } as unknown as ExtensionAPI;
+
+    createInspectorExtrasExtension().activate(api, extensionSdkHelpers);
+    expect(panels).toHaveLength(1);
+    expect(panels[0]!.id).toBe('inspector-extras.tools');
+    expect(panels[0]!.title).toBe('Inspector Extras');
+    expect(panels[0]!.icon).toBe('sparkles');
+    expect(panels[0]!.order).toBe(20);
+    expect(typeof panels[0]!.mount).toBe('function');
+    rootCtx.scope.dispose();
+    expect(disposedPanel).toBe(true);
   });
 
   it('executes decodeBase64, encodeBase64, and toggleTimestamp commands with undo', () => {
@@ -1482,6 +2133,480 @@ describe('Extension registration and commands', () => {
       decode!.execute({ ctx: harness.mounted.context }),
     ).toBe(true);
     expect(store.reader.rawText(nodeId)).toBe('"hello world"');
+  });
+});
+
+function menuItemsFor(
+  harness: TestHarness,
+  location: 'editor/context' = 'editor/context',
+): readonly ExtensionMenuItemDescriptor[] {
+  return harness.host.getMenuItemsForLocation(location);
+}
+
+function menuItem(
+  harness: TestHarness,
+  id: string,
+): ExtensionMenuItemDescriptor {
+  const item = menuItemsFor(harness).find((entry) => entry.id === id);
+  if (item === undefined) throw new Error(`Menu item ${id} not registered`);
+  return item;
+}
+
+function installClipboard(
+  clipboard: { writeText?: (text: string) => Promise<void> } | undefined,
+): () => void {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', {
+    value: clipboard === undefined ? {} : { clipboard },
+    configurable: true,
+  });
+  return () => {
+    if (original !== undefined) {
+      Object.defineProperty(globalThis, 'navigator', original);
+    } else {
+      Reflect.deleteProperty(globalThis, 'navigator');
+    }
+  };
+}
+
+describe('Context menu actions and clipboard JSON', () => {
+  it('evaluates when predicates for strings, numbers, containers, keys, empty selections, and explicit targets', () => {
+    const mapping = makeMappingStore();
+    mapping.store.setSelection(null);
+    const harness = setupExtension(mapping.store);
+    const upper = menuItem(harness, 'inspector-extras.transform.uppercase');
+    const lower = menuItem(harness, 'inspector-extras.transform.lowercase');
+    const trim = menuItem(harness, 'inspector-extras.transform.trim');
+    const decode = menuItem(harness, 'inspector-extras.decodeBase64');
+    const toggle = menuItem(harness, 'inspector-extras.toggleTimestamp');
+    const copy = menuItem(harness, 'inspector-extras.copyNodeJson');
+
+    const ctxParts = { store: mapping.store };
+    const whenAll = (
+      ctx: unknown,
+    ): Record<string, boolean | undefined> => ({
+      upper: upper.when?.(ctx),
+      lower: lower.when?.(ctx),
+      trim: trim.when?.(ctx),
+      decode: decode.when?.(ctx),
+      toggle: toggle.when?.(ctx),
+      copy: copy.when?.(ctx),
+    });
+
+    expect(whenAll({ store: mapping.store })).toEqual({
+      upper: false,
+      lower: false,
+      trim: false,
+      decode: false,
+      toggle: false,
+      copy: false,
+    });
+
+    mapping.store.setSelection(nodeSelection(mapping.alphaValueId));
+    expect(whenAll(ctxParts)).toEqual({
+      upper: true,
+      lower: true,
+      trim: true,
+      decode: false,
+      toggle: false,
+      copy: true,
+    });
+
+    mapping.store.setSelection(nodeSelection(mapping.betaValueId));
+    expect(whenAll(ctxParts)).toEqual({
+      upper: false,
+      lower: false,
+      trim: false,
+      decode: false,
+      toggle: true,
+      copy: true,
+    });
+
+    mapping.store.setSelection(nodeSelection(mapping.rootId));
+    expect(whenAll(ctxParts)).toEqual({
+      upper: false,
+      lower: false,
+      trim: false,
+      decode: false,
+      toggle: false,
+      copy: true,
+    });
+
+    mapping.store.setSelection(nodeSelection(mapping.keyId));
+    expect(whenAll(ctxParts)).toEqual({
+      upper: false,
+      lower: false,
+      trim: false,
+      decode: false,
+      toggle: false,
+      copy: true,
+    });
+
+    const sequence = makeSequenceStore();
+    const seqHarness = setupExtension(sequence.store);
+    sequence.store.setSelection(nodeSelection(sequence.rootId));
+    const seqCopy = menuItem(seqHarness, 'inspector-extras.copyNodeJson');
+    const seqUpper = menuItem(
+      seqHarness,
+      'inspector-extras.transform.uppercase',
+    );
+    expect(seqCopy.when?.({ store: sequence.store })).toBe(true);
+    expect(seqUpper.when?.({ store: sequence.store })).toBe(false);
+
+    const base64 = makeScalarStore('"aGVsbG8gd29ybGQ="');
+    base64.store.setSelection(nodeSelection(base64.nodeId));
+    const b64Harness = setupExtension(base64.store);
+    expect(
+      menuItem(b64Harness, 'inspector-extras.decodeBase64').when?.({
+        store: base64.store,
+      }),
+    ).toBe(true);
+    expect(
+      menuItem(b64Harness, 'inspector-extras.toggleTimestamp').when?.({
+        store: base64.store,
+      }),
+    ).toBe(false);
+
+    const iso = makeScalarStore('"2026-01-15T12:34:56Z"');
+    iso.store.setSelection(nodeSelection(iso.nodeId));
+    const isoHarness = setupExtension(iso.store);
+    expect(
+      menuItem(isoHarness, 'inspector-extras.toggleTimestamp').when?.({
+        store: iso.store,
+      }),
+    ).toBe(true);
+
+    const tinyNumber = makeScalarStore('42', ScalarSubKind.Number);
+    tinyNumber.store.setSelection(nodeSelection(tinyNumber.nodeId));
+    const tinyHarness = setupExtension(tinyNumber.store);
+    expect(
+      menuItem(tinyHarness, 'inspector-extras.toggleTimestamp').when?.({
+        store: tinyNumber.store,
+      }),
+    ).toBe(false);
+
+    // Explicit numeric target overrides the active string selection.
+    mapping.store.setSelection(nodeSelection(mapping.alphaValueId));
+    expect(
+      upper.when?.({
+        store: mapping.store,
+        nodeId: mapping.betaValueId,
+      }),
+    ).toBe(false);
+    expect(
+      lower.when?.({ store: mapping.store, targetNodeId: mapping.betaValueId }),
+    ).toBe(false);
+    expect(
+      trim.when?.({ store: mapping.store, focusId: mapping.betaValueId }),
+    ).toBe(false);
+    expect(
+      decode.when?.({
+        store: mapping.store,
+        nodeId: mapping.betaValueId,
+      }),
+    ).toBe(false);
+    expect(
+      toggle.when?.({
+        store: mapping.store,
+        nodeId: mapping.betaValueId,
+      }),
+    ).toBe(true);
+    expect(
+      copy.when?.({
+        store: mapping.store,
+        nodeId: mapping.betaValueId,
+      }),
+    ).toBe(true);
+
+    // Explicit target can also select a string while active selection is numeric.
+    mapping.store.setSelection(nodeSelection(mapping.betaValueId));
+    expect(upper.when?.({ store: mapping.store, nodeId: mapping.alphaValueId })).toBe(
+      true,
+    );
+    expect(upper.when?.(mapping.alphaValueId)).toBe(true);
+    expect(
+      upper.when?.({
+        store: mapping.store,
+        selection: nodeSelection(mapping.alphaValueId),
+      }),
+    ).toBe(true);
+    expect(
+      upper.when?.({ store: mapping.store, selection: null }),
+    ).toBe(false);
+    expect(
+      upper.when?.({ store: mapping.store, nodeId: 9999 }),
+    ).toBe(false);
+    expect(
+      copy.when?.({ store: mapping.store, nodeId: 9999 }),
+    ).toBe(false);
+    expect(
+      upper.when?.({ store: mapping.store, targetNodeId: 9999 }),
+    ).toBe(false);
+  });
+
+  it('executes uppercase, lowercase, and trim via menu and commands with undo/redo', () => {
+    const { store, nodeId } = makeScalarStore('"  Hello World  "');
+    store.setSelection(nodeSelection(nodeId));
+    const harness = setupExtension(store);
+    const upper = menuItem(harness, 'inspector-extras.transform.uppercase');
+    const lower = menuItem(harness, 'inspector-extras.transform.lowercase');
+    const trim = menuItem(harness, 'inspector-extras.transform.trim');
+
+    expect(upper.label?.()).toBe('Transform → UPPERCASE');
+    upper.run?.({ store });
+    expect(store.reader.rawText(nodeId)).toBe(
+      JSON.stringify('  HELLO WORLD  '),
+    );
+    expect(harness.notifications[0]).toBe('Converted string to UPPERCASE');
+    expect(store.history.undo()).toBe(true);
+    expect(store.history.redo()).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe(
+      JSON.stringify('  HELLO WORLD  '),
+    );
+    expect(store.history.undo()).toBe(true);
+
+    lower.run?.({ store });
+    expect(store.reader.rawText(nodeId)).toBe(
+      JSON.stringify('  hello world  '),
+    );
+    expect(harness.notifications[1]).toBe('Converted string to lowercase');
+    expect(store.history.undo()).toBe(true);
+
+    trim.run?.({ store });
+    expect(store.reader.rawText(nodeId)).toBe(JSON.stringify('Hello World'));
+    expect(harness.notifications[2]).toBe('Trimmed string whitespace');
+    expect(store.history.undo()).toBe(true);
+    expect(store.history.redo()).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe(JSON.stringify('Hello World'));
+    expect(store.history.undo()).toBe(true);
+
+    harness.i18n.setLocale('zh-CN');
+    expect(upper.label?.()).toBe('转换 → 大写');
+    expect(lower.label?.()).toBe('转换 → 小写');
+    expect(trim.label?.()).toBe('转换 → 去除首尾空白');
+    harness.i18n.setLocale('en-US');
+
+    const commands = getCommands(harness.facets);
+    const upperCmd = commands.find(
+      (cmd) => cmd.id === 'inspectorExtras.uppercase',
+    );
+    const lowerCmd = commands.find(
+      (cmd) => cmd.id === 'inspectorExtras.lowercase',
+    );
+    const trimCmd = commands.find(
+      (cmd) => cmd.id === 'inspectorExtras.trimWhitespace',
+    );
+    expect(upperCmd).toBeDefined();
+    expect(lowerCmd).toBeDefined();
+    expect(trimCmd).toBeDefined();
+    expect(
+      upperCmd!.execute({ ctx: harness.mounted.context, store }),
+    ).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe(
+      JSON.stringify('  HELLO WORLD  '),
+    );
+    expect(store.history.undo()).toBe(true);
+    expect(
+      lowerCmd!.execute({ ctx: harness.mounted.context, store }),
+    ).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe(
+      JSON.stringify('  hello world  '),
+    );
+    expect(store.history.undo()).toBe(true);
+    expect(
+      trimCmd!.execute({ ctx: harness.mounted.context, store }),
+    ).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe(JSON.stringify('Hello World'));
+    expect(store.history.undo()).toBe(true);
+    expect(store.history.redo()).toBe(true);
+    expect(store.reader.rawText(nodeId)).toBe(JSON.stringify('Hello World'));
+
+    const numberStore = makeScalarStore('42', ScalarSubKind.Number);
+    numberStore.store.setSelection(nodeSelection(numberStore.nodeId));
+    const numberHarness = setupExtension(numberStore.store);
+    const numberUpper = getCommands(numberHarness.facets).find(
+      (cmd) => cmd.id === 'inspectorExtras.uppercase',
+    );
+    expect(
+      numberUpper!.execute({
+        ctx: numberHarness.mounted.context,
+        store: numberStore.store,
+      }),
+    ).toBe(false);
+    expect(numberHarness.notifications).toHaveLength(0);
+  });
+
+  it('executes decodeBase64 and toggleTimestamp menu actions with notifications', () => {
+    const base64 = makeScalarStore('"aGVsbG8gd29ybGQ="');
+    base64.store.setSelection(nodeSelection(base64.nodeId));
+    const b64Harness = setupExtension(base64.store);
+    const decode = menuItem(b64Harness, 'inspector-extras.decodeBase64');
+    expect(decode.label?.()).toBe('Decode Base64');
+    decode.run?.({ store: base64.store });
+    expect(base64.store.reader.rawText(base64.nodeId)).toBe('"hello world"');
+    expect(b64Harness.notifications).toEqual(['Decoded Base64 value in place']);
+    expect(base64.store.history.undo()).toBe(true);
+    expect(base64.store.reader.rawText(base64.nodeId)).toBe(
+      '"aGVsbG8gd29ybGQ="',
+    );
+
+    const timestamp = makeScalarStore('1700000000', ScalarSubKind.Number);
+    timestamp.store.setSelection(nodeSelection(timestamp.nodeId));
+    const tsHarness = setupExtension(timestamp.store);
+    const toggle = menuItem(tsHarness, 'inspector-extras.toggleTimestamp');
+    expect(toggle.label?.()).toBe('Toggle Timestamp');
+    toggle.run?.({ store: timestamp.store });
+    expect(timestamp.store.reader.rawText(timestamp.nodeId)).toBe(
+      JSON.stringify('2023-11-14T22:13:20.000Z'),
+    );
+    expect(tsHarness.notifications).toEqual(['Converted timestamp value']);
+    expect(timestamp.store.history.undo()).toBe(true);
+    expect(timestamp.store.reader.rawText(timestamp.nodeId)).toBe(
+      '1700000000',
+    );
+  });
+
+  it('copies scalar, mapping, sequence, key, and deep node JSON safely', async () => {
+    const clipboardValues: string[] = [];
+    const restore = installClipboard({
+      writeText(text: string): Promise<void> {
+        clipboardValues.push(text);
+        return Promise.resolve();
+      },
+    });
+    try {
+      const scalar = makeScalarStore('"hello"');
+      scalar.store.setSelection(nodeSelection(scalar.nodeId));
+      const harness = setupExtension(scalar.store);
+      const copy = menuItem(harness, 'inspector-extras.copyNodeJson');
+      expect(copy.label?.()).toBe('Copy Node as JSON');
+      copy.run?.({ store: scalar.store });
+      expect(clipboardValues[0]).toBe('"hello"');
+      expect(harness.notifications).toEqual(['Copied node JSON to clipboard']);
+
+      const copyCmd = getCommands(harness.facets).find(
+        (cmd) => cmd.id === 'inspectorExtras.copyNodeJson',
+      );
+      expect(copyCmd).toBeDefined();
+      expect(
+        copyCmd!.execute({ ctx: harness.mounted.context, store: scalar.store }),
+      ).toBe(true);
+      expect(clipboardValues[1]).toBe('"hello"');
+
+      const mapping = makeMappingStore();
+      mapping.store.setSelection(nodeSelection(mapping.rootId));
+      const mapHarness = setupExtension(mapping.store);
+      menuItem(mapHarness, 'inspector-extras.copyNodeJson').run?.({
+        store: mapping.store,
+      });
+      expect(clipboardValues[2]).toBe(
+        JSON.stringify({ alpha: 'hello world', beta: 1700000000 }, null, 2),
+      );
+
+      mapping.store.setSelection(nodeSelection(mapping.keyId));
+      const keyHarness = setupExtension(mapping.store);
+      menuItem(keyHarness, 'inspector-extras.copyNodeJson').run?.({
+        store: mapping.store,
+      });
+      expect(clipboardValues[3]).toBe('"alpha"');
+
+      const sequence = makeSequenceStore();
+      sequence.store.setSelection(nodeSelection(sequence.rootId));
+      const seqHarness = setupExtension(sequence.store);
+      menuItem(seqHarness, 'inspector-extras.copyNodeJson').run?.({
+        store: sequence.store,
+      });
+      expect(clipboardValues[4]).toBe(
+        JSON.stringify(
+          ['hello', 42, true, false, null, [], {}],
+          null,
+          2,
+        ),
+      );
+
+      const depth = 1500;
+      const deep = makeDeepMappingStore(depth);
+      deep.store.setSelection(nodeSelection(deep.rootId));
+      const deepHarness = setupExtension(deep.store);
+      menuItem(deepHarness, 'inspector-extras.copyNodeJson').run?.({
+        store: deep.store,
+      });
+      const deepJson = clipboardValues[5]!;
+      expect(deepJson.startsWith('{\n  "a": {\n    "a": {')).toBe(true);
+      expect(deepJson.match(/"a":/g)).toHaveLength(depth);
+      expect(deepJson).toContain('"leaf"');
+
+      const noSelection = makeScalarStore('"hello"');
+      noSelection.store.setSelection(null);
+      const noSelHarness = setupExtension(noSelection.store);
+      const before = clipboardValues.length;
+      const notificationsBefore = noSelHarness.notifications.length;
+      menuItem(noSelHarness, 'inspector-extras.copyNodeJson').run?.({
+        store: noSelection.store,
+      });
+      expect(clipboardValues).toHaveLength(before);
+      expect(noSelHarness.notifications).toHaveLength(notificationsBefore);
+      const noSelCmd = getCommands(noSelHarness.facets).find(
+        (cmd) => cmd.id === 'inspectorExtras.copyNodeJson',
+      );
+      expect(
+        noSelCmd!.execute({
+          ctx: noSelHarness.mounted.context,
+          store: noSelection.store,
+        }),
+      ).toBe(false);
+    } finally {
+      restore();
+    }
+
+    const missingRestore = installClipboard(undefined);
+    try {
+      const { store, nodeId } = makeScalarStore('"hello"');
+      store.setSelection(nodeSelection(nodeId));
+      const harness = setupExtension(store);
+      expect(() =>
+        menuItem(harness, 'inspector-extras.copyNodeJson').run?.({ store }),
+      ).not.toThrow();
+      expect(harness.notifications).toHaveLength(1);
+    } finally {
+      missingRestore();
+    }
+
+    const rejectingRestore = installClipboard({
+      writeText(): Promise<void> {
+        return Promise.reject(new Error('clipboard denied'));
+      },
+    });
+    try {
+      const { store, nodeId } = makeScalarStore('"hello"');
+      store.setSelection(nodeSelection(nodeId));
+      const harness = setupExtension(store);
+      expect(() =>
+        menuItem(harness, 'inspector-extras.copyNodeJson').run?.({ store }),
+      ).not.toThrow();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(harness.notifications).toHaveLength(1);
+    } finally {
+      rejectingRestore();
+    }
+
+    const throwingRestore = installClipboard({
+      writeText(): Promise<void> {
+        throw new Error('clipboard unavailable');
+      },
+    });
+    try {
+      const { store, nodeId } = makeScalarStore('"hello"');
+      store.setSelection(nodeSelection(nodeId));
+      const harness = setupExtension(store);
+      expect(() =>
+        menuItem(harness, 'inspector-extras.copyNodeJson').run?.({ store }),
+      ).not.toThrow();
+      expect(harness.notifications).toHaveLength(1);
+    } finally {
+      throwingRestore();
+    }
   });
 });
 
@@ -1815,7 +2940,7 @@ describe('Sidebar panel DOM rendering and interaction', () => {
         this.innerHTML = '';
       },
     };
-    const dispose = harness.panel.mount?.(
+    const dispose = harness.view.mount(
       stub as unknown as ExtensionHostElement,
     );
     expect(typeof dispose).toBe('function');
@@ -1826,6 +2951,155 @@ describe('Sidebar panel DOM rendering and interaction', () => {
     (dispose as () => void)();
     expect(stub.innerHTML).toBe('');
     expect(stub.textContent).toBe('');
+  });
+
+  it('uses flat tt-pane tokens with zero nested card frames or non-none shadows', () => {
+    const now = Date.now();
+    const exp = Math.floor(now / 1000) + 2 * 60 * 60;
+    const token = makeJwt(
+      { alg: 'HS256', typ: 'JWT' },
+      { sub: 'alice', exp },
+    );
+    const { store, nodeId } = makeScalarStore(JSON.stringify(token));
+    store.setSelection(nodeSelection(nodeId));
+    const harness = setupExtension(store);
+    const { host, dispose } = mountPanel(harness);
+    const root = panelRoot(host);
+    expect(root.className).toBe('tt-pane-root tt-ie');
+
+    const styleEl = findOne(host, (el) => el.tagName === 'STYLE');
+    expect(styleEl).not.toBeNull();
+    const css = styleEl!.textContent;
+    expect(css).toContain('--tt-radius: 2px');
+    expect(css).toContain('var(--tt-radius, 2px)');
+    expect(css).toContain('var(--tt-bg-surface');
+    expect(css).toContain('var(--tt-bg-hover)');
+    expect(css).toContain('var(--tt-accent');
+    expect(css).toContain('var(--tt-border)');
+    expect(css).toContain('var(--tt-fg-muted)');
+    expect(css).toContain('var(--tt-fg-bright)');
+    expect(css).toContain('min-height: 20px');
+    expect(css).toContain('height: 20px');
+    expect(css).not.toContain('tt-ie-card');
+
+    const shadows = Array.from(
+      css.matchAll(/box-shadow\s*:\s*([^;]+);/g),
+      (match) => match[1]!.trim(),
+    );
+    expect(shadows.length).toBeGreaterThan(0);
+    expect(shadows.every((value) => value === 'none')).toBe(true);
+
+    const allElements = findAllElements(root, () => true);
+    expect(
+      allElements.some((el) => el.className.includes('tt-ie-card')),
+    ).toBe(false);
+    const sections = allElements.filter(
+      (el) => el.className === 'tt-pane-section tt-ie-section',
+    );
+    expect(sections.length).toBeGreaterThan(0);
+    for (const section of sections) {
+      const sectionClassToken = (el: MockElement): boolean =>
+        el.className.split(/\s+/).includes('tt-pane-section');
+      expect(findAllElements(section, sectionClassToken)).toHaveLength(0);
+    }
+    const headerBlock = findField(root, 'jwt-header');
+    expect(headerBlock?.className).toBe('tt-pane-block tt-ie-block');
+    expect(
+      findAllElements(headerBlock!, (el) =>
+        el.className.split(/\s+/).includes('tt-pane-section'),
+      ),
+    ).toHaveLength(0);
+    dispose();
+
+    const urlStore = makeScalarStore(
+      JSON.stringify('https://example.com/path?x=1&y=2'),
+    );
+    urlStore.store.setSelection(nodeSelection(urlStore.nodeId));
+    const urlHarness = setupExtension(urlStore.store);
+    const mounted = mountPanel(urlHarness);
+    const urlRoot = panelRoot(mounted.host);
+    const row = findField(urlRoot, 'protocol');
+    expect(row?.className).toBe('tt-pane-row tt-ie-row');
+    const queryBlock = findField(urlRoot, 'query-params');
+    expect(queryBlock?.className).toBe('tt-pane-block tt-ie-block');
+    const urlSection = findCard(urlRoot, 'url');
+    expect(urlSection).not.toBeNull();
+    expect(
+      findAllElements(urlSection!, (el) =>
+        el.className.split(/\s+/).includes('tt-pane-section'),
+      ),
+    ).toHaveLength(0);
+    mounted.dispose();
+
+    const { store: buttonStore, nodeId: buttonNode } = makeScalarStore(
+      '"aGVsbG8gd29ybGQ="',
+    );
+    buttonStore.setSelection(nodeSelection(buttonNode));
+    const buttonHarness = setupExtension(buttonStore);
+    const buttonMounted = mountPanel(buttonHarness);
+    const button = findAction(panelRoot(buttonMounted.host), 'decode-base64');
+    expect(button?.className).toBe('tt-pane-btn tt-ie-btn');
+    buttonMounted.dispose();
+  });
+
+  it('re-renders localized labels on live locale switches and in fallback HTML', () => {
+    const { store, nodeId } = makeScalarStore('"aGVsbG8gd29ybGQ="');
+    store.setSelection(nodeSelection(nodeId));
+    const harness = setupExtension(store);
+    const { host, dispose } = mountPanel(harness);
+    let root = panelRoot(host);
+    expect(findAction(root, 'decode-base64')?.textContent).toBe(
+      'Decode in Place',
+    );
+    expect(fieldText(root, 'byte-length')).toBe('11');
+
+    harness.i18n.setLocale('zh-CN');
+    root = panelRoot(host);
+    expect(findAction(root, 'decode-base64')?.textContent).toBe('原地解码');
+    expect(fieldText(root, 'byte-length')).toBe('11');
+    const preview = findField(root, 'preview');
+    expect(preview?.textContent).toContain('解码后的 UTF-8');
+    const button = findAction(root, 'decode-base64');
+    expect(button?.listenerCount('click')).toBe(1);
+    button!.click();
+    expect(store.reader.rawText(nodeId)).toBe('"hello world"');
+    expect(harness.notifications[0]).toBe('已原地解码 Base64 值');
+    dispose();
+
+    const plain = makeScalarStore('"hello"');
+    plain.store.setSelection(nodeSelection(plain.nodeId));
+    const fallbackHarness = setupExtension(plain.store);
+    fallbackHarness.i18n.setLocale('zh-CN');
+    const stub = {
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      attrs: new Map<string, string>(),
+      getAttribute(name: string): string | null {
+        return this.attrs.get(name) ?? null;
+      },
+      setAttribute(name: string, value: string): void {
+        this.attrs.set(name, value);
+      },
+      removeAttribute(name: string): void {
+        this.attrs.delete(name);
+      },
+      replaceChildren(...nodes: string[]): void {
+        this.textContent = nodes.join('');
+        this.innerHTML = '';
+      },
+    };
+    const disposeFallback = fallbackHarness.view.mount(
+      stub as unknown as ExtensionHostElement,
+    );
+    expect(stub.innerHTML).toContain('tt-pane-root tt-ie');
+    expect(stub.innerHTML).toContain('tt-pane-section tt-ie-section');
+    expect(stub.innerHTML).not.toContain('tt-ie-card');
+    expect(stub.innerHTML).toContain('值解码器');
+    expect(stub.innerHTML).toContain('没有解码器匹配此字符串值。');
+    expect(stub.innerHTML).toContain('编码为 Base64');
+    (disposeFallback as () => void)();
+    expect(stub.innerHTML).toBe('');
   });
 });
 

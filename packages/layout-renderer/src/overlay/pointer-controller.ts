@@ -39,10 +39,12 @@ export interface PointerOverlaySnapshot {
   readonly activeHandle: HandleKind | null;
   readonly scalerBadge?: string;
   readonly colResizeGuide?: ColResizeGuide | null;
+  readonly hoveredFoldNodeId?: NodeId | null;
 }
 
 export interface PointerControllerCallbacks extends ViewportControllerCallbacks {
   onHoverHandleChange?(handle: HandleKind | null): void;
+  onHoverFoldChange?(nodeId: NodeId | null): void;
   onActiveHandleChange?(handle: HandleKind | null): void;
   onScalerBadgeChange?(badge: string | undefined): void;
   onColResizeGuideChange?(guide: ColResizeGuide | null): void;
@@ -358,6 +360,7 @@ export class PointerController {
 
   private _mode: PointerMode = 'idle';
   private _hoveredHandle: HandleKind | null = null;
+  private _hoveredFoldNodeId: NodeId | null = null;
   private _activeHandle: HandleKind | null = null;
   private _scalerBadge: string | undefined = undefined;
   private _disposed = false;
@@ -709,6 +712,7 @@ export class PointerController {
   private readonly _onPointerLeave = (): void => {
     if (this._mode !== 'idle') return;
     this._setHoveredHandle(null);
+    this._setHoveredFoldNodeId(null);
     this._host.style.cursor = 'default';
   };
 
@@ -733,6 +737,17 @@ export class PointerController {
       world.y,
       this._getCamera(),
     );
+    if (target.kind === 'node') {
+      const box = this._getLayout().getBox(target.nodeId);
+      if (
+        box?.descriptor.collapsed === true &&
+        this._callbacks.onFoldToggle !== undefined
+      ) {
+        this._lastDblClickHandledAt = now;
+        this._callbacks.onFoldToggle(target.nodeId, false, Boolean(e.altKey));
+        return;
+      }
+    }
     if (target.kind === 'node' || target.kind === 'cell') {
       this._lastDblClickHandledAt = now;
       this._callbacks.onDoubleClick?.(target);
@@ -825,6 +840,10 @@ export class PointerController {
     return this._hoveredHandle;
   }
 
+  get hoveredFoldNodeId(): NodeId | null {
+    return this._hoveredFoldNodeId;
+  }
+
   get activeHandle(): HandleKind | null {
     return this._activeHandle;
   }
@@ -852,6 +871,7 @@ export class PointerController {
     this._mode = 'idle';
     this._pressKind = null;
     this._hoveredHandle = null;
+    this._hoveredFoldNodeId = null;
     this._activeHandle = null;
     this._scalerBadge = undefined;
     this._clearPressState();
@@ -872,29 +892,38 @@ export class PointerController {
     const handleHit = hitTestHandles(worldX, worldY, range);
 
     if (handleHit !== null) {
+      this._setHoveredFoldNodeId(null);
       this._setHoveredHandle(handleHit.kind);
       this._host.style.cursor = handleHit.cursor;
       return;
     }
 
     this._setHoveredHandle(null);
-    const target = this._getLayout().hitTest(
-      worldX,
-      worldY,
-      this._getCamera(),
-    );
-    if (target.kind === 'table-col-resize') {
-      this._host.style.cursor = 'col-resize';
+    const layout = this._getLayout();
+    const target = layout.hitTest(worldX, worldY, this._getCamera());
+    if (target.kind === 'fold-toggle') {
+      this._host.style.cursor = 'pointer';
+      this._setHoveredFoldNodeId(target.nodeId);
     } else if (
-      target.kind === 'table-header' ||
-      target.kind === 'extra-badge' ||
-      target.kind === 'drill-down' ||
-      target.kind === 'fold-toggle' ||
-      target.kind === 'table-summary'
+      target.kind === 'node' &&
+      layout.getBox(target.nodeId)?.descriptor.collapsed === true
     ) {
       this._host.style.cursor = 'pointer';
+      this._setHoveredFoldNodeId(target.nodeId);
     } else {
-      this._host.style.cursor = 'default';
+      this._setHoveredFoldNodeId(null);
+      if (target.kind === 'table-col-resize') {
+        this._host.style.cursor = 'col-resize';
+      } else if (
+        target.kind === 'table-header' ||
+        target.kind === 'extra-badge' ||
+        target.kind === 'drill-down' ||
+        target.kind === 'table-summary'
+      ) {
+        this._host.style.cursor = 'pointer';
+      } else {
+        this._host.style.cursor = 'default';
+      }
     }
   }
 
@@ -902,6 +931,13 @@ export class PointerController {
     if (this._hoveredHandle === next) return;
     this._hoveredHandle = next;
     this._callbacks.onHoverHandleChange?.(next);
+    this._emitOverlayChange();
+  }
+
+  private _setHoveredFoldNodeId(next: NodeId | null): void {
+    if (this._hoveredFoldNodeId === next) return;
+    this._hoveredFoldNodeId = next;
+    this._callbacks.onHoverFoldChange?.(next);
     this._emitOverlayChange();
   }
 
@@ -945,6 +981,9 @@ export class PointerController {
         : {}),
       ...(this._colResizeGuide !== null
         ? { colResizeGuide: this._colResizeGuide }
+        : {}),
+      ...(this._hoveredFoldNodeId !== null
+        ? { hoveredFoldNodeId: this._hoveredFoldNodeId }
         : {}),
     };
     this._callbacks.onOverlayChange?.(snapshot);
@@ -1471,6 +1510,16 @@ export class PointerController {
     ) {
       this._lastClick = null;
       this._lastDblClickHandledAt = now;
+      if (target.kind === 'node') {
+        const box = this._getLayout().getBox(target.nodeId);
+        if (
+          box?.descriptor.collapsed === true &&
+          this._callbacks.onFoldToggle !== undefined
+        ) {
+          this._callbacks.onFoldToggle(target.nodeId, false, Boolean(e.altKey));
+          return;
+        }
+      }
       this._callbacks.onDoubleClick?.(target);
       return;
     }

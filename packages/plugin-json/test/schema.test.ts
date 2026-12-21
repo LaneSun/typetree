@@ -4681,9 +4681,20 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     ).toBeUndefined();
   });
 
-  it('keeps the crisp visual constitution in JSON_WIDGET_STYLE_CSS with no dropped or blurred shadows', () => {
+  it('keeps the crisp visual constitution in JSON_WIDGET_STYLE_CSS with zoom-responsive sizing and no shadows', () => {
     expect(JSON_WIDGET_STYLE_CSS).toContain('--tt-radius: 2px;');
-    expect(JSON_WIDGET_STYLE_CSS).toContain('height: 18px;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain('width: 100%;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain('height: 100%;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain('box-sizing: border-box;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain(
+      'font-size: var(--tt-slot-font, 11px);',
+    );
+    expect(JSON_WIDGET_STYLE_CSS).toContain('line-height: 1;');
+    expect(JSON_WIDGET_STYLE_CSS).not.toContain('height: 18px;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain('width: 6px;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain('height: 6px;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain('height: 14px;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain('line-height: 12px;');
     expect(JSON_WIDGET_STYLE_CSS).toContain('box-shadow: none;');
     expect(JSON_WIDGET_STYLE_CSS).toContain(
       'border-radius: var(--tt-radius, 2px);',

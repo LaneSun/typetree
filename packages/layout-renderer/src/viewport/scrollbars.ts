@@ -3,7 +3,7 @@ import type { ViewportLayoutController, ScrollBounds } from './clock.js';
 
 export interface ScrollbarOverlayOptions {
   readonly trackPx?: number; // default 8
-  readonly thumbPx?: number; // default 5
+  readonly thumbPx?: number; // default 4
   readonly minThumbPx?: number; // default 24
 }
 
@@ -119,7 +119,7 @@ export class CanvasScrollbarOverlay {
     this._host = host;
     this._clock = clock;
     this._trackPx = options?.trackPx ?? 8;
-    this._thumbPx = options?.thumbPx ?? 5;
+    this._thumbPx = options?.thumbPx ?? 4;
     this._minThumbPx = options?.minThumbPx ?? 24;
 
     this._vTrack = createElementFor(host, 'div');
@@ -127,7 +127,7 @@ export class CanvasScrollbarOverlay {
     this._hTrack = createElementFor(host, 'div');
     this._hThumb = createElementFor(host, 'div');
 
-    const thumbOffset = (this._trackPx - this._thumbPx) / 2;
+    const thumbOffset = Math.floor((this._trackPx - this._thumbPx) / 2);
 
     // Track base styles
     for (const track of [this._vTrack, this._hTrack]) {
@@ -158,7 +158,6 @@ export class CanvasScrollbarOverlay {
       thumb.style.boxShadow = 'none';
       thumb.style.touchAction = 'none';
       thumb.style.userSelect = 'none';
-      thumb.style.willChange = 'transform';
     }
     this._vThumb.style.top = '0';
     this._vThumb.style.left = `${thumbOffset}px`;

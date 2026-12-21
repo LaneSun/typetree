@@ -778,7 +778,7 @@ export function buildRestructTransaction(
       steps,
       selectionBefore: selection,
       selectionAfter: singleNode(wrapperId),
-      label: 'Restruct to ' + target,
+      label: 'Restructure to ' + target,
     };
   }
 
@@ -928,7 +928,7 @@ export function buildRestructTransaction(
       steps,
       selectionBefore: selection,
       selectionAfter: singleNode(wrapperId),
-      label: 'Restruct to ' + target,
+      label: 'Restructure to ' + target,
     };
   }
 
@@ -1214,7 +1214,7 @@ export function buildRestructRowsTransaction(
       viewEffects,
       selectionBefore: store.selection.peek(),
       selectionAfter: singleNode(arrayId),
-      label: 'Restruct Rows',
+      label: 'Restructure Matrix Rows',
     };
   }
 
@@ -1258,7 +1258,7 @@ export function buildRestructRowsTransaction(
     viewEffects,
     selectionBefore: store.selection.peek(),
     selectionAfter: singleNode(arrayId),
-    label: 'Restruct Rows (' + targetCols + ' cols)',
+    label: 'Restructure Matrix Rows (×' + targetCols + ')',
   };
 }
 

@@ -80,6 +80,29 @@ export const ICON_PATHS = {
     'M2 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z M9 14h6',
   'folder-plus':
     'M2 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z M12 10v6 M9 13h6',
+  explorer:
+    'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z M14 2v5h6 M8 13h8 M8 17h5',
+  files:
+    'M15 2H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6z M15 2v4h4 M3 8v12a2 2 0 0 0 2 2h10',
+  'bar-chart': 'M18 20V10 M12 20V4 M6 20v-6',
+  analytics: 'M3 3v18h18 M7 15l4-4 4 3 5-6',
+  puzzle:
+    'M19 11h-1V7a2 2 0 0 0-2-2h-3V4a2 2 0 0 0-4 0v1H6a2 2 0 0 0-2 2v3h1a2 2 0 0 1 0 4H4v3a2 2 0 0 0 2 2h3v-1a2 2 0 0 1 4 0v1h3a2 2 0 0 0 2-2v-3h1a2 2 0 0 0 0-4z',
+  extensions: 'M4 4h6v6H4z M4 14h6v6H4z M14 14h6v6h-6z M15 3h6v6h-6z',
+  'panel-bottom': 'M3 4h18v16H3z M3 15h18',
+  'panel-left': 'M3 4h18v16H3z M9 4v16',
+  'panel-right': 'M3 4h18v16H3z M15 4v16',
+  ellipsis: 'M5 12h.01 M12 12h.01 M19 12h.01',
+  'more-horizontal': 'M5 12h.01 M12 12h.01 M19 12h.01',
+  'alert-triangle':
+    'M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z M12 9v4 M12 17h.01',
+  refresh: 'M21 12a9 9 0 1 1-2.6-6.4L21 8 M21 3v5h-5',
+  file: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6',
+  edit: 'M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
+  layers: 'M12 2L2 7l10 5 10-5-10-5z M2 17l10 5 10-5 M2 12l10 5 10-5',
+  list: 'M8 6h13 M8 12h13 M8 18h13 M3 6h.01 M3 12h.01 M3 18h.01',
+  keyboard:
+    'M3 6h18a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M8 14h8',
 } as const satisfies Record<string, string>;
 
 export type IconName = keyof typeof ICON_PATHS;
@@ -88,8 +111,18 @@ export function isIconName(name: string): name is IconName {
   return Object.prototype.hasOwnProperty.call(ICON_PATHS, name);
 }
 
-export function renderIconSvg(name: IconName | string, size = 14): string {
-  const safeSize = Number.isFinite(size) && size > 0 ? size : 14;
+export function renderIconSvg(
+  name: IconName | string,
+  size = 12,
+  strokeWidth?: number,
+): string {
+  const safeSize = Number.isFinite(size) && size > 0 ? size : 12;
+  const safeStroke =
+    strokeWidth !== undefined &&
+    Number.isFinite(strokeWidth) &&
+    strokeWidth > 0
+      ? strokeWidth
+      : 2;
   const d = isIconName(name) ? ICON_PATHS[name] : '';
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${safeSize}" height="${safeSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d ? `<path d="${d}"/>` : ''}</svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${safeSize}" height="${safeSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${safeStroke}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d ? `<path d="${d}"/>` : ''}</svg>`;
 }

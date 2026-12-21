@@ -10,6 +10,13 @@ import type {
   Rect,
   ThemePaletteSnapshot,
 } from '../contracts.js';
+import {
+  DECOR_QUOTES_X,
+  DEFAULT_FONT_SIZE,
+  DEFAULT_LINE_HEIGHT,
+  isWideCodePoint,
+  isZeroWidthCodePoint,
+} from '../layout/measure.js';
 
 export interface FloatingInlineEditorOptions {
   readonly host: HTMLElement;
@@ -24,7 +31,10 @@ export interface InlineEditOpenContext {
   readonly decor?: FrameDecorKind;
   readonly quotesInsetPx?: number;
   readonly selectAll?: boolean;
+  readonly forceMultiline?: boolean;
 }
+
+export type InlineEditorOpenOptions = InlineEditOpenContext;
 
 export interface CompletionPopupAnchor {
   readonly left: number;
@@ -44,7 +54,7 @@ export interface InlineCompletionPopupOptions {
   readonly doc?: Document;
 }
 
-const DEFAULT_QUOTES_INSET_PX = 6;
+const DEFAULT_QUOTES_INSET_PX = DECOR_QUOTES_X;
 const SINGLE_LINE_NEWLINE_RE = /[\r\n]+/g;
 const SCRUB_GUTTER_STEP_PX = 4;
 const POPUP_ROW_HEIGHT_PX = 20;
@@ -548,10 +558,16 @@ export class FloatingInlineEditor {
   private _decor: FrameDecorKind | undefined;
   private _activeQuotesInsetPx: number = DEFAULT_QUOTES_INSET_PX;
   private _isComposing = false;
+  private _isMultiline = false;
   private _validationError: string | null = null;
-  private _baseHeight = 0;
   private _currentHeight: number | null = null;
-  private _lineHeightPx = 20;
+  private _lineHeightPx = DEFAULT_LINE_HEIGHT;
+  private _fontSizePx = DEFAULT_FONT_SIZE;
+  private _fontFamily = 'var(--tt-font-mono)';
+  private _lastRect: Rect | null = null;
+  private _lastCamera: FrameCamera | undefined = undefined;
+  private _rawTop = 0;
+  private _measureCtx: CanvasRenderingContext2D | null | undefined = undefined;
   private _disposed = false;
 
   private _wrapperLeft = 0;
@@ -572,15 +588,17 @@ export class FloatingInlineEditor {
   private readonly _handleInput = (): void => {
     const req = this._active;
     if (req === null) return;
-    if (!req.multiline) {
+    if (!this._isMultiline) {
       const sanitized = this._input.value.replace(SINGLE_LINE_NEWLINE_RE, '');
       if (sanitized !== this._input.value) {
         this._input.value = sanitized;
       }
     }
     this._validate(this._input.value);
-    if (req.multiline) {
+    if (this._isMultiline) {
       this._syncAutoHeight();
+    } else {
+      this._syncSingleLineGeometry();
     }
     this._refreshCompletions();
   };
@@ -643,6 +661,11 @@ export class FloatingInlineEditor {
       if (next !== null) {
         this._input.value = next;
         this._validate(next);
+        if (this._isMultiline) {
+          this._syncAutoHeight();
+        } else {
+          this._syncSingleLineGeometry();
+        }
       }
       return;
     }
@@ -661,8 +684,39 @@ export class FloatingInlineEditor {
     }
 
     if (e.key === 'Enter') {
-      if (req.multiline && e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        return;
+      if (e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        if (this._isMultiline) {
+          return;
+        }
+        if (!this._isMultiline && req.numericStep === undefined) {
+          e.preventDefault();
+          e.stopPropagation();
+          const value = this._input.value;
+          const rawStart = this._input.selectionStart;
+          const rawEnd = this._input.selectionEnd;
+          const start =
+            typeof rawStart === 'number' && Number.isFinite(rawStart)
+              ? Math.max(0, Math.min(rawStart, value.length))
+              : value.length;
+          const end =
+            typeof rawEnd === 'number' && Number.isFinite(rawEnd)
+              ? Math.max(start, Math.min(rawEnd, value.length))
+              : start;
+          const nextVal = value.slice(0, start) + '\n' + value.slice(end);
+          this._isMultiline = true;
+          this._input.value = nextVal;
+          const caret = start + 1;
+          this._input.setSelectionRange?.(caret, caret);
+          this._applyLayout(
+            this._lastRect ?? req.rect,
+            this._lastCamera,
+            this._decor,
+            this._activeQuotesInsetPx,
+          );
+          this._validate(nextVal);
+          this._refreshCompletions();
+          return;
+        }
       }
       e.preventDefault();
       e.stopPropagation();
@@ -678,15 +732,17 @@ export class FloatingInlineEditor {
     this._isComposing = false;
     const req = this._active;
     if (req === null) return;
-    if (!req.multiline) {
+    if (!this._isMultiline) {
       const sanitized = this._input.value.replace(SINGLE_LINE_NEWLINE_RE, '');
       if (sanitized !== this._input.value) {
         this._input.value = sanitized;
       }
     }
     this._validate(this._input.value);
-    if (req.multiline) {
+    if (this._isMultiline) {
       this._syncAutoHeight();
+    } else {
+      this._syncSingleLineGeometry();
     }
     this._refreshCompletions();
   };
@@ -739,6 +795,11 @@ export class FloatingInlineEditor {
     if (next !== null) {
       this._input.value = next;
       this._validate(next);
+      if (this._isMultiline) {
+        this._syncAutoHeight();
+      } else {
+        this._syncSingleLineGeometry();
+      }
     }
   };
 
@@ -870,6 +931,20 @@ export class FloatingInlineEditor {
     return this._scrubGutter;
   }
 
+  setPalette(palette: ThemePaletteSnapshot | null): void {
+    this._palette = palette;
+    if (this._active !== null && this._lastRect !== null) {
+      this._applyLayout(
+        this._lastRect,
+        this._lastCamera,
+        this._decor,
+        this._activeQuotesInsetPx,
+      );
+      this._validate(this._input.value);
+      this._refreshCompletions();
+    }
+  }
+
   open(request: InlineEditRequest, context?: InlineEditOpenContext): void {
     if (this._disposed) return;
     if (this._active !== null) {
@@ -882,18 +957,29 @@ export class FloatingInlineEditor {
     this._activeQuotesInsetPx =
       context?.quotesInsetPx ?? this._quotesInsetPx;
     this._isComposing = false;
+    this._isMultiline = Boolean(
+      request.multiline ||
+        request.forceMultiline ||
+        context?.forceMultiline ||
+        request.initialText.includes('\n'),
+    );
+    this._lastRect = request.rect;
+    this._lastCamera = context?.camera;
     this._validationError = null;
     this._currentHeight = null;
     this._completionsDismissedForValue = null;
     this._errorIsAbove = false;
 
-    const initialText = request.multiline
+    const initialText = this._isMultiline
       ? request.initialText
       : request.initialText.replace(SINGLE_LINE_NEWLINE_RE, '');
     this._input.value = initialText;
-    this._input.style.padding = '1px 4px';
 
     this._wrapper.style.display = 'block';
+    if (request.numericStep !== undefined) {
+      this._attachScrubGutter();
+    }
+
     this._applyLayout(
       request.rect,
       context?.camera,
@@ -901,10 +987,6 @@ export class FloatingInlineEditor {
       this._activeQuotesInsetPx,
     );
     this._validate(initialText);
-
-    if (request.numericStep !== undefined) {
-      this._attachScrubGutter();
-    }
 
     this._refreshCompletions();
 
@@ -940,13 +1022,22 @@ export class FloatingInlineEditor {
     quotesInsetPx?: number,
   ): void {
     if (this._active === null) return;
+    this._lastRect = rect;
+    if (camera !== undefined) {
+      this._lastCamera = camera;
+    }
     if (decor !== undefined) {
       this._decor = decor;
     }
     if (quotesInsetPx !== undefined) {
       this._activeQuotesInsetPx = quotesInsetPx;
     }
-    this._applyLayout(rect, camera, this._decor, this._activeQuotesInsetPx);
+    this._applyLayout(
+      rect,
+      this._lastCamera,
+      this._decor,
+      this._activeQuotesInsetPx,
+    );
   }
 
   setValue(nextText: string): void {
@@ -955,13 +1046,15 @@ export class FloatingInlineEditor {
       this._input.value = nextText;
       return;
     }
-    const text = req.multiline
+    const text = this._isMultiline
       ? nextText
       : nextText.replace(SINGLE_LINE_NEWLINE_RE, '');
     this._input.value = text;
     this._validate(text);
-    if (req.multiline) {
+    if (this._isMultiline) {
       this._syncAutoHeight();
+    } else {
+      this._syncSingleLineGeometry();
     }
     this._refreshCompletions();
   }
@@ -1053,39 +1146,21 @@ export class FloatingInlineEditor {
       sh = rect.height * zoom;
     }
 
-    let left = sx;
-    let width = sw;
-    if (decor === 'quotes') {
-      const inset =
-        (quotesInsetPx ?? this._activeQuotesInsetPx ?? this._quotesInsetPx) *
-        zoom;
-      const maxInset = Math.max(0, (sw - 16) / 2);
-      const effectiveInset = Math.min(inset, maxInset);
-      width = Math.max(16, sw - effectiveInset * 2);
-      left = sx + effectiveInset;
-    }
-
-    this._wrapperLeft = left;
-    this._wrapperTop = sy;
-    this._wrapperWidth = width;
-    this._wrapperHeight = sh;
-
-    this._wrapper.style.left = `${left}px`;
-    this._wrapper.style.top = `${sy}px`;
-    this._wrapper.style.width = `${width}px`;
-    this._wrapper.style.height = `${sh}px`;
-
     const palette = this._palette;
+    const hasScrub = req.numericStep !== undefined;
+
     let fontFamily: string;
     let fontSize: string;
     let lineHeight: string;
     let lineHeightPx: number;
+    let fontSizePx: number;
     let color: string;
     let backgroundColor: string;
 
     if (palette !== null) {
       fontFamily = req.mono ? palette.fontMono : palette.fontSans;
-      fontSize = `${Math.round(palette.fontSizePx * zoom)}px`;
+      fontSizePx = Math.round(palette.fontSizePx * zoom);
+      fontSize = `${fontSizePx}px`;
       lineHeightPx = Math.round(palette.lineHeightPx * zoom);
       lineHeight = `${lineHeightPx}px`;
       const resolved = palette.resolveHue(req.hue);
@@ -1093,14 +1168,17 @@ export class FloatingInlineEditor {
       backgroundColor = resolved.bg || palette.bgElevated;
     } else {
       fontFamily = req.mono ? 'var(--tt-font-mono)' : 'var(--tt-font-sans)';
+      fontSizePx = Math.round(DEFAULT_FONT_SIZE * zoom);
       fontSize = 'var(--tt-font-size)';
-      lineHeightPx = Math.round(20 * zoom);
+      lineHeightPx = Math.round(DEFAULT_LINE_HEIGHT * zoom);
       lineHeight = 'var(--tt-line-height)';
       color = 'var(--tt-fg)';
       backgroundColor = 'var(--tt-bg-elevated)';
     }
 
     this._lineHeightPx = lineHeightPx;
+    this._fontSizePx = fontSizePx;
+    this._fontFamily = fontFamily;
     this._wrapper.style.backgroundColor =
       palette !== null ? palette.bgSunken : 'var(--tt-bg-sunken)';
     this._wrapper.style.borderRadius = 'var(--tt-radius, 2px)';
@@ -1111,40 +1189,242 @@ export class FloatingInlineEditor {
     this._input.style.backgroundColor = backgroundColor;
     this._input.style.textAlign = req.align ?? 'left';
 
-    if (req.multiline) {
-      this._input.style.whiteSpace = 'pre-wrap';
-      this._input.style.overflowX = 'hidden';
-      this._input.style.overflowY = 'auto';
-    } else {
+    const scaledLineH = Math.max(
+      12,
+      Math.round((palette?.lineHeightPx ?? DEFAULT_LINE_HEIGHT) * zoom),
+    );
+
+    if (!this._isMultiline) {
+      this._input.className = 'tt-inline-editor-input tt-inline-single';
       this._input.style.whiteSpace = 'nowrap';
-      this._input.style.overflowX = 'auto';
+      this._input.style.overflow = 'hidden';
+      this._input.style.overflowX = 'hidden';
       this._input.style.overflowY = 'hidden';
+      this._input.style.resize = 'none';
+      this._input.style.padding = hasScrub ? '0 4px 0 12px' : '0 4px';
+      this._input.style.border =
+        palette !== null
+          ? `1px solid ${palette.selection}`
+          : '1px solid var(--tt-accent, var(--tt-selection))';
+      this._input.style.height = '100%';
+      this._input.style.lineHeight = `${Math.max(10, scaledLineH - 2)}px`;
+      this._wrapperHeight = scaledLineH;
+      this._currentHeight = scaledLineH;
+      this._wrapper.style.height = `${scaledLineH}px`;
+      this._syncSingleLineGeometry();
+      return;
     }
 
-    this._baseHeight = sh;
-    if (req.multiline) {
-      if (this._currentHeight === null) {
-        this._currentHeight = sh;
-        this._wrapper.style.height = `${sh}px`;
+    this._input.className = 'tt-inline-editor-input tt-inline-multi';
+    this._input.style.whiteSpace = 'pre-wrap';
+    this._input.style.overflowX = 'hidden';
+    this._input.style.resize = 'none';
+    this._input.style.padding = hasScrub ? '3px 6px 3px 12px' : '3px 6px';
+    this._input.style.lineHeight = `${scaledLineH}px`;
+    this._input.style.border =
+      palette !== null
+        ? `1px solid ${palette.selection}`
+        : '1px solid var(--tt-accent, var(--tt-selection))';
+
+    const vp = this._getHostViewportSize(camera);
+    const inset =
+      decor === 'quotes'
+        ? (quotesInsetPx ?? this._activeQuotesInsetPx ?? DEFAULT_QUOTES_INSET_PX) *
+          zoom
+        : 0;
+    const rawLeft = sx + inset;
+    const desiredW = Math.max(sw, 220);
+    const finalW = Math.max(
+      80,
+      Math.min(desiredW, Math.max(80, vp.width - 12)),
+    );
+    const finalLeft = Math.max(
+      4,
+      Math.min(rawLeft, Math.max(4, vp.width - finalW - 6)),
+    );
+    this._rawTop = Math.round(sy);
+    this._wrapperLeft = Math.round(finalLeft);
+    this._wrapperWidth = Math.round(finalW);
+    this._wrapper.style.left = `${this._wrapperLeft}px`;
+    this._wrapper.style.width = `${this._wrapperWidth}px`;
+    this._syncAutoHeight();
+  }
+
+  private _measureSingleLineWidth(
+    text: string,
+    fontFamily: string,
+    fontSizePx: number,
+  ): number {
+    if (text.length === 0) return 0;
+
+    if (this._measureCtx === undefined) {
+      try {
+        const canvas = this._document.createElement('canvas');
+        const ctx =
+          typeof canvas.getContext === 'function'
+            ? canvas.getContext('2d')
+            : null;
+        this._measureCtx =
+          ctx !== null && typeof ctx.measureText === 'function'
+            ? ctx
+            : null;
+      } catch {
+        this._measureCtx = null;
       }
-      this._syncAutoHeight();
-    } else {
-      this._currentHeight = sh;
-      this._wrapper.style.height = `${sh}px`;
     }
+
+    const ctx = this._measureCtx;
+    if (ctx !== null && ctx !== undefined) {
+      try {
+        ctx.font = `${fontSizePx}px ${fontFamily}`;
+        const measured = ctx.measureText(text).width;
+        if (Number.isFinite(measured) && measured > 0) {
+          return Math.ceil(measured);
+        }
+      } catch {
+        // Fall back to deterministic measurement below.
+      }
+    }
+
+    const unitW = fontSizePx * 0.6;
+    let width = 0;
+    let i = 0;
+    while (i < text.length) {
+      const cp = text.codePointAt(i);
+      if (cp === undefined) break;
+      if (!isZeroWidthCodePoint(cp)) {
+        if (cp === 0x09 || isWideCodePoint(cp)) {
+          width += 2 * unitW;
+        } else {
+          width += unitW;
+        }
+      }
+      i += cp > 0xffff ? 2 : 1;
+    }
+    return Math.ceil(width);
+  }
+
+  private _getHostViewportSize(camera?: FrameCamera): {
+    readonly width: number;
+    readonly height: number;
+  } {
+    if (
+      camera !== undefined &&
+      camera.viewportWidth > 0 &&
+      camera.viewportHeight > 0
+    ) {
+      return { width: camera.viewportWidth, height: camera.viewportHeight };
+    }
+    if (this._host.clientWidth > 0 && this._host.clientHeight > 0) {
+      return { width: this._host.clientWidth, height: this._host.clientHeight };
+    }
+    const rect = this._host.getBoundingClientRect?.();
+    if (rect !== undefined && rect.width > 0 && rect.height > 0) {
+      return { width: rect.width, height: rect.height };
+    }
+    return { width: 1024, height: 768 };
+  }
+
+  private _syncSingleLineGeometry(): void {
+    const req = this._active;
+    const rect = this._lastRect;
+    if (req === null || rect === null) return;
+
+    const camera = this._lastCamera;
+    let zoom = 1;
+    let sx = rect.x;
+    let sy = rect.y;
+    let sw = rect.width;
+
+    if (camera !== undefined) {
+      zoom = camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+      sx = (rect.x - camera.x) * zoom;
+      sy = (rect.y - camera.y) * zoom;
+      sw = rect.width * zoom;
+    }
+
+    const hasScrub = req.numericStep !== undefined;
+    const chromeX = hasScrub ? 18 : 10;
+    const minW = hasScrub ? 44 : 28;
+    const textW = this._measureSingleLineWidth(
+      this._input.value,
+      this._fontFamily,
+      this._fontSizePx,
+    );
+    const contentW = textW + chromeX + 12;
+
+    let innerLeft = sx;
+    let baseW = sw;
+    if (this._decor === 'quotes') {
+      const inset =
+        (this._activeQuotesInsetPx ?? DEFAULT_QUOTES_INSET_PX) * zoom;
+      innerLeft = sx + inset;
+      baseW = Math.max(0, sw - inset * 2);
+    }
+
+    const desiredW = Math.max(minW, baseW, contentW);
+    const vp = this._getHostViewportSize(camera);
+    const maxAllowedW = Math.max(minW, vp.width - 12);
+    const finalW = Math.min(desiredW, maxAllowedW);
+    let finalLeft = innerLeft;
+    if (finalLeft + finalW > vp.width - 6) {
+      finalLeft = Math.max(4, vp.width - 6 - finalW);
+    } else if (finalLeft < 0) {
+      finalLeft = 4;
+    }
+
+    const roundedLeft = Math.round(finalLeft);
+    const roundedTop = Math.round(sy);
+    const roundedW = Math.round(finalW);
+    const roundedH = Math.round(this._wrapperHeight);
+    this._wrapperLeft = roundedLeft;
+    this._wrapperTop = roundedTop;
+    this._wrapperWidth = roundedW;
+    this._wrapperHeight = roundedH;
+    this._wrapper.style.left = `${roundedLeft}px`;
+    this._wrapper.style.top = `${roundedTop}px`;
+    this._wrapper.style.width = `${roundedW}px`;
+    this._wrapper.style.height = `${roundedH}px`;
     this._repositionOverlays();
   }
 
   private _syncAutoHeight(): void {
     const req = this._active;
-    if (req === null || !req.multiline) return;
+    if (req === null || !this._isMultiline) return;
+
+    const vp = this._getHostViewportSize(this._lastCamera);
+    const minHeight = Math.max(56, this._lineHeightPx * 3 + 8);
+    const maxHeight = Math.min(240, Math.max(96, vp.height - 16));
+
+    this._input.style.overflowY = 'hidden';
+    this._input.style.height = 'auto';
+    this._wrapper.style.height = 'auto';
 
     const lineCount = this._input.value.split(/\r\n|\r|\n/).length;
-    const measured = this._input.scrollHeight || lineCount * this._lineHeightPx;
-    const nextHeight = Math.max(this._baseHeight, measured);
+    const rawScrollH = this._input.scrollHeight;
+    const measured =
+      rawScrollH > 0 ? rawScrollH : lineCount * this._lineHeightPx + 8;
+    const contentNeeded = measured + 2;
+    const nextHeight = Math.min(
+      maxHeight,
+      Math.max(minHeight, contentNeeded),
+    );
+    this._input.style.overflowY = contentNeeded > maxHeight ? 'auto' : 'hidden';
+    this._input.style.height = '100%';
     this._wrapper.style.height = `${nextHeight}px`;
+    this._wrapperHeight = nextHeight;
 
-    if (this._currentHeight !== nextHeight) {
+    const clampedTop = Math.max(
+      4,
+      Math.min(this._rawTop, Math.max(4, vp.height - nextHeight - 4)),
+    );
+    this._wrapperTop = clampedTop;
+    this._wrapper.style.top = `${clampedTop}px`;
+
+    const previousHeight = this._currentHeight;
+    if (previousHeight === null) {
+      this._currentHeight = nextHeight;
+    } else if (previousHeight !== nextHeight) {
       this._currentHeight = nextHeight;
       req.onHeightChange?.(nextHeight);
     }
@@ -1184,7 +1464,7 @@ export class FloatingInlineEditor {
       this._input.style.border =
         palette !== null
           ? `1px solid ${palette.selection}`
-          : '1px solid var(--tt-selection)';
+          : '1px solid var(--tt-accent, var(--tt-selection))';
     }
 
     this._repositionOverlays();
@@ -1331,10 +1611,15 @@ export class FloatingInlineEditor {
       req.onAcceptCompletion(item);
       return;
     }
-    this._input.value = item.insertText;
-    this._validate(item.insertText);
-    if (req.multiline) {
+    const nextText = this._isMultiline
+      ? item.insertText
+      : item.insertText.replace(SINGLE_LINE_NEWLINE_RE, '');
+    this._input.value = nextText;
+    this._validate(nextText);
+    if (this._isMultiline) {
       this._syncAutoHeight();
+    } else {
+      this._syncSingleLineGeometry();
     }
   }
 
@@ -1372,7 +1657,6 @@ export class FloatingInlineEditor {
     gutter.addEventListener('lostpointercapture', this._handleScrubPointerEnd);
     this._wrapper.appendChild(gutter);
     this._scrubGutter = gutter;
-    this._input.style.padding = '1px 4px 1px 12px';
     this._scrubbing = false;
     this._scrubPointerId = null;
   }
@@ -1405,7 +1689,6 @@ export class FloatingInlineEditor {
     );
     detachNode(gutter);
     this._scrubGutter = null;
-    this._input.style.padding = '1px 4px';
   }
 
   private _closeFromStackEscape(): void {
@@ -1445,14 +1728,18 @@ export class FloatingInlineEditor {
     this._errorIsAbove = false;
 
     const palette = this._palette;
+    this._input.className = 'tt-inline-editor-input tt-inline-single';
     this._input.style.border =
       palette !== null
         ? `1px solid ${palette.selection}`
-        : '1px solid var(--tt-selection)';
-    this._input.style.padding = '1px 4px';
+        : '1px solid var(--tt-accent, var(--tt-selection))';
+    this._input.style.padding = '0 4px';
     this._palette = null;
     this._decor = undefined;
     this._currentHeight = null;
+    this._isMultiline = false;
+    this._lastRect = null;
+    this._lastCamera = undefined;
     this._input.blur?.();
     this._isComposing = false;
   }

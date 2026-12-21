@@ -36,3 +36,11 @@ export {
   default as RenameColumnModal,
   type ColumnRenameConflictStrategy,
 } from './RenameColumnModal.svelte';
+
+export { default as ExtensionsSidebarView } from './ExtensionsSidebarView.svelte';
+
+export { default as ExplorerEditorsView } from './ExplorerEditorsView.svelte';
+
+export { default as ExplorerSamplesView } from './ExplorerSamplesView.svelte';
+
+export { default as OutputPanel } from './OutputPanel.svelte';

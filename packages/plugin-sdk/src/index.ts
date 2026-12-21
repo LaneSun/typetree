@@ -34,6 +34,27 @@ import { CodecFacet, CodecServiceKey, type CodecPlugin } from './codec.js';
 import { LensFacet, type LensPlugin } from './lens.js';
 import { SchemaFacet, SchemaServiceKey, type SchemaProvider } from './schema.js';
 import { TransformFacet, type TransformPlugin } from './transform.js';
+import {
+  LEGACY_SIDEBAR_CONTAINER_ID,
+  MenuFacet,
+  SidebarPanelFacet,
+  StatusBarFacet,
+  UiShellHostKey,
+  ViewContainerFacet,
+  ViewFacet,
+  WorkbenchExtensionHostKey,
+  mergeStatusBarItem,
+  sidebarPanelToViewDescriptor,
+  type ExtensionMenuItemDescriptor,
+  type ExtensionNotifyOptions,
+  type ExtensionSidebarPanel,
+  type ExtensionStatusBarItem,
+  type ExtensionStatusBarItemPatch,
+  type ExtensionUiShellHost,
+  type ExtensionViewDescriptor,
+  type ViewContainerDescriptor,
+  type WorkbenchExtensionHost,
+} from './workbench.js';
 
 export * from '@typetree/kernel';
 export * from '@typetree/core';
@@ -41,6 +62,7 @@ export * from './lens.js';
 export * from './codec.js';
 export * from './schema.js';
 export * from './transform.js';
+export * from './workbench.js';
 
 export interface WorkbenchService {
   readonly store: ReadonlySignal<DocStore>;
@@ -75,6 +97,7 @@ declare module '@typetree/kernel' {
     'typetree.codec': CodecPlugin;
     'typetree.schema': SchemaProvider;
     'typetree.workbench': WorkbenchService;
+    'typetree.workbench.host': WorkbenchExtensionHost;
   }
 }
 
@@ -108,42 +131,6 @@ export const CommandFacet = defineFacet<CommandDefinition>(
   'typetree.command',
 );
 export const KeymapFacet = defineFacet<KeymapBinding>('typetree.keymap');
-
-export interface ExtensionHostElement {
-  textContent: string | null;
-  innerHTML: string;
-  className: string;
-  getAttribute(qualifiedName: string): string | null;
-  setAttribute(qualifiedName: string, value: string): void;
-  removeAttribute(qualifiedName: string): void;
-  replaceChildren(...nodes: string[]): void;
-}
-
-export interface ExtensionSidebarPanel {
-  readonly id: string;
-  readonly title: string;
-  readonly icon?: string;
-  readonly grow?: boolean;
-  readonly order?: number;
-  mount?(el: ExtensionHostElement): void | Disposer;
-}
-
-export interface ExtensionStatusBarItem {
-  readonly id: string;
-  readonly align: 'left' | 'right';
-  readonly order?: number;
-  readonly text: string;
-  readonly icon?: string;
-  readonly title?: string;
-  readonly hue?: string;
-  readonly onClick?: () => void;
-}
-
-export interface ExtensionNotifyOptions {
-  readonly hue?: string;
-  readonly actionLabel?: string;
-  readonly onAction?: () => void;
-}
 
 export interface ExtensionCapabilities {
   readonly codecs: number;
@@ -181,6 +168,15 @@ export interface ExtensionSdkHelpers {
   readonly TransformFacet: typeof TransformFacet;
   readonly CommandFacet: typeof CommandFacet;
   readonly KeymapFacet: typeof KeymapFacet;
+  readonly ViewContainerFacet: typeof ViewContainerFacet;
+  readonly ViewFacet: typeof ViewFacet;
+  readonly MenuFacet: typeof MenuFacet;
+  readonly SidebarPanelFacet: typeof SidebarPanelFacet;
+  readonly StatusBarFacet: typeof StatusBarFacet;
+  readonly UiShellHostKey: typeof UiShellHostKey;
+  readonly WorkbenchExtensionHostKey: typeof WorkbenchExtensionHostKey;
+  readonly LEGACY_SIDEBAR_CONTAINER_ID: typeof LEGACY_SIDEBAR_CONTAINER_ID;
+  readonly sidebarPanelToViewDescriptor: typeof sidebarPanelToViewDescriptor;
 }
 
 export const extensionSdkHelpers: ExtensionSdkHelpers = Object.freeze({
@@ -211,15 +207,17 @@ export const extensionSdkHelpers: ExtensionSdkHelpers = Object.freeze({
   TransformFacet,
   CommandFacet,
   KeymapFacet,
+  ViewContainerFacet,
+  ViewFacet,
+  MenuFacet,
+  SidebarPanelFacet,
+  StatusBarFacet,
+  UiShellHostKey,
+  WorkbenchExtensionHostKey,
+  LEGACY_SIDEBAR_CONTAINER_ID,
+  sidebarPanelToViewDescriptor,
 });
 
-interface ExtensionUiShellHost {
-  registerSidebarPanel?(panel: ExtensionSidebarPanel): Disposer;
-  registerStatusItem?(item: ExtensionStatusBarItem): Disposer;
-  notify?(message: string, opts?: ExtensionNotifyOptions): void;
-}
-
-const UiShellHostKey = createServiceKey<ExtensionUiShellHost>('typetree.ui');
 const noopDisposer: Disposer = () => {};
 
 export interface ExtensionAPI {
@@ -253,6 +251,17 @@ export interface ExtensionAPI {
   ): Disposer;
   registerSidebarPanel(panel: ExtensionSidebarPanel): Disposer;
   registerStatusItem(item: ExtensionStatusBarItem): Disposer;
+  updateStatusItem(id: string, patch: ExtensionStatusBarItemPatch): void;
+  registerViewContainer(
+    desc: ViewContainerDescriptor,
+    prec?: Prec,
+  ): Disposer;
+  registerView(desc: ExtensionViewDescriptor, prec?: Prec): Disposer;
+  registerMenuItem(
+    desc: ExtensionMenuItemDescriptor,
+    prec?: Prec,
+  ): Disposer;
+  revealView(viewId: string): void;
   notify(message: string, opts?: ExtensionNotifyOptions): void;
   provideService<T>(key: ServiceKey<T>, impl: NoInfer<T>): Disposer;
   overrideService<T>(key: ServiceKey<T>, impl: NoInfer<T>): Disposer;
@@ -323,7 +332,20 @@ function capabilityForFacet(facetId: number): CapabilityKey | null {
   if (facetId === CodecFacet.id) return 'codecs';
   if (facetId === LensFacet.id) return 'lenses';
   if (facetId === CommandFacet.id) return 'commands';
+  if (facetId === ViewFacet.id) return 'panels';
+  if (facetId === SidebarPanelFacet.id) return 'panels';
+  if (facetId === StatusBarFacet.id) return 'statusItems';
   return null;
+}
+
+interface ManagedStatusItem {
+  readonly id: string;
+  current: ExtensionStatusBarItem;
+  ui: ExtensionUiShellHost | undefined;
+  facets: FacetRegistryValue | undefined;
+  uiDisposer: Disposer | undefined;
+  facetDisposer: Disposer | undefined;
+  disposed: boolean;
 }
 
 function createExtensionApi(childCtx: Context): {
@@ -336,6 +358,31 @@ function createExtensionApi(childCtx: Context): {
     commands: 0,
     panels: 0,
     statusItems: 0,
+  };
+  const activeStatusItems = new Map<string, ManagedStatusItem[]>();
+
+  const combineDisposers = (
+    ...disposers: Array<Disposer | undefined>
+  ): Disposer => {
+    let cleaned = false;
+    return () => {
+      if (cleaned) return;
+      cleaned = true;
+      let firstError: unknown;
+      let hasError = false;
+      for (const dispose of disposers) {
+        if (dispose === undefined) continue;
+        try {
+          dispose();
+        } catch (err) {
+          if (!hasError) {
+            firstError = err;
+            hasError = true;
+          }
+        }
+      }
+      if (hasError) throw firstError;
+    };
   };
 
   const capabilities: ExtensionCapabilities = Object.freeze({
@@ -463,23 +510,254 @@ function createExtensionApi(childCtx: Context): {
       if (childCtx.scope.disposed) return noopDisposer;
       return childCtx.scope.effect(registry.register(locale, dict, ns));
     },
+    registerViewContainer(
+      desc: ViewContainerDescriptor,
+      prec?: Prec,
+    ): Disposer {
+      if (childCtx.scope.disposed) return noopDisposer;
+      const facets = childCtx.getService(FacetRegistryKey);
+      const ui = getUiShellHost(childCtx);
+      if (
+        facets === undefined &&
+        typeof ui?.registerViewContainer !== 'function'
+      ) {
+        requireFacetRegistry(childCtx);
+      }
+      const facetDisposer =
+        facets !== undefined
+          ? facets.register(
+              ViewContainerFacet,
+              desc,
+              prec !== undefined ? { prec } : undefined,
+            )
+          : undefined;
+      let uiDisposer: Disposer | undefined;
+      try {
+        uiDisposer =
+          typeof ui?.registerViewContainer === 'function'
+            ? ui.registerViewContainer(desc)
+            : undefined;
+      } catch (err) {
+        facetDisposer?.();
+        throw err;
+      }
+      return childCtx.scope.effect(combineDisposers(facetDisposer, uiDisposer));
+    },
+    registerView(desc: ExtensionViewDescriptor, prec?: Prec): Disposer {
+      if (childCtx.scope.disposed) return noopDisposer;
+      const facets = childCtx.getService(FacetRegistryKey);
+      const ui = getUiShellHost(childCtx);
+      if (facets === undefined && typeof ui?.registerView !== 'function') {
+        requireFacetRegistry(childCtx);
+      }
+      const facetDisposer =
+        facets !== undefined
+          ? facets.register(
+              ViewFacet,
+              desc,
+              prec !== undefined ? { prec } : undefined,
+            )
+          : undefined;
+      let uiDisposer: Disposer | undefined;
+      try {
+        uiDisposer =
+          typeof ui?.registerView === 'function'
+            ? ui.registerView(desc)
+            : undefined;
+      } catch (err) {
+        facetDisposer?.();
+        throw err;
+      }
+      return trackCapability(
+        'panels',
+        combineDisposers(facetDisposer, uiDisposer),
+      );
+    },
+    registerMenuItem(
+      desc: ExtensionMenuItemDescriptor,
+      prec?: Prec,
+    ): Disposer {
+      if (childCtx.scope.disposed) return noopDisposer;
+      const facets = childCtx.getService(FacetRegistryKey);
+      const ui = getUiShellHost(childCtx);
+      if (facets === undefined && typeof ui?.registerMenuItem !== 'function') {
+        requireFacetRegistry(childCtx);
+      }
+      const facetDisposer =
+        facets !== undefined
+          ? facets.register(
+              MenuFacet,
+              desc,
+              prec !== undefined ? { prec } : undefined,
+            )
+          : undefined;
+      let uiDisposer: Disposer | undefined;
+      try {
+        uiDisposer =
+          typeof ui?.registerMenuItem === 'function'
+            ? ui.registerMenuItem(desc)
+            : undefined;
+      } catch (err) {
+        facetDisposer?.();
+        throw err;
+      }
+      return childCtx.scope.effect(combineDisposers(facetDisposer, uiDisposer));
+    },
     registerSidebarPanel(panel: ExtensionSidebarPanel): Disposer {
       if (childCtx.scope.disposed) return noopDisposer;
+      const facets = childCtx.getService(FacetRegistryKey);
       const ui = getUiShellHost(childCtx);
-      if (ui === undefined || typeof ui.registerSidebarPanel !== 'function') {
+      const hasLegacyPanel = typeof ui?.registerSidebarPanel === 'function';
+      const hasView = typeof ui?.registerView === 'function';
+      const adaptedView =
+        facets !== undefined || (!hasLegacyPanel && hasView)
+          ? sidebarPanelToViewDescriptor(panel)
+          : undefined;
+
+      let uiDisposer: Disposer | undefined;
+      if (hasLegacyPanel) {
+        uiDisposer = ui?.registerSidebarPanel?.(panel);
+      } else if (hasView && adaptedView !== undefined) {
+        uiDisposer = ui?.registerView?.(adaptedView);
+      }
+
+      let sidebarFacetDisposer: Disposer | undefined;
+      let viewFacetDisposer: Disposer | undefined;
+      if (facets !== undefined && adaptedView !== undefined) {
+        try {
+          childCtx.batch(() => {
+            sidebarFacetDisposer = facets.register(SidebarPanelFacet, panel);
+            viewFacetDisposer = facets.register(ViewFacet, adaptedView);
+          });
+        } catch (err) {
+          combineDisposers(uiDisposer, sidebarFacetDisposer, viewFacetDisposer)();
+          throw err;
+        }
+      }
+
+      if (
+        uiDisposer === undefined &&
+        sidebarFacetDisposer === undefined &&
+        viewFacetDisposer === undefined
+      ) {
         return noopDisposer;
       }
-      const rawDispose = ui.registerSidebarPanel(panel);
-      return trackCapability('panels', rawDispose);
+      return trackCapability(
+        'panels',
+        combineDisposers(uiDisposer, sidebarFacetDisposer, viewFacetDisposer),
+      );
     },
     registerStatusItem(item: ExtensionStatusBarItem): Disposer {
       if (childCtx.scope.disposed) return noopDisposer;
       const ui = getUiShellHost(childCtx);
-      if (ui === undefined || typeof ui.registerStatusItem !== 'function') {
+      const facets = childCtx.getService(FacetRegistryKey);
+      const uiDisposer =
+        typeof ui?.registerStatusItem === 'function'
+          ? ui.registerStatusItem(item)
+          : undefined;
+      let facetDisposer: Disposer | undefined;
+      try {
+        facetDisposer =
+          facets !== undefined
+            ? facets.register(StatusBarFacet, item)
+            : undefined;
+      } catch (err) {
+        uiDisposer?.();
+        throw err;
+      }
+      if (uiDisposer === undefined && facetDisposer === undefined) {
         return noopDisposer;
       }
-      const rawDispose = ui.registerStatusItem(item);
-      return trackCapability('statusItems', rawDispose);
+      const record: ManagedStatusItem = {
+        id: item.id,
+        current: item,
+        ui,
+        facets,
+        uiDisposer,
+        facetDisposer,
+        disposed: false,
+      };
+      const list = activeStatusItems.get(item.id);
+      if (list !== undefined) {
+        list.push(record);
+      } else {
+        activeStatusItems.set(item.id, [record]);
+      }
+      const cleanup = (): void => {
+        if (record.disposed) return;
+        record.disposed = true;
+        const records = activeStatusItems.get(item.id);
+        if (records !== undefined) {
+          const index = records.indexOf(record);
+          if (index >= 0) records.splice(index, 1);
+          if (records.length === 0) activeStatusItems.delete(item.id);
+        }
+        const stopUi = record.uiDisposer;
+        record.uiDisposer = undefined;
+        const stopFacet = record.facetDisposer;
+        record.facetDisposer = undefined;
+        combineDisposers(stopUi, stopFacet)();
+      };
+      return trackCapability('statusItems', cleanup);
+    },
+    updateStatusItem(id: string, patch: ExtensionStatusBarItemPatch): void {
+      if (childCtx.scope.disposed) return;
+      const list = activeStatusItems.get(id);
+      const record =
+        list !== undefined && list.length > 0
+          ? list[list.length - 1]
+          : undefined;
+      if (record === undefined || record.disposed) return;
+      const merged = mergeStatusBarItem(record.current, patch);
+      record.current = merged;
+      const recordFacets = record.facets;
+      if (recordFacets !== undefined && record.facetDisposer !== undefined) {
+        childCtx.batch(() => {
+          const prev = record.facetDisposer;
+          record.facetDisposer = undefined;
+          prev?.();
+          record.facetDisposer = recordFacets.register(StatusBarFacet, merged);
+        });
+      }
+      const ui = getUiShellHost(childCtx) ?? record.ui;
+      if (ui !== undefined && typeof ui.updateStatusItem === 'function') {
+        ui.updateStatusItem(id, patch, merged);
+      } else if (
+        ui !== undefined &&
+        typeof ui.registerStatusItem === 'function'
+      ) {
+        const prevUi = record.uiDisposer;
+        record.uiDisposer = undefined;
+        prevUi?.();
+        record.ui = ui;
+        record.uiDisposer = ui.registerStatusItem(merged);
+      }
+      const workbenchHost = childCtx.getService(WorkbenchExtensionHostKey);
+      if (workbenchHost !== undefined) {
+        workbenchHost.notifyStatusItemUpdate({ id, patch, item: merged });
+      }
+    },
+    revealView(viewId: string): void {
+      if (childCtx.scope.disposed) return;
+      if (typeof viewId !== 'string' || viewId.trim().length === 0) return;
+      let handled = false;
+      const workbenchHost = childCtx.getService(WorkbenchExtensionHostKey);
+      if (workbenchHost !== undefined) {
+        if (workbenchHost.revealListenerCount > 0) handled = true;
+        workbenchHost.revealView(viewId);
+      }
+      const ui = getUiShellHost(childCtx);
+      if (ui !== undefined && typeof ui.revealView === 'function') {
+        ui.revealView(viewId);
+        handled = true;
+      }
+      if (
+        !handled &&
+        ui !== undefined &&
+        typeof ui.setSidebarOpen === 'function'
+      ) {
+        ui.setSidebarOpen(true);
+      }
     },
     notify(message: string, opts?: ExtensionNotifyOptions): void {
       if (childCtx.scope.disposed) return;

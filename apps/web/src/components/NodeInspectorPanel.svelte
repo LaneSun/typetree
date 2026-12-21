@@ -928,7 +928,8 @@
     font-size: 10px;
     line-height: 14px;
     white-space: pre-wrap;
-    word-break: break-all;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
 
   /* Type switcher */
@@ -1001,7 +1002,8 @@
     color: var(--tt-fg);
     font-size: 11px;
     line-height: 16px;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
 
   .tt-info-title {
@@ -1047,7 +1049,8 @@
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 10px;
     line-height: 16px;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
 
   .tt-missing-block {
@@ -1182,7 +1185,8 @@
   .tt-variant-title {
     font-weight: 600;
     color: var(--tt-fg-bright);
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
 
   .tt-variant-hint {
@@ -1205,6 +1209,7 @@
     color: var(--tt-fg-muted);
     font-size: 10px;
     line-height: 14px;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
 </style>

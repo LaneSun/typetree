@@ -1,5 +1,19 @@
 import { ScalarSubKind } from '@typetree/core';
 import type { DocReader } from '@typetree/core';
+import {
+  computeFontBaselineOffset,
+  resolveContextDpr,
+  snapFillPx,
+  snapRectEdges,
+  snapStrokePx,
+  strokeWidthForCssPx,
+} from './pixel-snap.js';
+import {
+  CELL_PAD_X,
+  COLLAPSED_PREVIEW_GAP,
+  DECOR_ARROW_RIGHT,
+  DECOR_FOLD_GUTTER,
+} from '../layout/measure.js';
 import type {
   CustomPainter,
   FrameCamera,
@@ -67,20 +81,8 @@ function recordPainterFailure(painter: CustomPainter): boolean {
   return false;
 }
 
-function snapFill(value: number): number {
-  return Math.round(value);
-}
-
-function snapStroke(value: number): number {
-  return Math.floor(value) + 0.5;
-}
-
 function normalizeZoom(camera: FrameCamera): number {
   return camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
-}
-
-function formatCssNumber(value: number): string {
-  return String(Number(value.toFixed(3)));
 }
 
 function roundedRectPath(
@@ -174,8 +176,13 @@ function drawPainterFallback(
   painterId: string,
   palette: ThemePaletteSnapshot,
   zoom: number,
+  strokeW: number,
 ): void {
   if (width <= 0 || height <= 0) return;
+  const ix = x + strokeW / 2;
+  const iy = y + strokeW / 2;
+  const iw = Math.max(0, width - strokeW);
+  const ih = Math.max(0, height - strokeW);
   ctx.save();
   try {
     ctx.shadowBlur = 0;
@@ -192,15 +199,8 @@ function drawPainterFallback(
     ctx.fill();
 
     ctx.strokeStyle = resolveDiagnosticStroke(palette, 'error');
-    ctx.lineWidth = 1;
-    roundedRectPath(
-      ctx,
-      snapStroke(x),
-      snapStroke(y),
-      Math.max(0, width - 1),
-      Math.max(0, height - 1),
-      radius,
-    );
+    ctx.lineWidth = strokeW;
+    roundedRectPath(ctx, ix, iy, iw, ih, radius);
     ctx.stroke();
 
     const fontPx = Math.max(
@@ -226,6 +226,11 @@ function paintFrame(
   customPainters: ReadonlyMap<string, CustomPainter> | undefined,
   reader: DocReader | undefined,
   onPainterError: PainterErrorCallback | undefined,
+  safeDpr: number,
+  strokeW: number,
+  strokeDevPx: number,
+  halfStroke: number,
+  hoveredFoldNodeId: number | null | undefined,
 ): void {
   const sx = (frame.rect.x - camera.x) * zoom;
   const sy = (frame.rect.y - camera.y) * zoom;
@@ -247,204 +252,289 @@ function paintFrame(
 
   const colors = palette.resolveHue(frame.hue);
   const radius = Math.max(0, palette.radius);
-  const fx = snapFill(sx);
-  const fy = snapFill(sy);
-  const fw = snapFill(sw);
-  const fh = snapFill(sh);
-  const ix = fx + 0.5;
-  const iy = fy + 0.5;
-  const iw = Math.max(0, fw - 1);
-  const ih = Math.max(0, fh - 1);
+  const { x: fx, y: fy, width: fw, height: fh } = snapRectEdges(
+    sx,
+    sy,
+    sw,
+    sh,
+    safeDpr,
+  );
+  const ix = fx + halfStroke;
+  const iy = fy + halfStroke;
+  const iw = Math.max(0, fw - strokeW);
+  const ih = Math.max(0, fh - strokeW);
 
   ctx.globalAlpha = 1;
 
-  switch (frame.surface) {
-    case 'none':
-      break;
-    case 'inline':
-      ctx.fillStyle = colors.bg;
-      roundedRectPath(ctx, fx, fy, fw, fh, radius);
-      ctx.fill();
-      ctx.strokeStyle = palette.bg;
-      ctx.lineWidth = 1;
+  if (frame.isCollapsedChip === true) {
+    const hovered =
+      frame.isHovered === true ||
+      (hoveredFoldNodeId !== null &&
+        hoveredFoldNodeId !== undefined &&
+        frame.nodeId === hoveredFoldNodeId);
+    ctx.fillStyle = hovered ? colors.fill : colors.bg;
+    roundedRectPath(ctx, fx, fy, fw, fh, radius);
+    ctx.fill();
+    ctx.strokeStyle = colors.stroke;
+    ctx.lineWidth = strokeW;
+    roundedRectPath(ctx, ix, iy, iw, ih, radius);
+    ctx.stroke();
+    const foldZoneW = snapFillPx(DECOR_FOLD_GUTTER * zoom, safeDpr);
+    if (fw > foldZoneW + 4) {
+      const divX = snapStrokePx(fx + foldZoneW, strokeDevPx, safeDpr);
+      ctx.strokeStyle = colors.stroke;
+      ctx.lineWidth = strokeW;
+      ctx.globalAlpha = hovered ? 0.55 : 0.35;
+      ctx.beginPath();
+      ctx.moveTo(divX, snapFillPx(fy + strokeW, safeDpr));
+      ctx.lineTo(divX, snapFillPx(fy + fh - strokeW, safeDpr));
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  if (frame.isCollapsedChip !== true) {
+    switch (frame.surface) {
+      case 'none':
+        break;
+      case 'inline':
+        ctx.fillStyle = colors.bg;
+        roundedRectPath(ctx, fx, fy, fw, fh, radius);
+        ctx.fill();
+        ctx.strokeStyle = palette.bg;
+        ctx.lineWidth = strokeW;
+        roundedRectPath(ctx, ix, iy, iw, ih, radius);
+        ctx.stroke();
+        break;
+      case 'fill':
+        ctx.fillStyle = colors.bg;
+        roundedRectPath(ctx, fx, fy, fw, fh, radius);
+        ctx.fill();
+        break;
+      case 'bg':
+        if (!frame.isHeader && !frame.isFooter) {
+          ctx.fillStyle = palette.bg;
+          roundedRectPath(ctx, fx, fy, fw, fh, radius);
+          ctx.fill();
+        }
+        break;
+      case 'code':
+        ctx.fillStyle = palette.bgSunken;
+        roundedRectPath(ctx, fx, fy, fw, fh, radius);
+        ctx.fill();
+        ctx.strokeStyle = palette.border;
+        ctx.lineWidth = strokeW;
+        roundedRectPath(ctx, ix, iy, iw, ih, radius);
+        ctx.stroke();
+        break;
+      case 'badge':
+        ctx.fillStyle = colors.fill;
+        roundedRectPath(ctx, fx, fy, fw, fh, radius);
+        ctx.fill();
+        ctx.strokeStyle = colors.stroke;
+        ctx.lineWidth = strokeW;
+        roundedRectPath(ctx, ix, iy, iw, ih, radius);
+        ctx.stroke();
+        break;
+      case 'placeholder': {
+        const pw = Math.max(fw, Math.round(16 * zoom));
+        const ph = Math.max(fh, Math.round(14 * zoom));
+
+        ctx.globalAlpha = 0.5;
+        ctx.fillStyle = colors.bg;
+        roundedRectPath(ctx, fx, fy, pw, ph, radius);
+        ctx.fill();
+
+        ctx.globalAlpha = 0.45;
+        ctx.strokeStyle = colors.stroke;
+        ctx.lineWidth = strokeW;
+        ctx.setLineDash([3, 2]);
+        roundedRectPath(
+          ctx,
+          ix,
+          iy,
+          Math.max(0, pw - strokeW),
+          Math.max(0, ph - strokeW),
+          radius,
+        );
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+        break;
+      }
+      case 'error': {
+        const severity =
+          frame.diagnosticSeverity === 'warning' ? 'warning' : 'error';
+        ctx.fillStyle = resolveDiagnosticFill(palette, severity);
+        roundedRectPath(ctx, fx, fy, fw, fh, radius);
+        ctx.fill();
+        ctx.strokeStyle = resolveDiagnosticStroke(palette, severity);
+        ctx.lineWidth = strokeW;
+        roundedRectPath(ctx, ix, iy, iw, ih, radius);
+        ctx.stroke();
+        break;
+      }
+    }
+
+    if (frame.booleanPill === true) {
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = colors.stroke;
+      ctx.lineWidth = strokeW;
       roundedRectPath(ctx, ix, iy, iw, ih, radius);
       ctx.stroke();
-      break;
-    case 'fill':
-      ctx.fillStyle = colors.bg;
-      roundedRectPath(ctx, fx, fy, fw, fh, radius);
-      ctx.fill();
-      break;
-    case 'bg':
-      ctx.fillStyle = palette.bg;
-      roundedRectPath(ctx, fx, fy, fw, fh, radius);
-      ctx.fill();
-      break;
-    case 'code':
-      ctx.fillStyle = palette.bgSunken;
-      roundedRectPath(ctx, fx, fy, fw, fh, radius);
-      ctx.fill();
-      ctx.strokeStyle = palette.border;
-      ctx.lineWidth = 1;
-      roundedRectPath(ctx, ix, iy, iw, ih, radius);
-      ctx.stroke();
-      break;
-    case 'badge':
+
+      const firstLineH = Math.min(sh, palette.lineHeightPx * zoom);
+      const size = Math.max(7, Math.min(10, Math.round(9 * zoom)));
+      const bx = snapFillPx(sx + 3 * zoom, safeDpr);
+      const by = snapFillPx(sy + firstLineH / 2 - size / 2, safeDpr);
+      const pillBoxRadius = Math.min(2, radius);
       ctx.fillStyle = colors.fill;
-      roundedRectPath(ctx, fx, fy, fw, fh, radius);
-      ctx.fill();
-      ctx.strokeStyle = colors.stroke;
-      ctx.lineWidth = 1;
-      roundedRectPath(ctx, ix, iy, iw, ih, radius);
-      ctx.stroke();
-      break;
-    case 'placeholder': {
-      const pw = Math.max(fw, Math.round(16 * zoom));
-      const ph = Math.max(fh, Math.round(14 * zoom));
-
-      ctx.globalAlpha = 0.5;
-      ctx.fillStyle = colors.bg;
-      roundedRectPath(ctx, fx, fy, pw, ph, radius);
+      roundedRectPath(ctx, bx, by, size, size, pillBoxRadius);
       ctx.fill();
 
-      ctx.globalAlpha = 0.45;
       ctx.strokeStyle = colors.stroke;
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 2]);
+      ctx.lineWidth = strokeW;
       roundedRectPath(
         ctx,
-        ix,
-        iy,
-        Math.max(0, pw - 1),
-        Math.max(0, ph - 1),
-        radius,
+        bx + halfStroke,
+        by + halfStroke,
+        Math.max(0, size - strokeW),
+        Math.max(0, size - strokeW),
+        pillBoxRadius,
       );
       ctx.stroke();
-      ctx.setLineDash([]);
+
+      if (
+        reader !== undefined &&
+        typeof reader.exists === 'function' &&
+        typeof reader.subKind === 'function' &&
+        reader.exists(frame.nodeId) &&
+        reader.subKind(frame.nodeId) === ScalarSubKind.BoolTrue
+      ) {
+        ctx.save();
+        try {
+          ctx.strokeStyle = colors.fg;
+          ctx.lineWidth = Math.max(1, 1.25 * zoom);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(
+            snapFillPx(bx + size * 0.22, safeDpr),
+            snapFillPx(by + size * 0.54, safeDpr),
+          );
+          ctx.lineTo(
+            snapFillPx(bx + size * 0.43, safeDpr),
+            snapFillPx(by + size * 0.74, safeDpr),
+          );
+          ctx.lineTo(
+            snapFillPx(bx + size * 0.78, safeDpr),
+            snapFillPx(by + size * 0.28, safeDpr),
+          );
+          ctx.stroke();
+        } finally {
+          ctx.restore();
+        }
+      }
+    } else if (frame.surface === 'fill' && frame.hue === 'blue') {
       ctx.globalAlpha = 1;
-      break;
-    }
-    case 'error': {
-      const severity = frame.diagnosticSeverity === 'warning' ? 'warning' : 'error';
-      ctx.fillStyle = resolveDiagnosticFill(palette, severity);
-      roundedRectPath(ctx, fx, fy, fw, fh, radius);
-      ctx.fill();
-      ctx.strokeStyle = resolveDiagnosticStroke(palette, severity);
-      ctx.lineWidth = 1;
+      ctx.strokeStyle = colors.stroke;
+      ctx.lineWidth = strokeW;
       roundedRectPath(ctx, ix, iy, iw, ih, radius);
       ctx.stroke();
-      break;
     }
   }
 
-  if (frame.booleanPill === true) {
+  if (frame.isHeader && fw > 0 && fh > 0) {
     ctx.globalAlpha = 1;
-    ctx.strokeStyle = colors.stroke;
-    ctx.lineWidth = 1;
-    roundedRectPath(ctx, ix, iy, iw, ih, radius);
-    ctx.stroke();
-
-    const size = Math.max(6, Math.min(10, Math.round(8 * zoom)));
-    const bx = snapFill(sx + 3 * zoom);
-    const by = snapFill(sy + (sh - size) / 2);
-    ctx.fillStyle = colors.fill;
-    ctx.fillRect(bx, by, size, size);
-
-    ctx.strokeStyle = colors.stroke;
-    ctx.lineWidth = 1;
-    roundedRectPath(
-      ctx,
-      bx + 0.5,
-      by + 0.5,
-      Math.max(0, size - 1),
-      Math.max(0, size - 1),
-      Math.min(1, radius),
+    ctx.fillStyle = palette.bgElevated;
+    ctx.fillRect(fx, fy, fw, fh);
+    ctx.fillStyle = palette.borderStrong;
+    ctx.fillRect(
+      fx,
+      snapFillPx(fy + fh - strokeW, safeDpr),
+      fw,
+      strokeW,
     );
-    ctx.stroke();
-
-    if (
-      reader !== undefined &&
-      typeof reader.exists === 'function' &&
-      typeof reader.subKind === 'function' &&
-      reader.exists(frame.nodeId) &&
-      reader.subKind(frame.nodeId) === ScalarSubKind.BoolTrue
-    ) {
-      ctx.fillStyle = colors.fg;
-      ctx.fillRect(
-        bx + 2,
-        by + 2,
-        Math.max(2, size - 4),
-        Math.max(2, size - 4),
-      );
-    }
-  } else if (frame.surface === 'fill' && frame.hue === 'blue') {
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = colors.stroke;
-    ctx.lineWidth = 1;
-    roundedRectPath(ctx, ix, iy, iw, ih, radius);
-    ctx.stroke();
   }
 
-  if (frame.isHeader) {
+  if (frame.isFooter && fw > 0 && fh > 0) {
     ctx.globalAlpha = 1;
     ctx.fillStyle = palette.bgElevated;
-    roundedRectPath(ctx, fx, fy, fw, fh, radius);
-    ctx.fill();
-    if (fw > 0 && fh > 0) {
-      const lineY = fy + fh - 0.5;
-      const lineX1 = fx + 0.5;
-      const lineX2 = Math.max(lineX1, fx + fw - 0.5);
-      ctx.strokeStyle = palette.borderStrong;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(lineX1, lineY);
-      ctx.lineTo(lineX2, lineY);
-      ctx.stroke();
-    }
-  }
-
-  if (frame.isFooter) {
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = palette.bgElevated;
-    roundedRectPath(ctx, fx, fy, fw, fh, radius);
-    ctx.fill();
-    if (fw > 0 && fh > 0) {
-      const lineY = fy + 0.5;
-      const lineX1 = fx + 0.5;
-      const lineX2 = Math.max(lineX1, fx + fw - 0.5);
-      ctx.strokeStyle = palette.borderStrong;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(lineX1, lineY);
-      ctx.lineTo(lineX2, lineY);
-      ctx.stroke();
-    }
+    ctx.fillRect(fx, fy, fw, fh);
+    ctx.fillStyle = palette.borderStrong;
+    ctx.fillRect(fx, fy, fw, strokeW);
   }
 
   if (frame.isGhost && fw > 0 && fh > 0) {
     ctx.save();
     try {
-      ctx.shadowBlur = 0;
-      ctx.shadowColor = 'transparent';
-      ctx.shadowOffsetX = 0;
-      ctx.shadowOffsetY = 0;
-      ctx.beginPath();
-      ctx.rect(fx, fy, fw, fh);
-      ctx.clip();
-
       ctx.globalAlpha = 0.55;
       ctx.fillStyle = palette.bgSunken;
       ctx.fillRect(fx, fy, fw, fh);
+    } finally {
+      ctx.restore();
+    }
+  }
 
-      ctx.globalAlpha = 0.45;
-      ctx.strokeStyle = palette.border;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      for (let d = -fh; d < fw; d += 6) {
-        ctx.moveTo(snapStroke(fx + d), snapStroke(fy + fh));
-        ctx.lineTo(snapStroke(fx + d + fh), snapStroke(fy));
+  if (frame.badgeText !== undefined && frame.badgeText.length > 0) {
+    const badgeColors = palette.resolveHue('amber');
+    const badgeFontPx = Math.max(
+      8,
+      Math.round(Math.max(9, palette.fontSizePx - 2) * zoom),
+    );
+    const badgeFont = '600 ' + badgeFontPx + 'px ' + palette.fontMono;
+    let labelW = frame.badgeText.length * badgeFontPx * 0.6;
+    ctx.save();
+    try {
+      ctx.font = badgeFont;
+      if (typeof ctx.measureText === 'function') {
+        const measured = ctx.measureText(frame.badgeText).width;
+        if (Number.isFinite(measured)) labelW = measured;
       }
-      ctx.stroke();
+      const pillH = Math.max(10, Math.round(14 * zoom));
+      const pillPadX = Math.max(3, Math.round(4 * zoom));
+      const rightReserve =
+        (frame.showArrow ? DECOR_ARROW_RIGHT : CELL_PAD_X) * zoom;
+      const maxPillW = Math.max(0, fw - rightReserve - 4 * zoom);
+      const pillW = Math.min(maxPillW, Math.ceil(labelW) + pillPadX * 2);
+      if (pillW >= 8) {
+        const anchorY =
+          frame.badgeAnchorY !== undefined
+            ? (frame.badgeAnchorY - camera.y) * zoom
+            : sy;
+        const firstLineH = Math.min(sh, palette.lineHeightPx * zoom);
+        const px = snapFillPx(sx + sw - rightReserve - pillW, safeDpr);
+        const py = snapFillPx(anchorY + (firstLineH - pillH) / 2, safeDpr);
+        const pillRadius = Math.min(pillH / 2, Math.max(radius, 2));
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = badgeColors.fill;
+        roundedRectPath(ctx, px, py, pillW, pillH, pillRadius);
+        ctx.fill();
+        ctx.strokeStyle = badgeColors.stroke;
+        ctx.lineWidth = strokeW;
+        roundedRectPath(
+          ctx,
+          px + halfStroke,
+          py + halfStroke,
+          Math.max(0, pillW - strokeW),
+          Math.max(0, pillH - strokeW),
+          pillRadius,
+        );
+        ctx.stroke();
+        ctx.fillStyle = badgeColors.fg;
+        ctx.font = badgeFont;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'alphabetic';
+        const baseline = snapFillPx(
+          py + computeFontBaselineOffset(ctx, badgeFont, badgeFontPx, pillH),
+          safeDpr,
+        );
+        ctx.fillText(
+          frame.badgeText,
+          snapFillPx(px + pillW / 2, safeDpr),
+          baseline,
+        );
+      }
     } finally {
       ctx.restore();
     }
@@ -456,7 +546,7 @@ function paintFrame(
       palette,
       frame.diagnosticSeverity,
     );
-    ctx.lineWidth = 1;
+    ctx.lineWidth = strokeW;
     roundedRectPath(ctx, ix, iy, iw, ih, radius);
     ctx.stroke();
   }
@@ -465,7 +555,18 @@ function paintFrame(
     const painter = customPainters.get(frame.customPainterId);
     if (painter !== undefined && reader !== undefined) {
       if (isPainterCircuitBroken(painter)) {
-        drawPainterFallback(ctx, fx, fy, fw, fh, radius, painter.id, palette, zoom);
+        drawPainterFallback(
+          ctx,
+          fx,
+          fy,
+          fw,
+          fh,
+          radius,
+          painter.id,
+          palette,
+          zoom,
+          strokeW,
+        );
       } else {
         let restored = false;
         ctx.save();
@@ -495,6 +596,7 @@ function paintFrame(
             painter.id,
             palette,
             zoom,
+            strokeW,
           );
           onPainterError?.(painter.id, err, broken);
         } finally {
@@ -513,6 +615,11 @@ function paintDecor(
   decor: SceneDecor,
   palette: ThemePaletteSnapshot,
   zoom: number,
+  safeDpr: number,
+  strokeW: number,
+  strokeDevPx: number,
+  halfStroke: number,
+  hoveredFoldNodeId: number | null | undefined,
 ): void {
   if (decor.kind === 'none') return;
 
@@ -542,17 +649,15 @@ function paintDecor(
       const marginY = Math.min(4 * zoom, sh * 0.25);
       const marginX = 2 * zoom;
       const barW = Math.max(2, Math.round(3 * zoom));
-      const barH = Math.max(2, Math.round(sh - marginY * 2));
+      const x0 = snapFillPx(sx + marginX, safeDpr);
+      const x1 = snapFillPx(sx + marginX + barW, safeDpr);
+      const y0 = snapFillPx(sy + marginY, safeDpr);
+      const y1 = snapFillPx(sy + sh - marginY, safeDpr);
+      const w = Math.max(0, x1 - x0);
+      const h = Math.max(0, y1 - y0);
       ctx.globalAlpha = 1;
       ctx.fillStyle = colors.stroke;
-      roundedRectPath(
-        ctx,
-        snapFill(sx + marginX),
-        snapFill(sy + marginY),
-        barW,
-        barH,
-        barW / 2,
-      );
+      roundedRectPath(ctx, x0, y0, w, h, barW / 2);
       ctx.fill();
       break;
     }
@@ -561,42 +666,69 @@ function paintDecor(
       const ear = Math.max(3, Math.min(6, Math.round(4 * zoom)));
       const marginY = Math.min(4 * zoom, sh * 0.2);
       const padX = Math.max(1, Math.round(2 * zoom));
-      const leftX = snapFill(sx + padX);
-      const rightEdge = snapFill(sx + sw - padX);
-      const barTop = snapFill(sy + marginY);
-      const barBottom = snapFill(sy + sh - marginY);
-      const barH = Math.max(t, barBottom - barTop);
-      const leftEar = Math.min(ear, Math.max(0, sw));
-      const rightEar = Math.min(ear, Math.max(0, sw));
+      const leftX = snapFillPx(sx + padX, safeDpr);
+      const leftBarRight = snapFillPx(sx + padX + t, safeDpr);
+      const leftBarW = Math.max(0, leftBarRight - leftX);
+      const rightEdge = snapFillPx(sx + sw - padX, safeDpr);
+      const rightBarLeft = snapFillPx(sx + sw - padX - t, safeDpr);
+      const rightBarW = Math.max(0, rightEdge - rightBarLeft);
+      const barTop = snapFillPx(sy + marginY, safeDpr);
+      const barBottom = snapFillPx(sy + sh - marginY, safeDpr);
+      const topBarBottom = snapFillPx(sy + marginY + t, safeDpr);
+      const bottomBarTop = snapFillPx(sy + sh - marginY - t, safeDpr);
+      const topBarH = Math.max(0, topBarBottom - barTop);
+      const bottomBarH = Math.max(0, barBottom - bottomBarTop);
+      const barH = Math.max(topBarH, barBottom - barTop);
+      const leftEarR = Math.min(
+        snapFillPx(sx + padX + ear, safeDpr),
+        snapFillPx(sx + sw, safeDpr),
+      );
+      const leftEarW = Math.max(0, leftEarR - leftX);
+      const rightEarL = Math.max(
+        snapFillPx(sx + sw - padX - ear, safeDpr),
+        snapFillPx(sx, safeDpr),
+      );
+      const rightEarW = Math.max(0, rightEdge - rightEarL);
 
       ctx.globalAlpha = 1;
       ctx.fillStyle = colors.stroke;
-      ctx.fillRect(leftX, barTop, t, barH);
-      ctx.fillRect(leftX, barTop, leftEar, t);
-      ctx.fillRect(leftX, barTop + barH - t, leftEar, t);
+      ctx.fillRect(leftX, barTop, leftBarW, barH);
+      ctx.fillRect(leftX, barTop, leftEarW, topBarH);
+      ctx.fillRect(leftX, bottomBarTop, leftEarW, bottomBarH);
 
-      const rightX = rightEdge - t;
-      ctx.fillRect(rightX, barTop, t, barH);
-      ctx.fillRect(rightEdge - rightEar, barTop, rightEar, t);
-      ctx.fillRect(rightEdge - rightEar, barTop + barH - t, rightEar, t);
+      ctx.fillRect(rightBarLeft, barTop, rightBarW, barH);
+      ctx.fillRect(rightEdge - rightEarW, barTop, rightEarW, topBarH);
+      ctx.fillRect(rightEdge - rightEarW, bottomBarTop, rightEarW, bottomBarH);
       break;
     }
     case 'cbracket': {
       const marginY = Math.min(4 * zoom, sh * 0.2);
-      const top = snapStroke(sy + marginY);
-      const bottom = snapStroke(sy + sh - marginY);
-      const mid = snapStroke(sy + sh / 2);
+      const top = snapStrokePx(sy + marginY, strokeDevPx, safeDpr);
+      const bottom = snapStrokePx(sy + sh - marginY, strokeDevPx, safeDpr);
+      const mid = snapStrokePx(sy + sh / 2, strokeDevPx, safeDpr);
       const padX = Math.max(1, Math.min(2 * zoom, sw * 0.1));
       const span = Math.max(2, Math.min(4 * zoom, sh * 0.25));
       const shoulder = Math.min(span, Math.max(0, (bottom - top) * 0.25));
-      const leftOuter = snapStroke(sx + padX + span * 0.5);
-      const leftInner = snapStroke(sx + padX + span);
-      const rightOuter = snapStroke(sx + sw - padX - span * 0.5);
-      const rightInner = snapStroke(sx + sw - padX - span);
+      const leftOuter = snapStrokePx(
+        sx + padX + span * 0.5,
+        strokeDevPx,
+        safeDpr,
+      );
+      const leftInner = snapStrokePx(sx + padX + span, strokeDevPx, safeDpr);
+      const rightOuter = snapStrokePx(
+        sx + sw - padX - span * 0.5,
+        strokeDevPx,
+        safeDpr,
+      );
+      const rightInner = snapStrokePx(
+        sx + sw - padX - span,
+        strokeDevPx,
+        safeDpr,
+      );
 
       ctx.globalAlpha = 1;
       ctx.strokeStyle = colors.stroke;
-      ctx.lineWidth = 1;
+      ctx.lineWidth = strokeW;
       ctx.beginPath();
       ctx.moveTo(leftInner, top);
       ctx.quadraticCurveTo(leftOuter, top, leftOuter, top + shoulder);
@@ -638,19 +770,31 @@ function paintDecor(
     }
     case 'pbracket': {
       const marginY = Math.min(4 * zoom, sh * 0.2);
-      const top = snapStroke(sy + marginY);
-      const bottom = snapStroke(sy + sh - marginY);
-      const mid = snapStroke(sy + sh / 2);
+      const top = snapStrokePx(sy + marginY, strokeDevPx, safeDpr);
+      const bottom = snapStrokePx(sy + sh - marginY, strokeDevPx, safeDpr);
+      const mid = snapStrokePx(sy + sh / 2, strokeDevPx, safeDpr);
       const padX = Math.max(1, Math.min(2 * zoom, sw * 0.1));
       const span = Math.max(2, Math.min(4 * zoom, sh * 0.3));
-      const leftOuter = snapStroke(sx + padX);
-      const leftInner = snapStroke(sx + padX + span);
-      const rightOuter = snapStroke(sx + sw - padX);
-      const rightInner = snapStroke(sx + sw - padX - span);
+      const leftOuter = snapStrokePx(sx + padX, strokeDevPx, safeDpr);
+      const leftInner = snapStrokePx(
+        sx + padX + span,
+        strokeDevPx,
+        safeDpr,
+      );
+      const rightOuter = snapStrokePx(
+        sx + sw - padX,
+        strokeDevPx,
+        safeDpr,
+      );
+      const rightInner = snapStrokePx(
+        sx + sw - padX - span,
+        strokeDevPx,
+        safeDpr,
+      );
 
       ctx.globalAlpha = 1;
       ctx.strokeStyle = colors.stroke;
-      ctx.lineWidth = 1;
+      ctx.lineWidth = strokeW;
       ctx.beginPath();
       ctx.moveTo(leftInner, top);
       ctx.quadraticCurveTo(leftOuter - span * 0.35, mid, leftInner, bottom);
@@ -666,19 +810,31 @@ function paintDecor(
     }
     case 'abracket': {
       const marginY = Math.min(4 * zoom, sh * 0.2);
-      const top = snapStroke(sy + marginY);
-      const bottom = snapStroke(sy + sh - marginY);
-      const mid = snapStroke(sy + sh / 2);
+      const top = snapStrokePx(sy + marginY, strokeDevPx, safeDpr);
+      const bottom = snapStrokePx(sy + sh - marginY, strokeDevPx, safeDpr);
+      const mid = snapStrokePx(sy + sh / 2, strokeDevPx, safeDpr);
       const padX = Math.max(1, Math.min(2 * zoom, sw * 0.1));
       const span = Math.max(2, Math.min(4 * zoom, sw * 0.2));
-      const leftCusp = snapStroke(sx + padX);
-      const leftInner = snapStroke(sx + padX + span);
-      const rightCusp = snapStroke(sx + sw - padX);
-      const rightInner = snapStroke(sx + sw - padX - span);
+      const leftCusp = snapStrokePx(sx + padX, strokeDevPx, safeDpr);
+      const leftInner = snapStrokePx(
+        sx + padX + span,
+        strokeDevPx,
+        safeDpr,
+      );
+      const rightCusp = snapStrokePx(
+        sx + sw - padX,
+        strokeDevPx,
+        safeDpr,
+      );
+      const rightInner = snapStrokePx(
+        sx + sw - padX - span,
+        strokeDevPx,
+        safeDpr,
+      );
 
       ctx.globalAlpha = 1;
       ctx.strokeStyle = colors.stroke;
-      ctx.lineWidth = 1;
+      ctx.lineWidth = strokeW;
       ctx.beginPath();
       ctx.moveTo(leftInner, top);
       ctx.lineTo(leftCusp, mid);
@@ -690,16 +846,30 @@ function paintDecor(
       break;
     }
     case 'quotes': {
-      const firstBaselineY =
-        sy + Math.round(palette.lineHeightPx * 0.78 * zoom);
-      const fontPx = Math.round(palette.fontSizePx * zoom);
+      const fontPx = Math.max(8, Math.round(palette.fontSizePx * zoom));
+      const lineH = Math.max(10, Math.round(palette.lineHeightPx * zoom));
+      const font = fontPx + 'px ' + palette.fontMono;
+      const baselineOffset = computeFontBaselineOffset(
+        ctx,
+        font,
+        fontPx,
+        lineH,
+      );
+      const analyticBaseline = (lineH - fontPx) / 2 + fontPx * 0.8;
+      const baselineDelta = baselineOffset - analyticBaseline;
+      const firstBaselineY = snapFillPx(sy + baselineOffset, safeDpr);
+
       ctx.globalAlpha = 0.6;
       ctx.fillStyle = colors.fg;
-      ctx.font = `${fontPx}px ${palette.fontMono}`;
+      ctx.font = font;
       ctx.textBaseline = 'alphabetic';
 
       ctx.textAlign = 'left';
-      ctx.fillText('"', sx + Math.round(2 * zoom), firstBaselineY);
+      ctx.fillText(
+        '"',
+        snapFillPx(sx + 2 * zoom, safeDpr),
+        firstBaselineY,
+      );
 
       if (
         decor.lastLineEndX !== undefined &&
@@ -708,14 +878,17 @@ function paintDecor(
         ctx.textAlign = 'left';
         ctx.fillText(
           '"',
-          (decor.lastLineEndX - camera.x) * zoom,
-          (decor.lastLineBaselineY - camera.y) * zoom,
+          snapFillPx((decor.lastLineEndX - camera.x) * zoom, safeDpr),
+          snapFillPx(
+            (decor.lastLineBaselineY - camera.y) * zoom + baselineDelta,
+            safeDpr,
+          ),
         );
       } else {
         ctx.textAlign = 'right';
         ctx.fillText(
           '"',
-          sx + sw - Math.round(2 * zoom),
+          snapFillPx(sx + sw - 2 * zoom, safeDpr),
           firstBaselineY,
         );
       }
@@ -724,16 +897,25 @@ function paintDecor(
     }
     case 'arrow': {
       const label = decor.label ?? '→';
-      const fontPx = Math.round(palette.fontSizePx * zoom);
+      const fontPx = Math.max(8, Math.round(palette.fontSizePx * zoom));
+      const lineH = Math.max(
+        10,
+        Math.round(Math.min(sh, palette.lineHeightPx * zoom)),
+      );
+      const font = fontPx + 'px ' + palette.fontMono;
+      const baselineY = snapFillPx(
+        sy + computeFontBaselineOffset(ctx, font, fontPx, lineH),
+        safeDpr,
+      );
       ctx.globalAlpha = 0.75;
       ctx.fillStyle = colors.stroke;
-      ctx.font = `${fontPx}px ${palette.fontMono}`;
+      ctx.font = font;
+      ctx.textBaseline = 'alphabetic';
       ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
       ctx.fillText(
         label,
-        sx + sw - Math.round(2 * zoom),
-        sy + Math.min(sh, palette.lineHeightPx * zoom) / 2,
+        snapFillPx(sx + sw - 2 * zoom, safeDpr),
+        baselineY,
       );
       ctx.globalAlpha = 1;
       break;
@@ -741,12 +923,13 @@ function paintDecor(
     case 'tag-pill': {
       const label = decor.label ?? '';
       const marginY = Math.min(2 * zoom, sh * 0.2);
-      const fontPx = Math.round(palette.fontSizePx * zoom);
+      const fontPx = Math.max(8, Math.round(palette.fontSizePx * zoom));
+      const font = fontPx + 'px ' + palette.fontMono;
       const padX = Math.max(3, Math.round(4 * zoom));
       let labelWidth = 0;
 
       ctx.globalAlpha = 1;
-      ctx.font = `${fontPx}px ${palette.fontMono}`;
+      ctx.font = font;
       if (label.length > 0) {
         labelWidth =
           typeof ctx.measureText === 'function'
@@ -754,10 +937,12 @@ function paintDecor(
             : label.length * fontPx * 0.6;
       }
 
-      const py = snapFill(sy + marginY);
-      const ph = Math.max(1, snapFill(sh - marginY * 2));
-      const px = snapFill(sx + Math.min(2 * zoom, sw * 0.1));
-      const available = Math.max(0, snapFill(sw) - (px - snapFill(sx)));
+      const x0 = snapFillPx(sx + Math.min(2 * zoom, sw * 0.1), safeDpr);
+      const x1 = snapFillPx(sx + sw, safeDpr);
+      const py = snapFillPx(sy + marginY, safeDpr);
+      const py1 = snapFillPx(sy + sh - marginY, safeDpr);
+      const ph = Math.max(1, py1 - py);
+      const available = Math.max(0, x1 - x0);
       const desiredWidth =
         label.length > 0
           ? Math.ceil(labelWidth) + padX * 2
@@ -767,50 +952,76 @@ function paintDecor(
       if (pillW > 0) {
         const pillRadius = Math.min(ph / 2, Math.max(radius, 2));
         ctx.fillStyle = colors.fill;
-        roundedRectPath(ctx, px, py, pillW, ph, pillRadius);
+        roundedRectPath(ctx, x0, py, pillW, ph, pillRadius);
         ctx.fill();
 
         ctx.strokeStyle = colors.stroke;
-        ctx.lineWidth = 1;
+        ctx.lineWidth = strokeW;
         roundedRectPath(
           ctx,
-          snapStroke(px),
-          snapStroke(py),
-          Math.max(0, pillW - 1),
-          Math.max(0, ph - 1),
+          x0 + halfStroke,
+          py + halfStroke,
+          Math.max(0, pillW - strokeW),
+          Math.max(0, ph - strokeW),
           pillRadius,
         );
         ctx.stroke();
 
         if (label.length > 0) {
+          const baseline = snapFillPx(
+            py + computeFontBaselineOffset(ctx, font, fontPx, ph),
+            safeDpr,
+          );
           ctx.fillStyle = colors.fg;
-          ctx.font = `${fontPx}px ${palette.fontMono}`;
+          ctx.font = font;
           ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(label, px + pillW / 2, py + ph / 2);
+          ctx.textBaseline = 'alphabetic';
+          ctx.fillText(
+            label,
+            snapFillPx(x0 + pillW / 2, safeDpr),
+            baseline,
+          );
         }
       }
       break;
     }
     case 'fold-chevron': {
-      const cx = Math.round(sx + sw / 2);
-      const cy = Math.round(sy + sh / 2);
-      const r = Math.max(3, Math.min(5, Math.round(3.5 * zoom)));
-      ctx.globalAlpha = 0.85;
-      ctx.fillStyle = colors.fg;
-      ctx.beginPath();
-      if (decor.collapsed === true) {
-        ctx.moveTo(Math.round(cx - r * 0.5), Math.round(cy - r));
-        ctx.lineTo(Math.round(cx + r * 0.85), Math.round(cy));
-        ctx.lineTo(Math.round(cx - r * 0.5), Math.round(cy + r));
-      } else {
-        ctx.moveTo(Math.round(cx - r), Math.round(cy - r * 0.5));
-        ctx.lineTo(Math.round(cx + r), Math.round(cy - r * 0.5));
-        ctx.lineTo(Math.round(cx), Math.round(cy + r * 0.85));
+      const cx = snapFillPx(sx + sw / 2, safeDpr);
+      const cy = snapFillPx(sy + sh / 2, safeDpr);
+      const arm = Math.max(
+        2.5,
+        Math.min(4.5, Math.round(3 * zoom * safeDpr) / safeDpr),
+      );
+      const half = Math.max(
+        1.5,
+        Math.round(arm * 0.65 * safeDpr) / safeDpr,
+      );
+      const hovered =
+        decor.isHovered === true ||
+        (hoveredFoldNodeId !== null &&
+          hoveredFoldNodeId !== undefined &&
+          decor.nodeId === hoveredFoldNodeId);
+      ctx.save();
+      try {
+        ctx.strokeStyle = hovered ? palette.fgBright : colors.fg;
+        ctx.lineWidth = Math.max(1, 1.25 * zoom);
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.globalAlpha = hovered ? 1 : 0.85;
+        ctx.beginPath();
+        if (decor.collapsed === true) {
+          ctx.moveTo(snapFillPx(cx - half, safeDpr), snapFillPx(cy - arm, safeDpr));
+          ctx.lineTo(snapFillPx(cx + half, safeDpr), cy);
+          ctx.lineTo(snapFillPx(cx - half, safeDpr), snapFillPx(cy + arm, safeDpr));
+        } else {
+          ctx.moveTo(snapFillPx(cx - arm, safeDpr), snapFillPx(cy - half, safeDpr));
+          ctx.lineTo(cx, snapFillPx(cy + half, safeDpr));
+          ctx.lineTo(snapFillPx(cx + arm, safeDpr), snapFillPx(cy - half, safeDpr));
+        }
+        ctx.stroke();
+      } finally {
+        ctx.restore();
       }
-      ctx.closePath();
-      ctx.fill();
-      ctx.globalAlpha = 1;
       break;
     }
   }
@@ -824,8 +1035,16 @@ export function paintBackgroundCanvas(
   customPainters?: ReadonlyMap<string, CustomPainter>,
   reader?: DocReader,
   onPainterError?: PainterErrorCallback,
+  dpr?: number,
+  hoveredFoldNodeId?: number | null,
 ): void {
   const zoom = normalizeZoom(camera);
+  const safeDpr = resolveContextDpr(ctx, dpr);
+  const { lineWidth: strokeW, devPx: strokeDevPx } = strokeWidthForCssPx(
+    1,
+    safeDpr,
+  );
+  const halfStroke = strokeW / 2;
 
   ctx.save();
   ctx.shadowBlur = 0;
@@ -848,6 +1067,11 @@ export function paintBackgroundCanvas(
         customPainters,
         reader,
         onPainterError,
+        safeDpr,
+        strokeW,
+        strokeDevPx,
+        halfStroke,
+        hoveredFoldNodeId,
       );
     }
 
@@ -870,15 +1094,42 @@ export function paintBackgroundCanvas(
       }
       ctx.globalAlpha = 1;
       ctx.strokeStyle = line.color;
-      ctx.lineWidth = 1;
+      ctx.lineWidth = strokeW;
       ctx.beginPath();
-      ctx.moveTo(snapStroke(x1), snapStroke(y1));
-      ctx.lineTo(snapStroke(x2), snapStroke(y2));
+      if (Math.abs(x1 - x2) <= 1e-6) {
+        const gx = snapStrokePx(x1, strokeDevPx, safeDpr);
+        ctx.moveTo(gx, snapFillPx(y1, safeDpr));
+        ctx.lineTo(gx, snapFillPx(y2, safeDpr));
+      } else if (Math.abs(y1 - y2) <= 1e-6) {
+        const gy = snapStrokePx(y1, strokeDevPx, safeDpr);
+        ctx.moveTo(snapFillPx(x1, safeDpr), gy);
+        ctx.lineTo(snapFillPx(x2, safeDpr), gy);
+      } else {
+        ctx.moveTo(
+          snapStrokePx(x1, strokeDevPx, safeDpr),
+          snapStrokePx(y1, strokeDevPx, safeDpr),
+        );
+        ctx.lineTo(
+          snapStrokePx(x2, strokeDevPx, safeDpr),
+          snapStrokePx(y2, strokeDevPx, safeDpr),
+        );
+      }
       ctx.stroke();
     }
 
     for (const decor of packet.decors) {
-      paintDecor(ctx, camera, decor, palette, zoom);
+      paintDecor(
+        ctx,
+        camera,
+        decor,
+        palette,
+        zoom,
+        safeDpr,
+        strokeW,
+        strokeDevPx,
+        halfStroke,
+        hoveredFoldNodeId,
+      );
     }
   } finally {
     ctx.restore();
@@ -900,12 +1151,12 @@ export function paintOverflowTextRuns(
   camera: FrameCamera,
   runs: readonly SceneTextRun[],
   palette: ThemePaletteSnapshot,
+  dpr?: number,
 ): void {
   if (runs.length === 0) return;
 
   const zoom = normalizeZoom(camera);
-  const fontSize = Math.max(1, palette.fontSizePx * zoom);
-  const lineHeight = Math.max(1, palette.lineHeightPx * zoom);
+  const safeDpr = resolveContextDpr(ctx, dpr);
 
   ctx.save();
   ctx.shadowBlur = 0;
@@ -933,34 +1184,80 @@ export function paintOverflowTextRuns(
         continue;
       }
 
+      const { x: fx, y: fy, width: fw, height: fh } = snapRectEdges(
+        sx,
+        sy,
+        sw,
+        sh,
+        safeDpr,
+      );
       const colors = palette.resolveHue(run.hue);
-      const opacity = run.isPlaceholder ? 0.78 : run.isGhost ? 0.62 : 1;
+      const isCollapsedChip = run.isCollapsedChip === true;
+      const opacity = isCollapsedChip
+        ? 1
+        : run.isPlaceholder
+          ? 0.78
+          : run.isGhost
+            ? 0.62
+            : 1;
       const family = run.mono ? palette.fontMono : palette.fontSans;
-      const font = `${formatCssNumber(fontSize)}px ${family}`;
+      const fontPx = Math.max(8, Math.round(palette.fontSizePx * zoom));
+      const baseLineH = Math.max(10, Math.round(palette.lineHeightPx * zoom));
+      const font = fontPx + 'px ' + family;
       const lines = run.text.split(/\r\n|\r|\n/);
-      const firstBaseline = sy + Math.round(lineHeight * 0.78);
+      const lineH = run.multiline ? baseLineH : Math.max(1, fh);
+      const baselineOffset = computeFontBaselineOffset(
+        ctx,
+        font,
+        fontPx,
+        lineH,
+      );
+      const firstBaseline = snapFillPx(fy + baselineOffset, safeDpr);
       const textX =
         run.align === 'left'
-          ? sx
+          ? fx
           : run.align === 'right'
-            ? sx + sw
-            : sx + sw / 2;
+            ? fx + fw
+            : fx + fw / 2;
 
       ctx.save();
       try {
         ctx.beginPath();
-        ctx.rect(sx, sy, sw, sh);
+        ctx.rect(fx, fy, fw, fh);
         ctx.clip();
         ctx.globalAlpha = opacity;
-        ctx.fillStyle = paintOverflowRunColor(run, colors, palette);
         ctx.font = font;
         ctx.textAlign = run.align;
         ctx.textBaseline = 'alphabetic';
 
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i];
-          if (line === undefined) continue;
-          ctx.fillText(line, textX, firstBaseline + i * lineHeight);
+        if (isCollapsedChip) {
+          ctx.fillStyle = colors.fg;
+          const summary = run.text;
+          ctx.fillText(summary, textX, firstBaseline);
+          const preview = run.collapsedPreview;
+          if (preview !== undefined && preview.length > 0) {
+            const summaryW =
+              typeof ctx.measureText === 'function'
+                ? ctx.measureText(summary).width
+                : summary.length * fontPx * 0.6;
+            const gap = Math.max(4, Math.round(COLLAPSED_PREVIEW_GAP * zoom));
+            const previewX =
+              run.align === 'left'
+                ? textX + summaryW + gap
+                : run.align === 'right'
+                  ? textX + gap
+                  : textX + summaryW / 2 + gap;
+            ctx.fillStyle = palette.fgMuted;
+            ctx.textAlign = 'left';
+            ctx.fillText(preview, snapFillPx(previewX, safeDpr), firstBaseline);
+          }
+        } else {
+          ctx.fillStyle = paintOverflowRunColor(run, colors, palette);
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            if (line === undefined) continue;
+            ctx.fillText(line, textX, firstBaseline + i * lineH);
+          }
         }
       } finally {
         ctx.restore();

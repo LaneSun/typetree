@@ -1,4 +1,5 @@
 import type { DocReader, NodeId } from '@typetree/core';
+import { COLLAPSED_PREVIEW_GAP } from '../layout/measure.js';
 import type {
   DomSlotDescriptor,
   FrameCamera,
@@ -7,8 +8,11 @@ import type {
   SceneWidgetSlot,
   ThemePaletteSnapshot,
 } from '../contracts.js';
+import { snapFillPx } from './pixel-snap.js';
 
 export const MAX_ACTIVE_DOM = 600;
+const MAX_IDLE_TEXT_LEAVES = 48;
+const MAX_IDLE_WIDGET_NODES = 24;
 
 export interface FlatDomPoolOptions {
   readonly maxActiveDom?: number;
@@ -23,24 +27,32 @@ export interface DomPoolSyncResult {
 
 interface TextLeafNode {
   readonly el: HTMLSpanElement;
-  lastTransform: string | null;
+  lastLeft: string | null;
+  lastTop: string | null;
   lastWidth: string | null;
   lastHeight: string | null;
   lastText: string | null;
+  lastPreview: string | null;
+  lastClassName: string | null;
   lastColor: string | null;
   lastTextAlign: string | null;
   lastFont: string | null;
   lastOpacity: string | null;
   lastDisplay: string | null;
+  summaryEl: HTMLSpanElement | null;
+  previewEl: HTMLSpanElement | null;
 }
 
 interface WidgetNode {
   readonly el: HTMLDivElement;
   poolKey: string;
-  lastTransform: string | null;
+  lastLeft: string | null;
+  lastTop: string | null;
   lastWidth: string | null;
   lastHeight: string | null;
   lastDisplay: string | null;
+  lastSlotH: string | null;
+  lastSlotFont: string | null;
   descriptor: DomSlotDescriptor | null;
   nodeId: NodeId | null;
 }
@@ -97,6 +109,15 @@ function resolveSyncArgs(
 
 function formatCssNumber(value: number): string {
   return String(Number(value.toFixed(3)));
+}
+
+function setCssVar(el: HTMLElement, name: string, value: string): void {
+  const style = el.style;
+  if (style !== undefined && typeof style.setProperty === 'function') {
+    style.setProperty(name, value);
+  } else if (style !== undefined) {
+    (style as unknown as Record<string, string>)[name] = value;
+  }
 }
 
 function normalizeZoom(camera: FrameCamera): number {
@@ -159,6 +180,7 @@ export class FlatDomPool {
     palette: ThemePaletteSnapshot,
     descriptors?: ReadonlyMap<string, DomSlotDescriptor>,
     reader?: DocReader,
+    dpr?: number,
   ): DomPoolSyncResult;
   sync(
     camera: FrameCamera,
@@ -166,6 +188,7 @@ export class FlatDomPool {
     palette: ThemePaletteSnapshot,
     reader?: DocReader,
     descriptors?: ReadonlyMap<string, DomSlotDescriptor>,
+    dpr?: number,
   ): DomPoolSyncResult;
   sync(
     camera: FrameCamera,
@@ -173,11 +196,17 @@ export class FlatDomPool {
     palette: ThemePaletteSnapshot,
     arg4?: ReadonlyMap<string, DomSlotDescriptor> | DocReader,
     arg5?: DocReader | ReadonlyMap<string, DomSlotDescriptor>,
+    dpr?: number,
   ): DomPoolSyncResult {
     const { descriptors, reader } = resolveSyncArgs(arg4, arg5);
     const zoom = normalizeZoom(camera);
+    const safeDpr =
+      dpr !== undefined && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
     const vw = camera.viewportWidth;
     const vh = camera.viewportHeight;
+
+    if (this.container.scrollTop !== 0) this.container.scrollTop = 0;
+    if (this.container.scrollLeft !== 0) this.container.scrollLeft = 0;
 
     // 1. Widget slots have priority over text leaves.
     const visibleWidgets: Array<{
@@ -241,7 +270,16 @@ export class FlatDomPool {
 
       const existing = this.activeWidgets.get(slotKey);
       if (existing !== undefined) {
-        this.applyWidgetBox(existing.node, sx, sy, sw, sh);
+        this.applyWidgetBox(
+          existing.node,
+          sx,
+          sy,
+          sw,
+          sh,
+          palette,
+          zoom,
+          safeDpr,
+        );
         try {
           existing.descriptor.update(
             existing.node.el,
@@ -260,7 +298,7 @@ export class FlatDomPool {
       node.poolKey = descriptor.poolKey;
       node.descriptor = descriptor;
       node.nodeId = slot.nodeId;
-      this.applyWidgetBox(node, sx, sy, sw, sh);
+      this.applyWidgetBox(node, sx, sy, sw, sh, palette, zoom, safeDpr);
       this.activeWidgets.set(slotKey, {
         node,
         descriptor,
@@ -329,7 +367,7 @@ export class FlatDomPool {
     for (const entry of selected) {
       let leaf = this.activeTextLeaves.get(entry.key);
       if (leaf === undefined) {
-        const pooled = this.freeTextLeaves.pop();
+        const pooled = this.freeTextLeaves.shift();
         if (pooled !== undefined) {
           leaf = pooled;
         } else {
@@ -350,8 +388,11 @@ export class FlatDomPool {
         entry.sy,
         entry.sw,
         entry.sh,
+        safeDpr,
       );
     }
+
+    this.trimIdlePools();
 
     const activeTextCount = this.activeTextLeaves.size;
     const activeWidgetCount = this.activeWidgets.size;
@@ -534,7 +575,7 @@ export class FlatDomPool {
   private acquireWidgetNode(poolKey: string): WidgetNode | null {
     const pool = this.freeWidgetPools.get(poolKey);
     if (pool !== undefined) {
-      const node = pool.pop();
+      const node = pool.shift();
       if (pool.length === 0) this.freeWidgetPools.delete(poolKey);
       if (node !== undefined) {
         return node;
@@ -549,10 +590,13 @@ export class FlatDomPool {
     const node: WidgetNode = {
       el,
       poolKey,
-      lastTransform: null,
+      lastLeft: null,
+      lastTop: null,
       lastWidth: null,
       lastHeight: null,
       lastDisplay: 'none',
+      lastSlotH: null,
+      lastSlotFont: null,
       descriptor: null,
       nodeId: null,
     };
@@ -569,15 +613,20 @@ export class FlatDomPool {
     el.style.display = 'none';
     const leaf: TextLeafNode = {
       el,
-      lastTransform: null,
+      lastLeft: null,
+      lastTop: null,
       lastWidth: null,
       lastHeight: null,
       lastText: null,
+      lastPreview: null,
+      lastClassName: null,
       lastColor: null,
       lastTextAlign: null,
       lastFont: null,
       lastOpacity: null,
       lastDisplay: 'none',
+      summaryEl: null,
+      previewEl: null,
     };
     this.container.appendChild(el);
     this.totalDomNodes += 1;
@@ -590,22 +639,49 @@ export class FlatDomPool {
     sy: number,
     sw: number,
     sh: number,
+    palette: ThemePaletteSnapshot,
+    zoom: number,
+    safeDpr: number,
   ): void {
-    const transform = `translate3d(${Math.round(sx)}px, ${Math.round(sy)}px, 0)`;
-    if (node.lastTransform !== transform) {
-      node.el.style.transform = transform;
-      node.lastTransform = transform;
+    const x0 = snapFillPx(sx, safeDpr);
+    const y0 = snapFillPx(sy, safeDpr);
+    const x1 = snapFillPx(sx + sw, safeDpr);
+    const y1 = snapFillPx(sy + sh, safeDpr);
+    const w = Math.max(0, x1 - x0);
+    const h = Math.max(0, y1 - y0);
+
+    const left = `${formatCssNumber(x0)}px`;
+    if (node.lastLeft !== left) {
+      node.el.style.left = left;
+      node.lastLeft = left;
     }
-    const width = `${Math.max(0, Math.round(sw))}px`;
+    const top = `${formatCssNumber(y0)}px`;
+    if (node.lastTop !== top) {
+      node.el.style.top = top;
+      node.lastTop = top;
+    }
+    const width = `${formatCssNumber(w)}px`;
     if (node.lastWidth !== width) {
       node.el.style.width = width;
       node.lastWidth = width;
     }
-    const height = `${Math.max(0, Math.round(sh))}px`;
+    const height = `${formatCssNumber(h)}px`;
     if (node.lastHeight !== height) {
       node.el.style.height = height;
       node.lastHeight = height;
     }
+
+    const slotH = `${formatCssNumber(h)}px`;
+    if (node.lastSlotH !== slotH) {
+      setCssVar(node.el, '--tt-slot-h', slotH);
+      node.lastSlotH = slotH;
+    }
+    const slotFont = `${Math.max(9, Math.round((palette.fontSizePx - 1) * zoom))}px`;
+    if (node.lastSlotFont !== slotFont) {
+      setCssVar(node.el, '--tt-slot-font', slotFont);
+      node.lastSlotFont = slotFont;
+    }
+
     if (node.lastDisplay !== '') {
       node.el.style.display = '';
       node.lastDisplay = '';
@@ -621,31 +697,136 @@ export class FlatDomPool {
     sy: number,
     sw: number,
     sh: number,
+    safeDpr: number,
   ): void {
-    const transform = `translate3d(${Math.round(sx)}px, ${Math.round(sy)}px, 0)`;
-    if (leaf.lastTransform !== transform) {
-      leaf.el.style.transform = transform;
-      leaf.lastTransform = transform;
+    const x0 = snapFillPx(sx, safeDpr);
+    const y0 = snapFillPx(sy, safeDpr);
+    const x1 = snapFillPx(sx + sw, safeDpr);
+    const y1 = snapFillPx(sy + sh, safeDpr);
+    const w = Math.max(0, x1 - x0);
+    const h = Math.max(0, y1 - y0);
+
+    const left = `${formatCssNumber(x0)}px`;
+    if (leaf.lastLeft !== left) {
+      leaf.el.style.left = left;
+      leaf.lastLeft = left;
     }
 
-    const width = `${Math.max(0, Math.round(sw))}px`;
+    const top = `${formatCssNumber(y0)}px`;
+    if (leaf.lastTop !== top) {
+      leaf.el.style.top = top;
+      leaf.lastTop = top;
+    }
+
+    const width = `${formatCssNumber(w)}px`;
     if (leaf.lastWidth !== width) {
       leaf.el.style.width = width;
       leaf.lastWidth = width;
     }
 
-    const height = `${Math.max(0, Math.round(sh))}px`;
+    const height = `${formatCssNumber(h)}px`;
     if (leaf.lastHeight !== height) {
       leaf.el.style.height = height;
       leaf.lastHeight = height;
     }
 
-    if (leaf.lastText !== run.text) {
+    const className = run.isCollapsedChip
+      ? 'tt-dom-leaf tt-collapsed-chip'
+      : 'tt-dom-leaf';
+    if (leaf.lastClassName !== className) {
+      leaf.el.className = className;
+      leaf.lastClassName = className;
+    }
+
+    const preview = run.collapsedPreview;
+    if (preview !== undefined && preview.length > 0) {
+      let summaryEl = leaf.summaryEl;
+      if (summaryEl === null) {
+        summaryEl = this.createElement('span');
+        summaryEl.className = 'tt-chip-summary';
+        leaf.summaryEl = summaryEl;
+      }
+      let previewEl = leaf.previewEl;
+      if (previewEl === null) {
+        previewEl = this.createElement('span');
+        previewEl.className = 'tt-chip-preview';
+        leaf.previewEl = previewEl;
+      }
+      if (
+        (leaf.el.children?.length ?? 0) !== 2 ||
+        summaryEl.parentNode !== leaf.el ||
+        previewEl.parentNode !== leaf.el
+      ) {
+        this.clearElementChildren(leaf.el);
+        leaf.el.appendChild(summaryEl);
+        leaf.el.appendChild(previewEl);
+      }
+      if (leaf.lastText !== run.text) {
+        const doc = this.container.ownerDocument;
+        if (
+          run.isCollapsedChip &&
+          run.text.startsWith('⊞ ') &&
+          doc !== null &&
+          doc !== undefined &&
+          typeof doc.createElementNS === 'function'
+        ) {
+          const svgNS = 'http://www.w3.org/2000/svg';
+          const svg = doc.createElementNS(svgNS, 'svg');
+          svg.setAttribute('width', '10');
+          svg.setAttribute('height', '10');
+          svg.setAttribute('viewBox', '0 0 10 10');
+          svg.setAttribute('fill', 'none');
+          svg.setAttribute('aria-hidden', 'true');
+          svg.style.display = 'inline-block';
+          svg.style.verticalAlign = '-1px';
+          svg.style.marginRight = '4px';
+          const rectEl = doc.createElementNS(svgNS, 'rect');
+          rectEl.setAttribute('x', '0.75');
+          rectEl.setAttribute('y', '0.75');
+          rectEl.setAttribute('width', '8.5');
+          rectEl.setAttribute('height', '8.5');
+          rectEl.setAttribute('rx', '1');
+          rectEl.setAttribute('stroke', 'currentColor');
+          rectEl.setAttribute('stroke-width', '1.1');
+          const hLine = doc.createElementNS(svgNS, 'path');
+          hLine.setAttribute('d', 'M0.75 4H9.25M4 4V9.25');
+          hLine.setAttribute('stroke', 'currentColor');
+          hLine.setAttribute('stroke-width', '1.1');
+          svg.appendChild(rectEl);
+          svg.appendChild(hLine);
+          this.clearElementChildren(summaryEl);
+          summaryEl.appendChild(svg as unknown as Node);
+          summaryEl.appendChild(doc.createTextNode(run.text.slice(2)));
+        } else if (summaryEl.textContent !== run.text) {
+          summaryEl.textContent = run.text;
+        }
+      }
+      if (previewEl.textContent !== preview) {
+        previewEl.textContent = preview;
+      }
+      if (previewEl.style.color !== palette.fgMuted) {
+        previewEl.style.color = palette.fgMuted;
+      }
+      const marginLeft =
+        Math.max(4, Math.round(COLLAPSED_PREVIEW_GAP * zoom)) + 'px';
+      if (previewEl.style.marginLeft !== marginLeft) {
+        previewEl.style.marginLeft = marginLeft;
+      }
+      leaf.lastText = run.text;
+      leaf.lastPreview = preview;
+    } else if (leaf.lastPreview !== null) {
+      this.clearElementChildren(leaf.el);
+      leaf.el.textContent = run.text;
+      leaf.lastText = run.text;
+      leaf.lastPreview = null;
+    } else if (leaf.lastText !== run.text) {
       leaf.el.textContent = run.text;
       leaf.lastText = run.text;
     }
 
-    const color = resolveTextColor(run, palette);
+    const color = run.isCollapsedChip
+      ? palette.resolveHue(run.hue).fg
+      : resolveTextColor(run, palette);
     if (leaf.lastColor !== color) {
       leaf.el.style.color = color;
       leaf.lastColor = color;
@@ -656,16 +837,27 @@ export class FlatDomPool {
       leaf.lastTextAlign = run.align;
     }
 
+    const fontSize = Math.max(8, Math.round(palette.fontSizePx * zoom));
+    const baseLineHeight = Math.max(10, Math.round(palette.lineHeightPx * zoom));
+    const lineHeight = run.multiline
+      ? baseLineHeight
+      : h > 0
+        ? h
+        : baseLineHeight;
     const family = run.mono ? palette.fontMono : palette.fontSans;
-    const fontSize = Math.max(1, palette.fontSizePx * zoom);
-    const lineHeight = Math.max(1, palette.lineHeightPx * zoom);
-    const font = `${formatCssNumber(fontSize)}px/${formatCssNumber(lineHeight)}px ${family}`;
+    const font = `${fontSize}px/${formatCssNumber(lineHeight)}px ${family}`;
     if (leaf.lastFont !== font) {
       leaf.el.style.font = font;
       leaf.lastFont = font;
     }
 
-    const opacity = run.isPlaceholder ? '0.78' : run.isGhost ? '0.62' : '1';
+    const opacity = run.isCollapsedChip
+      ? '1'
+      : run.isPlaceholder
+        ? '0.78'
+        : run.isGhost
+          ? '0.62'
+          : '1';
     if (leaf.lastOpacity !== opacity) {
       leaf.el.style.opacity = opacity;
       leaf.lastOpacity = opacity;
@@ -681,6 +873,38 @@ export class FlatDomPool {
     if (leaf.lastDisplay !== 'none') {
       leaf.el.style.display = 'none';
       leaf.lastDisplay = 'none';
+    }
+  }
+
+  private trimIdlePools(): void {
+    while (this.freeTextLeaves.length > MAX_IDLE_TEXT_LEAVES) {
+      const extra = this.freeTextLeaves.pop();
+      if (extra === undefined) break;
+      this.removeNodeElement(extra.el);
+    }
+    let idleWidgets = 0;
+    for (const pool of this.freeWidgetPools.values()) {
+      idleWidgets += pool.length;
+    }
+    while (idleWidgets > MAX_IDLE_WIDGET_NODES) {
+      let removed = false;
+      for (const [poolKey, pool] of this.freeWidgetPools) {
+        if (pool.length === 0) {
+          this.freeWidgetPools.delete(poolKey);
+          continue;
+        }
+        const extra = pool.pop();
+        if (extra !== undefined) {
+          this.removeNodeElement(extra.el);
+          idleWidgets -= 1;
+          removed = true;
+        }
+        if (pool.length === 0) {
+          this.freeWidgetPools.delete(poolKey);
+        }
+        if (removed) break;
+      }
+      if (!removed) break;
     }
   }
 

@@ -13,6 +13,16 @@ import type {
   ResolvedHueColors,
   ThemePaletteSnapshot,
 } from '@typetree/layout-renderer';
+import type {
+  ExtensionMenuItemDescriptor,
+  ExtensionStatusBarItem,
+  ExtensionStatusBarItemPatch,
+  ExtensionViewDescriptor,
+  MenuLocation,
+  ViewContainerDescriptor,
+  WorkbenchExtensionHost,
+} from '@typetree/plugin-sdk';
+import type { MenuRegistry, ResolvedMenuEntry } from './menus/menu-registry.js';
 
 export type ThemeMode = 'dark' | 'light' | 'system';
 
@@ -59,13 +69,21 @@ export interface ContextMenuItem {
   readonly disabled?: boolean;
   readonly separator?: boolean;
   readonly danger?: boolean;
+  readonly checked?: boolean;
+  readonly detail?: string;
+  readonly submenu?: readonly ContextMenuItem[];
   readonly onSelect?: () => void;
 }
 
 export interface ContextMenuRequest {
   readonly x: number;
   readonly y: number;
-  readonly items: readonly ContextMenuItem[];
+  readonly items?: readonly ContextMenuItem[];
+  readonly entries?: readonly ResolvedMenuEntry[];
+  readonly descriptors?: readonly ExtensionMenuItemDescriptor[];
+  readonly location?: MenuLocation;
+  readonly context?: unknown;
+  readonly anchor?: AnchorRect;
   readonly onClose?: () => void;
 }
 
@@ -120,7 +138,7 @@ export interface StatusBarItem {
   readonly text: string;
   readonly icon?: string;
   readonly title?: string;
-  readonly hue?: BuiltinHueName;
+  readonly hue?: BuiltinHueName | (string & {});
   readonly onClick?: () => void;
 }
 
@@ -145,7 +163,7 @@ export interface FileMenuAction {
 export interface ToastNotice {
   readonly id: string;
   readonly message: string;
-  readonly hue?: BuiltinHueName;
+  readonly hue?: BuiltinHueName | (string & {});
   readonly actionLabel?: string;
   readonly onAction?: () => void;
 }
@@ -279,6 +297,16 @@ export interface UiShellService {
   readonly inspectorOpen: ReadonlySignal<boolean>;
   readonly inspectorWidth: ReadonlySignal<number>;
   readonly inspectorActiveTab: ReadonlySignal<string>;
+  readonly activeActivityId: ReadonlySignal<string>;
+  readonly bottomPanelOpen: ReadonlySignal<boolean>;
+  readonly bottomPanelHeight: ReadonlySignal<number>;
+  readonly bottomPanelMaximized: ReadonlySignal<boolean>;
+  readonly activeBottomViewId: ReadonlySignal<string>;
+  readonly viewContainers: ReadonlySignal<readonly ViewContainerDescriptor[]>;
+  readonly views: ReadonlySignal<readonly ExtensionViewDescriptor[]>;
+  readonly menuItems: ReadonlySignal<readonly ExtensionMenuItemDescriptor[]>;
+  readonly menuRegistry: MenuRegistry;
+  readonly lastRevealedViewId: ReadonlySignal<string | null>;
   setSidebarOpen(open: boolean): void;
   toggleSidebar(): void;
   setSidebarWidth(width: number): void;
@@ -286,6 +314,14 @@ export interface UiShellService {
   toggleInspector(): void;
   setInspectorWidth(width: number): void;
   setInspectorActiveTab(tabId: string): void;
+  setActiveActivityId(id: string): void;
+  selectActivity(id: string): void;
+  setBottomPanelOpen(open: boolean): void;
+  toggleBottomPanel(): void;
+  setBottomPanelHeight(height: number): void;
+  setBottomPanelMaximized(maximized: boolean): void;
+  toggleBottomPanelMaximized(): void;
+  setActiveBottomViewId(viewId: string): void;
   openCommander(
     items: readonly CommanderItem[],
     options?: CommanderOptions,
@@ -297,6 +333,17 @@ export interface UiShellService {
   registerSidebarPanel(panel: SidebarPanel): Disposer;
   registerInspectorTab(tab: InspectorTabDescriptor): Disposer;
   registerStatusItem(item: StatusBarItem): Disposer;
+  registerViewContainer(desc: ViewContainerDescriptor): Disposer;
+  registerView(desc: ExtensionViewDescriptor): Disposer;
+  registerMenuItem(desc: ExtensionMenuItemDescriptor): Disposer;
+  revealView(viewId: string): void;
+  onRevealView(listener: (viewId: string) => void): Disposer;
+  updateStatusItem(
+    id: string,
+    patch: ExtensionStatusBarItemPatch,
+    item?: ExtensionStatusBarItem,
+  ): void;
+  attachExtensionHost(host: WorkbenchExtensionHost): Disposer;
   notify(message: string, opts?: Omit<ToastNotice, 'id' | 'message'>): void;
 }
 

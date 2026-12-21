@@ -14,6 +14,12 @@ import type {
   Rect,
   ThemePaletteSnapshot,
 } from '../contracts.js';
+import {
+  resolveContextDpr,
+  snapFillPx,
+  snapRectEdges,
+  strokeWidthForCssPx,
+} from '../render/pixel-snap.js';
 
 const EDGE_HANDLES: ReadonlySet<HandleKind> = new Set<HandleKind>([
   'edge-top',
@@ -123,7 +129,7 @@ function buildHandles(bounds: Rect, includeScalerRight: boolean): HandleGeometry
   if (includeScalerRight) {
     handles.push({
       kind: 'scaler-right',
-      rect: { x: right + 2, y: cy - 7, width: 4, height: 14 },
+      rect: { x: right + 2, y: cy - 7, width: 5, height: 14 },
       hitRect: { x: right + 1, y: cy - 11, width: 16, height: 22 },
       cursor: 'ew-resize',
     });
@@ -338,6 +344,7 @@ export function paintOverlayRange(
   palette: ThemePaletteSnapshot,
   hoveredHandle?: HandleKind | null,
   activeHandle?: HandleKind | null,
+  dpr?: number,
 ): void {
   if (range === null) return;
 
@@ -348,12 +355,22 @@ export function paintOverlayRange(
   try {
     const zoom =
       camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+    const safeDpr = resolveContextDpr(ctx, dpr);
+    const { lineWidth: stroke1W } = strokeWidthForCssPx(1, safeDpr);
+    const { lineWidth: stroke2W } = strokeWidthForCssPx(2, safeDpr);
     const microRadius = Math.min(palette.radius > 0 ? palette.radius : 2, 2);
 
-    const left = Math.round((range.bounds.x - camera.x) * zoom);
-    const top = Math.round((range.bounds.y - camera.y) * zoom);
-    const width = Math.round(range.bounds.width * zoom);
-    const height = Math.round(range.bounds.height * zoom);
+    const boundsRect = snapRectEdges(
+      (range.bounds.x - camera.x) * zoom,
+      (range.bounds.y - camera.y) * zoom,
+      range.bounds.width * zoom,
+      range.bounds.height * zoom,
+      safeDpr,
+    );
+    const left = boundsRect.x;
+    const top = boundsRect.y;
+    const width = boundsRect.width;
+    const height = boundsRect.height;
     const right = left + width;
     const bottom = top + height;
     const cx = Math.round(left + width / 2);
@@ -365,11 +382,21 @@ export function paintOverlayRange(
       ctx.globalAlpha = range.focused ? 0.32 : 0.18;
       ctx.fillStyle = palette.selection;
       for (const nodeRect of range.nodeRects) {
-        const rx = Math.round((nodeRect.x - camera.x) * zoom);
-        const ry = Math.round((nodeRect.y - camera.y) * zoom);
-        const rw = Math.round(nodeRect.width * zoom);
-        const rh = Math.round(nodeRect.height * zoom);
-        traceRoundedRect(ctx, rx, ry, rw, rh, microRadius);
+        const snapped = snapRectEdges(
+          (nodeRect.x - camera.x) * zoom,
+          (nodeRect.y - camera.y) * zoom,
+          nodeRect.width * zoom,
+          nodeRect.height * zoom,
+          safeDpr,
+        );
+        traceRoundedRect(
+          ctx,
+          snapped.x,
+          snapped.y,
+          snapped.width,
+          snapped.height,
+          microRadius,
+        );
         ctx.fill();
       }
       ctx.globalAlpha = 1;
@@ -378,25 +405,29 @@ export function paintOverlayRange(
     // Outer 2px sharp selection border with 2px micro-radius (zero shadow).
     ctx.globalAlpha = 1;
     ctx.strokeStyle = accent;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = stroke2W;
     traceRoundedRect(ctx, left, top, width, height, microRadius);
     ctx.stroke();
 
     for (const handle of range.handles) {
       const kind = handle.kind;
+      const leftPx = Math.round(left);
+      const rightPx = Math.round(right);
+      const topPx = Math.round(top);
+      const bottomPx = Math.round(bottom);
 
       if (isCornerHandle(kind)) {
-        let x0 = left - 1;
-        let y0 = top - 1;
+        let x0 = leftPx - 1;
+        let y0 = topPx - 1;
         if (kind === 'corner-tr') {
-          x0 = right - 4;
-          y0 = top - 1;
+          x0 = rightPx - 4;
+          y0 = topPx - 1;
         } else if (kind === 'corner-bl') {
-          x0 = left - 1;
-          y0 = bottom - 4;
+          x0 = leftPx - 1;
+          y0 = bottomPx - 4;
         } else if (kind === 'corner-br') {
-          x0 = right - 4;
-          y0 = bottom - 4;
+          x0 = rightPx - 4;
+          y0 = bottomPx - 4;
         }
 
         const emphasized = hoveredHandle === kind || activeHandle === kind;
@@ -433,15 +464,15 @@ export function paintOverlayRange(
         let ey = cy;
         if (kind === 'edge-top') {
           ex = cx;
-          ey = top;
+          ey = topPx;
         } else if (kind === 'edge-bottom') {
           ex = cx;
-          ey = bottom;
+          ey = bottomPx;
         } else if (kind === 'edge-left') {
-          ex = left;
+          ex = leftPx;
           ey = cy;
         } else {
-          ex = right;
+          ex = rightPx;
           ey = cy;
         }
 
@@ -450,9 +481,11 @@ export function paintOverlayRange(
         const bx = ex - barWidth / 2;
         const by = ey - barHeight / 2;
 
-        // 1px cutout backing.
-        ctx.fillStyle = palette.bg;
-        ctx.fillRect(bx - 1, by - 1, barWidth + 2, barHeight + 2);
+        // Only paint 1px contrast cutout when hovered/active so the resting selection border stays seamless.
+        if (emphasized) {
+          ctx.fillStyle = palette.bg;
+          ctx.fillRect(bx - 1, by - 1, barWidth + 2, barHeight + 2);
+        }
 
         ctx.fillStyle = emphasized ? palette.cursorAccent : accent;
         ctx.fillRect(bx, by, barWidth, barHeight);
@@ -462,7 +495,7 @@ export function paintOverlayRange(
       if (kind === 'scaler-right') {
         const isHovered = hoveredHandle === kind;
         const isActive = activeHandle === kind;
-        const sx = right + 2;
+        const sx = Math.round(right + 2);
         const sy = cy - 7;
 
         ctx.fillStyle = isActive
@@ -470,11 +503,20 @@ export function paintOverlayRange(
           : isHovered
             ? palette.selection
             : palette.bgElevated;
+        traceRoundedRect(ctx, sx, sy, 5, 14, 2);
+        ctx.fill();
+
         ctx.strokeStyle =
           isActive || isHovered ? palette.cursorAccent : accent;
-        ctx.lineWidth = 1;
-        traceRoundedRect(ctx, sx, sy, 4, 14, 2);
-        ctx.fill();
+        ctx.lineWidth = stroke1W;
+        traceRoundedRect(
+          ctx,
+          sx + stroke1W / 2,
+          sy + stroke1W / 2,
+          5 - stroke1W,
+          14 - stroke1W,
+          2,
+        );
         ctx.stroke();
 
         const gripColor = isActive
@@ -483,8 +525,8 @@ export function paintOverlayRange(
             ? palette.fgBright
             : accent;
         ctx.fillStyle = gripColor;
-        ctx.fillRect(sx + 0.5, cy - 5, 1, 10);
-        ctx.fillRect(sx + 2.5, cy - 5, 1, 10);
+        ctx.fillRect(sx + 1, cy - 5, 1, 10);
+        ctx.fillRect(sx + 3, cy - 5, 1, 10);
       }
     }
 
@@ -501,21 +543,34 @@ export function paintOverlayRange(
           : label.length * 7;
       const badgeWidth = Math.max(18, Math.ceil(measured) + 10);
       const badgeHeight = 18;
-      const bx = right + 10;
-      const by = cy - badgeHeight / 2;
+      const bx = Math.round(right + 10);
+      const by = Math.round(cy - badgeHeight / 2);
 
       ctx.save();
       ctx.fillStyle = palette.selection;
-      ctx.strokeStyle = palette.bg;
-      ctx.lineWidth = 1;
       traceRoundedRect(ctx, bx, by, badgeWidth, badgeHeight, 2);
       ctx.fill();
+
+      ctx.strokeStyle = palette.bg;
+      ctx.lineWidth = stroke1W;
+      traceRoundedRect(
+        ctx,
+        bx + stroke1W / 2,
+        by + stroke1W / 2,
+        Math.max(0, badgeWidth - stroke1W),
+        Math.max(0, badgeHeight - stroke1W),
+        2,
+      );
       ctx.stroke();
 
       ctx.fillStyle = palette.bg;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(label, bx + badgeWidth / 2, cy);
+      ctx.fillText(
+        label,
+        snapFillPx(bx + badgeWidth / 2, safeDpr),
+        cy,
+      );
       ctx.restore();
     }
   } finally {
@@ -529,6 +584,7 @@ export function paintSearchHighlights(
   highlights: readonly Rect[],
   activeHighlight: Rect | null,
   palette: ThemePaletteSnapshot,
+  dpr?: number,
 ): void {
   ctx.save();
   ctx.shadowBlur = 0;
@@ -537,15 +593,19 @@ export function paintSearchHighlights(
   try {
     const zoom =
       camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+    const safeDpr = resolveContextDpr(ctx, dpr);
+    const { lineWidth: stroke2W } = strokeWidthForCssPx(2, safeDpr);
     const microRadius = 2;
     const hasViewport = camera.viewportWidth > 0 && camera.viewportHeight > 0;
 
-    const toScreen = (rect: Rect): Rect => ({
-      x: (rect.x - camera.x) * zoom,
-      y: (rect.y - camera.y) * zoom,
-      width: rect.width * zoom,
-      height: rect.height * zoom,
-    });
+    const toScreen = (rect: Rect): Rect =>
+      snapRectEdges(
+        (rect.x - camera.x) * zoom,
+        (rect.y - camera.y) * zoom,
+        rect.width * zoom,
+        rect.height * zoom,
+        safeDpr,
+      );
 
     const isCulled = (rect: Rect): boolean => {
       if (!hasViewport) return false;
@@ -576,7 +636,7 @@ export function paintSearchHighlights(
 
         ctx.globalAlpha = 1;
         ctx.strokeStyle = palette.searchActive;
-        ctx.lineWidth = 2;
+        ctx.lineWidth = stroke2W;
         traceRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, microRadius);
         ctx.stroke();
       }

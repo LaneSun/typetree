@@ -15,7 +15,7 @@ import {
   type ExtensionAPI,
   type ExtensionDefinition,
   type ExtensionHostElement,
-  type ExtensionSidebarPanel,
+  type NodeId,
   type SemanticSelection,
   type TransformContext,
   type TransformPlugin,
@@ -30,101 +30,230 @@ import {
   type ValueInsights,
 } from './decoders.js';
 import {
+  ALL_INSPECTOR_EXTRAS_TRANSFORMS,
+  INSPECTOR_EXTRAS_STRING_TRANSFORMS,
   inspectorExtrasBase64DecodeTransform,
   inspectorExtrasBase64EncodeTransform,
+  inspectorExtrasLowercaseTransform,
   inspectorExtrasTimestampToggleTransform,
+  inspectorExtrasTrimTransform,
+  inspectorExtrasUppercaseTransform,
+  resolveSelectedNodeId,
   resolveSelectedScalarNodeId,
+  serializeNodeToJson,
 } from './transforms.js';
 
 export * from './decoders.js';
 export * from './transforms.js';
 
+type Translator = (key: string, fallback: string) => string;
+
 export const INSPECTOR_EXTRAS_I18N_EN: Readonly<
   Record<string, string>
 > = Object.freeze({
-  'inspectorExtras.panel.title': 'Value Decoders',
+  'inspectorExtras.panel.title': 'Inspector Extras',
   'inspectorExtras.transform.base64Decode': 'Decode Base64',
   'inspectorExtras.transform.base64Encode': 'Encode Base64',
   'inspectorExtras.transform.timestampToggle': 'Toggle Timestamp',
+  'inspectorExtras.transform.uppercase': 'UPPERCASE',
+  'inspectorExtras.transform.lowercase': 'lowercase',
+  'inspectorExtras.transform.trim': 'Trim Whitespace',
   'inspectorExtras.command.decodeBase64': 'Decode Base64 Value',
   'inspectorExtras.command.encodeBase64': 'Encode Value as Base64',
   'inspectorExtras.command.toggleTimestamp':
     'Toggle Unix Timestamp / ISO-8601',
+  'inspectorExtras.command.uppercase': 'Transform String to UPPERCASE',
+  'inspectorExtras.command.lowercase': 'Transform String to lowercase',
+  'inspectorExtras.command.trimWhitespace': 'Trim String Whitespace',
+  'inspectorExtras.command.copyNodeJson': 'Copy Node as JSON',
+  'inspectorExtras.menu.uppercase': 'Transform → UPPERCASE',
+  'inspectorExtras.menu.lowercase': 'Transform → lowercase',
+  'inspectorExtras.menu.trim': 'Transform → Trim Whitespace',
+  'inspectorExtras.menu.decodeBase64': 'Decode Base64',
+  'inspectorExtras.menu.toggleTimestamp': 'Toggle Timestamp',
+  'inspectorExtras.menu.copyNodeJson': 'Copy Node as JSON',
   'inspectorExtras.notify.decodedBase64': 'Decoded Base64 value in place',
   'inspectorExtras.notify.encodedBase64': 'Encoded string value as Base64',
   'inspectorExtras.notify.toggledTimestamp': 'Converted timestamp value',
+  'inspectorExtras.notify.transformedUppercase':
+    'Converted string to UPPERCASE',
+  'inspectorExtras.notify.transformedLowercase':
+    'Converted string to lowercase',
+  'inspectorExtras.notify.trimmedWhitespace': 'Trimmed string whitespace',
+  'inspectorExtras.notify.copiedNodeJson': 'Copied node JSON to clipboard',
+  'inspectorExtras.ui.empty.title': 'Value Decoders',
+  'inspectorExtras.ui.empty.selectScalar': 'Select a scalar value to inspect.',
+  'inspectorExtras.ui.empty.noDecoder':
+    'No decoder matched this string value.',
+  'inspectorExtras.ui.section.jwt': 'JWT',
+  'inspectorExtras.ui.section.base64': 'Base64',
+  'inspectorExtras.ui.section.timestamp': 'Timestamp',
+  'inspectorExtras.ui.section.color': 'Color',
+  'inspectorExtras.ui.section.url': 'URL',
+  'inspectorExtras.ui.field.expiry': 'Expiry',
+  'inspectorExtras.ui.field.delta': 'Delta',
+  'inspectorExtras.ui.field.header': 'Header',
+  'inspectorExtras.ui.field.payload': 'Payload',
+  'inspectorExtras.ui.field.bytes': 'Bytes',
+  'inspectorExtras.ui.field.preview': 'Decoded UTF-8',
+  'inspectorExtras.ui.field.utc': 'UTC',
+  'inspectorExtras.ui.field.local': 'Local',
+  'inspectorExtras.ui.field.unixSeconds': 'Unix s',
+  'inspectorExtras.ui.field.unixMillis': 'Unix ms',
+  'inspectorExtras.ui.field.relative': 'Relative',
+  'inspectorExtras.ui.field.hex': 'Hex',
+  'inspectorExtras.ui.field.rgb': 'RGB',
+  'inspectorExtras.ui.field.luminance': 'Luminance',
+  'inspectorExtras.ui.field.darkContrast': 'Dark #141519',
+  'inspectorExtras.ui.field.lightContrast': 'Light #f5f5f5',
+  'inspectorExtras.ui.field.protocol': 'Protocol',
+  'inspectorExtras.ui.field.host': 'Host',
+  'inspectorExtras.ui.field.pathname': 'Pathname',
+  'inspectorExtras.ui.field.hash': 'Hash',
+  'inspectorExtras.ui.field.queryParams': 'Query Params',
+  'inspectorExtras.ui.field.noQueryParams': 'No query parameters',
+  'inspectorExtras.ui.badge.urlSafe': 'URL-safe',
+  'inspectorExtras.ui.button.decodeInPlace': 'Decode in Place',
+  'inspectorExtras.ui.button.encodeBase64': 'Encode Base64',
+  'inspectorExtras.ui.button.convert': 'Convert',
 });
 
 export const INSPECTOR_EXTRAS_I18N_ZH: Readonly<
   Record<string, string>
 > = Object.freeze({
-  'inspectorExtras.panel.title': '值解码器',
+  'inspectorExtras.panel.title': '检查器扩展',
   'inspectorExtras.transform.base64Decode': '解码 Base64',
   'inspectorExtras.transform.base64Encode': '编码 Base64',
   'inspectorExtras.transform.timestampToggle': '切换时间戳',
+  'inspectorExtras.transform.uppercase': '转为大写',
+  'inspectorExtras.transform.lowercase': '转为小写',
+  'inspectorExtras.transform.trim': '去除首尾空白',
   'inspectorExtras.command.decodeBase64': '解码 Base64 值',
   'inspectorExtras.command.encodeBase64': '将值编码为 Base64',
   'inspectorExtras.command.toggleTimestamp':
     '切换 Unix 时间戳 / ISO-8601',
+  'inspectorExtras.command.uppercase': '将字符串转为大写',
+  'inspectorExtras.command.lowercase': '将字符串转为小写',
+  'inspectorExtras.command.trimWhitespace': '去除字符串首尾空白',
+  'inspectorExtras.command.copyNodeJson': '复制节点为 JSON',
+  'inspectorExtras.menu.uppercase': '转换 → 大写',
+  'inspectorExtras.menu.lowercase': '转换 → 小写',
+  'inspectorExtras.menu.trim': '转换 → 去除首尾空白',
+  'inspectorExtras.menu.decodeBase64': '解码 Base64',
+  'inspectorExtras.menu.toggleTimestamp': '切换时间戳',
+  'inspectorExtras.menu.copyNodeJson': '复制节点为 JSON',
   'inspectorExtras.notify.decodedBase64': '已原地解码 Base64 值',
   'inspectorExtras.notify.encodedBase64': '已将字符串值编码为 Base64',
   'inspectorExtras.notify.toggledTimestamp': '已转换时间戳值',
+  'inspectorExtras.notify.transformedUppercase': '已将字符串转为大写',
+  'inspectorExtras.notify.transformedLowercase': '已将字符串转为小写',
+  'inspectorExtras.notify.trimmedWhitespace': '已去除字符串首尾空白',
+  'inspectorExtras.notify.copiedNodeJson': '已复制节点 JSON 到剪贴板',
+  'inspectorExtras.ui.empty.title': '值解码器',
+  'inspectorExtras.ui.empty.selectScalar': '选择一个标量值以检查。',
+  'inspectorExtras.ui.empty.noDecoder': '没有解码器匹配此字符串值。',
+  'inspectorExtras.ui.section.jwt': 'JWT',
+  'inspectorExtras.ui.section.base64': 'Base64',
+  'inspectorExtras.ui.section.timestamp': '时间戳',
+  'inspectorExtras.ui.section.color': '颜色',
+  'inspectorExtras.ui.section.url': 'URL',
+  'inspectorExtras.ui.field.expiry': '过期时间',
+  'inspectorExtras.ui.field.delta': '剩余',
+  'inspectorExtras.ui.field.header': '头部',
+  'inspectorExtras.ui.field.payload': '载荷',
+  'inspectorExtras.ui.field.bytes': '字节数',
+  'inspectorExtras.ui.field.preview': '解码后的 UTF-8',
+  'inspectorExtras.ui.field.utc': 'UTC',
+  'inspectorExtras.ui.field.local': '本地时间',
+  'inspectorExtras.ui.field.unixSeconds': 'Unix 秒',
+  'inspectorExtras.ui.field.unixMillis': 'Unix 毫秒',
+  'inspectorExtras.ui.field.relative': '相对时间',
+  'inspectorExtras.ui.field.hex': '十六进制',
+  'inspectorExtras.ui.field.rgb': 'RGB',
+  'inspectorExtras.ui.field.luminance': '亮度',
+  'inspectorExtras.ui.field.darkContrast': '深色 #141519',
+  'inspectorExtras.ui.field.lightContrast': '浅色 #f5f5f5',
+  'inspectorExtras.ui.field.protocol': '协议',
+  'inspectorExtras.ui.field.host': '主机',
+  'inspectorExtras.ui.field.pathname': '路径',
+  'inspectorExtras.ui.field.hash': '片段',
+  'inspectorExtras.ui.field.queryParams': '查询参数',
+  'inspectorExtras.ui.field.noQueryParams': '无查询参数',
+  'inspectorExtras.ui.badge.urlSafe': 'URL 安全',
+  'inspectorExtras.ui.button.decodeInPlace': '原地解码',
+  'inspectorExtras.ui.button.encodeBase64': '编码为 Base64',
+  'inspectorExtras.ui.button.convert': '转换',
 });
 
 const PANEL_CSS = `
-.tt-ie {
+.tt-pane-root.tt-ie {
   --tt-radius: 2px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 2px;
-  background: var(--tt-bg-panel, var(--tt-bg));
+  gap: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--tt-fg);
-  border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
+  box-shadow: none;
   font-family: var(--tt-font-mono, ui-monospace, monospace);
   font-size: 11px;
   line-height: 1.35;
   font-variant-numeric: tabular-nums;
-  box-shadow: none;
 }
 .tt-ie * {
   box-sizing: border-box;
   box-shadow: none;
 }
-.tt-ie-card {
+.tt-pane-section.tt-ie-section {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding: 4px 6px;
-  background: var(--tt-bg-elevated);
-  border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  padding: 6px 8px;
+  border: 0;
+  border-bottom: 1px solid var(--tt-border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
 }
-.tt-ie-card-head {
+.tt-pane-section.tt-ie-section:last-child {
+  border-bottom: none;
+}
+.tt-pane-section-head.tt-ie-section-head {
   display: flex;
   align-items: center;
   gap: 4px;
   flex-wrap: wrap;
+  min-height: 20px;
 }
-.tt-ie-card-title {
+.tt-pane-section-title.tt-ie-section-title {
   color: var(--tt-fg-bright);
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.03em;
 }
-.tt-ie-row {
+.tt-pane-block.tt-ie-block {
   display: flex;
-  align-items: baseline;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.tt-pane-row.tt-ie-row {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 6px;
   min-width: 0;
-  padding: 2px 0;
-  border-bottom: 1px solid var(--tt-border);
-}
-.tt-ie-row:last-child {
-  border-bottom: none;
+  min-height: 20px;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 .tt-ie-label {
   flex: 0 0 auto;
@@ -147,6 +276,7 @@ const PANEL_CSS = `
   padding: 0 4px;
   border: 1px solid var(--tt-border);
   border-radius: var(--tt-radius, 2px);
+  background: var(--tt-bg-surface, var(--tt-bg-sunken));
   font-size: 11px;
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
@@ -192,7 +322,7 @@ const PANEL_CSS = `
   padding: 2px 4px;
   max-height: 160px;
   overflow: auto;
-  background: var(--tt-bg-sunken);
+  background: var(--tt-bg-surface, var(--tt-bg-sunken));
   border: 1px solid var(--tt-border);
   border-radius: var(--tt-radius, 2px);
   color: var(--tt-fg);
@@ -201,31 +331,36 @@ const PANEL_CSS = `
   line-height: 1.35;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  box-shadow: none;
 }
 .tt-ie-swatch {
-  height: 22px;
+  height: 20px;
   border: 1px solid var(--tt-border);
   border-radius: var(--tt-radius, 2px);
   box-shadow: none;
 }
-.tt-ie-btn {
+.tt-pane-btn.tt-ie-btn {
+  display: inline-flex;
+  align-items: center;
   align-self: flex-start;
-  padding: 2px 6px;
-  color: var(--tt-fg-bright);
-  background: var(--tt-bg-sunken);
+  height: 20px;
+  padding: 0 6px;
   border: 1px solid var(--tt-border);
   border-radius: var(--tt-radius, 2px);
+  background: var(--tt-bg-surface, var(--tt-bg-elevated));
+  color: var(--tt-fg);
   font-family: var(--tt-font-mono, ui-monospace, monospace);
   font-size: 11px;
-  line-height: 1.35;
+  line-height: 1;
   cursor: pointer;
   box-shadow: none;
 }
-.tt-ie-btn:hover {
+.tt-pane-btn.tt-ie-btn:hover {
   background: var(--tt-bg-hover);
+  border-color: var(--tt-accent, var(--tt-focus-ring, var(--tt-cursor-accent)));
 }
-.tt-ie-btn:focus-visible {
-  outline: 1px solid var(--tt-focus-ring, var(--tt-border-strong));
+.tt-pane-btn.tt-ie-btn:focus-visible {
+  outline: 1px solid var(--tt-accent, var(--tt-focus-ring, var(--tt-cursor-accent)));
   outline-offset: 1px;
 }
 .tt-ie-params {
@@ -238,18 +373,22 @@ const PANEL_CSS = `
 }
 .tt-ie-params td {
   padding: 2px 4px;
-  border: 1px solid var(--tt-border);
+  border: 0;
+  border-bottom: 1px solid var(--tt-border);
   vertical-align: top;
   overflow-wrap: anywhere;
+}
+.tt-ie-params tr:last-child td {
+  border-bottom: none;
 }
 .tt-ie-param-key {
   width: 40%;
   color: var(--tt-hue-amber-fg);
-  background: var(--tt-bg-sunken);
+  background: var(--tt-bg-surface, var(--tt-bg-sunken));
 }
 .tt-ie-param-value {
   color: var(--tt-fg);
-  background: var(--tt-bg);
+  background: transparent;
 }
 .tt-ie-formats {
   display: flex;
@@ -260,7 +399,7 @@ const PANEL_CSS = `
   padding: 0 4px;
   color: var(--tt-hue-cyan-fg);
   background: var(--tt-hue-cyan-bg);
-  border: 1px solid var(--tt-border);
+  border: 1px solid var(--tt-hue-cyan-stroke, var(--tt-border));
   border-radius: var(--tt-radius, 2px);
   font-size: 11px;
 }
@@ -341,7 +480,7 @@ function appendField(
   value: string,
   field: string,
 ): HTMLDivElement {
-  const row = createEl(doc, 'div', 'tt-ie-row');
+  const row = createEl(doc, 'div', 'tt-pane-row tt-ie-row');
   row.setAttribute('data-field', field);
   row.appendChild(createEl(doc, 'span', 'tt-ie-label', label));
   row.appendChild(createEl(doc, 'span', 'tt-ie-value', value));
@@ -356,7 +495,7 @@ function appendLabeledPre(
   content: string,
   field: string,
 ): void {
-  const wrapper = createEl(doc, 'div', 'tt-ie-card');
+  const wrapper = createEl(doc, 'div', 'tt-pane-block tt-ie-block');
   wrapper.setAttribute('data-field', field);
   wrapper.appendChild(createEl(doc, 'span', 'tt-ie-label', label));
   wrapper.appendChild(createEl(doc, 'pre', 'tt-ie-pre', content));
@@ -370,18 +509,38 @@ function makeActionButton(
   addClick: ClickAdder,
   onAction: ActionHandler,
 ): HTMLButtonElement {
-  const button = createEl(doc, 'button', 'tt-ie-btn', label);
+  const button = createEl(doc, 'button', 'tt-pane-btn tt-ie-btn', label);
   button.setAttribute('type', 'button');
   button.setAttribute('data-action', action);
   addClick(button, () => onAction(action));
   return button;
 }
 
-function renderJwtCard(doc: Document, jwt: JwtInsight): HTMLElement {
-  const card = createEl(doc, 'div', 'tt-ie-card');
-  card.setAttribute('data-card', 'jwt');
-  const head = createEl(doc, 'div', 'tt-ie-card-head');
-  head.appendChild(createEl(doc, 'span', 'tt-ie-card-title', 'JWT'));
+function createSection(
+  doc: Document,
+  card: string,
+  title: string,
+): { section: HTMLDivElement; head: HTMLDivElement } {
+  const section = createEl(doc, 'div', 'tt-pane-section tt-ie-section');
+  section.setAttribute('data-card', card);
+  const head = createEl(doc, 'div', 'tt-pane-section-head tt-ie-section-head');
+  head.appendChild(
+    createEl(doc, 'span', 'tt-pane-section-title tt-ie-section-title', title),
+  );
+  section.appendChild(head);
+  return { section, head };
+}
+
+function renderJwtCard(
+  doc: Document,
+  jwt: JwtInsight,
+  t: Translator,
+): HTMLElement {
+  const { section, head } = createSection(
+    doc,
+    'jwt',
+    t('inspectorExtras.ui.section.jwt', 'JWT'),
+  );
   const pill = createEl(
     doc,
     'span',
@@ -400,81 +559,101 @@ function renderJwtCard(doc: Document, jwt: JwtInsight): HTMLElement {
     alg.setAttribute('data-field', 'algorithm');
     head.appendChild(alg);
   }
-  card.appendChild(head);
   if (jwt.expiresAtIso !== undefined) {
-    appendField(doc, card, 'Expiry', jwt.expiresAtIso, 'expiry-iso');
+    appendField(
+      doc,
+      section,
+      t('inspectorExtras.ui.field.expiry', 'Expiry'),
+      jwt.expiresAtIso,
+      'expiry-iso',
+    );
   }
   if (jwt.expiryDelta !== undefined) {
-    appendField(doc, card, 'Delta', jwt.expiryDelta, 'expiry-delta');
+    appendField(
+      doc,
+      section,
+      t('inspectorExtras.ui.field.delta', 'Delta'),
+      jwt.expiryDelta,
+      'expiry-delta',
+    );
   }
   appendLabeledPre(
     doc,
-    card,
-    'Header',
+    section,
+    t('inspectorExtras.ui.field.header', 'Header'),
     JSON.stringify(jwt.header, null, 2),
     'jwt-header',
   );
   appendLabeledPre(
     doc,
-    card,
-    'Payload',
+    section,
+    t('inspectorExtras.ui.field.payload', 'Payload'),
     JSON.stringify(jwt.payload, null, 2),
     'jwt-payload',
   );
-  return card;
+  return section;
 }
 
 function renderBase64Card(
   doc: Document,
   base64: Base64Insight,
+  t: Translator,
   addClick: ClickAdder,
   onAction: ActionHandler,
 ): HTMLElement {
-  const card = createEl(doc, 'div', 'tt-ie-card');
-  card.setAttribute('data-card', 'base64');
-  const head = createEl(doc, 'div', 'tt-ie-card-head');
-  head.appendChild(createEl(doc, 'span', 'tt-ie-card-title', 'Base64'));
+  const { section, head } = createSection(
+    doc,
+    'base64',
+    t('inspectorExtras.ui.section.base64', 'Base64'),
+  );
   if (base64.isUrlSafe) {
     const badge = createEl(
       doc,
       'span',
       'tt-ie-pill tt-ie-pill--blue',
-      'URL-safe',
+      t('inspectorExtras.ui.badge.urlSafe', 'URL-safe'),
     );
     badge.setAttribute('data-field', 'url-safe');
     head.appendChild(badge);
   }
-  card.appendChild(head);
   appendField(
     doc,
-    card,
-    'Bytes',
+    section,
+    t('inspectorExtras.ui.field.bytes', 'Bytes'),
     String(base64.byteLength),
     'byte-length',
   );
-  appendLabeledPre(doc, card, 'Decoded UTF-8', base64.preview, 'preview');
-  card.appendChild(
+  appendLabeledPre(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.preview', 'Decoded UTF-8'),
+    base64.preview,
+    'preview',
+  );
+  section.appendChild(
     makeActionButton(
       doc,
-      'Decode in Place',
+      t('inspectorExtras.ui.button.decodeInPlace', 'Decode in Place'),
       'decode-base64',
       addClick,
       onAction,
     ),
   );
-  return card;
+  return section;
 }
 
 function renderTimestampCard(
   doc: Document,
   timestamp: TimestampInsight,
+  t: Translator,
   addClick: ClickAdder,
   onAction: ActionHandler,
 ): HTMLElement {
-  const card = createEl(doc, 'div', 'tt-ie-card');
-  card.setAttribute('data-card', 'timestamp');
-  const head = createEl(doc, 'div', 'tt-ie-card-head');
-  head.appendChild(createEl(doc, 'span', 'tt-ie-card-title', 'Timestamp'));
+  const { section, head } = createSection(
+    doc,
+    'timestamp',
+    t('inspectorExtras.ui.section.timestamp', 'Timestamp'),
+  );
   const badge = createEl(
     doc,
     'span',
@@ -483,44 +662,63 @@ function renderTimestampCard(
   );
   badge.setAttribute('data-field', 'source-format');
   head.appendChild(badge);
-  card.appendChild(head);
-  appendField(doc, card, 'UTC', timestamp.utcIso, 'utc-iso');
-  appendField(doc, card, 'Local', timestamp.localString, 'local');
   appendField(
     doc,
-    card,
-    'Unix s',
+    section,
+    t('inspectorExtras.ui.field.utc', 'UTC'),
+    timestamp.utcIso,
+    'utc-iso',
+  );
+  appendField(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.local', 'Local'),
+    timestamp.localString,
+    'local',
+  );
+  appendField(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.unixSeconds', 'Unix s'),
     String(timestamp.unixSeconds),
     'unix-seconds',
   );
   appendField(
     doc,
-    card,
-    'Unix ms',
+    section,
+    t('inspectorExtras.ui.field.unixMillis', 'Unix ms'),
     String(timestamp.unixMillis),
     'unix-millis',
   );
-  appendField(doc, card, 'Relative', timestamp.relative, 'relative');
-  card.appendChild(
+  appendField(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.relative', 'Relative'),
+    timestamp.relative,
+    'relative',
+  );
+  section.appendChild(
     makeActionButton(
       doc,
-      'Convert',
+      t('inspectorExtras.ui.button.convert', 'Convert'),
       'toggle-timestamp',
       addClick,
       onAction,
     ),
   );
-  return card;
+  return section;
 }
 
 function renderColorCard(
   doc: Document,
   color: ColorInsight,
+  t: Translator,
 ): HTMLElement {
-  const card = createEl(doc, 'div', 'tt-ie-card');
-  card.setAttribute('data-card', 'color');
-  const head = createEl(doc, 'div', 'tt-ie-card-head');
-  head.appendChild(createEl(doc, 'span', 'tt-ie-card-title', 'Color'));
+  const { section, head } = createSection(
+    doc,
+    'color',
+    t('inspectorExtras.ui.section.color', 'Color'),
+  );
   const badge = createEl(
     doc,
     'span',
@@ -529,27 +727,38 @@ function renderColorCard(
   );
   badge.setAttribute('data-field', 'format');
   head.appendChild(badge);
-  card.appendChild(head);
 
   const swatch = createEl(doc, 'div', 'tt-ie-swatch');
   swatch.setAttribute('data-field', 'swatch');
   swatch.style.background = color.cssColor;
-  card.appendChild(swatch);
+  section.appendChild(swatch);
 
-  appendField(doc, card, 'Hex', color.hex, 'hex');
-  appendField(doc, card, 'RGB', color.cssColor, 'css-color');
   appendField(
     doc,
-    card,
-    'Luminance',
+    section,
+    t('inspectorExtras.ui.field.hex', 'Hex'),
+    color.hex,
+    'hex',
+  );
+  appendField(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.rgb', 'RGB'),
+    color.cssColor,
+    'css-color',
+  );
+  appendField(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.luminance', 'Luminance'),
     color.luminance.toFixed(4),
     'luminance',
   );
 
   const darkRow = appendField(
     doc,
-    card,
-    'Dark #141519',
+    section,
+    t('inspectorExtras.ui.field.darkContrast', 'Dark #141519'),
     `${color.contrastDark.toFixed(2)}:1`,
     'contrast-dark',
   );
@@ -565,8 +774,8 @@ function renderColorCard(
 
   const lightRow = appendField(
     doc,
-    card,
-    'Light #f5f5f5',
+    section,
+    t('inspectorExtras.ui.field.lightContrast', 'Light #f5f5f5'),
     `${color.contrastLight.toFixed(2)}:1`,
     'contrast-light',
   );
@@ -580,26 +789,66 @@ function renderColorCard(
   lightPill.setAttribute('data-rating-light', color.ratingLight);
   lightRow.appendChild(lightPill);
 
-  return card;
+  return section;
 }
 
-function renderUrlCard(doc: Document, url: UrlInsight): HTMLElement {
-  const card = createEl(doc, 'div', 'tt-ie-card');
-  card.setAttribute('data-card', 'url');
-  const head = createEl(doc, 'div', 'tt-ie-card-head');
-  head.appendChild(createEl(doc, 'span', 'tt-ie-card-title', 'URL'));
-  card.appendChild(head);
-  appendField(doc, card, 'Protocol', url.protocol, 'protocol');
-  appendField(doc, card, 'Host', url.host, 'host');
-  appendField(doc, card, 'Pathname', url.pathname, 'pathname');
-  appendField(doc, card, 'Hash', url.hash, 'hash');
+function renderUrlCard(
+  doc: Document,
+  url: UrlInsight,
+  t: Translator,
+): HTMLElement {
+  const { section } = createSection(
+    doc,
+    'url',
+    t('inspectorExtras.ui.section.url', 'URL'),
+  );
+  appendField(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.protocol', 'Protocol'),
+    url.protocol,
+    'protocol',
+  );
+  appendField(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.host', 'Host'),
+    url.host,
+    'host',
+  );
+  appendField(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.pathname', 'Pathname'),
+    url.pathname,
+    'pathname',
+  );
+  appendField(
+    doc,
+    section,
+    t('inspectorExtras.ui.field.hash', 'Hash'),
+    url.hash,
+    'hash',
+  );
 
-  const section = createEl(doc, 'div', 'tt-ie-card');
-  section.setAttribute('data-field', 'query-params');
-  section.appendChild(createEl(doc, 'span', 'tt-ie-label', 'Query Params'));
+  const block = createEl(doc, 'div', 'tt-pane-block tt-ie-block');
+  block.setAttribute('data-field', 'query-params');
+  block.appendChild(
+    createEl(
+      doc,
+      'span',
+      'tt-ie-label',
+      t('inspectorExtras.ui.field.queryParams', 'Query Params'),
+    ),
+  );
   if (url.queryParams.length === 0) {
-    section.appendChild(
-      createEl(doc, 'span', 'tt-ie-muted', 'No query parameters'),
+    block.appendChild(
+      createEl(
+        doc,
+        'span',
+        'tt-ie-muted',
+        t('inspectorExtras.ui.field.noQueryParams', 'No query parameters'),
+      ),
     );
   } else {
     const table = createEl(doc, 'table', 'tt-ie-params');
@@ -614,31 +863,38 @@ function renderUrlCard(doc: Document, url: UrlInsight): HTMLElement {
       tbody.appendChild(tr);
     }
     table.appendChild(tbody);
-    section.appendChild(table);
+    block.appendChild(table);
   }
-  card.appendChild(section);
-  return card;
+  section.appendChild(block);
+  return section;
 }
 
 function renderEmptyCard(
   doc: Document,
   hasSelectedString: boolean,
+  t: Translator,
   addClick: ClickAdder,
   onAction: ActionHandler,
 ): HTMLElement {
-  const card = createEl(doc, 'div', 'tt-ie-card');
-  card.setAttribute('data-card', 'empty');
-  const head = createEl(doc, 'div', 'tt-ie-card-head');
-  head.appendChild(createEl(doc, 'span', 'tt-ie-card-title', 'Value Decoders'));
-  card.appendChild(head);
-  card.appendChild(
+  const { section } = createSection(
+    doc,
+    'empty',
+    t('inspectorExtras.ui.empty.title', 'Value Decoders'),
+  );
+  section.appendChild(
     createEl(
       doc,
       'span',
       'tt-ie-muted',
       hasSelectedString
-        ? 'No decoder matched this string value.'
-        : 'Select a scalar value to inspect.',
+        ? t(
+            'inspectorExtras.ui.empty.noDecoder',
+            'No decoder matched this string value.',
+          )
+        : t(
+            'inspectorExtras.ui.empty.selectScalar',
+            'Select a scalar value to inspect.',
+          ),
     ),
   );
   const formats = createEl(doc, 'div', 'tt-ie-formats');
@@ -648,54 +904,56 @@ function renderEmptyCard(
     chip.setAttribute('data-format', name);
     formats.appendChild(chip);
   }
-  card.appendChild(formats);
+  section.appendChild(formats);
   if (hasSelectedString) {
-    card.appendChild(
+    section.appendChild(
       makeActionButton(
         doc,
-        'Encode Base64',
+        t('inspectorExtras.ui.button.encodeBase64', 'Encode Base64'),
         'encode-base64',
         addClick,
         onAction,
       ),
     );
   }
-  return card;
+  return section;
 }
 
 function renderCardsDom(
   doc: Document,
   root: HTMLElement,
   snapshot: PanelSnapshot,
+  t: Translator,
   addClick: ClickAdder,
   onAction: ActionHandler,
 ): void {
   root.replaceChildren();
   const { insights } = snapshot;
   if (insights.jwt !== null) {
-    root.appendChild(renderJwtCard(doc, insights.jwt));
+    root.appendChild(renderJwtCard(doc, insights.jwt, t));
   }
   if (insights.base64 !== null) {
     root.appendChild(
-      renderBase64Card(doc, insights.base64, addClick, onAction),
+      renderBase64Card(doc, insights.base64, t, addClick, onAction),
     );
   }
   if (insights.timestamp !== null) {
     root.appendChild(
-      renderTimestampCard(doc, insights.timestamp, addClick, onAction),
+      renderTimestampCard(doc, insights.timestamp, t, addClick, onAction),
     );
   }
   if (insights.color !== null) {
-    root.appendChild(renderColorCard(doc, insights.color));
+    root.appendChild(renderColorCard(doc, insights.color, t));
   }
   if (insights.url !== null) {
-    root.appendChild(renderUrlCard(doc, insights.url));
+    root.appendChild(renderUrlCard(doc, insights.url, t));
   }
   if (!insights.hasAny) {
     root.appendChild(
       renderEmptyCard(
         doc,
         snapshot.hasSelectedString,
+        t,
         addClick,
         onAction,
       ),
@@ -713,81 +971,158 @@ function escapeHtml(value: string): string {
 }
 
 function rowHtml(label: string, value: string, field: string): string {
-  return `<div class="tt-ie-row" data-field="${escapeHtml(
+  return `<div class="tt-pane-row tt-ie-row" data-field="${escapeHtml(
     field,
   )}"><span class="tt-ie-label">${escapeHtml(
     label,
   )}</span><span class="tt-ie-value">${escapeHtml(value)}</span></div>`;
 }
 
-function buildFallbackHtml(snapshot: PanelSnapshot): string {
+function preBlockHtml(label: string, content: string, field: string): string {
+  return `<div class="tt-pane-block tt-ie-block" data-field="${escapeHtml(
+    field,
+  )}"><span class="tt-ie-label">${escapeHtml(
+    label,
+  )}</span><pre class="tt-ie-pre">${escapeHtml(content)}</pre></div>`;
+}
+
+function sectionHeadHtml(title: string, extras = ''): string {
+  return `<div class="tt-pane-section-head tt-ie-section-head"><span class="tt-pane-section-title tt-ie-section-title">${escapeHtml(
+    title,
+  )}</span>${extras}</div>`;
+}
+
+function buildFallbackHtml(snapshot: PanelSnapshot, t: Translator): string {
   const { insights } = snapshot;
   const parts: string[] = [];
   if (insights.jwt !== null) {
     const jwt = insights.jwt;
+    const alg =
+      jwt.algorithm !== undefined
+        ? `<span class="tt-ie-badge tt-ie-pill--purple" data-field="algorithm">${escapeHtml(
+            jwt.algorithm,
+          )}</span>`
+        : '';
     parts.push(
-      `<div class="tt-ie-card" data-card="jwt"><div class="tt-ie-card-head"><span class="tt-ie-card-title">JWT</span><span class="tt-ie-pill tt-ie-pill--${statusHue(
-        jwt.status,
-      )}" data-status="${escapeHtml(
-        jwt.status,
-      )}">${escapeHtml(jwt.status)}</span></div>${rowHtml(
-        'Expiry',
-        jwt.expiresAtIso ?? '',
-        'expiry-iso',
-      )}${rowHtml('Delta', jwt.expiryDelta ?? '', 'expiry-delta')}<pre class="tt-ie-pre" data-field="jwt-header">${escapeHtml(
+      `<div class="tt-pane-section tt-ie-section" data-card="jwt">${sectionHeadHtml(
+        t('inspectorExtras.ui.section.jwt', 'JWT'),
+        `<span class="tt-ie-pill tt-ie-pill--${statusHue(
+          jwt.status,
+        )}" data-status="${escapeHtml(jwt.status)}">${escapeHtml(
+          jwt.status,
+        )}</span>${alg}`,
+      )}${
+        jwt.expiresAtIso !== undefined
+          ? rowHtml(
+              t('inspectorExtras.ui.field.expiry', 'Expiry'),
+              jwt.expiresAtIso,
+              'expiry-iso',
+            )
+          : ''
+      }${
+        jwt.expiryDelta !== undefined
+          ? rowHtml(
+              t('inspectorExtras.ui.field.delta', 'Delta'),
+              jwt.expiryDelta,
+              'expiry-delta',
+            )
+          : ''
+      }${preBlockHtml(
+        t('inspectorExtras.ui.field.header', 'Header'),
         JSON.stringify(jwt.header, null, 2),
-      )}</pre><pre class="tt-ie-pre" data-field="jwt-payload">${escapeHtml(
+        'jwt-header',
+      )}${preBlockHtml(
+        t('inspectorExtras.ui.field.payload', 'Payload'),
         JSON.stringify(jwt.payload, null, 2),
-      )}</pre></div>`,
+        'jwt-payload',
+      )}</div>`,
     );
   }
   if (insights.base64 !== null) {
     const b64 = insights.base64;
+    const urlSafe = b64.isUrlSafe
+      ? `<span class="tt-ie-pill tt-ie-pill--blue" data-field="url-safe">${escapeHtml(
+          t('inspectorExtras.ui.badge.urlSafe', 'URL-safe'),
+        )}</span>`
+      : '';
     parts.push(
-      `<div class="tt-ie-card" data-card="base64"><div class="tt-ie-card-head"><span class="tt-ie-card-title">Base64</span></div>${rowHtml(
-        'Bytes',
+      `<div class="tt-pane-section tt-ie-section" data-card="base64">${sectionHeadHtml(
+        t('inspectorExtras.ui.section.base64', 'Base64'),
+        urlSafe,
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.bytes', 'Bytes'),
         String(b64.byteLength),
         'byte-length',
-      )}<pre class="tt-ie-pre" data-field="preview">${escapeHtml(
+      )}${preBlockHtml(
+        t('inspectorExtras.ui.field.preview', 'Decoded UTF-8'),
         b64.preview,
-      )}</pre><button type="button" class="tt-ie-btn" data-action="decode-base64">Decode in Place</button></div>`,
+        'preview',
+      )}<button type="button" class="tt-pane-btn tt-ie-btn" data-action="decode-base64">${escapeHtml(
+        t('inspectorExtras.ui.button.decodeInPlace', 'Decode in Place'),
+      )}</button></div>`,
     );
   }
   if (insights.timestamp !== null) {
     const ts = insights.timestamp;
     parts.push(
-      `<div class="tt-ie-card" data-card="timestamp"><div class="tt-ie-card-head"><span class="tt-ie-card-title">Timestamp</span><span class="tt-ie-pill tt-ie-pill--cyan" data-field="source-format">${escapeHtml(
-        ts.sourceFormat,
-      )}</span></div>${rowHtml('UTC', ts.utcIso, 'utc-iso')}${rowHtml(
-        'Local',
+      `<div class="tt-pane-section tt-ie-section" data-card="timestamp">${sectionHeadHtml(
+        t('inspectorExtras.ui.section.timestamp', 'Timestamp'),
+        `<span class="tt-ie-pill tt-ie-pill--cyan" data-field="source-format">${escapeHtml(
+          ts.sourceFormat,
+        )}</span>`,
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.utc', 'UTC'),
+        ts.utcIso,
+        'utc-iso',
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.local', 'Local'),
         ts.localString,
         'local',
-      )}${rowHtml('Unix s', String(ts.unixSeconds), 'unix-seconds')}${rowHtml(
-        'Unix ms',
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.unixSeconds', 'Unix s'),
+        String(ts.unixSeconds),
+        'unix-seconds',
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.unixMillis', 'Unix ms'),
         String(ts.unixMillis),
         'unix-millis',
-      )}${rowHtml('Relative', ts.relative, 'relative')}<button type="button" class="tt-ie-btn" data-action="toggle-timestamp">Convert</button></div>`,
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.relative', 'Relative'),
+        ts.relative,
+        'relative',
+      )}<button type="button" class="tt-pane-btn tt-ie-btn" data-action="toggle-timestamp">${escapeHtml(
+        t('inspectorExtras.ui.button.convert', 'Convert'),
+      )}</button></div>`,
     );
   }
   if (insights.color !== null) {
     const color = insights.color;
     parts.push(
-      `<div class="tt-ie-card" data-card="color"><div class="tt-ie-card-head"><span class="tt-ie-card-title">Color</span></div><div class="tt-ie-swatch" data-field="swatch" style="background:${escapeHtml(
+      `<div class="tt-pane-section tt-ie-section" data-card="color">${sectionHeadHtml(
+        t('inspectorExtras.ui.section.color', 'Color'),
+        `<span class="tt-ie-pill tt-ie-pill--purple" data-field="format">${escapeHtml(
+          color.format,
+        )}</span>`,
+      )}<div class="tt-ie-swatch" data-field="swatch" style="background:${escapeHtml(
         color.cssColor,
-      )}"></div>${rowHtml('Hex', color.hex, 'hex')}${rowHtml(
-        'RGB',
+      )}"></div>${rowHtml(
+        t('inspectorExtras.ui.field.hex', 'Hex'),
+        color.hex,
+        'hex',
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.rgb', 'RGB'),
         color.cssColor,
         'css-color',
       )}${rowHtml(
-        'Luminance',
+        t('inspectorExtras.ui.field.luminance', 'Luminance'),
         color.luminance.toFixed(4),
         'luminance',
       )}${rowHtml(
-        'Dark #141519',
+        t('inspectorExtras.ui.field.darkContrast', 'Dark #141519'),
         `${color.contrastDark.toFixed(2)}:1`,
         'contrast-dark',
       )}${rowHtml(
-        'Light #f5f5f5',
+        t('inspectorExtras.ui.field.lightContrast', 'Light #f5f5f5'),
         `${color.contrastLight.toFixed(2)}:1`,
         'contrast-light',
       )}</div>`,
@@ -805,28 +1140,60 @@ function buildFallbackHtml(snapshot: PanelSnapshot): string {
           )}</td></tr>`,
       )
       .join('');
+    const queryBlock =
+      rows.length > 0
+        ? `<table class="tt-ie-params"><tbody>${rows}</tbody></table>`
+        : `<span class="tt-ie-muted">${escapeHtml(
+            t(
+              'inspectorExtras.ui.field.noQueryParams',
+              'No query parameters',
+            ),
+          )}</span>`;
     parts.push(
-      `<div class="tt-ie-card" data-card="url"><div class="tt-ie-card-head"><span class="tt-ie-card-title">URL</span></div>${rowHtml(
-        'Protocol',
+      `<div class="tt-pane-section tt-ie-section" data-card="url">${sectionHeadHtml(
+        t('inspectorExtras.ui.section.url', 'URL'),
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.protocol', 'Protocol'),
         url.protocol,
         'protocol',
-      )}${rowHtml('Host', url.host, 'host')}${rowHtml(
-        'Pathname',
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.host', 'Host'),
+        url.host,
+        'host',
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.pathname', 'Pathname'),
         url.pathname,
         'pathname',
-      )}${rowHtml('Hash', url.hash, 'hash')}<table class="tt-ie-params" data-field="query-params"><tbody>${rows}</tbody></table></div>`,
+      )}${rowHtml(
+        t('inspectorExtras.ui.field.hash', 'Hash'),
+        url.hash,
+        'hash',
+      )}<div class="tt-pane-block tt-ie-block" data-field="query-params"><span class="tt-ie-label">${escapeHtml(
+        t('inspectorExtras.ui.field.queryParams', 'Query Params'),
+      )}</span>${queryBlock}</div></div>`,
     );
   }
   if (!insights.hasAny) {
     const button = snapshot.hasSelectedString
-      ? '<button type="button" class="tt-ie-btn" data-action="encode-base64">Encode Base64</button>'
+      ? `<button type="button" class="tt-pane-btn tt-ie-btn" data-action="encode-base64">${escapeHtml(
+          t('inspectorExtras.ui.button.encodeBase64', 'Encode Base64'),
+        )}</button>`
       : '';
+    const hint = snapshot.hasSelectedString
+      ? t(
+          'inspectorExtras.ui.empty.noDecoder',
+          'No decoder matched this string value.',
+        )
+      : t(
+          'inspectorExtras.ui.empty.selectScalar',
+          'Select a scalar value to inspect.',
+        );
     parts.push(
-      `<div class="tt-ie-card" data-card="empty"><div class="tt-ie-card-head"><span class="tt-ie-card-title">Value Decoders</span></div><span class="tt-ie-muted">${
-        snapshot.hasSelectedString
-          ? 'No decoder matched this string value.'
-          : 'Select a scalar value to inspect.'
-      }</span><div class="tt-ie-formats" data-field="supported-formats">${[
+      `<div class="tt-pane-section tt-ie-section" data-card="empty">${sectionHeadHtml(
+        t('inspectorExtras.ui.empty.title', 'Value Decoders'),
+      )}<span class="tt-ie-muted">${escapeHtml(
+        hint,
+      )}</span><div class="tt-ie-formats" data-field="supported-formats">${[
         'JWT',
         'Base64',
         'Timestamp',
@@ -840,7 +1207,7 @@ function buildFallbackHtml(snapshot: PanelSnapshot): string {
         .join('')}</div>${button}</div>`,
     );
   }
-  return `<style>${PANEL_CSS}</style><div class="tt-ie">${parts.join(
+  return `<style>${PANEL_CSS}</style><div class="tt-pane-root tt-ie">${parts.join(
     '',
   )}</div>`;
 }
@@ -898,6 +1265,218 @@ function executeTransformCommand(
   return true;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === 'object' || typeof value === 'function') &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === 'function'
+  );
+}
+
+function isDocStore(value: unknown): value is DocStore {
+  if (!isRecord(value)) return false;
+  const reader = (value as { reader?: unknown }).reader;
+  return (
+    isRecord(reader) &&
+    typeof (reader as { exists?: unknown }).exists === 'function' &&
+    typeof (value as { selection?: unknown }).selection === 'function' &&
+    typeof (value as { dispatch?: unknown }).dispatch === 'function' &&
+    typeof (value as { subscribe?: unknown }).subscribe === 'function'
+  );
+}
+
+function isNodeIdNumber(value: unknown): value is NodeId {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    Number.isInteger(value) &&
+    value >= 0
+  );
+}
+
+function isSemanticSelection(value: unknown): value is SemanticSelection {
+  if (!isRecord(value)) return false;
+  switch (value.type) {
+    case 'nodes':
+      return Array.isArray(value.nodeIds);
+    case 'text':
+      return typeof value.nodeId === 'number';
+    case 'cells':
+      return isRecord(value.focus) && typeof value.focus.colKey === 'string';
+    case 'slot':
+      return true;
+    default:
+      return false;
+  }
+}
+
+function nodeSelectionFor(nodeId: NodeId): SemanticSelection {
+  return {
+    type: 'nodes',
+    anchorId: nodeId,
+    focusId: nodeId,
+    nodeIds: [nodeId],
+  };
+}
+
+function resolveExplicitMenuTarget(
+  rawCtx: unknown,
+): { readonly selection: SemanticSelection | null } | null {
+  if (typeof rawCtx === 'number') {
+    return {
+      selection: isNodeIdNumber(rawCtx) ? nodeSelectionFor(rawCtx) : null,
+    };
+  }
+  if (!isRecord(rawCtx)) return null;
+  if (isNodeIdNumber(rawCtx.nodeId)) {
+    return { selection: nodeSelectionFor(rawCtx.nodeId) };
+  }
+  if (isNodeIdNumber(rawCtx.targetNodeId)) {
+    return { selection: nodeSelectionFor(rawCtx.targetNodeId) };
+  }
+  if (isNodeIdNumber(rawCtx.focusId)) {
+    return { selection: nodeSelectionFor(rawCtx.focusId) };
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(rawCtx, 'selection') &&
+    rawCtx.selection !== undefined
+  ) {
+    return {
+      selection: isSemanticSelection(rawCtx.selection)
+        ? rawCtx.selection
+        : null,
+    };
+  }
+  return null;
+}
+
+function resolveMenuTarget(
+  api: ExtensionAPI,
+  rawCtx: unknown,
+): { readonly store: DocStore; readonly selection: SemanticSelection | null } | null {
+  const workbench = api.ctx.getService(WorkbenchServiceKey);
+  const rawStore = isRecord(rawCtx) ? rawCtx.store : undefined;
+  const explicitStore = isDocStore(rawStore)
+    ? rawStore
+    : isDocStore(rawCtx)
+      ? rawCtx
+      : undefined;
+  const wbStore = workbench?.store.peek();
+  const store =
+    explicitStore ??
+    wbStore ??
+    api.ctx.getService(DocStoreKey);
+  if (store === undefined) return null;
+  const explicit = resolveExplicitMenuTarget(rawCtx);
+  const selection =
+    explicit !== null
+      ? explicit.selection
+      : workbench !== undefined &&
+          (explicitStore === undefined || explicitStore === wbStore)
+        ? workbench.selection.peek()
+        : store.selection.peek();
+  return { store, selection };
+}
+
+function writeClipboardText(text: string): void {
+  if (typeof navigator === 'undefined') return;
+  const clipboard: Clipboard | undefined = navigator.clipboard;
+  if (
+    clipboard === undefined ||
+    typeof clipboard.writeText !== 'function'
+  ) {
+    return;
+  }
+  try {
+    const pending: unknown = clipboard.writeText(text);
+    if (isPromiseLike(pending)) {
+      pending.then(undefined, () => {});
+    }
+  } catch {
+    // Clipboard access can fail in restricted environments.
+  }
+}
+
+function copySelectedNodeJson(
+  api: ExtensionAPI,
+  target: { readonly store: DocStore; readonly selection: SemanticSelection | null },
+): boolean {
+  const nodeId = resolveSelectedNodeId(target.store.reader, target.selection);
+  if (nodeId === NONE_ID) return false;
+  const json = serializeNodeToJson(target.store.reader, nodeId);
+  if (json === null) return false;
+  writeClipboardText(json);
+  api.notify(
+    translate(
+      api,
+      'inspectorExtras.notify.copiedNodeJson',
+      'Copied node JSON to clipboard',
+    ),
+  );
+  return true;
+}
+
+function executeCopyNodeJsonCommand(
+  api: ExtensionAPI,
+  cmdCtx: CommandContext,
+): boolean {
+  const target = resolveCommandTarget(cmdCtx);
+  if (target === null) return false;
+  return copySelectedNodeJson(api, target);
+}
+
+function menuTransformCanApply(
+  api: ExtensionAPI,
+  rawCtx: unknown,
+  transform: TransformPlugin,
+): boolean {
+  const target = resolveMenuTarget(api, rawCtx);
+  if (target === null) return false;
+  return transform.canApply({
+    reader: target.store.reader,
+    store: target.store,
+    selection: target.selection,
+  });
+}
+
+function runMenuTransform(
+  api: ExtensionAPI,
+  rawCtx: unknown,
+  transform: TransformPlugin,
+  notifyKey: string,
+  fallbackMessage: string,
+): void {
+  const target = resolveMenuTarget(api, rawCtx);
+  if (target === null) return;
+  const transformCtx: TransformContext = {
+    reader: target.store.reader,
+    store: target.store,
+    selection: target.selection,
+  };
+  const tx = transform.buildTransaction(transformCtx);
+  if (tx === null) return;
+  target.store.dispatch(tx);
+  api.notify(translate(api, notifyKey, fallbackMessage));
+}
+
+function menuCanCopyNodeJson(api: ExtensionAPI, rawCtx: unknown): boolean {
+  const target = resolveMenuTarget(api, rawCtx);
+  if (target === null) return false;
+  return (
+    resolveSelectedNodeId(target.store.reader, target.selection) !== NONE_ID
+  );
+}
+
+function runMenuCopyNodeJson(api: ExtensionAPI, rawCtx: unknown): void {
+  const target = resolveMenuTarget(api, rawCtx);
+  if (target === null) return;
+  copySelectedNodeJson(api, target);
+}
+
 function mountInspectorExtrasPanel(
   api: ExtensionAPI,
   el: ExtensionHostElement,
@@ -923,10 +1502,13 @@ function mountInspectorExtrasPanel(
   let disposed = false;
   let currentStore: DocStore | undefined;
   let currentSelection: SemanticSelection | null = null;
+  let currentLocale =
+    api.ctx.getService(I18nRegistryKey)?.locale() ?? 'en-US';
   let storeUnsub: Disposer | undefined;
   let lastStore: DocStore | undefined;
   let lastRev = -1;
   let lastSelection: SemanticSelection | null = null;
+  let lastLocale = '';
   let hasRendered = false;
   const listenerCleanups: Array<() => void> = [];
 
@@ -938,7 +1520,7 @@ function mountInspectorExtrasPanel(
     style = doc.createElement('style');
     style.textContent = PANEL_CSS;
     root = doc.createElement('div');
-    root.className = 'tt-ie';
+    root.className = 'tt-pane-root tt-ie';
     host.appendChild(style);
     host.appendChild(root);
   }
@@ -957,6 +1539,8 @@ function mountInspectorExtrasPanel(
       node.removeEventListener('click', listener);
     });
   };
+
+  const t: Translator = (key, fallback) => translate(api, key, fallback);
 
   const runTransform = (
     transform: TransformPlugin,
@@ -1008,7 +1592,8 @@ function mountInspectorExtrasPanel(
       hasRendered &&
       store === lastStore &&
       rev === lastRev &&
-      selectionEquals(selection, lastSelection)
+      selectionEquals(selection, lastSelection) &&
+      currentLocale === lastLocale
     ) {
       return;
     }
@@ -1016,13 +1601,14 @@ function mountInspectorExtrasPanel(
     lastStore = store;
     lastRev = rev;
     lastSelection = selection;
+    lastLocale = currentLocale;
     const snapshot = computeSnapshot(store, selection);
     if (canUseDom && doc !== undefined && root !== undefined) {
       clearListeners();
-      renderCardsDom(doc, root, snapshot, addClick, onAction);
+      renderCardsDom(doc, root, snapshot, t, addClick, onAction);
     } else {
       clearListeners();
-      el.innerHTML = buildFallbackHtml(snapshot);
+      el.innerHTML = buildFallbackHtml(snapshot, t);
     }
   };
 
@@ -1051,6 +1637,7 @@ function mountInspectorExtrasPanel(
   };
 
   const serviceTick = signal(0);
+  const i18nTick = signal(0);
   const serviceOffs: Disposer[] = [
     api.ctx.onServiceChange(WorkbenchServiceKey, () => {
       if (!disposed) serviceTick(serviceTick.peek() + 1);
@@ -1058,11 +1645,17 @@ function mountInspectorExtrasPanel(
     api.ctx.onServiceChange(DocStoreKey, () => {
       if (!disposed) serviceTick(serviceTick.peek() + 1);
     }),
+    api.ctx.onServiceChange(I18nRegistryKey, () => {
+      if (!disposed) i18nTick(i18nTick.peek() + 1);
+    }),
   ];
 
   const stopEffect = effect(() => {
     if (disposed) return;
     serviceTick();
+    i18nTick();
+    const i18n = api.ctx.getService(I18nRegistryKey);
+    currentLocale = i18n?.locale() ?? 'en-US';
     const workbench = api.ctx.getService(WorkbenchServiceKey);
     const directStore = api.ctx.getService(DocStoreKey);
     let store: DocStore | undefined;
@@ -1124,10 +1717,14 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
     id: '@typetree/plugin-inspector-extras',
     version: '2.0.0-alpha.0',
     activate(api: ExtensionAPI): void {
+      if (api.ctx.getService(I18nRegistryKey) !== undefined) {
+        api.registerI18n('en-US', INSPECTOR_EXTRAS_I18N_EN);
+        api.registerI18n('zh-CN', INSPECTOR_EXTRAS_I18N_ZH);
+      }
+
       for (const transform of [
-        inspectorExtrasBase64DecodeTransform,
-        inspectorExtrasBase64EncodeTransform,
-        inspectorExtrasTimestampToggleTransform,
+        ...ALL_INSPECTOR_EXTRAS_TRANSFORMS,
+        ...INSPECTOR_EXTRAS_STRING_TRANSFORMS,
       ]) {
         api.registerTransform(transform);
       }
@@ -1171,21 +1768,222 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
             'Converted timestamp value',
           ),
       });
+      api.registerCommand({
+        id: 'inspectorExtras.uppercase',
+        titleKey: 'inspectorExtras.command.uppercase',
+        category: 'Inspector',
+        execute: (cmdCtx: CommandContext) =>
+          executeTransformCommand(
+            api,
+            cmdCtx,
+            inspectorExtrasUppercaseTransform,
+            'inspectorExtras.notify.transformedUppercase',
+            'Converted string to UPPERCASE',
+          ),
+      });
+      api.registerCommand({
+        id: 'inspectorExtras.lowercase',
+        titleKey: 'inspectorExtras.command.lowercase',
+        category: 'Inspector',
+        execute: (cmdCtx: CommandContext) =>
+          executeTransformCommand(
+            api,
+            cmdCtx,
+            inspectorExtrasLowercaseTransform,
+            'inspectorExtras.notify.transformedLowercase',
+            'Converted string to lowercase',
+          ),
+      });
+      api.registerCommand({
+        id: 'inspectorExtras.trimWhitespace',
+        titleKey: 'inspectorExtras.command.trimWhitespace',
+        category: 'Inspector',
+        execute: (cmdCtx: CommandContext) =>
+          executeTransformCommand(
+            api,
+            cmdCtx,
+            inspectorExtrasTrimTransform,
+            'inspectorExtras.notify.trimmedWhitespace',
+            'Trimmed string whitespace',
+          ),
+      });
+      api.registerCommand({
+        id: 'inspectorExtras.copyNodeJson',
+        titleKey: 'inspectorExtras.command.copyNodeJson',
+        category: 'Inspector',
+        execute: (cmdCtx: CommandContext) =>
+          executeCopyNodeJsonCommand(api, cmdCtx),
+      });
 
-      if (api.ctx.getService(I18nRegistryKey) !== undefined) {
-        api.registerI18n('en-US', INSPECTOR_EXTRAS_I18N_EN);
-        api.registerI18n('zh-CN', INSPECTOR_EXTRAS_I18N_ZH);
+      const title = translate(
+        api,
+        'inspectorExtras.panel.title',
+        'Inspector Extras',
+      );
+      const mount = (el: ExtensionHostElement): Disposer =>
+        mountInspectorExtrasPanel(api, el);
+      if (typeof api.registerView === 'function') {
+        api.registerView({
+          id: 'inspector-extras.tools',
+          containerId: 'inspector',
+          title,
+          icon: 'sparkles',
+          order: 20,
+          collapsible: true,
+          defaultCollapsed: false,
+          keepAlive: true,
+          mount,
+        });
+      } else if (typeof api.registerSidebarPanel === 'function') {
+        api.registerSidebarPanel({
+          id: 'inspector-extras.tools',
+          title,
+          icon: 'sparkles',
+          order: 20,
+          mount,
+        });
       }
 
-      const panel: ExtensionSidebarPanel = {
-        id: 'inspector-extras',
-        title: 'Value Decoders',
-        icon: 'sparkles',
-        order: 40,
-        mount: (el: ExtensionHostElement): Disposer =>
-          mountInspectorExtrasPanel(api, el),
-      };
-      api.registerSidebarPanel(panel);
+      if (typeof api.registerMenuItem === 'function') {
+        api.registerMenuItem({
+          id: 'inspector-extras.transform.uppercase',
+          location: 'editor/context',
+          group: '5_plugin_transform',
+          order: 10,
+          icon: 'sparkles',
+          label: () =>
+            translate(
+              api,
+              'inspectorExtras.menu.uppercase',
+              'Transform → UPPERCASE',
+            ),
+          when: (ctx) =>
+            menuTransformCanApply(api, ctx, inspectorExtrasUppercaseTransform),
+          run: (ctx) =>
+            runMenuTransform(
+              api,
+              ctx,
+              inspectorExtrasUppercaseTransform,
+              'inspectorExtras.notify.transformedUppercase',
+              'Converted string to UPPERCASE',
+            ),
+        });
+        api.registerMenuItem({
+          id: 'inspector-extras.transform.lowercase',
+          location: 'editor/context',
+          group: '5_plugin_transform',
+          order: 20,
+          icon: 'sparkles',
+          label: () =>
+            translate(
+              api,
+              'inspectorExtras.menu.lowercase',
+              'Transform → lowercase',
+            ),
+          when: (ctx) =>
+            menuTransformCanApply(api, ctx, inspectorExtrasLowercaseTransform),
+          run: (ctx) =>
+            runMenuTransform(
+              api,
+              ctx,
+              inspectorExtrasLowercaseTransform,
+              'inspectorExtras.notify.transformedLowercase',
+              'Converted string to lowercase',
+            ),
+        });
+        api.registerMenuItem({
+          id: 'inspector-extras.transform.trim',
+          location: 'editor/context',
+          group: '5_plugin_transform',
+          order: 30,
+          icon: 'sparkles',
+          label: () =>
+            translate(
+              api,
+              'inspectorExtras.menu.trim',
+              'Transform → Trim Whitespace',
+            ),
+          when: (ctx) =>
+            menuTransformCanApply(api, ctx, inspectorExtrasTrimTransform),
+          run: (ctx) =>
+            runMenuTransform(
+              api,
+              ctx,
+              inspectorExtrasTrimTransform,
+              'inspectorExtras.notify.trimmedWhitespace',
+              'Trimmed string whitespace',
+            ),
+        });
+        api.registerMenuItem({
+          id: 'inspector-extras.decodeBase64',
+          location: 'editor/context',
+          group: '5_plugin_transform',
+          order: 35,
+          icon: 'sparkles',
+          label: () =>
+            translate(
+              api,
+              'inspectorExtras.menu.decodeBase64',
+              'Decode Base64',
+            ),
+          when: (ctx) =>
+            menuTransformCanApply(
+              api,
+              ctx,
+              inspectorExtrasBase64DecodeTransform,
+            ),
+          run: (ctx) =>
+            runMenuTransform(
+              api,
+              ctx,
+              inspectorExtrasBase64DecodeTransform,
+              'inspectorExtras.notify.decodedBase64',
+              'Decoded Base64 value',
+            ),
+        });
+        api.registerMenuItem({
+          id: 'inspector-extras.toggleTimestamp',
+          location: 'editor/context',
+          group: '5_plugin_transform',
+          order: 36,
+          icon: 'clock',
+          label: () =>
+            translate(
+              api,
+              'inspectorExtras.menu.toggleTimestamp',
+              'Toggle Timestamp',
+            ),
+          when: (ctx) =>
+            menuTransformCanApply(
+              api,
+              ctx,
+              inspectorExtrasTimestampToggleTransform,
+            ),
+          run: (ctx) =>
+            runMenuTransform(
+              api,
+              ctx,
+              inspectorExtrasTimestampToggleTransform,
+              'inspectorExtras.notify.toggledTimestamp',
+              'Converted timestamp value',
+            ),
+        });
+        api.registerMenuItem({
+          id: 'inspector-extras.copyNodeJson',
+          location: 'editor/context',
+          group: '5_plugin_transform',
+          order: 40,
+          icon: 'copy',
+          label: () =>
+            translate(
+              api,
+              'inspectorExtras.menu.copyNodeJson',
+              'Copy Node as JSON',
+            ),
+          when: (ctx) => menuCanCopyNodeJson(api, ctx),
+          run: (ctx) => runMenuCopyNodeJson(api, ctx),
+        });
+      }
     },
   });
 }

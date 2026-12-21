@@ -2,23 +2,34 @@
   import { mount, unmount, untrack } from 'svelte';
   import { FocusLayer } from '@typetree/core';
   import type { Disposer } from '@typetree/kernel';
+  import { BUILTIN_SCHEMA_CATALOG } from '@typetree/plugin-json';
   import {
-    BUILTIN_SCHEMA_CATALOG,
-    type JsonLensMode,
-  } from '@typetree/plugin-json';
-  import {
-    DiffModal,
+    MenuBar,
+    MenuSurface,
+    TimelinePanel,
     Workbench,
     createThemeService,
     fromSignal,
     isEditableEventTarget,
     renderIconSvg,
+    type ActivityBarUtilityAction,
+    type AnchorRect,
+    type FileMenuAction,
+    type MenuBarEntry,
+    type ResolvedMenuEntry,
     type ThemeService,
+    type TimelineItemView,
+    type WorkbenchTabPreset,
+    type WorkbenchTabView,
   } from '@typetree/ui-shell';
   import {
+    ExplorerEditorsView,
+    ExplorerSamplesView,
+    ExtensionsSidebarView,
     FindReplaceBar,
     JsTransformModal,
     NodeInspectorPanel,
+    OutputPanel,
     PluginManagerModal,
     ProblemsPanel,
     RenameColumnModal,
@@ -57,6 +68,7 @@
   const frameMs = fromSignal(wb.frameMs);
   const locale = fromSignal(wb.locale);
   const timeline = fromSignal(wb.timeline);
+  const outputLog = fromSignal(wb.outputLog);
   const diagnostics = fromSignal(wb.diagnostics);
   const selectedPath = fromSignal(wb.selectedPath);
   const selectionSummary = fromSignal(wb.selectionSummary);
@@ -69,7 +81,9 @@
   const breadcrumbs = fromSignal(wb.breadcrumbs);
   const drillLabel = fromSignal(wb.drillLabel);
   const activeContainerId = fromSignal(wb.activeContainerId);
+  const availableContainerLenses = fromSignal(wb.availableContainerLenses);
   const activeContainerLensMode = fromSignal(wb.activeContainerLensMode);
+  const bottomPanelOpen = fromSignal(wb.ui.bottomPanelOpen);
   const activeTableInfo = fromSignal(wb.activeTableInfo);
   const zoomPercent = fromSignal(wb.zoomPercent);
   const settings = fromSignal(wb.settings);
@@ -97,9 +111,6 @@
   const selectedNodeVariants = fromSignal(wb.selectedNodeVariants);
 
   // Modals signals
-  const diffModalOpen = fromSignal(wb.diffModalOpen);
-  const diffBaselineText = fromSignal(wb.diffBaselineText);
-  const diffCurrentText = fromSignal(wb.diffCurrentText);
   const settingsModalOpen = fromSignal(wb.settingsModalOpen);
   const pluginManagerModalOpen = fromSignal(wb.pluginManagerModalOpen);
   const jsTransformModalOpen = fromSignal(wb.jsTransformModalOpen);
@@ -115,6 +126,9 @@
   const pluginLoading = fromSignal(wb.pluginManager.loading);
 
   let dropOverlayActive = $state(false);
+  let headerOverflowOpen = $state(false);
+  let headerOverflowAnchor = $state<AnchorRect | null>(null);
+  let headerOverflowBtnEl: HTMLButtonElement | undefined = $state();
 
   const isEn = $derived(locale().toLowerCase().startsWith('en'));
   const activePluginCount = $derived(
@@ -171,16 +185,146 @@
     },
   );
 
-  const containerLensOptions: readonly {
-    readonly id: JsonLensMode;
-    readonly label: string;
-    readonly labelZh: string;
-  }[] = [
-    { id: 'auto', label: 'Auto', labelZh: '自动' },
-    { id: 'block', label: 'Block', labelZh: '块' },
-    { id: 'table', label: 'Table', labelZh: '表格' },
-    { id: 'matrix', label: 'Matrix', labelZh: '矩阵' },
-  ];
+  const menuBarEntries = $derived.by(
+    (): readonly MenuBarEntry[] => {
+      locale();
+      return [
+        {
+          id: 'file',
+          label: isEn ? 'File' : '文件',
+          location: 'menubar/file',
+          mnemonic: 'f',
+        },
+        {
+          id: 'edit',
+          label: isEn ? 'Edit' : '编辑',
+          location: 'menubar/edit',
+          mnemonic: 'e',
+        },
+        {
+          id: 'view',
+          label: isEn ? 'View' : '视图',
+          location: 'menubar/view',
+          mnemonic: 'v',
+        },
+        {
+          id: 'transform',
+          label: isEn ? 'Transform' : '变换',
+          location: 'menubar/transform',
+          mnemonic: 't',
+        },
+        {
+          id: 'help',
+          label: isEn ? 'Help' : '帮助',
+          location: 'menubar/help',
+          mnemonic: 'h',
+        },
+      ];
+    },
+  );
+
+  const activityBarBottomActions = $derived.by(
+    (): readonly ActivityBarUtilityAction[] => {
+      const diags = diagnostics();
+      const diagCount = diags.length;
+      const hasErr = diags.some((d) => d.severity === 'error');
+      return [
+        {
+          id: 'toggle-bottom-panel',
+          title: isEn
+            ? 'Toggle bottom panel (Ctrl+J)'
+            : '切换底部面板 (Ctrl+J)',
+          icon: 'panel-bottom',
+          active: bottomPanelOpen(),
+          ...(diagCount > 0
+            ? {
+                badge: {
+                  count: diagCount,
+                  tone: hasErr ? 'error' : 'warning',
+                },
+              }
+            : {}),
+          onClick: () => wb.ui.toggleBottomPanel(),
+        },
+        {
+          id: 'open-settings',
+          title: isEn ? 'Settings (Ctrl+,)' : '设置 (Ctrl+,)',
+          icon: 'settings',
+          active: settingsModalOpen(),
+          onClick: () => wb.openSettingsModal(),
+        },
+      ];
+    },
+  );
+
+  const headerOverflowEntries = $derived.by(
+    (): readonly ResolvedMenuEntry[] => [
+      {
+        kind: 'item',
+        id: 'overflow.jsTransform',
+        group: '1_transform',
+        order: 10,
+        label: isEn ? 'JS Transform' : 'JS 变换',
+        shortcut: 'Ctrl+Shift+T',
+        icon: 'sparkles',
+        disabled: false,
+        danger: false,
+        run: () => wb.openJsTransformModal(),
+      },
+      {
+        kind: 'item',
+        id: 'overflow.diff',
+        group: '1_transform',
+        order: 20,
+        label: isEn ? 'Dirty-Span Diff' : '最小差异对比',
+        shortcut: 'Ctrl+Shift+D',
+        icon: 'diff',
+        disabled: false,
+        danger: false,
+        run: () => wb.openDiffModal(),
+      },
+      { kind: 'separator', id: 'overflow.sep.tools' },
+      {
+        kind: 'item',
+        id: 'overflow.plugins',
+        group: '2_tools',
+        order: 10,
+        label: isEn ? 'Plugins' : '插件',
+        shortcut: 'Ctrl+Shift+X',
+        icon: 'plug',
+        ...(activePluginCount > 0
+          ? { detail: String(activePluginCount) }
+          : {}),
+        disabled: false,
+        danger: false,
+        run: () => wb.openPluginManagerModal(),
+      },
+      {
+        kind: 'item',
+        id: 'overflow.settings',
+        group: '2_tools',
+        order: 20,
+        label: isEn ? 'Settings' : '设置',
+        shortcut: 'Ctrl+,',
+        icon: 'settings',
+        disabled: false,
+        danger: false,
+        run: () => wb.openSettingsModal(),
+      },
+      {
+        kind: 'item',
+        id: 'overflow.shortcuts',
+        group: '2_tools',
+        order: 30,
+        label: isEn ? 'Keyboard Shortcuts' : '键盘快捷键',
+        shortcut: '?',
+        icon: 'keyboard',
+        disabled: false,
+        danger: false,
+        run: () => wb.openShortcutsModal(),
+      },
+    ],
+  );
 
   // Reactive $state props proxies for Svelte 5 mounted subtrees (InspectorDock & Viewport FindReplaceBar)
   const inspectorPanelProps = $state<{
@@ -303,6 +447,77 @@
     onClose: () => wb.closeSearch(),
   });
 
+  // Reactive $state props proxies for built-in Workbench views
+  const explorerEditorsProps = $state<{
+    tabs: readonly WorkbenchTabView[];
+    locale: string;
+    onSelectTab: (tabId: string) => void;
+    onCloseTab: (tabId: string) => void;
+    onNewTab: () => void;
+  }>({
+    tabs: [],
+    locale: 'zh-CN',
+    onSelectTab: (tabId) => wb.selectTab(tabId),
+    onCloseTab: (tabId) => wb.closeTab(tabId),
+    onNewTab: () => wb.newTab(),
+  });
+
+  const explorerSamplesProps = $state<{
+    presets: readonly WorkbenchTabPreset[];
+    fileActions: readonly FileMenuAction[];
+    locale: string;
+    onSelectPreset: (presetId: string) => void;
+  }>({
+    presets: [],
+    fileActions: [],
+    locale: 'zh-CN',
+    onSelectPreset: (presetId) => wb.openPresetInTab(presetId),
+  });
+
+  const timelinePanelProps = $state<{
+    items: readonly TimelineItemView[];
+    emptyText: string;
+    onJump: (rev: number, isRedo: boolean, steps: number) => void;
+  }>({
+    items: [],
+    emptyText: '',
+    onJump: (rev, isRedo, steps) => wb.jumpHistory(rev, isRedo, steps),
+  });
+
+  const extensionsSidebarProps = $state<{
+    plugins: ReturnType<typeof installedPlugins>;
+    indexes: ReturnType<typeof pluginIndexes>;
+    loading: boolean;
+    safeMode: boolean;
+    locale: string;
+    onInstallIndexEntry: (indexUrl: string, pluginId: string) => Promise<void>;
+    onEnable: (id: string) => Promise<void>;
+    onDisable: (id: string) => Promise<void>;
+    onUninstall: (id: string) => Promise<void>;
+    onOpenManager: () => void;
+  }>({
+    plugins: [],
+    indexes: [],
+    loading: false,
+    safeMode: false,
+    locale: 'zh-CN',
+    onInstallIndexEntry: handleInstallIndexEntry,
+    onEnable: handleEnablePlugin,
+    onDisable: handleDisablePlugin,
+    onUninstall: handleUninstallPlugin,
+    onOpenManager: () => wb.openPluginManagerModal(),
+  });
+
+  const outputPanelProps = $state<{
+    entries: ReturnType<typeof outputLog>;
+    locale: string;
+    onClear: () => void;
+  }>({
+    entries: [],
+    locale: 'zh-CN',
+    onClear: () => wb.clearOutputLog(),
+  });
+
   // Keep mounted component props synchronized with workbench signals
   $effect(() => {
     inspectorPanelProps.node = selectedNodeStats();
@@ -333,8 +548,77 @@
     findBarProps.locale = locale();
   });
 
-  // Stable mount callbacks so InspectorDock never remounts when badges update
-  function mountInspectorTab(el: HTMLElement): Disposer {
+  $effect(() => {
+    explorerEditorsProps.tabs = tabs();
+    explorerEditorsProps.locale = locale();
+  });
+
+  $effect(() => {
+    explorerSamplesProps.presets = tabPresets();
+    explorerSamplesProps.fileActions = fileActions;
+    explorerSamplesProps.locale = locale();
+  });
+
+  $effect(() => {
+    timelinePanelProps.items = timeline();
+    timelinePanelProps.emptyText = timelineEmptyText;
+  });
+
+  $effect(() => {
+    extensionsSidebarProps.plugins = installedPlugins();
+    extensionsSidebarProps.indexes = pluginIndexes();
+    extensionsSidebarProps.loading = pluginLoading();
+    extensionsSidebarProps.safeMode = pluginSafeMode();
+    extensionsSidebarProps.locale = locale();
+  });
+
+  $effect(() => {
+    outputPanelProps.entries = outputLog();
+    outputPanelProps.locale = locale();
+  });
+
+  // Built-in view mounters (Svelte 5 mount with reactive $state props)
+  function mountExplorerEditors(el: HTMLElement): Disposer {
+    const instance = mount(ExplorerEditorsView, {
+      target: el,
+      props: explorerEditorsProps,
+    });
+    return () => {
+      void unmount(instance);
+    };
+  }
+
+  function mountExplorerSamples(el: HTMLElement): Disposer {
+    const instance = mount(ExplorerSamplesView, {
+      target: el,
+      props: explorerSamplesProps,
+    });
+    return () => {
+      void unmount(instance);
+    };
+  }
+
+  function mountTimelinePanel(el: HTMLElement): Disposer {
+    const instance = mount(TimelinePanel, {
+      target: el,
+      props: timelinePanelProps,
+    });
+    return () => {
+      void unmount(instance);
+    };
+  }
+
+  function mountExtensionsSidebar(el: HTMLElement): Disposer {
+    const instance = mount(ExtensionsSidebarView, {
+      target: el,
+      props: extensionsSidebarProps,
+    });
+    return () => {
+      void unmount(instance);
+    };
+  }
+
+  function mountInspectorNode(el: HTMLElement): Disposer {
     const instance = mount(NodeInspectorPanel, {
       target: el,
       props: inspectorPanelProps,
@@ -344,7 +628,7 @@
     };
   }
 
-  function mountProblemsTab(el: HTMLElement): Disposer {
+  function mountProblems(el: HTMLElement): Disposer {
     const instance = mount(ProblemsPanel, {
       target: el,
       props: problemsPanelProps,
@@ -354,75 +638,55 @@
     };
   }
 
-  // Register Right InspectorDock tabs cleanly (register new BEFORE disposing old so active tab never flickers or remounts)
-  let prevInspectorTabDispose: Disposer | null = null;
-  let prevProblemsTabDispose: Disposer | null = null;
-
-  $effect(() => {
-    const titleInspector = isEn ? 'Inspector' : '检查器';
-    const nextDispose = wb.ui.registerInspectorTab({
-      id: 'inspector',
-      title: titleInspector,
-      icon: 'code',
-      order: 10,
-      mount: mountInspectorTab,
+  function mountOutput(el: HTMLElement): Disposer {
+    const instance = mount(OutputPanel, {
+      target: el,
+      props: outputPanelProps,
     });
-    const oldDispose = prevInspectorTabDispose;
-    prevInspectorTabDispose = nextDispose;
-    oldDispose?.();
-  });
-
-  $effect(() => {
-    const titleProblems = isEn ? 'Problems' : '问题';
-    const diags = diagnostics();
-    const diagCount = diags.length;
-    const hasErrors = diags.some((d) => d.severity === 'error');
-    const nextDispose = wb.ui.registerInspectorTab({
-      id: 'problems',
-      title: titleProblems,
-      icon: 'alert',
-      order: 20,
-      badge: diagCount > 0 ? String(diagCount) : undefined,
-      badgeHue: diagCount > 0 ? (hasErrors ? 'red' : 'amber') : undefined,
-      mount: mountProblemsTab,
-    });
-    const oldDispose = prevProblemsTabDispose;
-    prevProblemsTabDispose = nextDispose;
-    oldDispose?.();
-  });
-
-  $effect(() => {
     return () => {
-      prevInspectorTabDispose?.();
-      prevInspectorTabDispose = null;
-      prevProblemsTabDispose?.();
-      prevProblemsTabDispose = null;
+      void unmount(instance);
     };
-  });
+  }
 
-  // Open right InspectorDock by default on wide desktop screens
-  $effect(() => {
-    if (typeof window !== 'undefined' && window.innerWidth >= 1120) {
-      wb.ui.setInspectorOpen(true);
-    }
+  // Register built-in view bindings synchronously before <Workbench> renders
+  wb.setBuiltinViewBinding('explorer.editors', {
+    mount: mountExplorerEditors,
   });
-
-  // DiffModal FocusStack registration (Escape closes cleanly)
-  $effect(() => {
-    if (!diffModalOpen()) return;
-    const pop = wb.focusStack.push({
-      id: 'json-workbench:diff-modal',
-      layer: FocusLayer.Modal,
-      onKey: (ev) => {
-        if (ev.key === 'Escape') {
-          wb.closeDiffModal();
-          return true;
-        }
-        return false;
-      },
-      onCancel: () => wb.closeDiffModal(),
-    });
-    return () => pop();
+  wb.setBuiltinViewBinding('explorer.samples', {
+    mount: mountExplorerSamples,
+  });
+  wb.setBuiltinViewBinding('history.timeline', {
+    mount: mountTimelinePanel,
+  });
+  wb.setBuiltinViewBinding('extensions.list', {
+    mount: mountExtensionsSidebar,
+  });
+  wb.setBuiltinViewBinding('inspector.node', {
+    mount: mountInspectorNode,
+  });
+  wb.setBuiltinViewBinding('problems', {
+    mount: mountProblems,
+    badge: () => {
+      const list = diagnostics();
+      if (list.length === 0) return undefined;
+      const hasErr = list.some((d) => d.severity === 'error');
+      return { count: list.length, tone: hasErr ? 'error' : 'warning' };
+    },
+  });
+  wb.setBuiltinViewBinding('output', {
+    mount: mountOutput,
+    badge: () => {
+      const list = outputLog();
+      const errCount = list.filter((e) => e.level === 'error').length;
+      if (errCount > 0) return { count: errCount, tone: 'error' };
+      return list.length > 0
+        ? { count: list.length, tone: 'neutral' }
+        : undefined;
+    },
+  });
+  wb.setBuiltinContainerBadge('extensions', () => {
+    const count = installedPlugins().length;
+    return count > 0 ? { count, tone: 'accent' } : undefined;
   });
 
   // Full-window Drag-and-Drop file import
@@ -452,6 +716,13 @@
         ev.preventDefault();
         if (wb.settingsModalOpen.peek()) wb.closeSettingsModal();
         else wb.openSettingsModal();
+        return;
+      }
+
+      if (mod && !ev.shiftKey && !ev.altKey && key === 'b') {
+        if (isEditableEventTarget(ev)) return;
+        ev.preventDefault();
+        wb.ui.toggleSidebar();
         return;
       }
 
@@ -504,9 +775,23 @@
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
-  // Dispose workbench on unmount
+  // Dispose workbench and clear built-in view bindings on unmount
   $effect(() => {
-    return () => wb.dispose();
+    return () => {
+      for (const viewId of [
+        'explorer.editors',
+        'explorer.samples',
+        'history.timeline',
+        'extensions.list',
+        'inspector.node',
+        'problems',
+        'output',
+      ]) {
+        wb.setBuiltinViewBinding(viewId, null);
+      }
+      wb.setBuiltinContainerBadge('extensions', null);
+      wb.dispose();
+    };
   });
 
   function mountViewport(host: HTMLElement): Disposer {
@@ -525,10 +810,59 @@
     };
   }
 
+  function getMenuContext(): Record<string, unknown> {
+    const currentStore = wb.store.peek();
+    const sel = currentStore.selection.peek();
+    const tbl = wb.activeTableInfo.peek();
+    let nodeId = currentStore.reader.rootId;
+    if (sel?.type === 'nodes') nodeId = sel.focusId;
+    else if (sel?.type === 'cells') {
+      nodeId = sel.focus.cellNodeId ?? sel.focus.rowId;
+    } else if (sel?.type === 'text') nodeId = sel.nodeId;
+    else if (sel?.type === 'slot') nodeId = sel.parentId;
+    return {
+      store: currentStore,
+      reader: currentStore.reader,
+      selection: sel,
+      nodeId,
+      ...(tbl !== null ? { tableId: tbl.tableId } : {}),
+    };
+  }
+
+  function toggleHeaderOverflow(): void {
+    if (headerOverflowOpen) {
+      headerOverflowOpen = false;
+      return;
+    }
+    const btn = headerOverflowBtnEl;
+    if (btn === undefined) return;
+    const rect = btn.getBoundingClientRect();
+    headerOverflowAnchor = {
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    headerOverflowOpen = true;
+  }
+
+  function closeHeaderOverflow(): void {
+    headerOverflowOpen = false;
+  }
+
   function handleDiagnosticStatusClick(): void {
-    wb.ui.setInspectorActiveTab('problems');
-    wb.ui.setInspectorOpen(true);
-    wb.jumpToFirstDiagnostic();
+    if (
+      wb.ui.bottomPanelOpen.peek() &&
+      wb.ui.activeBottomViewId.peek() === 'problems' &&
+      wb.diagnostics.peek().length === 0
+    ) {
+      wb.ui.setBottomPanelOpen(false);
+      return;
+    }
+    wb.ui.revealView('problems');
+    if (wb.diagnostics.peek().length > 0) {
+      wb.jumpToFirstDiagnostic();
+    }
   }
 
   function handleCopyBreadcrumbPath(): void {
@@ -639,14 +973,41 @@
     onOpenCommander={(anchor) => wb.openCommandPalette(anchor)}
     onDiagnosticClick={handleDiagnosticStatusClick}
     onToggleLocale={() => wb.toggleLocale()}
+    pluginContext={wb.kernelCtx}
+    menuContext={getMenuContext}
+    {activityBarBottomActions}
+    onCloseOtherTabs={(id) => wb.closeOtherTabs(id)}
+    onCloseAllTabs={() => wb.closeAllTabs()}
+    onDuplicateTab={(id) => wb.duplicateTab(id)}
+    onCopyTabPath={(id) => wb.copyTabPath(id)}
   >
-    {#snippet headerLeftActions()}
-      <div class="tt-wb-seg" role="group" aria-label={isEn ? 'View mode' : '视图模式'}>
+    {#snippet menubar()}
+      <span class="tt-brand-mark" title="TypeTree">
+        <span class="tt-brand-glyph" aria-hidden="true">
+          {@html renderIconSvg('blocks', 12)}
+        </span>
+        <span class="tt-brand-name">TypeTree</span>
+      </span>
+      <MenuBar
+        menus={menuBarEntries}
+        registry={wb.ui.menuRegistry}
+        context={getMenuContext}
+        focusStack={wb.focusStack}
+      />
+    {/snippet}
+
+    {#snippet headerRightActions()}
+      <div
+        class="tt-wb-seg"
+        role="group"
+        aria-label={isEn ? 'View mode' : '视图模式'}
+      >
         {#each viewTabs as tab (tab.id)}
           <button
             type="button"
-            class={`tt-wb-btn${viewMode() === tab.id ? ' is-active' : ''}`}
+            class={`tt-wb-seg-btn${viewMode() === tab.id ? ' is-active' : ''}`}
             aria-pressed={viewMode() === tab.id}
+            title={tab.label}
             onclick={() => wb.setViewMode(tab.id)}
           >
             <span class="tt-wb-btn-icon" aria-hidden="true">
@@ -663,6 +1024,7 @@
         type="button"
         class="tt-wb-btn tt-wb-btn--icon"
         title={undoTitle}
+        aria-label={undoTitle}
         disabled={!canUndo}
         onclick={() => wb.jumpHistory(rev(), false, 1)}
       >
@@ -672,77 +1034,50 @@
         type="button"
         class="tt-wb-btn tt-wb-btn--icon"
         title={redoTitle}
+        aria-label={redoTitle}
         disabled={!canRedo}
         onclick={() => wb.jumpHistory(rev(), true, 1)}
       >
         {@html renderIconSvg('arrow-forward', 12)}
       </button>
-    {/snippet}
-
-    {#snippet headerRightActions()}
       <button
         type="button"
-        class={`tt-wb-btn${searchOpen() ? ' is-active' : ''}`}
-        title={isEn ? 'Find & Replace (Ctrl+F / Ctrl+H)' : '查找替换 (Ctrl+F / Ctrl+H)'}
+        class={`tt-wb-btn tt-wb-btn--icon${searchOpen() ? ' is-active' : ''}`}
+        title={isEn
+          ? 'Find & Replace (Ctrl+F / Ctrl+H)'
+          : '查找替换 (Ctrl+F / Ctrl+H)'}
+        aria-label={isEn ? 'Find' : '搜索'}
+        aria-pressed={searchOpen()}
         onclick={() => (searchOpen() ? wb.closeSearch() : wb.openSearch())}
       >
         <span class="tt-wb-btn-icon" aria-hidden="true">
           {@html renderIconSvg('search', 12)}
         </span>
-        <span>{isEn ? 'Find' : '搜索'}</span>
       </button>
       <button
         type="button"
-        class={`tt-wb-btn${jsTransformModalOpen() ? ' is-active' : ''}`}
-        title={isEn ? 'JS Transform (Ctrl+Shift+T)' : 'JS 变换 (Ctrl+Shift+T)'}
-        onclick={() => wb.openJsTransformModal()}
-      >
-        <span>JS</span>
-      </button>
-      <button
-        type="button"
-        class={`tt-wb-btn${diffModalOpen() ? ' is-active' : ''}${dirty() ? ' is-dirty' : ''}`}
-        title={isEn ? 'Dirty-Span Diff (Ctrl+Shift+D)' : '最小差异预览 (Ctrl+Shift+D)'}
-        onclick={() => wb.openDiffModal()}
-      >
-        <span class="tt-wb-btn-icon" aria-hidden="true">
-          {@html renderIconSvg('diff', 12)}
-        </span>
-        <span>{isEn ? 'Diff' : '差异'}</span>
-      </button>
-      <button
-        type="button"
-        class={`tt-wb-btn${pluginManagerModalOpen() ? ' is-active' : ''}`}
-        title={isEn ? 'Plugin Manager (Ctrl+Shift+X)' : '插件管理 (Ctrl+Shift+X)'}
-        onclick={() => wb.openPluginManagerModal()}
-      >
-        <span class="tt-wb-btn-icon" aria-hidden="true">
-          {@html renderIconSvg('plug', 12)}
-        </span>
-        <span>{isEn ? 'Plugins' : '插件'}</span>
-        {#if activePluginCount > 0}
-          <span class="tt-wb-count">{activePluginCount}</span>
-        {/if}
-      </button>
-      <button
-        type="button"
-        class={`tt-wb-btn tt-wb-btn--icon${settingsModalOpen() ? ' is-active' : ''}`}
-        title={isEn ? 'Settings (Ctrl+,)' : '设置 (Ctrl+,)'}
-        aria-label={isEn ? 'Settings' : '设置'}
-        onclick={() => wb.openSettingsModal()}
-      >
-        {@html renderIconSvg('settings', 12)}
-      </button>
-      <button
-        type="button"
-        class="tt-wb-btn"
+        class={`tt-wb-btn tt-wb-btn--icon${dirty() ? ' is-dirty' : ''}`}
         title={isEn ? 'Save (Ctrl+S)' : '保存 (Ctrl+S)'}
+        aria-label={isEn ? 'Save' : '保存'}
         onclick={() => void wb.saveFile(false)}
       >
         <span class="tt-wb-btn-icon" aria-hidden="true">
           {@html renderIconSvg('save', 12)}
         </span>
-        <span>{isEn ? 'Save' : '保存'}</span>
+      </button>
+      <button
+        type="button"
+        class={`tt-wb-btn tt-wb-btn--icon${headerOverflowOpen ? ' is-active' : ''}`}
+        title={isEn ? 'More actions' : '更多操作'}
+        aria-label={isEn ? 'More actions' : '更多操作'}
+        aria-haspopup="menu"
+        aria-expanded={headerOverflowOpen}
+        bind:this={headerOverflowBtnEl}
+        onclick={toggleHeaderOverflow}
+      >
+        <span class="tt-wb-btn-icon" aria-hidden="true">
+          {@html renderIconSvg('ellipsis', 12)}
+        </span>
       </button>
     {/snippet}
 
@@ -753,14 +1088,18 @@
           role="group"
           aria-label={isEn ? 'Container lens' : '容器视图'}
         >
-          {#each containerLensOptions as opt (opt.id)}
+          {#each availableContainerLenses() as opt (opt.id)}
             <button
               type="button"
               class={`tt-bc-lens-btn${activeContainerLensMode() === opt.id ? ' is-active' : ''}`}
               aria-pressed={activeContainerLensMode() === opt.id}
+              title={opt.label}
               onclick={() => wb.setSelectedContainerLensMode(opt.id)}
             >
-              {isEn ? opt.label : opt.labelZh}
+              <span class="tt-bc-lens-icon" aria-hidden="true">
+                {@html renderIconSvg(opt.icon, 12)}
+              </span>
+              <span>{opt.label}</span>
             </button>
           {/each}
         </div>
@@ -771,7 +1110,7 @@
         title={isEn ? 'Fold all containers' : '全部折叠'}
         onclick={() => wb.foldAll(1)}
       >
-        {@html renderIconSvg('folder-minus', 11)}
+        {@html renderIconSvg('folder-minus', 12)}
       </button>
       <button
         type="button"
@@ -779,13 +1118,14 @@
         title={isEn ? 'Unfold all containers' : '全部展开'}
         onclick={() => wb.unfoldAll()}
       >
-        {@html renderIconSvg('folder-plus', 11)}
+        {@html renderIconSvg('folder-plus', 12)}
       </button>
     {/snippet}
 
     {#snippet tableToolbar()}
       {#if activeTableInfo() !== null && viewMode() !== 'raw'}
         <TableToolbar
+          tableId={activeTableInfo()!.tableId}
           tableLabel={activeTableInfo()!.tableLabel}
           visibleRows={activeTableInfo()!.visibleRows}
           totalRows={activeTableInfo()!.totalRows}
@@ -794,6 +1134,9 @@
           columns={activeTableInfo()!.columns}
           showSummaryRow={activeTableInfo()!.showSummaryRow}
           portal={wb.ui.portal}
+          menuRegistry={wb.ui.menuRegistry}
+          menuContext={getMenuContext}
+          focusStack={wb.focusStack}
           locale={locale()}
           onFilterChange={(q) => wb.setTableFilter(activeTableInfo()!.tableId, q)}
           onAddRow={() => wb.insertTableRow(activeTableInfo()!.tableId)}
@@ -813,51 +1156,19 @@
     {/snippet}
   </Workbench>
 
-  {#if diffModalOpen()}
-    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-    <div
-      class="tt-diff-backdrop"
-      role="presentation"
-      onclick={(ev) => {
-        if (ev.target === ev.currentTarget) wb.closeDiffModal();
-      }}
-    >
-      <div
-        class="tt-diff-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label={isEn ? 'Dirty-Span Diff' : '最小差异对比'}
-      >
-        <DiffModal
-          before={diffBaselineText()}
-          after={diffCurrentText()}
-          fileName={fileName()}
-          summaryTags={[
-            formatLabel(),
-            dirty()
-              ? isEn
-                ? 'Modified'
-                : '已修改'
-              : isEn
-                ? 'Clean'
-                : '无变更',
-          ]}
-          confirmLabel={isEn ? 'Save' : '保存'}
-          revertLabel={isEn ? 'Revert' : '还原'}
-          cancelLabel={isEn ? 'Close' : '关闭'}
-          onSave={() => {
-            void wb.saveFile(false);
-            wb.closeDiffModal();
-          }}
-          onRevert={() => {
-            wb.revertToBaseline();
-            wb.closeDiffModal();
-          }}
-          onCancel={() => wb.closeDiffModal()}
-        />
-      </div>
-    </div>
-  {/if}
+  <MenuSurface
+    open={headerOverflowOpen}
+    entries={headerOverflowEntries}
+    anchor={headerOverflowAnchor}
+    placement="bottom-end"
+    minWidth={200}
+    context={headerOverflowOpen ? getMenuContext() : undefined}
+    focusStack={wb.focusStack}
+    ignoreElements={[headerOverflowBtnEl]}
+    ariaLabel={isEn ? 'More actions' : '更多操作'}
+    onClose={closeHeaderOverflow}
+    onCloseAll={closeHeaderOverflow}
+  />
 
   <SettingsModal
     open={settingsModalOpen()}
@@ -935,16 +1246,91 @@
     overflow: hidden;
   }
 
+  .tt-json-app :global(.tt-hdr-theme) {
+    display: none;
+  }
+
+  .tt-brand-mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex: 0 0 auto;
+    height: 20px;
+    padding: 0 4px;
+    box-sizing: border-box;
+    color: var(--tt-fg-bright);
+    font-family: var(--tt-font-sans, system-ui, sans-serif);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 20px;
+    white-space: nowrap;
+    user-select: none;
+  }
+
+  .tt-brand-glyph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 12px;
+    width: 12px;
+    height: 12px;
+    color: var(--tt-cursor-accent);
+  }
+
+  .tt-brand-glyph :global(svg) {
+    display: block;
+    width: 12px;
+    height: 12px;
+  }
+
+  .tt-brand-name {
+    line-height: 20px;
+  }
+
   .tt-wb-seg {
     display: inline-flex;
     align-items: center;
     gap: 1px;
+    flex: 0 0 auto;
+    height: 20px;
+    box-sizing: border-box;
     background: var(--tt-border);
     padding: 1px;
-    border-radius: var(--tt-radius);
+    border-radius: var(--tt-radius, 2px);
+  }
+
+  .tt-wb-seg-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 5px;
+    margin: 0;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg);
+    font-family: var(--tt-font-sans, system-ui, sans-serif);
+    font-size: 11px;
+    line-height: 18px;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-wb-seg-btn:hover {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-wb-seg-btn.is-active {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
   }
 
   .tt-wb-sep {
+    flex: 0 0 1px;
     width: 1px;
     height: 14px;
     background: var(--tt-border);
@@ -954,14 +1340,18 @@
   .tt-wb-btn {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 3px;
-    height: 18px;
+    height: 20px;
+    min-width: 20px;
     padding: 0 6px;
+    margin: 0;
+    box-sizing: border-box;
     border: 1px solid transparent;
-    border-radius: var(--tt-radius);
+    border-radius: var(--tt-radius, 2px);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
-    font-family: var(--tt-font-sans);
+    font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: 11px;
     line-height: 1;
     cursor: pointer;
@@ -990,49 +1380,60 @@
   }
 
   .tt-wb-btn--icon {
-    padding: 0 4px;
+    width: 20px;
+    padding: 0;
   }
 
   .tt-wb-btn-icon {
     display: inline-flex;
     align-items: center;
+    justify-content: center;
+    flex: 0 0 12px;
+    width: 12px;
+    height: 12px;
   }
 
-  .tt-wb-count {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 13px;
-    height: 13px;
-    padding: 0 3px;
-    border-radius: var(--tt-radius);
-    background: var(--tt-hue-cyan-bg);
-    border: 1px solid var(--tt-hue-cyan-stroke);
-    color: var(--tt-hue-cyan-fg);
-    font-family: var(--tt-font-mono);
-    font-size: 9px;
-    line-height: 1;
+  .tt-wb-btn-icon :global(svg),
+  .tt-wb-btn--icon :global(svg) {
+    display: block;
+    width: 12px;
+    height: 12px;
+  }
+
+  .tt-wb-seg-btn:focus-visible,
+  .tt-wb-btn:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
   }
 
   .tt-bc-lens-group {
     display: inline-flex;
     align-items: center;
     gap: 1px;
-    padding: 1px;
+    height: 18px;
+    padding: 0;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
     background: var(--tt-border);
-    border-radius: var(--tt-radius);
+    border-radius: var(--tt-radius, 2px);
+    overflow: hidden;
   }
 
   .tt-bc-lens-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
     height: 16px;
     padding: 0 5px;
+    box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius);
+    border-radius: 0;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
-    font-family: var(--tt-font-mono);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 10px;
-    line-height: 1;
+    line-height: 16px;
+    white-space: nowrap;
     cursor: pointer;
     box-shadow: none;
   }
@@ -1047,15 +1448,32 @@
     color: var(--tt-fg-bright);
   }
 
+  .tt-bc-lens-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 12px;
+    width: 12px;
+    height: 12px;
+  }
+
+  .tt-bc-lens-icon :global(svg) {
+    display: block;
+    width: 12px;
+    height: 12px;
+  }
+
   .tt-bc-action-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
     width: 18px;
-    height: 16px;
+    height: 18px;
     padding: 0;
+    margin: 0;
+    box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius);
+    border-radius: var(--tt-radius, 2px);
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     cursor: pointer;
@@ -1068,28 +1486,16 @@
     background: var(--tt-bg-hover);
   }
 
-  .tt-diff-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 640;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px;
-    background: oklch(0 0 0 / 0.56);
-    box-shadow: none;
+  .tt-bc-action-btn :global(svg) {
+    display: block;
+    width: 12px;
+    height: 12px;
   }
 
-  .tt-diff-dialog {
-    width: min(820px, 92vw);
-    max-height: 82vh;
-    display: flex;
-    flex-direction: column;
-    border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius);
-    background: var(--tt-bg-elevated);
-    overflow: hidden;
-    box-shadow: none;
+  .tt-bc-lens-btn:focus-visible,
+  .tt-bc-action-btn:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
   }
 
   .tt-drop-overlay {

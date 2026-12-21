@@ -1,7 +1,20 @@
 <script lang="ts">
-  import { FocusLayer, type FocusKeyEvent, type FocusStack } from '@typetree/core';
-  import type { WorkbenchTabPreset, WorkbenchTabView } from '../contracts.js';
+  import type { FocusStack } from '@typetree/core';
+  import type { ExtensionMenuItemDescriptor } from '@typetree/plugin-sdk';
+  import type {
+    AnchorRect,
+    WorkbenchTabPreset,
+    WorkbenchTabView,
+  } from '../contracts.js';
+  import MenuSurface from '../menus/MenuSurface.svelte';
+  import {
+    resolveMenuEntries,
+    type MenuRegistry,
+    type ResolvedMenuEntry,
+    type ResolvedMenuItem,
+  } from '../menus/menu-registry.js';
   import { renderIconSvg } from '../tokens/icons.js';
+  import { fromSignal } from './signal-bridge.svelte.js';
 
   interface Props {
     tabs: readonly WorkbenchTabView[];
@@ -13,6 +26,14 @@
     onNewTab?: () => void;
     onSelectPreset?: (presetId: string) => void;
     onClickDirty?: (tabId: string) => void;
+    onTabContextMenu?: (tabId: string, ev: MouseEvent) => void;
+    onCloseOtherTabs?: (tabId: string) => void;
+    onCloseAllTabs?: () => void;
+    onDuplicateTab?: (tabId: string) => void;
+    onCopyTabPath?: (tabId: string) => void;
+    tabContextMenuItems?: readonly ExtensionMenuItemDescriptor[];
+    menuRegistry?: MenuRegistry;
+    menuContext?: unknown | (() => unknown);
   }
 
   let {
@@ -25,6 +46,14 @@
     onNewTab,
     onSelectPreset,
     onClickDirty,
+    onTabContextMenu,
+    onCloseOtherTabs,
+    onCloseAllTabs,
+    onDuplicateTab,
+    onCopyTabPath,
+    tabContextMenuItems,
+    menuRegistry,
+    menuContext,
   }: Props = $props();
 
   const isZh = $derived(
@@ -43,15 +72,176 @@
   const newTabLabel = $derived(isZh ? '新建标签页' : 'New tab');
   const presetsLabel = $derived(isZh ? '标签页预设' : 'Tab presets');
   const tabsLabel = $derived(isZh ? '打开的标签页' : 'Open tabs');
+  const tabMenuLabel = $derived(isZh ? '标签页菜单' : 'Tab menu');
   const hasActiveTab = $derived(tabs.some((tab) => tab.isActive));
+
+  function inferPresetIcon(preset: WorkbenchTabPreset): string {
+    const haystack = `${preset.id} ${preset.label} ${preset.detail ?? ''}`.toLowerCase();
+    if (haystack.includes('json') || haystack.includes('object')) {
+      return 'brackets';
+    }
+    if (
+      haystack.includes('array') ||
+      haystack.includes('table') ||
+      haystack.includes('csv')
+    ) {
+      return 'table';
+    }
+    if (haystack.includes('code')) {
+      return 'code';
+    }
+    return 'file';
+  }
+
+  const presetEntries = $derived.by((): readonly ResolvedMenuEntry[] =>
+    presets.map((preset, index): ResolvedMenuItem => {
+      const detail = preset.detail;
+      return {
+        kind: 'item',
+        id: `tt-tb-preset:${preset.id}`,
+        group: '1_presets',
+        order: index,
+        label: preset.label,
+        ...(detail !== undefined && detail.length > 0 ? { detail } : {}),
+        icon: preset.icon ?? inferPresetIcon(preset),
+        disabled: false,
+        danger: false,
+        run: () => onSelectPreset?.(preset.id),
+      };
+    }),
+  );
 
   let stripEl: HTMLDivElement | undefined = $state();
   let presetBtnEl: HTMLButtonElement | undefined = $state();
-  let menuEl: HTMLDivElement | undefined = $state();
 
   let presetsOpen = $state(false);
-  let activePresetIndex = $state(0);
-  let dropdownPos = $state({ top: 0, left: 0 });
+  let presetAnchor = $state<AnchorRect | null>(null);
+
+  interface TabContextMenuState {
+    readonly tab: WorkbenchTabView;
+    readonly anchor: AnchorRect;
+  }
+
+  let tabMenu = $state<TabContextMenuState | null>(null);
+
+  const registryReaders = new WeakMap<
+    MenuRegistry,
+    () => readonly ExtensionMenuItemDescriptor[]
+  >();
+
+  function readRegistryItems(
+    registry: MenuRegistry,
+  ): readonly ExtensionMenuItemDescriptor[] {
+    let reader = registryReaders.get(registry);
+    if (reader === undefined) {
+      reader = fromSignal(registry.items);
+      registryReaders.set(registry, reader);
+    }
+    return reader();
+  }
+
+  function resolveBaseContext(): unknown {
+    if (typeof menuContext === 'function') {
+      return (menuContext as () => unknown)();
+    }
+    return menuContext;
+  }
+
+  function buildTabContext(tab: WorkbenchTabView): Record<string, unknown> {
+    const base = resolveBaseContext();
+    const baseObject: Record<string, unknown> =
+      typeof base === 'object' && base !== null
+        ? { ...(base as Record<string, unknown>) }
+        : {};
+    return { ...baseObject, tab, tabId: tab.id };
+  }
+
+  const tabMenuContext = $derived.by((): unknown => {
+    const current = tabMenu;
+    if (current === null) return undefined;
+    return buildTabContext(current.tab);
+  });
+
+  const tabContextEntries = $derived.by((): readonly ResolvedMenuEntry[] => {
+    const current = tabMenu;
+    if (current === null) return [];
+    const tab = current.tab;
+    const ctx = buildTabContext(tab);
+    const builtins: ExtensionMenuItemDescriptor[] = [
+      {
+        id: 'tt-tab-close',
+        location: 'tab/context',
+        group: '1_close',
+        order: 0,
+        label: isZh ? '关闭' : 'Close',
+        icon: 'x',
+        disabled: () => onCloseTab === undefined,
+        run: () => {
+          onCloseTab?.(tab.id);
+        },
+      },
+      {
+        id: 'tt-tab-close-others',
+        location: 'tab/context',
+        group: '1_close',
+        order: 1,
+        label: isZh ? '关闭其他' : 'Close Others',
+        icon: 'x',
+        disabled: () => onCloseOtherTabs === undefined || tabs.length <= 1,
+        run: () => {
+          onCloseOtherTabs?.(tab.id);
+        },
+      },
+      {
+        id: 'tt-tab-close-all',
+        location: 'tab/context',
+        group: '1_close',
+        order: 2,
+        label: isZh ? '关闭全部' : 'Close All',
+        icon: 'trash',
+        disabled: () => onCloseAllTabs === undefined || tabs.length === 0,
+        run: () => {
+          onCloseAllTabs?.();
+        },
+      },
+    ];
+    if (onDuplicateTab !== undefined) {
+      builtins.push({
+        id: 'tt-tab-duplicate',
+        location: 'tab/context',
+        group: '2_actions',
+        order: 0,
+        label: isZh ? '复制标签页' : 'Duplicate',
+        icon: 'copy',
+        run: () => {
+          onDuplicateTab?.(tab.id);
+        },
+      });
+    }
+    builtins.push({
+      id: 'tt-tab-copy-path',
+      location: 'tab/context',
+      group: '2_actions',
+      order: 1,
+      label: isZh ? '复制路径' : 'Copy Path',
+      icon: 'clipboard',
+      run: () => {
+        if (onCopyTabPath !== undefined) {
+          onCopyTabPath(tab.id);
+        } else {
+          void navigator.clipboard?.writeText(tab.title).catch(() => {});
+        }
+      },
+    });
+    const extensionDescriptors = tabContextMenuItems ?? [];
+    const registryDescriptors =
+      menuRegistry !== undefined ? readRegistryItems(menuRegistry) : [];
+    return resolveMenuEntries(
+      [...builtins, ...extensionDescriptors, ...registryDescriptors],
+      'tab/context',
+      ctx,
+    );
+  });
 
   function handleWheel(ev: WheelEvent): void {
     const el = stripEl;
@@ -106,141 +296,45 @@
     nextEl.focus();
   }
 
-  function updateDropdownPosition(): void {
-    const btn = presetBtnEl;
-    if (!btn) return;
-    const rect = btn.getBoundingClientRect();
-    const margin = 4;
-    const width = menuEl?.offsetWidth ?? 220;
-    const height =
-      menuEl?.offsetHeight ?? Math.min(260, presets.length * 22 + 6);
-    const maxLeft = Math.max(margin, window.innerWidth - width - margin);
-    const left = Math.max(margin, Math.min(rect.right - width, maxLeft));
-    const maxTop = Math.max(margin, window.innerHeight - height - margin);
-    const top = Math.max(margin, Math.min(rect.bottom + 1, maxTop));
-    dropdownPos = { top, left };
-  }
-
   function togglePresets(): void {
     if (presetsOpen) {
       presetsOpen = false;
       return;
     }
-    activePresetIndex = 0;
-    updateDropdownPosition();
+    const btn = presetBtnEl;
+    if (btn === undefined) return;
+    const rect = btn.getBoundingClientRect();
+    presetAnchor = {
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
     presetsOpen = true;
   }
 
-  function selectPreset(presetId: string, restoreFocus = false): void {
+  function closePresets(): void {
     presetsOpen = false;
-    onSelectPreset?.(presetId);
-    if (restoreFocus) {
-      presetBtnEl?.focus();
-    }
   }
 
-  function closePresets(restoreFocus = false): void {
-    presetsOpen = false;
-    if (restoreFocus) {
-      presetBtnEl?.focus();
+  function handleTabContextMenu(
+    ev: MouseEvent,
+    tab: WorkbenchTabView,
+  ): void {
+    ev.preventDefault();
+    if (onTabContextMenu !== undefined) {
+      onTabContextMenu(tab.id, ev);
+      return;
     }
+    tabMenu = {
+      tab,
+      anchor: { x: ev.clientX, y: ev.clientY, width: 0, height: 0 },
+    };
   }
 
-  function handlePresetKey(key: string): boolean {
-    const count = presets.length;
-    if (key === 'Escape' || key === 'Esc') {
-      closePresets(true);
-      return true;
-    }
-    if (count === 0) return true;
-    const clamped = Math.min(Math.max(0, activePresetIndex), count - 1);
-    if (key === 'ArrowDown') {
-      activePresetIndex = (clamped + 1) % count;
-      return true;
-    }
-    if (key === 'ArrowUp') {
-      activePresetIndex = (clamped - 1 + count) % count;
-      return true;
-    }
-    if (key === 'Home') {
-      activePresetIndex = 0;
-      return true;
-    }
-    if (key === 'End') {
-      activePresetIndex = count - 1;
-      return true;
-    }
-    if (key === 'Enter' || key === ' ') {
-      const preset = presets[clamped];
-      if (preset) {
-        selectPreset(preset.id, true);
-      }
-      return true;
-    }
-    return false;
+  function closeTabMenu(): void {
+    tabMenu = null;
   }
-
-  $effect(() => {
-    if (!presetsOpen) return;
-    const menu = menuEl;
-    const btn = presetBtnEl;
-    if (!menu || !btn) return;
-
-    updateDropdownPosition();
-
-    const onPointerDown = (ev: PointerEvent): void => {
-      const target = ev.target;
-      if (!(target instanceof Node)) return;
-      if (menu.contains(target) || btn.contains(target)) return;
-      presetsOpen = false;
-    };
-
-    const onResize = (): void => {
-      presetsOpen = false;
-    };
-
-    const onBlur = (): void => {
-      presetsOpen = false;
-    };
-
-    let disposeFocus: (() => void) | null = null;
-    let onDomKeyDown: ((ev: KeyboardEvent) => void) | null = null;
-
-    if (focusStack !== undefined) {
-      disposeFocus = focusStack.push({
-        id: 'ui-shell:tabbar-presets',
-        layer: FocusLayer.Popover,
-        onKey: (ev: FocusKeyEvent) => {
-          handlePresetKey(ev.key);
-          // Keyboard exclusivity while preset dropdown is open.
-          return true;
-        },
-        onCancel: () => closePresets(true),
-      });
-    } else {
-      onDomKeyDown = (ev: KeyboardEvent): void => {
-        if (handlePresetKey(ev.key)) {
-          ev.preventDefault();
-          ev.stopPropagation();
-        }
-      };
-      document.addEventListener('keydown', onDomKeyDown, true);
-    }
-
-    document.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('resize', onResize);
-    window.addEventListener('blur', onBlur);
-
-    return () => {
-      disposeFocus?.();
-      if (onDomKeyDown !== null) {
-        document.removeEventListener('keydown', onDomKeyDown, true);
-      }
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('resize', onResize);
-      window.removeEventListener('blur', onBlur);
-    };
-  });
 </script>
 
 <div class="tt-tabbar">
@@ -271,6 +365,7 @@
           }
         }}
         onkeydown={(ev) => handleTabKeydown(ev, tab.id)}
+        oncontextmenu={(ev) => handleTabContextMenu(ev, tab)}
       >
         {#if tab.formatBadge}
           <span class="tt-tb-badge">{tab.formatBadge}</span>
@@ -306,7 +401,7 @@
             onCloseTab?.(tab.id);
           }}
         >
-          {@html renderIconSvg('x', 11)}
+          {@html renderIconSvg('x', 12)}
         </button>
       </div>
     {/each}
@@ -338,39 +433,30 @@
     {/if}
   </div>
 
-  {#if presetsOpen && presets.length > 0}
-    <div
-      class="tt-tb-dropdown"
-      role="menu"
-      aria-label={presetsLabel}
-      style={`top: ${dropdownPos.top}px; left: ${dropdownPos.left}px;`}
-      bind:this={menuEl}
-    >
-      {#each presets as preset, index (preset.id)}
-        <button
-          type="button"
-          role="menuitem"
-          class={`tt-tb-dropdown-item${index === activePresetIndex ? ' tt-tb-dropdown-item--active' : ''}`}
-          onclick={() => selectPreset(preset.id)}
-          onmouseenter={() => {
-            activePresetIndex = index;
-          }}
-          onfocus={() => {
-            activePresetIndex = index;
-          }}
-        >
-          {#if preset.icon}
-            <span class="tt-tb-dropdown-icon" aria-hidden="true">
-              {@html renderIconSvg(preset.icon, 12)}
-            </span>
-          {/if}
-          <span class="tt-tb-dropdown-label">{preset.label}</span>
-          {#if preset.detail}
-            <span class="tt-tb-dropdown-detail">{preset.detail}</span>
-          {/if}
-        </button>
-      {/each}
-    </div>
+  <MenuSurface
+    open={presetsOpen}
+    entries={presetEntries}
+    anchor={presetAnchor}
+    placement="bottom-end"
+    {focusStack}
+    ignoreElements={[presetBtnEl]}
+    ariaLabel={presetsLabel}
+    onClose={closePresets}
+    onCloseAll={closePresets}
+  />
+
+  {#if tabMenu !== null}
+    <MenuSurface
+      open={true}
+      entries={tabContextEntries}
+      anchor={tabMenu.anchor}
+      placement="point"
+      context={tabMenuContext}
+      {focusStack}
+      ariaLabel={tabMenuLabel}
+      onClose={closeTabMenu}
+      onCloseAll={closeTabMenu}
+    />
   {/if}
 </div>
 
@@ -379,8 +465,8 @@
     display: flex;
     align-items: stretch;
     flex: 0 0 auto;
-    height: 24px;
-    min-height: 24px;
+    height: var(--tt-tabbar-h, 25px);
+    min-height: var(--tt-tabbar-h, 25px);
     box-sizing: border-box;
     background: var(--tt-bg-sunken);
     border-bottom: 1px solid var(--tt-border);
@@ -414,7 +500,7 @@
     min-width: 88px;
     max-width: 180px;
     height: 100%;
-    padding: 0 4px 0 6px;
+    padding: 2px 4px 0 6px;
     gap: 4px;
     box-sizing: border-box;
     border-right: 1px solid var(--tt-border);
@@ -486,8 +572,8 @@
     align-items: center;
     justify-content: center;
     flex: 0 0 auto;
-    width: 12px;
-    height: 12px;
+    width: 14px;
+    height: 14px;
     padding: 0;
     margin: 0;
     box-sizing: border-box;
@@ -562,8 +648,8 @@
 
   .tt-tb-close :global(svg) {
     display: block;
-    width: 11px;
-    height: 11px;
+    width: 12px;
+    height: 12px;
   }
 
   .tt-tb-actions {
@@ -616,87 +702,5 @@
     display: block;
     width: 12px;
     height: 12px;
-  }
-
-  .tt-tb-dropdown {
-    position: fixed;
-    z-index: 960;
-    box-sizing: border-box;
-    min-width: 248px;
-    max-width: 340px;
-    max-height: 260px;
-    padding: 2px;
-    overflow-y: auto;
-    border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
-    background: var(--tt-bg-elevated);
-    box-shadow: none;
-    font-family: var(--tt-font-sans, system-ui, sans-serif);
-    font-size: var(--tt-font-size-xs, 11px);
-  }
-
-  .tt-tb-dropdown-item {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    width: 100%;
-    height: 22px;
-    padding: 0 5px;
-    margin: 0;
-    box-sizing: border-box;
-    border: 0;
-    border-radius: var(--tt-radius, 2px);
-    background: transparent;
-    color: var(--tt-fg);
-    font-family: var(--tt-font-sans, system-ui, sans-serif);
-    font-size: var(--tt-font-size-xs, 11px);
-    line-height: 22px;
-    text-align: left;
-    white-space: nowrap;
-    cursor: pointer;
-    box-shadow: none;
-  }
-
-  .tt-tb-dropdown-item:hover,
-  .tt-tb-dropdown-item--active {
-    background: var(--tt-selection-fill);
-    color: var(--tt-fg-bright);
-  }
-
-  .tt-tb-dropdown-item:focus-visible {
-    outline: 1px solid var(--tt-focus-ring);
-    outline-offset: -1px;
-  }
-
-  .tt-tb-dropdown-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex: 0 0 12px;
-    width: 12px;
-    height: 12px;
-    color: var(--tt-fg-muted);
-  }
-
-  .tt-tb-dropdown-icon :global(svg) {
-    display: block;
-    width: 12px;
-    height: 12px;
-  }
-
-  .tt-tb-dropdown-label {
-    flex: 1 1 auto;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .tt-tb-dropdown-detail {
-    flex: 0 0 auto;
-    color: var(--tt-fg-muted);
-    font-family: var(--tt-font-mono, ui-monospace, monospace);
-    font-size: 10px;
-    white-space: nowrap;
   }
 </style>

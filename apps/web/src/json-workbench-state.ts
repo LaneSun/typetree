@@ -33,13 +33,22 @@ import {
   FacetRegistryKey,
   FocusStackKey,
   I18nRegistryKey,
+  KeymapFacet,
+  LensFacet,
   SchemaFacet,
   WorkbenchServiceKey,
+  ensureWorkbenchExtensionHost,
+  onRevealView,
   type CodecPlugin,
   type CommandContext,
   type CommandDefinition,
+  type ExtensionMenuItemDescriptor,
+  type ExtensionViewDescriptor,
   type MountedExtension,
   type SchemaValidationIssue,
+  type ViewBadgeState,
+  type ViewContainerDescriptor,
+  type WorkbenchExtensionHost,
   type WorkbenchService,
 } from '@typetree/plugin-sdk';
 import {
@@ -147,6 +156,7 @@ import {
   type CommanderItem,
   type ContextMenuItem,
   type FileMenuAction,
+  type ResolvedMenuEntry,
   type ThemeService,
   type TimelineItemView,
   type UiShellServiceWithState,
@@ -162,11 +172,14 @@ import {
   getWorkbenchPresetById,
   getWorkbenchShortcuts,
   indentStringFromSetting,
+  loadWorkbenchLayout,
   loadWorkbenchSettings,
   openFileWithPicker,
   saveFileWithPicker,
+  saveWorkbenchLayout,
   saveWorkbenchSettings,
   type PersistedTabSnapshot,
+  type PersistedWorkbenchLayout,
   type PersistedWorkspaceSnapshot,
   type PickedFile,
   type ShortcutEntry,
@@ -177,7 +190,7 @@ import { DEMO_JSONC_SOURCE } from './demo-jsonc.js';
 export type WorkbenchViewMode = 'tree' | 'table' | 'split' | 'raw';
 export type SearchMode = 'text' | 'regex' | 'jsonpath';
 export type SearchScope = 'all' | 'keys' | 'values';
-export type TableExportFormat = 'csv' | 'tsv' | 'markdown' | 'json';
+export type TableExportFormat = 'csv' | 'tsv' | 'markdown' | 'json' | 'ndjson';
 
 export interface UnifiedDiagnostic {
   readonly nodeId: NodeId;
@@ -185,11 +198,78 @@ export interface UnifiedDiagnostic {
   readonly source: 'syntax' | 'duplicate' | 'schema';
   readonly message: string;
   readonly path: string;
+  readonly line?: number;
+  readonly column?: number;
   readonly code?: string;
   readonly missingKey?: string;
   readonly additionalKey?: string;
   readonly allowedValues?: readonly unknown[];
   readonly expectedType?: string;
+}
+
+export interface WorkbenchOutputEntry {
+  readonly id: number;
+  readonly time: string;
+  readonly source: string;
+  readonly level: 'info' | 'warn' | 'error';
+  readonly message: string;
+}
+
+export interface ContainerLensOption {
+  readonly id: JsonLensMode;
+  readonly lensId: string;
+  readonly label: string;
+  readonly icon: string;
+}
+
+export interface EditorContextMenuContext {
+  readonly store: DocStore;
+  readonly reader: DocReader;
+  readonly selection: SemanticSelection | null;
+  readonly nodeId: NodeId;
+  readonly targetNodeId: NodeId;
+  readonly exists: boolean;
+  readonly kind: NodeKind;
+  readonly subKind: ScalarSubKind | number;
+  readonly isRoot: boolean;
+  readonly isKey: boolean;
+  readonly isError: boolean;
+  readonly isScalar: boolean;
+  readonly isString: boolean;
+  readonly isNumber: boolean;
+  readonly isBoolean: boolean;
+  readonly isNull: boolean;
+  readonly isObject: boolean;
+  readonly isArray: boolean;
+  readonly isContainer: boolean;
+  readonly isCollapsible: boolean;
+  readonly isCollapsed: boolean;
+  readonly isDataTable: boolean;
+  readonly isMatrix: boolean;
+  readonly canRestructureMatrix: boolean;
+  readonly matrixTargetId: NodeId | null;
+  readonly isTableHeader: boolean;
+  readonly isTableCell: boolean;
+  readonly tableId: NodeId | null;
+  readonly rowId: NodeId | null;
+  readonly colKey: string | null;
+  readonly hasTableSort: boolean;
+  readonly canExtract: boolean;
+  readonly canDelete: boolean;
+  readonly canDuplicate: boolean;
+  readonly canSwitchType: boolean;
+}
+
+export interface ExtraRowPropertyEntry {
+  readonly key: string;
+  readonly keyId: NodeId;
+  readonly valueId: NodeId;
+  readonly rawValue: string;
+}
+
+export interface BuiltinViewBinding {
+  readonly mount?: (el: HTMLElement) => void | Disposer;
+  readonly badge?: () => ViewBadgeState | undefined;
 }
 
 export interface DocumentTabSession {
@@ -258,6 +338,17 @@ export interface ViewportActions {
   readonly zoomFit: () => void;
   readonly scrollToNode: (nodeId: NodeId) => void;
   readonly resetMeasurer: () => void;
+  readonly openNodeEditor?: (
+    nodeId: NodeId,
+    opts?: {
+      readonly forceMultiline?: boolean;
+      readonly tableCellCtx?: {
+        readonly tableId: NodeId;
+        readonly rowId: NodeId;
+        readonly colKey: string;
+      };
+    },
+  ) => void;
 }
 
 export interface RenameColumnModalState {
@@ -322,6 +413,79 @@ interface TimelineRecord {
 function formatClock(): string {
   const now = new Date();
   return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+}
+
+function normalizeShortcut(value: string): string {
+  return value
+    .replace(/→/g, 'Right')
+    .replace(/←/g, 'Left')
+    .replace(/↑/g, 'Up')
+    .replace(/↓/g, 'Down')
+    .replace(/\bArrowRight\b/g, 'Right')
+    .replace(/\bArrowLeft\b/g, 'Left')
+    .replace(/\bArrowUp\b/g, 'Up')
+    .replace(/\bArrowDown\b/g, 'Down')
+    .replace(/\bDelete\b/g, 'Del');
+}
+
+const SUPERSEDED_PLUGIN_COMMAND_IDS: ReadonlySet<string> = new Set([
+  'json.ui.jsTransform',
+  'json.ui.search',
+  'json.edit.restructArray',
+  'json.edit.extract',
+  'json.matrix.increaseCols',
+  'json.matrix.decreaseCols',
+]);
+
+function normalizeCommanderCategory(
+  category: string | undefined,
+  commandId: string,
+): string {
+  const trimmed = (category ?? '').trim();
+  const lower = trimmed.toLowerCase();
+  if (trimmed.length === 0) return 'Plugins';
+  if (lower === 'json') {
+    if (commandId.startsWith('json.nav.')) return 'Navigation';
+    if (
+      commandId.startsWith('json.matrix.') ||
+      commandId === 'json.edit.restructRows'
+    ) {
+      return 'Table';
+    }
+    if (commandId === 'json.ui.jsTransform') return 'Transform';
+    if (
+      commandId.startsWith('json.edit.') ||
+      commandId.startsWith('json.insert.') ||
+      commandId.startsWith('json.clipboard.') ||
+      commandId.startsWith('json.history.')
+    ) {
+      return 'Edit';
+    }
+    return 'JSON';
+  }
+  switch (lower) {
+    case 'search':
+      return 'Navigation';
+    case 'workspace':
+      return 'View';
+    case 'schema':
+      return 'View';
+    case 'presets':
+    case '预设':
+      return 'File';
+    case 'matrix':
+      return 'Table';
+    case 'plugin':
+    case 'plugins':
+      return 'Plugins';
+    /* c8 ignore next 2 */
+    default:
+      break;
+  }
+  if (/^[a-z]/.test(trimmed)) {
+    return `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
+  }
+  return trimmed;
 }
 
 class TimelineTracker {
@@ -443,6 +607,17 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   }
   const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
+}
+
+function cloneCollapsedPanes(
+  source: Readonly<Record<string, boolean>>,
+): Readonly<Record<string, boolean>> {
+  const result: Record<string, boolean> = {};
+  for (const key of Object.keys(source)) {
+    const value = source[key];
+    if (typeof value === 'boolean') defineRecordValue(result, key, value);
+  }
+  return result;
 }
 
 function defineRecordValue<T>(
@@ -614,6 +789,68 @@ function readIssueField(issue: SchemaValidationIssue, key: string): unknown {
   return record[key];
 }
 
+export function computeLineColForOffset(
+  sourceBytes: Uint8Array,
+  byteOffset: number,
+): { readonly line: number; readonly column: number } | undefined {
+  if (!Number.isFinite(byteOffset)) return undefined;
+  const limit = Math.min(Math.max(0, Math.trunc(byteOffset)), sourceBytes.length);
+  let line = 1;
+  let column = 1;
+  for (let i = 0; i < limit; i++) {
+    const byte = sourceBytes[i];
+    if (byte === undefined) break;
+    if (byte === 0x0a) {
+      line++;
+      column = 1;
+    } else if ((byte & 0xc0) !== 0x80) {
+      column++;
+    }
+  }
+  return { line, column };
+}
+
+function isEditorContextMenuContext(
+  value: unknown,
+): value is EditorContextMenuContext {
+  if (typeof value !== 'object' || value === null) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record['store'] === 'object' &&
+    record['store'] !== null &&
+    typeof record['nodeId'] === 'number' &&
+    typeof record['isError'] === 'boolean' &&
+    typeof record['isScalar'] === 'boolean' &&
+    typeof record['canDelete'] === 'boolean'
+  );
+}
+
+function readEditorContext(raw: unknown): EditorContextMenuContext | null {
+  return isEditorContextMenuContext(raw) ? raw : null;
+}
+
+function attachLineColForNode(
+  reader: DocReader,
+  nodeId: NodeId,
+  diagnostic: UnifiedDiagnostic,
+): UnifiedDiagnostic {
+  if (!reader.exists(nodeId) || reader.sourceBytes.length === 0) {
+    return diagnostic;
+  }
+  const spanStart = reader.spanStart(nodeId);
+  const spanEnd = reader.spanEnd(nodeId);
+  if (!(spanStart > 0 || spanEnd > 0 || nodeId === reader.rootId)) {
+    return diagnostic;
+  }
+  const position = computeLineColForOffset(reader.sourceBytes, spanStart);
+  if (position === undefined) return diagnostic;
+  return {
+    ...diagnostic,
+    line: position.line,
+    column: position.column,
+  };
+}
+
 function convertSchemaIssue(
   reader: DocReader,
   issue: SchemaValidationIssue,
@@ -631,7 +868,7 @@ function convertSchemaIssue(
     ? (allowedRaw as readonly unknown[]).slice()
     : undefined;
   const expectedType = typeof expectedRaw === 'string' ? expectedRaw : undefined;
-  return {
+  const diagnostic: UnifiedDiagnostic = {
     nodeId: issue.nodeId,
     severity: issue.severity,
     source: 'schema',
@@ -643,6 +880,7 @@ function convertSchemaIssue(
     ...(allowedValues !== undefined ? { allowedValues } : {}),
     ...(expectedType !== undefined ? { expectedType } : {}),
   };
+  return attachLineColForNode(reader, issue.nodeId, diagnostic);
 }
 
 function serializeCodecToText(
@@ -698,6 +936,12 @@ export interface JsonWorkbenchState {
   readonly viewState: JsonViewStateStore;
   readonly drillStack: TableDrillStack;
   readonly pluginManager: PluginManager;
+  readonly extensionHost: WorkbenchExtensionHost;
+  readonly outputLog: ReadonlySignal<readonly WorkbenchOutputEntry[]>;
+  readonly availableContainerLenses: ReadonlySignal<
+    readonly ContainerLensOption[]
+  >;
+  readonly collapsedPanes: ReadonlySignal<Readonly<Record<string, boolean>>>;
 
   readonly store: ReadonlySignal<DocStore>;
   readonly rev: ReadonlySignal<number>;
@@ -810,6 +1054,10 @@ export interface JsonWorkbenchState {
   // Multi-tab and file actions
   selectTab(tabId: string): void;
   closeTab(tabId: string): void;
+  closeOtherTabs(tabId: string): void;
+  closeAllTabs(): void;
+  duplicateTab(tabId: string): void;
+  copyTabPath(tabId: string): void;
   newTab(): void;
   openPresetInTab(presetId: string): void;
   loadDocumentBytes(name: string, bytes: Uint8Array, codecId?: string): void;
@@ -844,10 +1092,16 @@ export interface JsonWorkbenchState {
   autoFitTableColumn(tableId: NodeId, colKey: string): void;
   cycleTableColumnAgg(tableId: NodeId, colKey: string): void;
   toggleTableSummaryRow(tableId: NodeId): void;
+  setTableSort(tableId: NodeId, colKey: string, dir: 'asc' | 'desc'): void;
   commitTableSort(tableId: NodeId): void;
   clearTableSort(tableId: NodeId): void;
   insertTableRow(tableId: NodeId): void;
   exportActiveTable(format: TableExportFormat): void;
+  getExtraRowProperties(
+    tableId: NodeId,
+    rowId: NodeId,
+  ): readonly ExtraRowPropertyEntry[];
+  promoteExtraProperty(tableId: NodeId, key: string): void;
 
   // Inspector, schema, diagnostics, colors
   resolveSchemaForNode(reader: DocReader, nodeId: NodeId): EvaluatedJsonType | null;
@@ -890,14 +1144,57 @@ export interface JsonWorkbenchState {
   ): void;
   openCommandPalette(anchor?: AnchorRect | null): void;
   getFileMenuActions(): readonly FileMenuAction[];
+  getCommanderItems(): readonly CommanderItem[];
+  buildEditorContextMenuContext(
+    nodeId: NodeId,
+    tableCtx?: {
+      readonly tableId: NodeId;
+      readonly rowId?: NodeId;
+      readonly colKey?: string;
+      readonly isTableHeader?: boolean;
+      readonly isTableCell?: boolean;
+    },
+  ): EditorContextMenuContext;
+  resolveEditorContextMenu(
+    nodeId: NodeId,
+    tableCtx?: {
+      readonly tableId: NodeId;
+      readonly rowId?: NodeId;
+      readonly colKey?: string;
+      readonly isTableHeader?: boolean;
+      readonly isTableCell?: boolean;
+    },
+  ): {
+    readonly entries: readonly ResolvedMenuEntry[];
+    readonly context: EditorContextMenuContext;
+  };
   getNodeContextMenu(
     nodeId: NodeId,
     tableCtx?: {
       readonly tableId: NodeId;
       readonly rowId?: NodeId;
       readonly colKey?: string;
+      readonly isTableHeader?: boolean;
+      readonly isTableCell?: boolean;
     },
   ): readonly ContextMenuItem[];
+
+  // Output log and built-in view bindings
+  appendOutputLog(
+    source: string,
+    level: 'info' | 'warn' | 'error',
+    message: string,
+  ): void;
+  clearOutputLog(): void;
+  setPaneCollapsed(viewId: string, collapsed: boolean): void;
+  setBuiltinViewBinding(
+    viewId: string,
+    binding: BuiltinViewBinding | null,
+  ): void;
+  setBuiltinContainerBadge(
+    containerId: string,
+    badge: (() => ViewBadgeState | undefined) | null,
+  ): void;
 
   // Modal and settings actions
   openDiffModal(): void;
@@ -952,6 +1249,10 @@ export function createJsonWorkbenchState(
     applySettingsToDocument(document, initialSettings);
   }
   const ui = createUiShellService(focusStack, theme);
+  const persistedLayout = loadWorkbenchLayout();
+  const collapsedPanesSignal = signal<Readonly<Record<string, boolean>>>(
+    cloneCollapsedPanes(persistedLayout.collapsedPanes),
+  );
 
   const initialBytes = encoder.encode(DEMO_JSONC_SOURCE);
   const initialParsed = parseJsoncWithMeta(initialBytes);
@@ -993,7 +1294,11 @@ export function createJsonWorkbenchState(
   const lastSavedTextSignal = signal<string>(DEMO_JSONC_SOURCE);
   const lastDiffLinesSignal = signal<number>(0);
 
-  const diffModalOpenSignal = signal<boolean>(false);
+  const outputLogSignal = signal<readonly WorkbenchOutputEntry[]>([]);
+  let outputLogSeq = 0;
+  const diffModalOpenSignal = computed<boolean>(
+    () => ui.internal.modal()?.id === 'dirty-span-diff',
+  );
   const diffBaselineTextSignal = signal<string>(DEMO_JSONC_SOURCE);
   const diffCurrentTextSignal = signal<string>(DEMO_JSONC_SOURCE);
   const settingsModalOpenSignal = signal<boolean>(false);
@@ -1129,6 +1434,39 @@ export function createJsonWorkbenchState(
       throw new Error('JsonWorkbenchState has no active tab');
     }
     return activeTabRuntime;
+  }
+
+  function appendOutputLog(
+    source: string,
+    level: 'info' | 'warn' | 'error',
+    message: string,
+  ): void {
+    const entry: WorkbenchOutputEntry = {
+      id: ++outputLogSeq,
+      time: formatClock(),
+      source,
+      level,
+      message,
+    };
+    const next = [...outputLogSignal.peek(), entry];
+    if (next.length > 500) next.splice(0, next.length - 500);
+    outputLogSignal.set(next);
+  }
+
+  function clearOutputLog(): void {
+    outputLogSignal.set([]);
+  }
+
+  function setPaneCollapsed(viewId: string, collapsed: boolean): void {
+    if (viewId.length === 0) return;
+    const previous = collapsedPanesSignal.peek();
+    const next: Record<string, boolean> = {};
+    for (const key of Object.keys(previous)) {
+      const value = previous[key];
+      if (typeof value === 'boolean') defineRecordValue(next, key, value);
+    }
+    defineRecordValue(next, viewId, collapsed);
+    collapsedPanesSignal.set(next);
   }
 
   function markInteracted(): void {
@@ -1487,10 +1825,9 @@ export function createJsonWorkbenchState(
     activateTabRuntime(tab);
   }
 
-  function newTab(): void {
-    markInteracted();
+  function createFreshUntitledTab(): TabRuntime {
     const parsed = parseJsonText('{\n  \n}\n');
-    const tab = createTabRuntime({
+    return createTabRuntime({
       fileName: 'untitled.json',
       formatLabel: 'JSON',
       store: parsed.store,
@@ -1502,6 +1839,11 @@ export function createJsonWorkbenchState(
       viewMode: 'tree',
       codecId: JSON_CODEC_ID,
     });
+  }
+
+  function newTab(): void {
+    markInteracted();
+    const tab = createFreshUntitledTab();
     tabRuntimes.push(tab);
     activateTabRuntime(tab);
   }
@@ -1515,19 +1857,7 @@ export function createJsonWorkbenchState(
     disposeTabRuntime(tab);
     tabRuntimes.splice(index, 1);
     if (tabRuntimes.length === 0) {
-      const parsed = parseJsonText('{\n  \n}\n');
-      const fresh = createTabRuntime({
-        fileName: 'untitled.json',
-        formatLabel: 'JSON',
-        store: parsed.store,
-        baselineText: '{\n  \n}\n',
-        rawSourceText: '{\n  \n}\n',
-        formatStyle: parsed.style,
-        codecMeta: parsed.meta,
-        activeSchemaUri: null,
-        viewMode: 'tree',
-        codecId: JSON_CODEC_ID,
-      });
+      const fresh = createFreshUntitledTab();
       tabRuntimes.push(fresh);
       activateTabRuntime(fresh);
       return;
@@ -1539,6 +1869,124 @@ export function createJsonWorkbenchState(
     }
     tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
     scheduleSessionSave();
+  }
+
+  function closeOtherTabs(tabId: string): void {
+    const target = tabRuntimes.find((entry) => entry.session.id === tabId);
+    if (target === undefined) return;
+    markInteracted();
+    for (const entry of tabRuntimes.slice()) {
+      if (entry !== target) disposeTabRuntime(entry);
+    }
+    tabRuntimes.length = 0;
+    tabRuntimes.push(target);
+    activateTabRuntime(target);
+    tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+    scheduleSessionSave();
+  }
+
+  function closeAllTabs(): void {
+    markInteracted();
+    for (const entry of tabRuntimes.slice()) {
+      disposeTabRuntime(entry);
+    }
+    tabRuntimes.length = 0;
+    const fresh = createFreshUntitledTab();
+    tabRuntimes.push(fresh);
+    activateTabRuntime(fresh);
+  }
+
+  function makeDuplicateFileName(fileName: string): string {
+    const dot = fileName.lastIndexOf('.');
+    if (dot > 0) {
+      return `${fileName.slice(0, dot)}-copy${fileName.slice(dot)}`;
+    }
+    return `${fileName}-copy`;
+  }
+
+  function duplicateTab(tabId: string): void {
+    const index = tabRuntimes.findIndex((entry) => entry.session.id === tabId);
+    if (index < 0) return;
+    const original = tabRuntimes[index]!;
+    markInteracted();
+    const session = original.session;
+    const text = exportTabText(original);
+    const copyName = makeDuplicateFileName(session.fileName);
+    const importViewState = session.viewState.exportByPointer(
+      session.store.reader,
+    );
+    let copy: TabRuntime | null = null;
+    const codecId = session.codecId;
+    if (codecId !== undefined && codecId !== JSON_CODEC_ID) {
+      const codec = facets
+        .query(CodecFacet, NodeKind.Mapping)
+        .find((entry) => entry.id === codecId);
+      if (codec !== undefined) {
+        try {
+          const bytes = encoder.encode(text);
+          const parsedCodec = codec.parse(bytes);
+          const store = DocStore.fromTape(
+            parsedCodec.tape,
+            parsedCodec.rootId,
+            parsedCodec.sourceBytes,
+            parsedCodec.keys,
+          );
+          const style = sniffJsonStyle(text);
+          copy = createTabRuntime({
+            fileName: copyName,
+            formatLabel: session.formatLabel,
+            store,
+            baselineText: text,
+            rawSourceText: text,
+            formatStyle: style,
+            codecMeta: {
+              style,
+              diagnostics: parsedCodec.diagnostics,
+              duplicateKeys: [],
+              errorNodeIds: [],
+            },
+            activeSchemaUri: session.activeSchemaUri,
+            viewMode: session.viewMode,
+            codecId,
+            ...(session.presetId !== undefined
+              ? { presetId: session.presetId }
+              : {}),
+            importViewState,
+          });
+        } catch {
+          copy = null;
+        }
+      }
+    }
+    if (copy === null) {
+      copy = createJsonTabFromText(text, {
+        fileName: copyName,
+        formatLabel: session.formatLabel,
+        schemaUri: session.activeSchemaUri,
+        viewMode: session.viewMode,
+        ...(codecId !== undefined ? { codecId } : {}),
+        ...(session.presetId !== undefined
+          ? { presetId: session.presetId }
+          : {}),
+        importViewState,
+      });
+    }
+    tabRuntimes.splice(index + 1, 0, copy);
+    activateTabRuntime(copy);
+  }
+
+  function copyTabPath(tabId: string): void {
+    const tab = tabRuntimes.find((entry) => entry.session.id === tabId);
+    if (tab === undefined) return;
+    const fileName = tab.session.fileName;
+    internalClipboardText = fileName;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(fileName).catch(() => {});
+    }
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    ui.notify(isEn ? `Copied ${fileName}` : `已复制 ${fileName}`, {
+      hue: 'cyan',
+    });
   }
 
   function openPresetInTab(presetId: string): void {
@@ -1564,6 +2012,13 @@ export function createJsonWorkbenchState(
     });
     tabRuntimes.push(tab);
     activateTabRuntime(tab);
+    appendOutputLog(
+      'document',
+      'info',
+      `Loaded ${preset.fileName}${
+        preset.isStressTest === true ? ' (stress test)' : ''
+      }`,
+    );
   }
 
   function isReusableEmptyTab(tab: TabRuntime): boolean {
@@ -1694,6 +2149,11 @@ export function createJsonWorkbenchState(
       activateTabRuntime(replacement, {
         fromRestore: options?.fromRestore === true,
       });
+      appendOutputLog(
+        'document',
+        'info',
+        `Loaded ${replacement.session.fileName} (${replacement.session.formatLabel})`,
+      );
       return replacement;
     }
 
@@ -1705,6 +2165,11 @@ export function createJsonWorkbenchState(
     activateTabRuntime(created, {
       fromRestore: options?.fromRestore === true,
     });
+    appendOutputLog(
+      'document',
+      'info',
+      `Loaded ${created.session.fileName} (${created.session.formatLabel})`,
+    );
     return created;
   }
 
@@ -1828,6 +2293,11 @@ export function createJsonWorkbenchState(
     notifyFacadeListeners();
     tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
     scheduleSessionSave();
+    appendOutputLog(
+      'document',
+      'info',
+      `Loaded ${session.fileName} (${session.formatLabel})`,
+    );
   }
 
   function exportTabText(tab: TabRuntime): string {
@@ -1875,6 +2345,11 @@ export function createJsonWorkbenchState(
         : `已保存 ${tab.session.fileName} · Dirty-Span 最小改动: ${changedLines} 行`,
       { hue: 'green' },
     );
+    appendOutputLog(
+      'document',
+      'info',
+      `Saved ${tab.session.fileName} (${changedLines} line(s) changed)`,
+    );
     scheduleSessionSave();
     return { text, changedLines };
   }
@@ -1907,6 +2382,11 @@ export function createJsonWorkbenchState(
         ? `Saved ${result.name} · Dirty-Span diff: ${changedLines} line(s)`
         : `已保存 ${result.name} · Dirty-Span 最小改动: ${changedLines} 行`,
       { hue: 'green' },
+    );
+    appendOutputLog(
+      'document',
+      'info',
+      `Saved ${result.name} (${changedLines} line(s) changed)`,
     );
     scheduleSessionSave();
     return true;
@@ -2528,27 +3008,65 @@ export function createJsonWorkbenchState(
     renameColumnConflictCountSignal.set(0);
   }
 
+  function getVisibleTableColumnKeys(
+    reader: DocReader,
+    tableId: NodeId,
+  ): ReadonlySet<string> {
+    const schema = activeSchemaSignal.peek();
+    const schemaColumns =
+      schema !== null
+        ? inferTableColumnsFromSchema(schema, reader, tableId)
+        : undefined;
+    const meta = buildJsonDataTableMeta(reader, tableId, {
+      viewState: delegatingViewState,
+      ...(schemaColumns !== undefined ? { schemaColumns } : {}),
+    });
+    const visible = new Set<string>();
+    for (const column of meta.columns) {
+      if (column.key === '_extra' || column.isExtra === true) continue;
+      visible.add(column.key);
+    }
+    return visible;
+  }
+
+  function getExtraRowProperties(
+    tableId: NodeId,
+    rowId: NodeId,
+  ): readonly ExtraRowPropertyEntry[] {
+    const store = storeSignal.peek();
+    const reader = store.reader;
+    if (
+      tableId === NONE_ID ||
+      rowId === NONE_ID ||
+      !reader.exists(tableId) ||
+      !reader.exists(rowId)
+    ) {
+      return [];
+    }
+    const visible = getVisibleTableColumnKeys(reader, tableId);
+    const extras = getExtraRowEntries(reader, rowId, visible);
+    return extras.map((pair) => ({
+      key: pair.key,
+      keyId: pair.keyId,
+      valueId: pair.valueId,
+      rawValue: reader.rawText(pair.valueId),
+    }));
+  }
+
+  function promoteExtraProperty(tableId: NodeId, key: string): void {
+    if (key.length === 0) return;
+    markInteracted();
+    promoteExtraColumn(delegatingViewState, tableId, key);
+  }
+
   function openExtraPopoverMenu(
     tableId: NodeId,
     rowId: NodeId,
     clientX: number,
     clientY: number,
   ): void {
-    const store = storeSignal.peek();
     const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
-    const schema = activeSchemaSignal.peek();
-    const schemaCols =
-      schema !== null
-        ? inferTableColumnsFromSchema(schema, store.reader, tableId)
-        : undefined;
-    const meta = buildJsonDataTableMeta(store.reader, tableId, {
-      viewState: delegatingViewState,
-      ...(schemaCols !== undefined ? { schemaColumns: schemaCols } : {}),
-    });
-    const visibleCols = new Set(
-      meta.columns.filter((col) => !col.isExtra).map((col) => col.key),
-    );
-    const extras = getExtraRowEntries(store.reader, rowId, visibleCols);
+    const extras = getExtraRowProperties(tableId, rowId);
     if (extras.length === 0) return;
 
     const items: ContextMenuItem[] = extras.map((pair) => ({
@@ -2556,9 +3074,9 @@ export function createJsonWorkbenchState(
       label: isEn
         ? `Promote "${pair.key}" to Table Column`
         : `将 "${pair.key}" 提升为表格列`,
-      shortcut: store.reader.rawText(pair.valueId).slice(0, 14),
+      shortcut: pair.rawValue.slice(0, 14),
       onSelect: () => {
-        promoteExtraColumn(delegatingViewState, tableId, pair.key);
+        promoteExtraProperty(tableId, pair.key);
         ui.notify(
           isEn
             ? `Promoted column "${pair.key}"`
@@ -2750,14 +3268,40 @@ export function createJsonWorkbenchState(
 
   function getCommanderItems(): readonly CommanderItem[] {
     const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
-    const items: CommanderItem[] = [
+    const rawItems: CommanderItem[] = [
       { id: 'view:tree', label: i18n.t('view.tree'), category: 'View', keywords: ['tree', 'block'] },
       { id: 'view:table', label: i18n.t('view.table'), category: 'View', keywords: ['table', 'grid'] },
       { id: 'view:split', label: i18n.t('view.split'), category: 'View', keywords: ['split', 'raw', 'jsonc'] },
       { id: 'view:raw', label: i18n.t('view.raw'), category: 'View', keywords: ['raw', 'source'] },
+      {
+        id: 'view:sidebar',
+        label: isEn ? 'Toggle Sidebar' : '切换侧边栏',
+        category: 'View',
+        shortcut: 'Ctrl+B',
+        keywords: ['sidebar', 'explorer', 'toggle', '侧边栏'],
+      },
+      {
+        id: 'view:inspector',
+        label: isEn ? 'Toggle Inspector' : '切换检查器',
+        category: 'View',
+        shortcut: 'Ctrl+I',
+        keywords: ['inspector', 'panel', 'toggle', '检查器'],
+      },
+      {
+        id: 'view:bottom-panel',
+        label: isEn ? 'Toggle Bottom Panel' : '切换底部面板',
+        category: 'View',
+        shortcut: 'Ctrl+J',
+        keywords: ['bottom', 'panel', 'terminal', 'problems', 'output', '底部面板'],
+      },
       { id: 'edit:search', label: i18n.t('toolbar.search'), category: 'Search', shortcut: 'Ctrl+F', keywords: ['search', 'find', 'jsonpath'] },
       { id: 'edit:replace', label: isEn ? 'Find & Replace' : '查找并替换', category: 'Search', shortcut: 'Ctrl+H', keywords: ['replace', 'find'] },
-      { id: 'edit:jsonpath', label: 'JSONPath Filter ($.services[?(@.latencyMs>20)])', category: 'Search', keywords: ['jsonpath', 'filter', 'query'] },
+      {
+        id: 'edit:jsonpath',
+        label: isEn ? 'JSONPath Filter…' : 'JSONPath 筛选…',
+        category: 'Search',
+        keywords: ['jsonpath', 'filter', 'query'],
+      },
       { id: 'edit:transform', label: i18n.t('toolbar.transform'), category: 'Transform', shortcut: 'Ctrl+Shift+T', keywords: ['js', 'transform', 'script'] },
       { id: 'edit:restruct-array', label: i18n.t('json.cmd.restructArray'), category: 'Edit', shortcut: '(', keywords: ['restruct', 'wrap', 'array'] },
       { id: 'edit:extract', label: i18n.t('json.cmd.extract'), category: 'Edit', keywords: ['extract', 'unwrap'] },
@@ -2782,27 +3326,53 @@ export function createJsonWorkbenchState(
       { id: 'diag:jump', label: isEn ? 'Jump to First Diagnostic' : '跳转到首个错误/警告', category: 'Schema', keywords: ['error', 'diagnostic', 'schema'] },
     ];
     for (const preset of WORKBENCH_PRESETS) {
-      items.push({
+      rawItems.push({
         id: `preset:${preset.id}`,
         label: isEn ? preset.label : preset.labelZh,
         category: isEn ? 'Presets' : '预设',
         keywords: [preset.id, preset.fileName, preset.formatLabel],
       });
     }
+    const items: CommanderItem[] = rawItems.map((item) => ({
+      ...item,
+      category: normalizeCommanderCategory(item.category, item.id),
+      ...(item.shortcut !== undefined
+        ? { shortcut: normalizeShortcut(item.shortcut) }
+        : {}),
+    }));
     const seen = new Set<string>(items.map((item) => item.id));
-    const commandVersion = facets.version();
-    void commandVersion;
+    const seenLabels = new Set<string>(
+      items.map((item) => item.label.trim().toLowerCase()),
+    );
+    const keymapShortcuts = new Map<string, string>();
+    facets.version();
+    for (const binding of facets.query(KeymapFacet, NodeKind.None)) {
+      if (binding.commandId.length === 0) continue;
+      if (keymapShortcuts.has(binding.commandId)) continue;
+      keymapShortcuts.set(
+        binding.commandId,
+        normalizeShortcut(binding.key),
+      );
+    }
     for (const command of facets.query(CommandFacet, NodeKind.Mapping)) {
+      if (SUPERSEDED_PLUGIN_COMMAND_IDS.has(command.id)) continue;
       if (seen.has(command.id)) continue;
+      const translated = i18n.t(command.titleKey);
+      const label = translated.length > 0 ? translated : command.titleKey;
+      const labelKey = label.trim().toLowerCase();
+      if (seenLabels.has(labelKey)) continue;
       const id = `plugin-cmd:${command.id}`;
       if (seen.has(id)) continue;
       seen.add(id);
-      const translated = i18n.t(command.titleKey);
-      const label = translated.length > 0 ? translated : command.titleKey;
+      seenLabels.add(labelKey);
+      const shortcut = keymapShortcuts.get(command.id);
       items.push({
         id,
         label,
-        category: command.category ?? 'Plugin',
+        category: normalizeCommanderCategory(command.category, command.id),
+        ...(shortcut !== undefined
+          ? { shortcut: normalizeShortcut(shortcut) }
+          : {}),
         keywords: [command.id, command.titleKey],
         data: command,
       });
@@ -2847,6 +3417,15 @@ export function createJsonWorkbenchState(
           case 'view:raw':
             setViewMode('raw');
             break;
+          case 'view:sidebar':
+            ui.toggleSidebar();
+            break;
+          case 'view:inspector':
+            ui.toggleInspector();
+            break;
+          case 'view:bottom-panel':
+            ui.toggleBottomPanel();
+            break;
           case 'edit:search':
             openSearch('text');
             break;
@@ -2854,7 +3433,10 @@ export function createJsonWorkbenchState(
             openReplace();
             break;
           case 'edit:jsonpath':
-            searchQuerySignal.set('$.services[?(@.latencyMs > 20)]');
+            if (searchModeSignal.peek() !== 'jsonpath') {
+              searchQuerySignal.set('');
+              searchActiveIndexSignal.set(0);
+            }
             openSearch('jsonpath');
             break;
           case 'edit:transform':
@@ -3029,279 +3611,1530 @@ export function createJsonWorkbenchState(
     ];
   }
 
+  function writeClipboardBestEffort(text: string): void {
+    internalClipboardText = text;
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(text).catch(() => {});
+    }
+  }
+
+  function notifyCopied(text: string): void {
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    ui.notify(isEn ? `Copied ${text}` : `已复制 ${text}`, { hue: 'cyan' });
+  }
+
+  function selectionForContext(
+    ctx: EditorContextMenuContext,
+  ): SemanticSelection {
+    const current = ctx.store.selection.peek();
+    if (
+      current !== null &&
+      current.type === 'nodes' &&
+      current.nodeIds.includes(ctx.nodeId)
+    ) {
+      return current;
+    }
+    return {
+      type: 'nodes',
+      anchorId: ctx.nodeId,
+      focusId: ctx.nodeId,
+      nodeIds: [ctx.nodeId],
+    };
+  }
+
+  function isNodeRenderedAsDataTable(
+    reader: DocReader,
+    id: NodeId,
+  ): boolean {
+    if (id === NONE_ID || !reader.exists(id)) return false;
+    if (detectTabularKind(reader, id) === null) return false;
+    const lensMode = delegatingViewState.get(id)?.lensMode;
+    if (lensMode === 'table') return true;
+    if (lensMode === undefined || lensMode === 'auto') {
+      return (
+        shouldRecommendTable(reader, id) || viewModeSignal.peek() === 'table'
+      );
+    }
+    return false;
+  }
+
+  function buildEditorContextMenuContext(
+    nodeId: NodeId,
+    tableCtx?: {
+      readonly tableId: NodeId;
+      readonly rowId?: NodeId;
+      readonly colKey?: string;
+      readonly isTableHeader?: boolean;
+      readonly isTableCell?: boolean;
+    },
+  ): EditorContextMenuContext {
+    const store = storeSignal.peek();
+    const reader = store.reader;
+    const selection = store.selection.peek();
+    const exists = nodeId !== NONE_ID && reader.exists(nodeId);
+    const flags = exists ? reader.flags(nodeId) : 0;
+    const isKey = exists && (flags & FLAG_IS_KEY) !== 0;
+    const kind = exists ? reader.kind(nodeId) : NodeKind.None;
+    const subKind = exists ? reader.subKind(nodeId) : 0;
+    const targetNodeId = exists
+      ? isKey
+        ? reader.nextSibling(nodeId)
+        : nodeId
+      : NONE_ID;
+    const isRoot = exists && nodeId === reader.rootId;
+    const isError =
+      exists && (kind === NodeKind.Error || isJsonError(reader, nodeId));
+    const isScalar = exists && !isKey && kind === NodeKind.Scalar;
+    const isString =
+      exists &&
+      !isKey &&
+      kind === NodeKind.Scalar &&
+      subKind === ScalarSubKind.String;
+    const isNumber =
+      exists &&
+      !isKey &&
+      kind === NodeKind.Scalar &&
+      (subKind === ScalarSubKind.Number || subKind === ScalarSubKind.BigInt);
+    const isBoolean =
+      exists &&
+      !isKey &&
+      kind === NodeKind.Scalar &&
+      (subKind === ScalarSubKind.BoolTrue ||
+        subKind === ScalarSubKind.BoolFalse);
+    const isNull =
+      exists &&
+      !isKey &&
+      kind === NodeKind.Scalar &&
+      subKind === ScalarSubKind.Null;
+    const isObject =
+      exists && !isKey && kind === NodeKind.Mapping && isJsonObject(reader, nodeId);
+    const isArray =
+      exists && !isKey && kind === NodeKind.Sequence && isJsonArray(reader, nodeId);
+    const isContainer = isObject || isArray;
+    const isCollapsible =
+      isContainer && reader.childCount(nodeId) > 0;
+    const isCollapsed =
+      isCollapsible && delegatingViewState.isCollapsed(nodeId);
+    const hasExplicitTableFlags =
+      tableCtx?.isTableHeader !== undefined ||
+      tableCtx?.isTableCell !== undefined;
+    const isTableHeader =
+      tableCtx?.isTableHeader === true ||
+      (tableCtx !== undefined &&
+        !hasExplicitTableFlags &&
+        tableCtx.rowId === undefined &&
+        tableCtx.colKey !== undefined);
+    const isTableCell =
+      tableCtx?.isTableCell === true ||
+      (tableCtx !== undefined &&
+        !hasExplicitTableFlags &&
+        tableCtx.rowId !== undefined);
+    const lensMode = exists
+      ? delegatingViewState.get(nodeId)?.lensMode
+      : undefined;
+    const renderedAsDataTable = isNodeRenderedAsDataTable(reader, nodeId);
+    const isDataTable = tableCtx !== undefined || renderedAsDataTable;
+    const isMatrix =
+      !isTableHeader &&
+      !isTableCell &&
+      isArray &&
+      !isDataTable &&
+      (lensMode === 'matrix' ||
+        (delegatingViewState.getMatrixColumns(nodeId) ?? 1) > 1);
+    const canRestructureMatrix =
+      !isTableHeader && !isTableCell && isArray && !isDataTable;
+    const matrixTargetId = canRestructureMatrix ? nodeId : null;
+    const tableId = tableCtx?.tableId ?? null;
+    const rowId = tableCtx?.rowId ?? null;
+    const colKey = tableCtx?.colKey ?? null;
+    const hasTableSort =
+      tableId !== null &&
+      delegatingViewState.getTableConfig(tableId)?.sort !== undefined;
+    const parentId = exists ? reader.parent(nodeId) : NONE_ID;
+    const canExtract =
+      !isRoot &&
+      !isKey &&
+      isContainer &&
+      parentId !== NONE_ID &&
+      isContainerJsonNode(reader, parentId);
+    const canDelete = exists && !isRoot;
+    const canDuplicate = exists && !isRoot;
+    const canSwitchType = exists && !isKey && !isError;
+    return {
+      store,
+      reader,
+      selection,
+      nodeId,
+      targetNodeId,
+      exists,
+      kind,
+      subKind,
+      isRoot,
+      isKey,
+      isError,
+      isScalar,
+      isString,
+      isNumber,
+      isBoolean,
+      isNull,
+      isObject,
+      isArray,
+      isContainer,
+      isCollapsible,
+      isCollapsed,
+      isDataTable,
+      isMatrix,
+      canRestructureMatrix,
+      matrixTargetId,
+      isTableHeader,
+      isTableCell,
+      tableId,
+      rowId,
+      colKey,
+      hasTableSort,
+      canExtract,
+      canDelete,
+      canDuplicate,
+      canSwitchType,
+    };
+  }
+
+  function resolveEditorContextMenu(
+    nodeId: NodeId,
+    tableCtx?: {
+      readonly tableId: NodeId;
+      readonly rowId?: NodeId;
+      readonly colKey?: string;
+      readonly isTableHeader?: boolean;
+      readonly isTableCell?: boolean;
+    },
+  ): {
+    readonly entries: readonly ResolvedMenuEntry[];
+    readonly context: EditorContextMenuContext;
+  } {
+    const context = buildEditorContextMenuContext(nodeId, tableCtx);
+    const entries = ui.menuRegistry.resolve('editor/context', context);
+    return { entries, context };
+  }
+
+  function resolvedEntriesToContextItems(
+    entries: readonly ResolvedMenuEntry[],
+    context: EditorContextMenuContext,
+  ): readonly ContextMenuItem[] {
+    const items: ContextMenuItem[] = [];
+    for (const entry of entries) {
+      if (entry.kind === 'separator') {
+        items.push({ id: entry.id, label: '', separator: true });
+        continue;
+      }
+      items.push({
+        id: entry.id,
+        label: entry.label,
+        ...(entry.icon !== undefined ? { icon: entry.icon } : {}),
+        ...(entry.shortcut !== undefined ? { shortcut: entry.shortcut } : {}),
+        ...(entry.disabled ? { disabled: true } : {}),
+        ...(entry.danger ? { danger: true } : {}),
+        ...(entry.checked !== undefined ? { checked: entry.checked } : {}),
+        ...(entry.detail !== undefined ? { detail: entry.detail } : {}),
+        ...(entry.submenu !== undefined
+          ? { submenu: resolvedEntriesToContextItems(entry.submenu, context) }
+          : {}),
+        ...(entry.run !== undefined
+          ? {
+              onSelect: () => {
+                void entry.run?.(context);
+              },
+            }
+          : {}),
+      });
+    }
+    return items;
+  }
+
   function getNodeContextMenu(
     nodeId: NodeId,
     tableCtx?: {
       readonly tableId: NodeId;
       readonly rowId?: NodeId;
       readonly colKey?: string;
+      readonly isTableHeader?: boolean;
+      readonly isTableCell?: boolean;
     },
   ): readonly ContextMenuItem[] {
-    const store = storeSignal.peek();
-    const reader = store.reader;
-    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
-    const items: ContextMenuItem[] = [];
+    const { entries, context } = resolveEditorContextMenu(nodeId, tableCtx);
+    return resolvedEntriesToContextItems(entries, context);
+  }
 
-    if (reader.exists(nodeId) && isJsonError(reader, nodeId)) {
-      items.push({
-        id: 'repair-error',
-        label: isEn ? 'Repair ErrorNode…' : '修复错误节点…',
+  function registerBuiltinEditorContextMenus(): readonly Disposer[] {
+    const both = (en: string, zh: string): (() => string) => () =>
+      i18n.locale.peek().toLowerCase().startsWith('en') ? en : zh;
+    const typeTargets: readonly {
+      readonly target:
+        | 'string'
+        | 'number'
+        | 'boolean'
+        | 'null'
+        | 'object'
+        | 'array';
+      readonly en: string;
+      readonly zh: string;
+      readonly icon: string;
+      readonly checked: (ctx: EditorContextMenuContext) => boolean;
+    }[] = [
+      { target: 'string', en: 'String', zh: '字符串', icon: 'code', checked: (c) => c.isString },
+      { target: 'number', en: 'Number', zh: '数字', icon: 'sliders', checked: (c) => c.isNumber },
+      { target: 'boolean', en: 'Boolean', zh: '布尔值', icon: 'toggle', checked: (c) => c.isBoolean },
+      { target: 'null', en: 'Null', zh: '空值', icon: 'x', checked: (c) => c.isNull },
+      { target: 'object', en: 'Object', zh: '对象', icon: 'blocks', checked: (c) => c.isObject },
+      { target: 'array', en: 'Array', zh: '数组', icon: 'brackets', checked: (c) => c.isArray },
+    ];
+    const descriptors: ExtensionMenuItemDescriptor[] = [
+      {
+        id: 'editor.ctx.repairError',
+        location: 'editor/context',
+        group: '1_edit',
+        order: 10,
+        icon: 'alert',
         shortcut: 'Enter',
-        onSelect: () => openRepairErrorModal(nodeId),
-      });
-    }
-
-    if (tableCtx !== undefined) {
-      if (
-        tableCtx.colKey !== undefined &&
-        tableCtx.colKey !== '_extra' &&
-        tableCtx.colKey !== '$key'
-      ) {
-        items.push({
-          id: 'rename-col',
-          label: isEn
-            ? `Rename Column "${tableCtx.colKey}"…`
-            : `重命名列 "${tableCtx.colKey}"…`,
-          onSelect: () =>
-            openRenameColumnModal(tableCtx.tableId, tableCtx.colKey ?? ''),
-        });
-      }
-      if (tableCtx.rowId !== undefined) {
-        items.push({
-          id: 'delete-row',
-          label: isEn ? 'Delete Row' : '删除当前行',
-          shortcut: 'Del',
-          danger: true,
-          onSelect: () => {
-            const tx = buildDiscreteRowDeleteTransaction(
-              storeSignal.peek(),
-              tableCtx.tableId,
-              [tableCtx.rowId!],
-            );
-            if (tx !== null) storeSignal.peek().dispatch(tx);
-          },
-        });
-      }
-      const tblCfg = delegatingViewState.getTableConfig(tableCtx.tableId);
-      if (tblCfg?.sort !== undefined) {
-        items.push({
-          id: 'write-back-sort',
-          label: isEn ? 'Commit Sort Order to Document' : '将当前排序写回文档',
-          onSelect: () => {
-            commitTableSort(tableCtx.tableId);
-          },
-        });
-      }
-      items.push({
-        id: 'copy-tsv',
-        label: isEn ? 'Copy Table as TSV (Excel)' : '复制表格为 TSV (Excel)',
-        onSelect: () => {
-          copyTableTsv(tableCtx.tableId);
+        label: both('Repair ErrorNode…', '修复错误节点…'),
+        when: (raw) => readEditorContext(raw)?.isError === true,
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null) openRepairErrorModal(ctx.nodeId);
         },
-      });
-    }
-
-    if (
-      reader.exists(nodeId) &&
-      (isJsonArray(reader, nodeId) || isJsonObject(reader, nodeId))
-    ) {
-      const canTable = detectTabularKind(reader, nodeId) !== null;
-      const curMode = delegatingViewState.get(nodeId)?.lensMode ?? 'auto';
-      const nextLens: JsonLensMode =
-        curMode === 'block' ? (canTable ? 'table' : 'matrix') : 'block';
-      items.push({
-        id: 'toggle-lens',
-        label: isEn
-          ? `Switch Container View → ${nextLens}`
-          : `切换容器视图 → ${nextLens}`,
-        onSelect: () => {
-          delegatingViewState.setLensMode(nodeId, nextLens);
-        },
-      });
-    }
-
-    const matrixTarget =
-      reader.exists(nodeId) && isJsonArray(reader, nodeId)
-        ? nodeId
-        : reader.exists(nodeId) &&
-            reader.parent(nodeId) !== NONE_ID &&
-            isJsonArray(reader, reader.parent(nodeId))
-          ? reader.parent(nodeId)
-          : NONE_ID;
-    if (matrixTarget !== NONE_ID) {
-      items.push(
-        {
-          id: 'inc-cols',
-          label: i18n.t('json.matrix.increaseCols'),
-          shortcut: 'Alt+→',
-          onSelect: () => {
-            const tx = buildMatrixStepColumnsTransaction(
-              storeSignal.peek(),
-              delegatingViewState,
-              [matrixTarget],
-              1,
-            );
-            if (tx !== null) storeSignal.peek().dispatch(tx);
-          },
-        },
-        {
-          id: 'dec-cols',
-          label: i18n.t('json.matrix.decreaseCols'),
-          shortcut: 'Alt+←',
-          onSelect: () => {
-            const tx = buildMatrixStepColumnsTransaction(
-              storeSignal.peek(),
-              delegatingViewState,
-              [matrixTarget],
-              -1,
-            );
-            if (tx !== null) storeSignal.peek().dispatch(tx);
-          },
-        },
-        {
-          id: 'restruct-rows',
-          label: isEn ? 'Restruct Matrix Rows (×3)' : '重排矩阵行 (×3 列)',
-          onSelect: () => {
-            const prev = delegatingViewState.getMatrixColumns(matrixTarget);
-            const tx = buildRestructRowsTransaction(
-              storeSignal.peek(),
-              matrixTarget,
-              3,
-              prev,
-            );
-            if (tx !== null) storeSignal.peek().dispatch(tx);
-          },
-        },
-      );
-    }
-
-    items.push(
+      },
       {
-        id: 'restruct-array',
-        label: i18n.t('json.cmd.restructArray'),
-        shortcut: '(',
-        onSelect: () => {
-          const tx = buildRestructTransaction(
-            storeSignal.peek(),
-            storeSignal.peek().selection.peek(),
-            'array',
+        id: 'editor.ctx.editValue',
+        location: 'editor/context',
+        group: '1_edit',
+        order: 20,
+        icon: 'edit',
+        shortcut: 'Enter',
+        label: both('Edit Value…', '编辑值…'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            ctx.isScalar &&
+            !ctx.isKey &&
+            !ctx.isError &&
+            !ctx.isTableHeader
           );
-          if (tx !== null) storeSignal.peek().dispatch(tx);
         },
-      },
-      {
-        id: 'extract',
-        label: i18n.t('json.cmd.extract'),
-        onSelect: () => {
-          const tx = buildExtractTransaction(
-            storeSignal.peek(),
-            storeSignal.peek().selection.peek(),
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const tableCellCtx =
+            ctx.isTableCell &&
+            ctx.tableId !== null &&
+            ctx.rowId !== null &&
+            ctx.colKey !== null
+              ? {
+                  tableId: ctx.tableId,
+                  rowId: ctx.rowId,
+                  colKey: ctx.colKey,
+                }
+              : undefined;
+          viewportActions?.openNodeEditor?.(
+            ctx.nodeId,
+            tableCellCtx !== undefined ? { tableCellCtx } : undefined,
           );
-          if (tx !== null) storeSignal.peek().dispatch(tx);
         },
       },
       {
-        id: 'toggle-bool',
-        label: i18n.t('json.cmd.toggleBoolean'),
-        onSelect: () => {
-          const tx = buildToggleBooleanTransaction(
-            storeSignal.peek(),
-            storeSignal.peek().selection.peek(),
+        id: 'editor.ctx.editMultiline',
+        location: 'editor/context',
+        group: '1_edit',
+        order: 30,
+        icon: 'code',
+        shortcut: 'Shift+Enter',
+        label: both('Edit as Multiline…', '多行编辑…'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            ctx.isString &&
+            !ctx.isKey &&
+            !ctx.isTableHeader
           );
-          if (tx !== null) storeSignal.peek().dispatch(tx);
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const tableCellCtx =
+            ctx.isTableCell &&
+            ctx.tableId !== null &&
+            ctx.rowId !== null &&
+            ctx.colKey !== null
+              ? {
+                  tableId: ctx.tableId,
+                  rowId: ctx.rowId,
+                  colKey: ctx.colKey,
+                }
+              : undefined;
+          viewportActions?.openNodeEditor?.(ctx.nodeId, {
+            forceMultiline: true,
+            ...(tableCellCtx !== undefined ? { tableCellCtx } : {}),
+          });
         },
       },
       {
-        id: 'js-transform',
-        label: i18n.t('toolbar.transform'),
-        shortcut: 'Ctrl+Shift+T',
-        onSelect: () => openJsTransformModal(),
-      },
-      {
-        id: 'copy-jsonpath',
-        label: i18n.t('json.cmd.copyJsonPath'),
-        shortcut: 'Ctrl+Shift+C',
-        onSelect: () => {
-          const path = computeJsonPath(storeSignal.peek().reader, nodeId);
-          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-            void navigator.clipboard.writeText(path).catch(() => {});
-          }
-          ui.notify(`Copied ${path}`, { hue: 'cyan' });
+        id: 'editor.ctx.toggleBoolean',
+        location: 'editor/context',
+        group: '1_edit',
+        order: 40,
+        icon: 'toggle',
+        shortcut: 'Space',
+        label: both('Toggle Boolean', '切换布尔值'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            ctx.isBoolean &&
+            !ctx.isKey &&
+            !ctx.isTableHeader
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const store = storeSignal.peek();
+          const tx = buildToggleBooleanTransaction(store, {
+            type: 'nodes',
+            anchorId: ctx.nodeId,
+            focusId: ctx.nodeId,
+            nodeIds: [ctx.nodeId],
+          });
+          if (tx !== null) store.dispatch(tx);
         },
       },
       {
-        id: 'copy-pointer',
-        label: i18n.t('json.cmd.copyJsonPointer'),
-        onSelect: () => {
-          const ptr = computeJsonPointer(storeSignal.peek().reader, nodeId);
-          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-            void navigator.clipboard.writeText(ptr).catch(() => {});
-          }
-          ui.notify(`Copied ${ptr || '/'}`, { hue: 'cyan' });
+        id: 'editor.ctx.renameKey',
+        location: 'editor/context',
+        group: '1_edit',
+        order: 50,
+        icon: 'edit',
+        shortcut: 'F2',
+        label: both('Rename Key…', '重命名键…'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return ctx !== null && ctx.isKey && !ctx.isTableHeader;
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const tableCellCtx =
+            ctx.isTableCell &&
+            ctx.tableId !== null &&
+            ctx.rowId !== null &&
+            ctx.colKey !== null
+              ? {
+                  tableId: ctx.tableId,
+                  rowId: ctx.rowId,
+                  colKey: ctx.colKey,
+                }
+              : undefined;
+          viewportActions?.openNodeEditor?.(
+            ctx.nodeId,
+            tableCellCtx !== undefined ? { tableCellCtx } : undefined,
+          );
         },
       },
       {
-        id: 'duplicate',
-        label: i18n.t('json.cmd.duplicate'),
+        id: 'editor.ctx.duplicate',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 10,
+        icon: 'copy',
         shortcut: 'Ctrl+D',
-        onSelect: () => {
+        label: both('Duplicate', '创建副本'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null && ctx.canDuplicate && !ctx.isTableHeader
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const store = storeSignal.peek();
           const tx = buildDuplicateSelectionTransaction(
-            storeSignal.peek(),
-            storeSignal.peek().selection.peek(),
+            store,
+            selectionForContext(ctx),
           );
-          if (tx !== null) storeSignal.peek().dispatch(tx);
+          if (tx !== null) store.dispatch(tx);
         },
       },
       {
-        id: 'clear',
-        label: i18n.t('json.cmd.clear'),
-        onSelect: () => {
-          const tx = buildClearTransaction(
-            storeSignal.peek(),
-            storeSignal.peek().selection.peek(),
+        id: 'editor.ctx.addProperty',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 20,
+        icon: 'plus',
+        label: both('Add Property', '添加属性'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null && ctx.isObject && !ctx.isTableHeader
           );
-          if (tx !== null) storeSignal.peek().dispatch(tx);
         },
-      },
-      {
-        id: 'switch-string',
-        label: isEn ? 'Convert to String' : '转换为字符串',
-        onSelect: () => {
-          const tx = buildSwitchTypeTransaction(
-            storeSignal.peek(),
-            [nodeId],
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const store = storeSignal.peek();
+          const tx = buildQuickInsertTransaction(
+            store,
+            {
+              type: 'slot',
+              parentId: ctx.nodeId,
+              index: store.reader.childCount(ctx.nodeId),
+            },
             'string',
           );
-          if (tx !== null) storeSignal.peek().dispatch(tx);
+          if (tx !== null) store.dispatch(tx);
         },
       },
       {
-        id: 'delete',
-        label: i18n.t('json.cmd.delete'),
-        shortcut: 'Del',
-        danger: true,
-        onSelect: () => {
-          const tx = buildDeleteSelectionTransaction(
-            storeSignal.peek(),
-            storeSignal.peek().selection.peek(),
+        id: 'editor.ctx.addItem',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 30,
+        icon: 'plus',
+        label: both('Add Item', '添加项'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            ctx.isArray &&
+            !ctx.isDataTable &&
+            !ctx.isTableHeader
           );
-          if (tx !== null) storeSignal.peek().dispatch(tx);
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const store = storeSignal.peek();
+          const tx = buildQuickInsertTransaction(
+            store,
+            {
+              type: 'slot',
+              parentId: ctx.nodeId,
+              index: store.reader.childCount(ctx.nodeId),
+            },
+            'string',
+          );
+          if (tx !== null) store.dispatch(tx);
         },
       },
-    );
+      {
+        id: 'editor.ctx.wrapArray',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 40,
+        icon: 'brackets',
+        shortcut: '(',
+        label: both('Wrap in Array', '转为数组'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            !ctx.isRoot &&
+            !ctx.isKey &&
+            !ctx.isTableHeader &&
+            !ctx.isError
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const store = storeSignal.peek();
+          const tx = buildRestructTransaction(
+            store,
+            selectionForContext(ctx),
+            'array',
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+      {
+        id: 'editor.ctx.wrapObject',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 50,
+        icon: 'blocks',
+        label: both('Wrap in Object', '转为对象'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            !ctx.isRoot &&
+            !ctx.isKey &&
+            !ctx.isTableHeader &&
+            !ctx.isError
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const store = storeSignal.peek();
+          const tx = buildRestructTransaction(
+            store,
+            selectionForContext(ctx),
+            'object',
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+      {
+        id: 'editor.ctx.extract',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 60,
+        icon: 'external-link',
+        shortcut: ')',
+        label: both('Extract in Place', '原地展开'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return ctx !== null && ctx.canExtract && !ctx.isTableHeader;
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const store = storeSignal.peek();
+          const tx = buildExtractTransaction(
+            store,
+            selectionForContext(ctx),
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+      {
+        id: 'editor.ctx.matrixIncCols',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 70,
+        icon: 'columns-plus',
+        shortcut: 'Alt+Right',
+        label: both('Increase Columns', '增加列数'),
+        when: (raw) => readEditorContext(raw)?.canRestructureMatrix === true,
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null || ctx.matrixTargetId === null) return;
+          const store = storeSignal.peek();
+          const tx = buildMatrixStepColumnsTransaction(
+            store,
+            delegatingViewState,
+            [ctx.matrixTargetId],
+            1,
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+      {
+        id: 'editor.ctx.matrixDecCols',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 80,
+        icon: 'columns-minus',
+        shortcut: 'Alt+Left',
+        label: both('Decrease Columns', '减少列数'),
+        when: (raw) => readEditorContext(raw)?.canRestructureMatrix === true,
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null || ctx.matrixTargetId === null) return;
+          const store = storeSignal.peek();
+          const tx = buildMatrixStepColumnsTransaction(
+            store,
+            delegatingViewState,
+            [ctx.matrixTargetId],
+            -1,
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+      {
+        id: 'editor.ctx.restructureMatrixRows',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 90,
+        icon: 'grid',
+        label: () =>
+          i18n.locale.peek().toLowerCase().startsWith('en')
+            ? 'Restructure Matrix Rows (×3)'
+            : '重排矩阵行 (×3 列)',
+        when: (raw) => readEditorContext(raw)?.canRestructureMatrix === true,
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null || ctx.matrixTargetId === null) return;
+          const store = storeSignal.peek();
+          const prev = delegatingViewState.getMatrixColumns(ctx.matrixTargetId);
+          const tx = buildRestructRowsTransaction(
+            store,
+            ctx.matrixTargetId,
+            3,
+            prev,
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+      {
+        id: 'editor.ctx.toggleFold',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 100,
+        icon: 'layers',
+        label: (raw) => {
+          const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+          const ctx = readEditorContext(raw);
+          if (ctx?.isCollapsed === true) {
+            return isEn ? 'Unfold' : '展开';
+          }
+          return isEn ? 'Fold' : '折叠';
+        },
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null && ctx.isCollapsible && !ctx.isTableHeader
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null) toggleFold(ctx.nodeId);
+        },
+      },
+      {
+        id: 'editor.ctx.convertType',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 110,
+        icon: 'switch',
+        label: both('Convert Type', '转换类型'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null && ctx.canSwitchType && !ctx.isTableHeader
+          );
+        },
+        submenu: typeTargets.map(
+          (entry, index): ExtensionMenuItemDescriptor => ({
+            id: `editor.ctx.convertType.${entry.target}`,
+            location: 'editor/context',
+            group: '1_types',
+            order: (index + 1) * 10,
+            icon: entry.icon,
+            label: both(entry.en, entry.zh),
+            checked: (raw) => {
+              const ctx = readEditorContext(raw);
+              return ctx !== null && entry.checked(ctx);
+            },
+            run: (raw) => {
+              const ctx = readEditorContext(raw);
+              if (ctx === null) return;
+              const store = storeSignal.peek();
+              const tx = buildSwitchTypeTransaction(
+                store,
+                [ctx.nodeId],
+                entry.target,
+              );
+              if (tx !== null) store.dispatch(tx);
+            },
+          }),
+        ),
+      },
+      {
+        id: 'editor.ctx.jsTransform',
+        location: 'editor/context',
+        group: '2_structure',
+        order: 120,
+        icon: 'sparkles',
+        shortcut: 'Ctrl+Shift+T',
+        label: both('JS Transform', 'JS 变换'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null && !ctx.isTableHeader && !ctx.isError
+          );
+        },
+        run: () => openJsTransformModal(),
+      },
+      {
+        id: 'editor.ctx.tableSortAsc',
+        location: 'editor/context',
+        group: '3_table',
+        order: 10,
+        icon: 'sort-asc',
+        label: both('Sort Ascending', '升序排序'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            (ctx.isTableHeader || ctx.isTableCell) &&
+            ctx.colKey !== null &&
+            ctx.colKey !== '_extra'
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null && ctx.tableId !== null && ctx.colKey !== null) {
+            setTableSort(ctx.tableId, ctx.colKey, 'asc');
+          }
+        },
+      },
+      {
+        id: 'editor.ctx.tableSortDesc',
+        location: 'editor/context',
+        group: '3_table',
+        order: 20,
+        icon: 'sort-desc',
+        label: both('Sort Descending', '降序排序'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            (ctx.isTableHeader || ctx.isTableCell) &&
+            ctx.colKey !== null &&
+            ctx.colKey !== '_extra'
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null && ctx.tableId !== null && ctx.colKey !== null) {
+            setTableSort(ctx.tableId, ctx.colKey, 'desc');
+          }
+        },
+      },
+      {
+        id: 'editor.ctx.tableClearSort',
+        location: 'editor/context',
+        group: '3_table',
+        order: 30,
+        icon: 'x',
+        label: both('Clear Sort', '清除排序'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            (ctx.isTableHeader || ctx.isTableCell) &&
+            ctx.hasTableSort
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null && ctx.tableId !== null) {
+            clearTableSort(ctx.tableId);
+          }
+        },
+      },
+      {
+        id: 'editor.ctx.tableCommitSort',
+        location: 'editor/context',
+        group: '3_table',
+        order: 40,
+        icon: 'check',
+        label: both('Commit Sort Order to Document', '将当前排序写回文档'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            (ctx.isTableHeader || ctx.isTableCell) &&
+            ctx.hasTableSort
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null && ctx.tableId !== null) {
+            commitTableSort(ctx.tableId);
+          }
+        },
+      },
+      {
+        id: 'editor.ctx.tableRenameCol',
+        location: 'editor/context',
+        group: '3_table',
+        order: 50,
+        icon: 'edit',
+        label: (raw) => {
+          const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+          const ctx = readEditorContext(raw);
+          const key = ctx?.colKey ?? '';
+          return isEn
+            ? `Rename Column "${key}"…`
+            : `重命名列 "${key}"…`;
+        },
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            (ctx.isTableHeader || ctx.isTableCell) &&
+            ctx.colKey !== null &&
+            ctx.colKey !== '_extra' &&
+            ctx.colKey !== '$key'
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null && ctx.tableId !== null && ctx.colKey !== null) {
+            openRenameColumnModal(ctx.tableId, ctx.colKey);
+          }
+        },
+      },
+      {
+        id: 'editor.ctx.tableHideCol',
+        location: 'editor/context',
+        group: '3_table',
+        order: 60,
+        icon: 'eye',
+        label: both('Hide Column', '隐藏列'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null &&
+            (ctx.isTableHeader || ctx.isTableCell) &&
+            ctx.colKey !== null &&
+            ctx.colKey !== '_extra'
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null && ctx.tableId !== null && ctx.colKey !== null) {
+            toggleTableColumnHidden(ctx.tableId, ctx.colKey);
+          }
+        },
+      },
+      {
+        id: 'editor.ctx.tableAddRow',
+        location: 'editor/context',
+        group: '3_table',
+        order: 70,
+        icon: 'plus',
+        label: both('Add Row', '添加行'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null && (ctx.isTableHeader || ctx.isTableCell)
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null && ctx.tableId !== null) {
+            insertTableRow(ctx.tableId);
+          }
+        },
+      },
+      {
+        id: 'editor.ctx.tableDeleteRow',
+        location: 'editor/context',
+        group: '3_table',
+        order: 80,
+        icon: 'trash',
+        danger: true,
+        label: both('Delete Row', '删除当前行'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null && ctx.isTableCell && ctx.rowId !== null
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null || ctx.tableId === null || ctx.rowId === null) {
+            return;
+          }
+          const store = storeSignal.peek();
+          const tx = buildDiscreteRowDeleteTransaction(
+            store,
+            ctx.tableId,
+            [ctx.rowId],
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+      {
+        id: 'editor.ctx.tableCopyTsv',
+        location: 'editor/context',
+        group: '3_table',
+        order: 90,
+        icon: 'table',
+        label: both('Copy Table as TSV (Excel)', '复制表格为 TSV (Excel)'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null && (ctx.isTableHeader || ctx.isTableCell)
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx !== null && ctx.tableId !== null) {
+            copyTableTsv(ctx.tableId);
+          }
+        },
+      },
+      {
+        id: 'editor.ctx.copyValue',
+        location: 'editor/context',
+        group: '4_clipboard',
+        order: 10,
+        icon: 'copy',
+        shortcut: 'Ctrl+C',
+        label: both('Copy Value', '复制值'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return ctx !== null && ctx.exists && !ctx.isTableHeader;
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const payload = buildClipboardPayload(ctx.store.reader, {
+            type: 'nodes',
+            anchorId: ctx.nodeId,
+            focusId: ctx.nodeId,
+            nodeIds: [ctx.nodeId],
+          });
+          writeClipboardBestEffort(
+            payload?.jsonText ?? ctx.store.reader.rawText(ctx.nodeId),
+          );
+          notifyCopied('value');
+        },
+      },
+      {
+        id: 'editor.ctx.copyPath',
+        location: 'editor/context',
+        group: '4_clipboard',
+        order: 20,
+        icon: 'clipboard',
+        label: both('Copy Path', '复制路径'),
+        when: (raw) => readEditorContext(raw)?.exists === true,
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const full = computeJsonPath(ctx.store.reader, ctx.nodeId);
+          const shortPath = full.startsWith('$.') ? full.slice(2) : full;
+          writeClipboardBestEffort(shortPath);
+          notifyCopied(shortPath);
+        },
+      },
+      {
+        id: 'editor.ctx.copyJsonPath',
+        location: 'editor/context',
+        group: '4_clipboard',
+        order: 30,
+        icon: 'clipboard',
+        shortcut: 'Ctrl+Shift+C',
+        label: both('Copy JSONPath', '复制 JSONPath'),
+        when: (raw) => readEditorContext(raw)?.exists === true,
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const path = computeJsonPath(ctx.store.reader, ctx.nodeId);
+          writeClipboardBestEffort(path);
+          notifyCopied(path);
+        },
+      },
+      {
+        id: 'editor.ctx.copyJsonPointer',
+        location: 'editor/context',
+        group: '4_clipboard',
+        order: 40,
+        icon: 'clipboard',
+        shortcut: 'Ctrl+Alt+C',
+        label: both('Copy JSON Pointer', '复制 JSON Pointer'),
+        when: (raw) => readEditorContext(raw)?.exists === true,
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const pointer = computeJsonPointer(ctx.store.reader, ctx.nodeId);
+          writeClipboardBestEffort(pointer);
+          notifyCopied(pointer || '/');
+        },
+      },
+      {
+        id: 'editor.ctx.deleteNode',
+        location: 'editor/context',
+        group: '9_danger',
+        order: 10,
+        icon: 'trash',
+        shortcut: 'Del',
+        danger: true,
+        label: both('Delete', '删除'),
+        when: (raw) => {
+          const ctx = readEditorContext(raw);
+          return (
+            ctx !== null && ctx.canDelete && !ctx.isTableHeader
+          );
+        },
+        run: (raw) => {
+          const ctx = readEditorContext(raw);
+          if (ctx === null) return;
+          const store = storeSignal.peek();
+          const tx = buildDeleteSelectionTransaction(
+            store,
+            selectionForContext(ctx),
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+    ];
+    return [ui.menuRegistry.registerMany(descriptors)];
+  }
 
-    return items;
+  function registerBuiltinMenubarMenus(): readonly Disposer[] {
+    const both = (en: string, zh: string): (() => string) => () =>
+      i18n.locale.peek().toLowerCase().startsWith('en') ? en : zh;
+    const typeTargets: readonly {
+      readonly target:
+        | 'string'
+        | 'number'
+        | 'boolean'
+        | 'null'
+        | 'object'
+        | 'array';
+      readonly en: string;
+      readonly zh: string;
+      readonly icon: string;
+    }[] = [
+      { target: 'string', en: 'String', zh: '字符串', icon: 'code' },
+      { target: 'number', en: 'Number', zh: '数字', icon: 'sliders' },
+      { target: 'boolean', en: 'Boolean', zh: '布尔值', icon: 'toggle' },
+      { target: 'null', en: 'Null', zh: '空值', icon: 'x' },
+      { target: 'object', en: 'Object', zh: '对象', icon: 'blocks' },
+      { target: 'array', en: 'Array', zh: '数组', icon: 'brackets' },
+    ];
+    const descriptors: ExtensionMenuItemDescriptor[] = [
+      // File
+      {
+        id: 'menu.file.new-tab',
+        location: 'menubar/file',
+        group: '1_file',
+        order: 10,
+        icon: 'file-plus',
+        shortcut: normalizeShortcut('Ctrl+Alt+N'),
+        label: both('New Tab', '新建标签页'),
+        run: () => newTab(),
+      },
+      {
+        id: 'menu.file.open',
+        location: 'menubar/file',
+        group: '1_file',
+        order: 20,
+        icon: 'file',
+        shortcut: normalizeShortcut('Ctrl+O'),
+        label: both('Open…', '打开…'),
+        run: () => {
+          void openFile();
+        },
+      },
+      {
+        id: 'menu.file.open-sample',
+        location: 'menubar/file',
+        group: '1_file',
+        order: 30,
+        icon: 'blocks',
+        label: both('Open Sample', '打开示例'),
+        submenu: WORKBENCH_PRESETS.map(
+          (preset, index): ExtensionMenuItemDescriptor => ({
+            id: `menu.file.sample.${preset.id}`,
+            location: 'menubar/file',
+            group: '1_samples',
+            order: (index + 1) * 10,
+            icon: preset.isStressTest === true ? 'table' : 'blocks',
+            label: () =>
+              i18n.locale.peek().toLowerCase().startsWith('en')
+                ? preset.label
+                : preset.labelZh,
+            run: () => openPresetInTab(preset.id),
+          }),
+        ),
+      },
+      {
+        id: 'menu.file.save',
+        location: 'menubar/file',
+        group: '2_save',
+        order: 10,
+        icon: 'save',
+        shortcut: normalizeShortcut('Ctrl+S'),
+        label: both('Save', '保存'),
+        run: () => {
+          void saveFile(false);
+        },
+      },
+      {
+        id: 'menu.file.save-as',
+        location: 'menubar/file',
+        group: '2_save',
+        order: 20,
+        icon: 'save',
+        shortcut: normalizeShortcut('Ctrl+Shift+S'),
+        label: both('Save As…', '另存为…'),
+        run: () => {
+          void saveFile(true);
+        },
+      },
+      {
+        id: 'menu.file.diff',
+        location: 'menubar/file',
+        group: '2_save',
+        order: 30,
+        icon: 'diff',
+        shortcut: normalizeShortcut('Ctrl+Shift+D'),
+        label: both('Dirty-Span Diff', 'Dirty-Span 差异对比'),
+        run: () => openDiffModal(),
+      },
+      {
+        id: 'menu.file.paste',
+        location: 'menubar/file',
+        group: '4_edit',
+        order: 10,
+        icon: 'copy',
+        shortcut: normalizeShortcut('Ctrl+Shift+V'),
+        label: both('Paste JSONC', '粘贴 JSONC'),
+        run: () => openPasteModal(),
+      },
+      {
+        id: 'menu.file.format',
+        location: 'menubar/file',
+        group: '4_edit',
+        order: 20,
+        icon: 'code',
+        label: both('Format JSON', '格式化 JSON'),
+        run: () => formatDocument(),
+      },
+      {
+        id: 'menu.file.minify',
+        location: 'menubar/file',
+        group: '4_edit',
+        order: 30,
+        icon: 'code',
+        label: both('Minify JSON', '压缩 JSON'),
+        run: () => minifyDocument(),
+      },
+
+      // Edit
+      {
+        id: 'menu.edit.undo',
+        location: 'menubar/edit',
+        group: '1_history',
+        order: 10,
+        icon: 'arrow-back',
+        shortcut: normalizeShortcut('Ctrl+Z'),
+        label: both('Undo', '撤销'),
+        disabled: () => storeSignal.peek().history.canUndo.peek() === false,
+        run: () => {
+          storeSignal.peek().history.undo();
+        },
+      },
+      {
+        id: 'menu.edit.redo',
+        location: 'menubar/edit',
+        group: '1_history',
+        order: 20,
+        icon: 'arrow-forward',
+        shortcut: normalizeShortcut('Ctrl+Shift+Z'),
+        label: both('Redo', '重做'),
+        disabled: () => storeSignal.peek().history.canRedo.peek() === false,
+        run: () => {
+          storeSignal.peek().history.redo();
+        },
+      },
+      {
+        id: 'menu.edit.search',
+        location: 'menubar/edit',
+        group: '2_find',
+        order: 10,
+        icon: 'search',
+        shortcut: normalizeShortcut('Ctrl+F'),
+        label: both('Find', '查找'),
+        run: () => openSearch('text'),
+      },
+      {
+        id: 'menu.edit.replace',
+        location: 'menubar/edit',
+        group: '2_find',
+        order: 20,
+        icon: 'replace',
+        shortcut: normalizeShortcut('Ctrl+H'),
+        label: both('Find & Replace', '查找并替换'),
+        run: () => openReplace(),
+      },
+      {
+        id: 'menu.edit.jsonpath',
+        location: 'menubar/edit',
+        group: '2_find',
+        order: 30,
+        icon: 'filter',
+        label: both('JSONPath Filter…', 'JSONPath 筛选…'),
+        run: () => {
+          if (searchModeSignal.peek() !== 'jsonpath') {
+            searchQuerySignal.set('');
+            searchActiveIndexSignal.set(0);
+          }
+          openSearch('jsonpath');
+        },
+      },
+      {
+        id: 'menu.edit.duplicate',
+        location: 'menubar/edit',
+        group: '3_edit',
+        order: 10,
+        icon: 'copy',
+        shortcut: normalizeShortcut('Ctrl+D'),
+        label: both('Duplicate', '创建副本'),
+        run: () => {
+          const store = storeSignal.peek();
+          const tx = buildDuplicateSelectionTransaction(
+            store,
+            store.selection.peek(),
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+      {
+        id: 'menu.edit.delete',
+        location: 'menubar/edit',
+        group: '3_edit',
+        order: 20,
+        icon: 'trash',
+        shortcut: normalizeShortcut('Del'),
+        danger: true,
+        label: both('Delete', '删除'),
+        run: () => {
+          const store = storeSignal.peek();
+          const tx = buildDeleteSelectionTransaction(
+            store,
+            store.selection.peek(),
+          );
+          if (tx !== null) store.dispatch(tx);
+        },
+      },
+
+      // View
+      {
+        id: 'menu.view.tree',
+        location: 'menubar/view',
+        group: '1_view_mode',
+        order: 10,
+        icon: 'blocks',
+        label: both('Tree', '树视图'),
+        checked: () => viewModeSignal.peek() === 'tree',
+        run: () => setViewMode('tree'),
+      },
+      {
+        id: 'menu.view.table',
+        location: 'menubar/view',
+        group: '1_view_mode',
+        order: 20,
+        icon: 'table',
+        label: both('Table', '表格视图'),
+        checked: () => viewModeSignal.peek() === 'table',
+        run: () => setViewMode('table'),
+      },
+      {
+        id: 'menu.view.split',
+        location: 'menubar/view',
+        group: '1_view_mode',
+        order: 30,
+        icon: 'code',
+        label: both('Split Raw', '分屏源码'),
+        checked: () => viewModeSignal.peek() === 'split',
+        run: () => setViewMode('split'),
+      },
+      {
+        id: 'menu.view.raw',
+        location: 'menubar/view',
+        group: '1_view_mode',
+        order: 40,
+        icon: 'code',
+        label: both('Raw', '源码视图'),
+        checked: () => viewModeSignal.peek() === 'raw',
+        run: () => setViewMode('raw'),
+      },
+      {
+        id: 'menu.view.sidebar',
+        location: 'menubar/view',
+        group: '2_panels',
+        order: 10,
+        icon: 'panel-left',
+        shortcut: normalizeShortcut('Ctrl+B'),
+        label: both('Toggle Sidebar', '切换侧边栏'),
+        checked: () => ui.sidebarOpen.peek(),
+        run: () => ui.toggleSidebar(),
+      },
+      {
+        id: 'menu.view.inspector',
+        location: 'menubar/view',
+        group: '2_panels',
+        order: 20,
+        icon: 'panel-right',
+        shortcut: normalizeShortcut('Ctrl+I'),
+        label: both('Toggle Inspector', '切换检查器'),
+        checked: () => ui.inspectorOpen.peek(),
+        run: () => ui.toggleInspector(),
+      },
+      {
+        id: 'menu.view.bottom-panel',
+        location: 'menubar/view',
+        group: '2_panels',
+        order: 30,
+        icon: 'panel-bottom',
+        shortcut: normalizeShortcut('Ctrl+J'),
+        label: both('Toggle Bottom Panel', '切换底部面板'),
+        checked: () => ui.bottomPanelOpen.peek(),
+        run: () => ui.toggleBottomPanel(),
+      },
+      {
+        id: 'menu.view.fold-all',
+        location: 'menubar/view',
+        group: '3_fold',
+        order: 10,
+        icon: 'folder-minus',
+        label: both('Fold All', '全部折叠'),
+        run: () => foldAll(),
+      },
+      {
+        id: 'menu.view.unfold-all',
+        location: 'menubar/view',
+        group: '3_fold',
+        order: 20,
+        icon: 'folder-plus',
+        label: both('Unfold All', '全部展开'),
+        run: () => unfoldAll(),
+      },
+      {
+        id: 'menu.view.theme',
+        location: 'menubar/view',
+        group: '4_workspace',
+        order: 5,
+        icon: 'sun',
+        label: () => {
+          const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+          const dark = theme.resolvedMode.peek() === 'dark';
+          return isEn
+            ? dark
+              ? 'Switch to Light Theme'
+              : 'Switch to Dark Theme'
+            : dark
+              ? '切换浅色主题'
+              : '切换深色主题';
+        },
+        run: () => theme.toggleMode(),
+      },
+      {
+        id: 'menu.view.plugins',
+        location: 'menubar/view',
+        group: '4_workspace',
+        order: 10,
+        icon: 'plug',
+        shortcut: normalizeShortcut('Ctrl+Shift+X'),
+        label: both('Plugins', '插件管理'),
+        run: () => openPluginManagerModal(),
+      },
+      {
+        id: 'menu.view.settings',
+        location: 'menubar/view',
+        group: '4_workspace',
+        order: 20,
+        icon: 'settings',
+        shortcut: normalizeShortcut('Ctrl+,'),
+        label: both('Settings', '设置'),
+        run: () => openSettingsModal(),
+      },
+
+      // Transform
+      {
+        id: 'menu.transform.js',
+        location: 'menubar/transform',
+        group: '1_transform',
+        order: 10,
+        icon: 'sparkles',
+        shortcut: normalizeShortcut('Ctrl+Shift+T'),
+        label: both('JS Transform', 'JS 变换'),
+        run: () => openJsTransformModal(),
+      },
+      {
+        id: 'menu.transform.convert-type',
+        location: 'menubar/transform',
+        group: '2_types',
+        order: 10,
+        icon: 'switch',
+        label: both('Convert Type', '转换类型'),
+        submenu: typeTargets.map(
+          (entry, index): ExtensionMenuItemDescriptor => ({
+            id: `menu.transform.convert-type.${entry.target}`,
+            location: 'menubar/transform',
+            group: '1_types',
+            order: (index + 1) * 10,
+            icon: entry.icon,
+            label: both(entry.en, entry.zh),
+            run: () => switchSelectedNodeType(entry.target),
+          }),
+        ),
+      },
+
+      // Help
+      {
+        id: 'menu.help.shortcuts',
+        location: 'menubar/help',
+        group: '1_help',
+        order: 10,
+        icon: 'keyboard',
+        shortcut: normalizeShortcut('?'),
+        label: both('Keyboard Shortcuts', '键盘快捷键'),
+        run: () => openShortcutsModal(),
+      },
+      {
+        id: 'menu.help.settings',
+        location: 'menubar/help',
+        group: '1_help',
+        order: 20,
+        icon: 'settings',
+        shortcut: normalizeShortcut('Ctrl+,'),
+        label: both('Settings', '设置'),
+        run: () => openSettingsModal(),
+      },
+    ];
+    return [ui.menuRegistry.registerMany(descriptors)];
   }
 
   function openDiffModal(): void {
     const tab = getActiveTab();
-    diffBaselineTextSignal.set(tab.session.baselineText);
-    diffCurrentTextSignal.set(exportTabText(tab));
-    diffModalOpenSignal.set(true);
+    const baseline = tab.session.baselineText;
+    const current = exportTabText(tab);
+    diffBaselineTextSignal.set(baseline);
+    diffCurrentTextSignal.set(current);
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    void ui.openModal({
+      id: 'dirty-span-diff',
+      kind: 'diff',
+      title: isEn ? 'Dirty-Span Diff' : '最小差异对比',
+      width: 820,
+      diffBefore: baseline,
+      diffAfter: current,
+      diffFileName: tab.session.fileName,
+      diffSummaryTags: [
+        tab.session.formatLabel,
+        isTabDirty(tab)
+          ? isEn
+            ? 'Modified'
+            : '已修改'
+          : isEn
+            ? 'Clean'
+            : '无变更',
+      ],
+      confirmLabel: isEn ? 'Save' : '保存',
+      extraLabel: isEn ? 'Revert' : '还原',
+      cancelLabel: isEn ? 'Close' : '关闭',
+      onConfirm: () => {
+        void saveFile(false);
+      },
+      onExtra: () => {
+        revertToBaseline();
+      },
+    });
   }
 
   function closeDiffModal(): void {
-    diffModalOpenSignal.set(false);
+    if (ui.internal.modal.peek()?.id === 'dirty-span-diff') {
+      ui.closeModal();
+    }
   }
 
   function revertToBaseline(): void {
@@ -4003,6 +5836,17 @@ export function createJsonWorkbenchState(
     });
   }
 
+  function setTableSort(
+    tableId: NodeId,
+    colKey: string,
+    dir: 'asc' | 'desc',
+  ): void {
+    delegatingViewState.updateTableConfig(tableId, (prev) => ({
+      ...prev,
+      sort: { colKey, dir },
+    }));
+  }
+
   function commitTableSort(tableId: NodeId): void {
     const store = storeSignal.peek();
     const meta = buildJsonDataTableMeta(store.reader, tableId, {
@@ -4082,17 +5926,32 @@ export function createJsonWorkbenchState(
         mime = 'application/json;charset=utf-8';
         label = 'JSON';
         break;
+      case 'ndjson': {
+        const jsonText = exportTableToJson(store.reader, meta);
+        let rows: readonly unknown[] = [];
+        try {
+          const parsed: unknown = JSON.parse(jsonText);
+          if (Array.isArray(parsed)) rows = parsed;
+        } catch {
+          rows = [];
+        }
+        text = rows.map((row) => JSON.stringify(row)).join('\n');
+        extension = 'ndjson';
+        mime = 'application/x-ndjson;charset=utf-8';
+        label = 'NDJSON';
+        break;
+      }
     }
     const baseName =
       getActiveTab().session.fileName.replace(/\.[^.]+$/, '') || 'table';
     const fileName = `${baseName}.${extension}`;
     downloadTextFile(fileName, text, mime);
-    ui.notify(
+    const notifyMessage =
       i18n.locale.peek().toLowerCase().startsWith('en')
         ? `Exported ${label}: ${fileName}`
-        : `已导出 ${label}: ${fileName}`,
-      { hue: 'green' },
-    );
+        : `已导出 ${label}: ${fileName}`;
+    ui.notify(notifyMessage, { hue: 'green' });
+    appendOutputLog('export', 'info', notifyMessage);
   }
 
   function buildSessionSnapshot(): PersistedWorkspaceSnapshot {
@@ -4328,22 +6187,26 @@ export function createJsonWorkbenchState(
       nodeCount++;
       const flags = reader.flags(id);
       if (reader.kind(id) === NodeKind.Error || (flags & FLAG_HAS_ERROR) !== 0) {
-        items.push({
-          nodeId: id,
-          severity: 'error',
-          source: 'syntax',
-          message: `Syntax error: ${reader.rawText(id).slice(0, 48)}`,
-          path: computeJsonPath(reader, id),
-        });
+        items.push(
+          attachLineColForNode(reader, id, {
+            nodeId: id,
+            severity: 'error',
+            source: 'syntax',
+            message: `Syntax error: ${reader.rawText(id).slice(0, 48)}`,
+            path: computeJsonPath(reader, id),
+          }),
+        );
       }
       if ((flags & FLAG_HAS_DUP_KEY) !== 0) {
-        items.push({
-          nodeId: id,
-          severity: 'warning',
-          source: 'duplicate',
-          message: `Duplicate key "${readJsonKey(reader, id)}"`,
-          path: computeJsonPath(reader, id),
-        });
+        items.push(
+          attachLineColForNode(reader, id, {
+            nodeId: id,
+            severity: 'warning',
+            source: 'duplicate',
+            message: `Duplicate key "${readJsonKey(reader, id)}"`,
+            path: computeJsonPath(reader, id),
+          }),
+        );
       }
       let child = reader.firstChild(id);
       while (child !== NONE_ID) {
@@ -4778,6 +6641,70 @@ export function createJsonWorkbenchState(
     return 'auto';
   });
 
+  const availableContainerLensesSignal = computed<
+    readonly ContainerLensOption[]
+  >(() => {
+    facets.version();
+    const store = storeSignal();
+    revSignal();
+    const containerId = activeContainerIdSignal();
+    const locale = i18n.locale();
+    const isEn = locale.toLowerCase().startsWith('en');
+    const options: ContainerLensOption[] = [
+      {
+        id: 'auto',
+        lensId: 'auto',
+        label: isEn ? 'Auto' : '自动',
+        icon: 'sparkles',
+      },
+    ];
+    if (containerId === null) return options;
+    const reader = store.reader;
+    if (!reader.exists(containerId)) return options;
+    const kind = reader.kind(containerId);
+    const traits = reader.traits(containerId);
+    const seenModes = new Set<JsonLensMode>(['auto']);
+    for (const lens of facets.query(LensFacet, kind)) {
+      let mode: JsonLensMode | null = null;
+      if (lens.id === 'json.block') {
+        mode = 'block';
+      } else if (lens.id === 'json.table') {
+        if (
+          lens.canRender({ reader, nodeId: containerId, kind, traits }) ||
+          detectTabularKind(reader, containerId) !== null
+        ) {
+          mode = 'table';
+        }
+      } else if (lens.id === 'json.matrix') {
+        if (lens.canRender({ reader, nodeId: containerId, kind, traits })) {
+          mode = 'matrix';
+        }
+      }
+      if (mode === null || seenModes.has(mode)) continue;
+      seenModes.add(mode);
+      const translated = i18n.t(lens.labelKey);
+      const label =
+        translated.length > 0 && translated !== lens.labelKey
+          ? translated
+          : mode === 'block'
+            ? isEn
+              ? 'Block'
+              : '块'
+            : mode === 'table'
+              ? isEn
+                ? 'Table'
+                : '表格'
+              : isEn
+                ? 'Matrix'
+                : '矩阵';
+      const icon =
+        lens.icon ??
+        (mode === 'block' ? 'blocks' : mode === 'table' ? 'table' : 'grid');
+      options.push({ id: mode, lensId: lens.id, label, icon });
+    }
+    return options;
+  });
+
   const breadcrumbsSignal = computed<readonly BreadcrumbSegmentView[]>(() => {
     const store = storeSignal();
     revSignal();
@@ -5038,6 +6965,11 @@ export function createJsonWorkbenchState(
   syncActiveTabMirrors(initialTab);
   switchDocStoreService(initialTab.session.store);
   tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+  appendOutputLog(
+    'document',
+    'info',
+    `Loaded ${initialTab.session.fileName} (${initialTab.session.formatLabel})`,
+  );
 
   const mountedPlugin: MountedExtension = createJsonPluginExtension({
     viewState: delegatingViewState,
@@ -5057,6 +6989,271 @@ export function createJsonWorkbenchState(
     }),
   });
   kernelCtx.provideService(PluginManagerKey, pluginManager);
+
+  const builtinViewBindings = new Map<string, BuiltinViewBinding>();
+  const builtinContainerBadges = new Map<
+    string,
+    () => ViewBadgeState | undefined
+  >();
+
+  function setBuiltinViewBinding(
+    viewId: string,
+    binding: BuiltinViewBinding | null,
+  ): void {
+    if (binding === null) {
+      builtinViewBindings.delete(viewId);
+      return;
+    }
+    builtinViewBindings.set(viewId, binding);
+  }
+
+  function setBuiltinContainerBadge(
+    containerId: string,
+    badge: (() => ViewBadgeState | undefined) | null,
+  ): void {
+    if (badge === null) {
+      builtinContainerBadges.delete(containerId);
+      return;
+    }
+    builtinContainerBadges.set(containerId, badge);
+  }
+
+  const extensionHost = ensureWorkbenchExtensionHost(kernelCtx);
+  const detachExtensionHost = ui.attachExtensionHost(extensionHost);
+  const stopRevealView = onRevealView(kernelCtx, (viewId) => {
+    setPaneCollapsed(viewId, false);
+    ui.revealView(viewId);
+  });
+  const stopUiRevealView = ui.onRevealView((viewId) => {
+    setPaneCollapsed(viewId, false);
+  });
+
+  const builtinDisposers: Disposer[] = [];
+  const registerBuiltinContainer = (desc: ViewContainerDescriptor): void => {
+    builtinDisposers.push(ui.registerViewContainer(desc));
+  };
+
+  registerBuiltinContainer({
+    id: 'explorer',
+    title: 'Explorer',
+    icon: 'files',
+    location: 'sidebar',
+    order: 10,
+  });
+  registerBuiltinContainer({
+    id: 'history',
+    title: 'History',
+    icon: 'history',
+    location: 'sidebar',
+    order: 20,
+  });
+  registerBuiltinContainer({
+    id: 'extensions',
+    title: 'Extensions',
+    icon: 'puzzle',
+    location: 'sidebar',
+    order: 40,
+    badge: () => {
+      const override = builtinContainerBadges.get('extensions');
+      if (override !== undefined) return override();
+      const count = pluginManager.plugins.peek().length;
+      return count > 0 ? { count, tone: 'accent' } : undefined;
+    },
+  });
+  registerBuiltinContainer({
+    id: 'inspector',
+    title: 'Inspector',
+    icon: 'panel-right',
+    location: 'secondary',
+    order: 10,
+  });
+  registerBuiltinContainer({
+    id: 'bottom',
+    title: 'Panel',
+    icon: 'panel-bottom',
+    location: 'bottom',
+    order: 10,
+  });
+
+  const registerBuiltinView = (desc: ExtensionViewDescriptor): void => {
+    builtinDisposers.push(ui.registerView(desc));
+  };
+  const bindBuiltinMount = (
+    viewId: string,
+  ): ((
+    el: Parameters<ExtensionViewDescriptor['mount']>[0],
+  ) => void | Disposer) => {
+    return (el) =>
+      builtinViewBindings
+        .get(viewId)
+        ?.mount?.(el as unknown as HTMLElement);
+  };
+
+  registerBuiltinView({
+    id: 'explorer.editors',
+    containerId: 'explorer',
+    title: 'Open Editors',
+    icon: 'files',
+    order: 10,
+    collapsible: true,
+    defaultCollapsed: persistedLayout.collapsedPanes['explorer.editors'] === true,
+    defaultHeight: 150,
+    keepAlive: true,
+    mount: bindBuiltinMount('explorer.editors'),
+  });
+  registerBuiltinView({
+    id: 'explorer.samples',
+    containerId: 'explorer',
+    title: 'Quick Samples & Actions',
+    icon: 'blocks',
+    order: 20,
+    collapsible: true,
+    defaultCollapsed: persistedLayout.collapsedPanes['explorer.samples'] === true,
+    defaultHeight: 220,
+    keepAlive: true,
+    mount: bindBuiltinMount('explorer.samples'),
+  });
+  registerBuiltinView({
+    id: 'history.timeline',
+    containerId: 'history',
+    title: 'Timeline',
+    icon: 'history',
+    order: 10,
+    collapsible: true,
+    defaultCollapsed: persistedLayout.collapsedPanes['history.timeline'] === true,
+    keepAlive: true,
+    mount: bindBuiltinMount('history.timeline'),
+  });
+  registerBuiltinView({
+    id: 'extensions.list',
+    containerId: 'extensions',
+    title: 'Extensions',
+    icon: 'puzzle',
+    order: 10,
+    collapsible: true,
+    defaultCollapsed: persistedLayout.collapsedPanes['extensions.list'] === true,
+    keepAlive: true,
+    mount: bindBuiltinMount('extensions.list'),
+  });
+  registerBuiltinView({
+    id: 'inspector.node',
+    containerId: 'inspector',
+    title: 'Node Inspector',
+    icon: 'code',
+    order: 10,
+    collapsible: true,
+    defaultCollapsed: persistedLayout.collapsedPanes['inspector.node'] === true,
+    keepAlive: true,
+    mount: bindBuiltinMount('inspector.node'),
+  });
+  registerBuiltinView({
+    id: 'problems',
+    containerId: 'bottom',
+    title: 'Problems',
+    icon: 'alert',
+    order: 10,
+    keepAlive: true,
+    badge: () => {
+      const binding = builtinViewBindings.get('problems');
+      if (binding?.badge !== undefined) return binding.badge();
+      const list = diagnosticsSignal.peek();
+      if (list.length === 0) return undefined;
+      const hasError = list.some((diag) => diag.severity === 'error');
+      return { count: list.length, tone: hasError ? 'error' : 'warning' };
+    },
+    mount: bindBuiltinMount('problems'),
+  });
+  registerBuiltinView({
+    id: 'output',
+    containerId: 'bottom',
+    title: 'Output',
+    icon: 'terminal',
+    order: 20,
+    keepAlive: true,
+    badge: () => {
+      const binding = builtinViewBindings.get('output');
+      return binding?.badge?.();
+    },
+    mount: bindBuiltinMount('output'),
+  });
+
+  ui.setSidebarWidth(persistedLayout.sidebarWidth);
+  ui.setSidebarOpen(persistedLayout.sidebarOpen);
+  ui.setInspectorWidth(persistedLayout.inspectorWidth);
+  ui.setInspectorOpen(persistedLayout.inspectorOpen);
+  ui.setBottomPanelHeight(persistedLayout.bottomPanelHeight);
+  ui.setBottomPanelOpen(persistedLayout.bottomPanelOpen);
+  ui.setActiveBottomViewId(persistedLayout.activeBottomViewId);
+  ui.setActiveActivityId(persistedLayout.activeActivityId);
+
+  builtinDisposers.push(...registerBuiltinEditorContextMenus());
+  builtinDisposers.push(...registerBuiltinMenubarMenus());
+
+  let layoutPersistInitialized = false;
+  const stopLayoutPersist = effect(() => {
+    const layout: PersistedWorkbenchLayout = {
+      activeActivityId: ui.activeActivityId(),
+      sidebarOpen: ui.sidebarOpen(),
+      sidebarWidth: ui.sidebarWidth(),
+      inspectorOpen: ui.inspectorOpen(),
+      inspectorWidth: ui.inspectorWidth(),
+      bottomPanelOpen: ui.bottomPanelOpen(),
+      bottomPanelHeight: ui.bottomPanelHeight(),
+      activeBottomViewId: ui.activeBottomViewId(),
+      collapsedPanes: collapsedPanesSignal(),
+    };
+    if (!layoutPersistInitialized) {
+      layoutPersistInitialized = true;
+      return;
+    }
+    saveWorkbenchLayout(layout);
+  });
+
+  let previousPluginStatuses = new Map<string, string>();
+  const stopPluginLogSync = effect(() => {
+    const records = pluginManager.plugins();
+    const nextStatuses = new Map<string, string>();
+    for (const record of records) {
+      const status = record.status;
+      if (status === 'loading') {
+        const previous = previousPluginStatuses.get(record.id);
+        if (previous !== undefined) nextStatuses.set(record.id, previous);
+        continue;
+      }
+      if (
+        status === 'disabled' &&
+        record.enabled &&
+        previousPluginStatuses.get(record.id) === undefined
+      ) {
+        continue;
+      }
+      nextStatuses.set(record.id, status);
+      const previous = previousPluginStatuses.get(record.id);
+      if (previous === status) continue;
+      const name =
+        record.manifest.name.length > 0 ? record.manifest.name : record.id;
+      const level =
+        status === 'error' ? 'error' : status === 'disabled' ? 'warn' : 'info';
+      const errorSuffix =
+        status === 'error' &&
+        record.error !== undefined &&
+        record.error.length > 0
+          ? `: ${record.error}`
+          : '';
+      appendOutputLog(
+        'plugins',
+        level,
+        `Plugin ${name} (${record.id}): ${status}${errorSuffix}`,
+      );
+    }
+    for (const id of previousPluginStatuses.keys()) {
+      if (!nextStatuses.has(id)) {
+        appendOutputLog('plugins', 'info', `Plugin ${id}: uninstalled`);
+      }
+    }
+    previousPluginStatuses = nextStatuses;
+  });
+
   void pluginManager.boot().catch(() => {});
 
   const slowPluginSignal = computed<{
@@ -5111,6 +7308,21 @@ export function createJsonWorkbenchState(
       );
       if (!disposed && token === validationToken) {
         schemaDiagnosticsSignal.set(mapped);
+        let errorCount = 0;
+        let warningCount = 0;
+        for (const diag of mapped) {
+          if (diag.severity === 'error') errorCount++;
+          else if (diag.severity === 'warning') warningCount++;
+        }
+        const level =
+          errorCount > 0 ? 'error' : warningCount > 0 ? 'warn' : 'info';
+        const message =
+          errorCount > 0
+            ? `Schema validation: ${errorCount} error(s), ${warningCount} warning(s)`
+            : warningCount > 0
+              ? `Schema validation: ${warningCount} warning(s)`
+              : 'Schema validation passed';
+        appendOutputLog('schema', level, message);
       }
     }, delay);
   });
@@ -5186,6 +7398,10 @@ export function createJsonWorkbenchState(
       return getActiveTab().session.drillStack;
     },
     pluginManager,
+    extensionHost,
+    outputLog: outputLogSignal,
+    availableContainerLenses: availableContainerLensesSignal,
+    collapsedPanes: collapsedPanesSignal,
 
     store: storeSignal,
     rev: revSignal,
@@ -5289,6 +7505,10 @@ export function createJsonWorkbenchState(
 
     selectTab,
     closeTab,
+    closeOtherTabs,
+    closeAllTabs,
+    duplicateTab,
+    copyTabPath,
     newTab,
     openPresetInTab,
     loadDocumentBytes,
@@ -5324,10 +7544,13 @@ export function createJsonWorkbenchState(
     autoFitTableColumn,
     cycleTableColumnAgg,
     toggleTableSummaryRow,
+    setTableSort,
     commitTableSort,
     clearTableSort,
     insertTableRow,
     exportActiveTable,
+    getExtraRowProperties,
+    promoteExtraProperty,
 
     resolveSchemaForNode,
     activeSchemaHasWidgets,
@@ -5356,7 +7579,16 @@ export function createJsonWorkbenchState(
     openExtraPopoverMenu,
     openCommandPalette,
     getFileMenuActions,
+    getCommanderItems,
+    buildEditorContextMenuContext,
+    resolveEditorContextMenu,
     getNodeContextMenu,
+
+    appendOutputLog,
+    clearOutputLog,
+    setPaneCollapsed,
+    setBuiltinViewBinding,
+    setBuiltinContainerBadge,
 
     openDiffModal,
     closeDiffModal,
@@ -5398,6 +7630,14 @@ export function createJsonWorkbenchState(
       stopSchemaValidation();
       stopDiagnosticMapSync();
       stopAutoSaveEffect();
+      stopLayoutPersist();
+      stopPluginLogSync();
+      detachExtensionHost();
+      stopRevealView();
+      stopUiRevealView();
+      for (const release of builtinDisposers.splice(0)) release();
+      builtinViewBindings.clear();
+      builtinContainerBadges.clear();
       for (const tab of tabRuntimes.slice()) {
         disposeTabRuntime(tab);
       }

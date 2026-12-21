@@ -10,6 +10,7 @@
   "include": [
     "src/controls.ts",
     "src/contracts.ts",
+    "src/menus/**/*.ts",
     "src/tokens/**/*.ts",
     "src/portal/**/*.ts",
     "src/elements/**/*.ts",

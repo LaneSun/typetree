@@ -52,7 +52,7 @@ function lookupMappingValue(
   return NONE_ID;
 }
 
-export function resolveSelectedScalarNodeId(
+export function resolveSelectedNodeId(
   reader: DocReader,
   selection: SemanticSelection | null,
 ): NodeId {
@@ -85,7 +85,18 @@ export function resolveSelectedScalarNodeId(
       candidate = NONE_ID;
       break;
   }
-  return validateScalarTarget(reader, candidate);
+  if (candidate === NONE_ID || !reader.exists(candidate)) return NONE_ID;
+  return candidate;
+}
+
+export function resolveSelectedScalarNodeId(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+): NodeId {
+  return validateScalarTarget(
+    reader,
+    resolveSelectedNodeId(reader, selection),
+  );
 }
 
 function selectedStringValue(
@@ -207,6 +218,228 @@ export const inspectorExtrasTimestampToggleTransform: TransformPlugin = {
     };
   },
 };
+
+export function buildScalarStringTransformTransaction(
+  reader: DocReader,
+  nodeId: NodeId,
+  transformFn: (value: string) => string,
+  label: string,
+): Transaction | null {
+  if (
+    nodeId === NONE_ID ||
+    !reader.exists(nodeId) ||
+    reader.kind(nodeId) !== NodeKind.Scalar ||
+    (reader.flags(nodeId) & FLAG_IS_KEY) !== 0 ||
+    reader.subKind(nodeId) !== ScalarSubKind.String
+  ) {
+    return null;
+  }
+  const text = unquoteScalarString(reader.rawText(nodeId));
+  const next = transformFn(text);
+  const step: SetScalarStep = {
+    type: 'SetScalar',
+    nodeId,
+    value: JSON.stringify(next),
+    subKind: ScalarSubKind.String,
+  };
+  return {
+    steps: [step],
+    label,
+    origin: 'inspector-extras',
+  };
+}
+
+function serializeScalarNodeToJson(reader: DocReader, nodeId: NodeId): string {
+  const subKind = reader.subKind(nodeId);
+  switch (subKind) {
+    case ScalarSubKind.Null:
+      return 'null';
+    case ScalarSubKind.BoolTrue:
+      return 'true';
+    case ScalarSubKind.BoolFalse:
+      return 'false';
+    case ScalarSubKind.Number:
+    case ScalarSubKind.BigInt: {
+      const trimmed = reader.rawText(nodeId).trim();
+      return trimmed.length > 0 ? trimmed : '0';
+    }
+    default:
+      return JSON.stringify(unquoteScalarString(reader.rawText(nodeId)));
+  }
+}
+
+function keyJsonValue(reader: DocReader, nodeId: NodeId): string {
+  const keyText =
+    reader.keyOf(nodeId) ?? unquoteScalarString(reader.rawText(nodeId));
+  return JSON.stringify(keyText);
+}
+
+type JsonSerializeTask =
+  | { readonly type: 'value'; readonly nodeId: NodeId; readonly depth: number }
+  | { readonly type: 'text'; readonly text: string };
+
+export function serializeNodeToJson(
+  reader: DocReader,
+  nodeId: NodeId,
+): string | null {
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return null;
+  if ((reader.flags(nodeId) & FLAG_IS_KEY) !== 0) {
+    return keyJsonValue(reader, nodeId);
+  }
+
+  const indent = (depth: number): string => '  '.repeat(depth);
+  const parts: string[] = [];
+  const tasks: JsonSerializeTask[] = [{ type: 'value', nodeId, depth: 0 }];
+
+  while (tasks.length > 0) {
+    const task = tasks.pop()!;
+    if (task.type === 'text') {
+      parts.push(task.text);
+      continue;
+    }
+    const id = task.nodeId;
+    const depth = task.depth;
+    if (id === NONE_ID || !reader.exists(id)) {
+      parts.push('null');
+      continue;
+    }
+    if ((reader.flags(id) & FLAG_IS_KEY) !== 0) {
+      parts.push(keyJsonValue(reader, id));
+      continue;
+    }
+    const kind = reader.kind(id);
+    if (kind === NodeKind.Scalar) {
+      parts.push(serializeScalarNodeToJson(reader, id));
+      continue;
+    }
+    if (kind === NodeKind.Sequence) {
+      const children: NodeId[] = [];
+      let current = reader.firstChild(id);
+      while (current !== NONE_ID) {
+        children.push(current);
+        current = reader.nextSibling(current);
+      }
+      if (children.length === 0) {
+        parts.push('[]');
+        continue;
+      }
+      parts.push('[');
+      tasks.push({ type: 'text', text: `\n${indent(depth)}]` });
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        tasks.push({
+          type: 'value',
+          nodeId: children[i]!,
+          depth: depth + 1,
+        });
+        tasks.push({
+          type: 'text',
+          text: `${i === 0 ? '' : ','}\n${indent(depth + 1)}`,
+        });
+      }
+      continue;
+    }
+    if (kind === NodeKind.Mapping) {
+      const pairs: Array<{ readonly key: string; readonly valueId: NodeId }> =
+        [];
+      let current = reader.firstChild(id);
+      while (current !== NONE_ID) {
+        const keyId = current;
+        const valueId = reader.nextSibling(keyId);
+        if (valueId === NONE_ID) break;
+        const key =
+          reader.keyOf(keyId) ??
+          unquoteScalarString(reader.rawText(keyId));
+        pairs.push({ key, valueId });
+        current = reader.nextSibling(valueId);
+      }
+      if (pairs.length === 0) {
+        parts.push('{}');
+        continue;
+      }
+      parts.push('{');
+      tasks.push({ type: 'text', text: `\n${indent(depth)}}` });
+      for (let i = pairs.length - 1; i >= 0; i -= 1) {
+        const pair = pairs[i]!;
+        tasks.push({
+          type: 'value',
+          nodeId: pair.valueId,
+          depth: depth + 1,
+        });
+        tasks.push({
+          type: 'text',
+          text: `${i === 0 ? '' : ','}\n${indent(depth + 1)}${JSON.stringify(
+            pair.key,
+          )}: `,
+        });
+      }
+      continue;
+    }
+    parts.push('null');
+  }
+
+  return parts.join('');
+}
+
+export const inspectorExtrasUppercaseTransform: TransformPlugin = {
+  id: 'typetree.inspector-extras.uppercase',
+  labelKey: 'inspectorExtras.transform.uppercase',
+  canApply(ctx: TransformContext): boolean {
+    return selectedStringValue(ctx) !== null;
+  },
+  buildTransaction(ctx: TransformContext): Transaction | null {
+    const selected = selectedStringValue(ctx);
+    if (selected === null) return null;
+    return buildScalarStringTransformTransaction(
+      ctx.reader,
+      selected.nodeId,
+      (value) => value.toUpperCase(),
+      'UPPERCASE',
+    );
+  },
+};
+
+export const inspectorExtrasLowercaseTransform: TransformPlugin = {
+  id: 'typetree.inspector-extras.lowercase',
+  labelKey: 'inspectorExtras.transform.lowercase',
+  canApply(ctx: TransformContext): boolean {
+    return selectedStringValue(ctx) !== null;
+  },
+  buildTransaction(ctx: TransformContext): Transaction | null {
+    const selected = selectedStringValue(ctx);
+    if (selected === null) return null;
+    return buildScalarStringTransformTransaction(
+      ctx.reader,
+      selected.nodeId,
+      (value) => value.toLowerCase(),
+      'lowercase',
+    );
+  },
+};
+
+export const inspectorExtrasTrimTransform: TransformPlugin = {
+  id: 'typetree.inspector-extras.trim',
+  labelKey: 'inspectorExtras.transform.trim',
+  canApply(ctx: TransformContext): boolean {
+    return selectedStringValue(ctx) !== null;
+  },
+  buildTransaction(ctx: TransformContext): Transaction | null {
+    const selected = selectedStringValue(ctx);
+    if (selected === null) return null;
+    return buildScalarStringTransformTransaction(
+      ctx.reader,
+      selected.nodeId,
+      (value) => value.trim(),
+      'Trim Whitespace',
+    );
+  },
+};
+
+export const INSPECTOR_EXTRAS_STRING_TRANSFORMS: readonly TransformPlugin[] =
+  Object.freeze([
+    inspectorExtrasUppercaseTransform,
+    inspectorExtrasLowercaseTransform,
+    inspectorExtrasTrimTransform,
+  ]);
 
 export const ALL_INSPECTOR_EXTRAS_TRANSFORMS: readonly TransformPlugin[] =
   Object.freeze([

@@ -850,7 +850,7 @@ describe('overlay range handles & painting', () => {
     const scaler = handleOf(range, 'scaler-right');
     expect(scaler).toEqual({
       kind: 'scaler-right',
-      rect: { x: 302, y: 93, width: 4, height: 14 },
+      rect: { x: 302, y: 93, width: 5, height: 14 },
       hitRect: { x: 301, y: 89, width: 16, height: 22 },
       cursor: 'ew-resize',
     });
@@ -1011,11 +1011,17 @@ describe('overlay range handles & painting', () => {
 
     // Scaler-right double vertical grip bars at sx = right + 2 = 112.
     expect(
-      hasFillRectOp(ctx, [112.5, 50, 1, 10], { fillStyle: palette.selection }),
+      hasFillRectOp(ctx, [113, 50, 1, 10], { fillStyle: palette.selection }),
     ).toBe(true);
     expect(
-      hasFillRectOp(ctx, [114.5, 50, 1, 10], { fillStyle: palette.selection }),
+      hasFillRectOp(ctx, [115, 50, 1, 10], { fillStyle: palette.selection }),
     ).toBe(true);
+    for (const op of ctx.ops.filter((entry) => entry.op === 'fillRect')) {
+      for (const value of op.args) {
+        expect(Number.isInteger(value * 2)).toBe(true);
+        expect(Math.abs(value - Math.floor(value) - 0.5)).toBeGreaterThan(1e-9);
+      }
+    }
     expect(
       ctx.ops.some(
         (op) => op.op === 'fill' && op.fillStyle === palette.bgElevated,
@@ -1068,7 +1074,7 @@ describe('overlay range handles & painting', () => {
       ),
     ).toBe(true);
     expect(
-      hasFillRectOp(activeCtx, [112.5, 50, 1, 10], {
+      hasFillRectOp(activeCtx, [113, 50, 1, 10], {
         fillStyle: palette.bg,
       }),
     ).toBe(true);
@@ -1673,7 +1679,7 @@ describe('computeCursorVisual and cursor painting', () => {
     });
   });
 
-  it('paints cursor with cutout backing, 2px shaft, 5px caps and cosine blink', () => {
+  it('paints cursor with cutout backing, 2px shaft, 6px integer T-caps and cosine blink', () => {
     const palette = createThemePalette('dark');
     const camera = makeCamera();
 
@@ -1695,15 +1701,15 @@ describe('computeCursorVisual and cursor painting', () => {
       true,
     );
     expect(vFills[0]?.args).toEqual([18, 9, 4, 32]);
-    expect(vFills[1]?.args).toEqual([16.5, 9, 7, 4]);
-    expect(vFills[2]?.args).toEqual([16.5, 37, 7, 4]);
-    // Layer 2: 2px shaft + 5px T-caps drawn after the cutout.
+    expect(vFills[1]?.args).toEqual([16, 9, 8, 4]);
+    expect(vFills[2]?.args).toEqual([16, 37, 8, 4]);
+    // Layer 2: 2px shaft + 6px even-width T-caps drawn after the cutout.
     expect(
       vFills.slice(3).every((op) => op.fillStyle === palette.cursorAccent),
     ).toBe(true);
     expect(vFills[3]?.args).toEqual([19, 10, 2, 30]);
-    expect(vFills[4]?.args).toEqual([17.5, 10, 5, 2]);
-    expect(vFills[5]?.args).toEqual([17.5, 38, 5, 2]);
+    expect(vFills[4]?.args).toEqual([17, 10, 6, 2]);
+    expect(vFills[5]?.args).toEqual([17, 38, 6, 2]);
     // Phase 0 -> full opacity.
     expect(vFills[0]?.globalAlpha).toBeCloseTo(1, 10);
 
@@ -1728,14 +1734,21 @@ describe('computeCursorVisual and cursor painting', () => {
       true,
     );
     expect(hFills[0]?.args).toEqual([9, 18, 32, 4]);
-    expect(hFills[1]?.args).toEqual([9, 16.5, 4, 7]);
-    expect(hFills[2]?.args).toEqual([37, 16.5, 4, 7]);
+    expect(hFills[1]?.args).toEqual([9, 16, 4, 8]);
+    expect(hFills[2]?.args).toEqual([37, 16, 4, 8]);
     expect(
       hFills.slice(3).every((op) => op.fillStyle === palette.cursorAccent),
     ).toBe(true);
     expect(hFills[3]?.args).toEqual([10, 19, 30, 2]);
-    expect(hFills[4]?.args).toEqual([10, 17.5, 2, 5]);
-    expect(hFills[5]?.args).toEqual([38, 17.5, 2, 5]);
+    expect(hFills[4]?.args).toEqual([10, 17, 2, 6]);
+    expect(hFills[5]?.args).toEqual([38, 17, 2, 6]);
+
+    // Every fillRect coordinate is integer (zero .5 coordinates at dpr = 1).
+    for (const op of [...vFills, ...hFills]) {
+      for (const value of op.args) {
+        expect(Math.abs(value - Math.floor(value) - 0.5)).toBeGreaterThan(1e-9);
+      }
+    }
   });
 });
 
@@ -2704,19 +2717,21 @@ describe('FloatingInlineEditor integration', () => {
     expect(editor.element).toBe(textarea);
     expect(editor.isOpen).toBe(true);
 
-    // Screen rect: x=(50-10)*2=80, y=(30-5)*2=50; quotes inset=6*2=12.
-    expect(wrapper.style.left).toBe('92px');
+    // Screen rect: x=(50-10)*2=80, y=(30-5)*2=50; quotes inset=7*2=14.
+    expect(wrapper.style.left).toBe('94px');
     expect(wrapper.style.top).toBe('50px');
-    expect(wrapper.style.width).toBe('376px');
-    expect(wrapper.style.height).toBe('48px');
+    expect(wrapper.style.width).toBe('372px');
+    expect(wrapper.style.height).toBe('36px');
+    expect(textarea.style.overflow).toBe('hidden');
+    expect(textarea.className).toContain('tt-inline-single');
     expect(wrapper.style.boxShadow).toBe('none');
     expect(textarea.style.boxShadow).toBe('none');
     expect(editor.errorElement.style.boxShadow).toBe('none');
     expect(textarea.style.borderRadius).toBe('var(--tt-radius, 2px)');
     expect(editor.errorElement.style.height).toBe('18px');
     expect(textarea.style.fontFamily).toBe(palette.fontMono);
-    expect(textarea.style.fontSize).toBe('26px');
-    expect(textarea.style.lineHeight).toBe('40px');
+    expect(textarea.style.fontSize).toBe('24px');
+    expect(textarea.style.lineHeight).toBe('34px');
     const blue = palette.resolveHue('blue');
     expect(textarea.style.color).toBe(blue.fg);
     expect(textarea.style.backgroundColor).toBe(blue.bg || palette.bgElevated);
@@ -2964,8 +2979,10 @@ describe('FloatingInlineEditor integration', () => {
     const wrapper = host.children[0];
     if (wrapper === undefined) throw new Error('missing wrapper');
     expect(input.style.whiteSpace).toBe('pre-wrap');
-    expect(input.style.overflowY).toBe('auto');
-    expect(wrapper.style.height).toBe('40px');
+    expect(input.className).toContain('tt-inline-multi');
+    // minHeight = lineHeight * 3 + 8 = 18 * 3 + 8 = 62.
+    expect(input.style.overflowY).toBe('hidden');
+    expect(wrapper.style.height).toBe('62px');
     expect(onHeightChange).not.toHaveBeenCalled();
 
     const shiftEnter = makeKeyEvent('Enter', { shiftKey: true });
@@ -2976,12 +2993,24 @@ describe('FloatingInlineEditor integration', () => {
 
     // Simulate browser inserting newline and increasing scrollHeight.
     input.value = 'line1\nline2';
-    input.scrollHeight = 60;
+    input.scrollHeight = 80;
     input.dispatch('input', {});
     expect(onCommit).not.toHaveBeenCalled();
+    expect(input.style.overflowY).toBe('hidden');
     expect(onHeightChange).toHaveBeenCalledTimes(1);
-    expect(onHeightChange).toHaveBeenLastCalledWith(60);
-    expect(wrapper.style.height).toBe('60px');
+    expect(onHeightChange).toHaveBeenLastCalledWith(82);
+    expect(wrapper.style.height).toBe('82px');
+
+    // When content exceeds maxHeight (240), enable internal scrolling and clamp.
+    input.scrollHeight = 300;
+    input.dispatch('input', {});
+    expect(input.style.overflowY).toBe('auto');
+    expect(onHeightChange).toHaveBeenLastCalledWith(240);
+    expect(wrapper.style.height).toBe('240px');
+    input.scrollHeight = 80;
+    input.dispatch('input', {});
+    expect(input.style.overflowY).toBe('hidden');
+    expect(wrapper.style.height).toBe('82px');
 
     const ctrlEnter = makeKeyEvent('Enter', { ctrlKey: true });
     input.dispatch('keydown', ctrlEnter);

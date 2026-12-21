@@ -1340,7 +1340,7 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       y: 8,
       width: Math.max(
         28,
-        measurer.measure(expectedSummary, true).width + 14 + CELL_PAD_X,
+        measurer.measure(expectedSummary, true).width + 20 + CELL_PAD_X,
       ),
       height: 18,
     });
@@ -1401,7 +1401,7 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       width: DECOR_FOLD_GUTTER,
       height: DEFAULT_LINE_HEIGHT,
     });
-    expect(DECOR_FOLD_GUTTER).toBe(14);
+    expect(DECOR_FOLD_GUTTER).toBe(16);
 
     const box0 = must(arena.getBox(c0), 'child0');
     const box1 = must(arena.getBox(c1), 'child1');
@@ -1517,14 +1517,16 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
     expect(summaryRun).toBeDefined();
     expect(summaryRun).toMatchObject({
       text: '▸ 3 hidden rows',
-      isPlaceholder: true,
+      isCollapsedChip: true,
     });
+    expect(summaryRun?.isPlaceholder).toBeUndefined();
     const collapsedFrame = packet.frames.find(
       (frame) => frame.nodeId === collapsedId,
     );
     expect(collapsedFrame).toMatchObject({
       nodeId: collapsedId,
-      surface: 'placeholder',
+      surface: 'fill',
+      isCollapsedChip: true,
     });
     expect(
       packet.frames.filter((frame) => frame.nodeId === collapsedId),
@@ -1743,27 +1745,37 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       });
       paintBackgroundCanvas(asCanvasContext(rec), camera, packet, darkPalette);
       expect(rec.calls.every((call) => call.shadowBlur === 0)).toBe(true);
-      const fills = rec.calls.filter((call) => call.op === 'fill');
-      expect(fills).toHaveLength(2);
+      expect(rec.calls.filter((call) => call.op === 'fill')).toHaveLength(0);
+      expect(rec.calls.some((call) => call.op === 'closePath')).toBe(false);
+      const strokes = rec.calls.filter((call) => call.op === 'stroke');
+      expect(strokes).toHaveLength(2);
       const expectedColor = darkPalette.resolveHue('blue').fg;
-      expect(fills.every((call) => call.fillStyle === expectedColor)).toBe(true);
-      expect(fills.every((call) => Math.abs(call.globalAlpha - 0.85) < 1e-9)).toBe(
+      expect(strokes.every((call) => call.strokeStyle === expectedColor)).toBe(
         true,
       );
-      const expandedMove = rec.calls.find(
-        (call) =>
-          call.op === 'moveTo' &&
-          call.fillStyle === expectedColor &&
-          call.args[0] === 23,
-      );
-      expect(expandedMove?.args).toEqual([23, 27]);
-      const collapsedMove = rec.calls.find(
-        (call) =>
-          call.op === 'moveTo' &&
-          call.fillStyle === expectedColor &&
-          call.args[0] === 65,
-      );
-      expect(collapsedMove?.args).toEqual([65, 25]);
+      expect(
+        strokes.every((call) => Math.abs(call.globalAlpha - 0.85) < 1e-9),
+      ).toBe(true);
+      expect(strokes.every((call) => call.lineWidth === 1.25)).toBe(true);
+      for (const stroke of strokes) {
+        expect(stroke.path?.map((cmd) => cmd.op)).toEqual([
+          'moveTo',
+          'lineTo',
+          'lineTo',
+        ]);
+      }
+      const expandedStroke = must(strokes[0], 'expanded chevron stroke');
+      expect(expandedStroke.path?.map((cmd) => cmd.args)).toEqual([
+        [24, 27],
+        [27, 31],
+        [30, 27],
+      ]);
+      const collapsedStroke = must(strokes[1], 'collapsed chevron stroke');
+      expect(collapsedStroke.path?.map((cmd) => cmd.args)).toEqual([
+        [65, 26],
+        [69, 29],
+        [65, 32],
+      ]);
       expect(rec.saveCount).toBe(rec.restoreCount);
     }
 
@@ -1792,26 +1804,32 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
         checkedReader,
       );
       expect(checked.calls.every((call) => call.shadowBlur === 0)).toBe(true);
+      // Vector checkmark stroke (no blunt inner fillRect).
       expect(
         checked.calls.some(
           (call) =>
-            call.op === 'fillRect' &&
-            call.fillStyle === blueColors.fg &&
-            call.args[0] === 15 &&
-            call.args[1] === 18 &&
-            call.args[2] === 4 &&
-            call.args[3] === 4,
+            call.op === 'fillRect' && call.fillStyle === blueColors.fg,
         ),
-      ).toBe(true);
+      ).toBe(false);
+      const checkStroke = checked.calls.find(
+        (call) =>
+          call.op === 'stroke' && call.strokeStyle === blueColors.fg,
+      );
+      expect(checkStroke).toBeDefined();
+      expect(checkStroke?.lineWidth).toBe(1.25);
+      expect(checkStroke?.path?.map((cmd) => cmd.op)).toEqual([
+        'moveTo',
+        'lineTo',
+        'lineTo',
+      ]);
+      expect(checkStroke?.path?.map((cmd) => cmd.args)).toEqual([
+        [15, 20],
+        [17, 22],
+        [20, 18],
+      ]);
       expect(
         checked.calls.some(
-          (call) =>
-            call.op === 'fillRect' &&
-            call.fillStyle === blueColors.fill &&
-            call.args[0] === 13 &&
-            call.args[1] === 16 &&
-            call.args[2] === 8 &&
-            call.args[3] === 8,
+          (call) => call.op === 'fill' && call.fillStyle === blueColors.fill,
         ),
       ).toBe(true);
 
@@ -1837,10 +1855,12 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       expect(
         unchecked.calls.some(
           (call) =>
-            call.op === 'fillRect' &&
-            call.fillStyle === blueColors.fill &&
-            call.args[0] === 13 &&
-            call.args[1] === 16,
+            call.op === 'stroke' && call.strokeStyle === blueColors.fg,
+        ),
+      ).toBe(false);
+      expect(
+        unchecked.calls.some(
+          (call) => call.op === 'fill' && call.fillStyle === blueColors.fill,
         ),
       ).toBe(true);
 
@@ -1858,11 +1878,7 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       expect(empty.calls.every((call) => call.shadowBlur === 0)).toBe(true);
       expect(
         empty.calls.some(
-          (call) =>
-            call.op === 'fillRect' &&
-            call.fillStyle === blueColors.fill &&
-            call.args[0] === 13 &&
-            call.args[1] === 16,
+          (call) => call.op === 'fill' && call.fillStyle === blueColors.fill,
         ),
       ).toBe(true);
     }
@@ -2149,22 +2165,30 @@ describe('Phase 2 Wave A — table column resize & footer summary row', () => {
     expect(
       rec.calls.some(
         (call) =>
-          call.op === 'fill' && call.fillStyle === darkPalette.bgElevated,
+          call.op === 'fillRect' &&
+          call.fillStyle === darkPalette.bgElevated &&
+          call.args[0] === 10 &&
+          call.args[1] === 40 &&
+          call.args[2] === 120 &&
+          call.args[3] === 18,
       ),
     ).toBe(true);
-    const divider = rec.calls.find(
-      (call) =>
-        call.op === 'stroke' &&
-        call.strokeStyle === darkPalette.borderStrong &&
-        call.lineWidth === 1,
-    );
-    expect(divider).toBeDefined();
-    const path = divider?.path ?? [];
-    expect(path.some((cmd) => cmd.op === 'moveTo')).toBe(true);
-    const move = path.find((cmd) => cmd.op === 'moveTo');
-    const line = path.find((cmd) => cmd.op === 'lineTo');
-    expect(move?.args).toEqual([10.5, 40.5]);
-    expect(line?.args).toEqual([129.5, 40.5]);
+    expect(
+      rec.calls.some(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === darkPalette.borderStrong &&
+          call.args[0] === 10 &&
+          call.args[1] === 40 &&
+          call.args[2] === 120 &&
+          call.args[3] === 1,
+      ),
+    ).toBe(true);
+    expect(
+      rec.calls.filter(
+        (call) => call.op === 'fill' && call.fillStyle === darkPalette.bgElevated,
+      ),
+    ).toHaveLength(0);
     expect(rec.saveCount).toBe(rec.restoreCount);
   });
 
@@ -2983,7 +3007,7 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
     expect(overlay.lastVerticalMetrics.visible).toBe(false);
     expect(overlay.lastHorizontalMetrics.visible).toBe(false);
 
-    // Flat styling: 8px track, 5px thumb, zero box shadow, translate3d transforms.
+    // Flat styling: 8px track, 4px thumb with 2px centered offset, zero box shadow.
     for (const el of [vTrack, hTrack, vThumb, hThumb]) {
       expect(el.style.boxShadow).toBe('none');
       expect(el.style.touchAction).toBe('none');
@@ -2991,10 +3015,12 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
     }
     expect(vTrack.style.width).toBe('8px');
     expect(hTrack.style.height).toBe('8px');
-    expect(vThumb.style.width).toBe('5px');
-    expect(hThumb.style.height).toBe('5px');
-    expect(vThumb.style.left).toBe('1.5px');
-    expect(hThumb.style.top).toBe('1.5px');
+    expect(vThumb.style.width).toBe('4px');
+    expect(hThumb.style.height).toBe('4px');
+    expect(vThumb.style.left).toBe('2px');
+    expect(hThumb.style.top).toBe('2px');
+    expect(vThumb.style.willChange).toBeUndefined();
+    expect(hThumb.style.willChange).toBeUndefined();
     expect(vTrack.style.background).toBe('transparent');
     expect(vThumb.style.background).toBe('var(--tt-border-strong)');
 
@@ -3303,9 +3329,9 @@ describe('Phase 2 Wave A — TextMeasurer fast path, cache & binary-search wrap'
     }
   });
 
-  it('returns decor insets for collapsible nodes with DECOR_FOLD_GUTTER = 14 and no fold-chevron double count', () => {
+  it('returns decor insets for collapsible nodes with DECOR_FOLD_GUTTER = 16 and no fold-chevron double count', () => {
     const measurer = new TextMeasurer();
-    expect(DECOR_FOLD_GUTTER).toBe(14);
+    expect(DECOR_FOLD_GUTTER).toBe(16);
     expect(getDecorInsets('none')).toEqual({
       left: 0,
       right: 0,
@@ -3313,52 +3339,52 @@ describe('Phase 2 Wave A — TextMeasurer fast path, cache & binary-search wrap'
       bottom: 0,
     });
     expect(getDecorInsets('none', false, true)).toEqual({
-      left: 14,
+      left: 16,
       right: 0,
       top: 0,
       bottom: 0,
     });
     expect(getDecorInsets('none', true, true)).toEqual({
-      left: 14,
+      left: 16,
       right: 14,
       top: 0,
       bottom: 0,
     });
     expect(getDecorInsets('fold-chevron', false, false)).toEqual({
-      left: 14,
+      left: 16,
       right: 0,
       top: 0,
       bottom: 0,
     });
     // Never double-count fold gutter for fold-chevron.
     expect(getDecorInsets('fold-chevron', false, true)).toEqual({
-      left: 14,
+      left: 16,
       right: 0,
       top: 0,
       bottom: 0,
     });
     expect(getDecorInsets('fold-chevron', true, true)).toEqual({
-      left: 14,
+      left: 16,
       right: 14,
       top: 0,
       bottom: 0,
     });
-    expect(getDecorInsets('hint-bar', false, true).left).toBe(7 + 14);
+    expect(getDecorInsets('hint-bar', false, true).left).toBe(7 + 16);
     expect(getDecorInsets('sbracket', false, true)).toEqual({
-      left: 8 + 14,
+      left: 8 + 16,
       right: 8,
       top: 0,
       bottom: 0,
     });
     expect(getDecorInsets('sbracket', true, true).right).toBe(8 + 14);
     expect(getDecorInsets('quotes', false, true)).toEqual({
-      left: 7 + 14,
+      left: 7 + 16,
       right: 7,
       top: 0,
       bottom: 0,
     });
     expect(getDecorInsets('arrow', false, true)).toEqual({
-      left: 14,
+      left: 16,
       right: 14,
       top: 0,
       bottom: 0,
@@ -3366,7 +3392,7 @@ describe('Phase 2 Wave A — TextMeasurer fast path, cache & binary-search wrap'
     const tagLeft =
       Math.ceil(measurer.measureLineWidth('abc', true)) + CELL_PAD_X * 2 + 4;
     expect(getDecorInsets('tag-pill', false, 'abc', measurer, true)).toEqual({
-      left: tagLeft + 14,
+      left: tagLeft + 16,
       right: 0,
       top: 0,
       bottom: 0,
@@ -3696,7 +3722,7 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
     expect(gutter.style.zIndex).toBe('2');
     expect(wrapper.children).toHaveLength(3);
     expect(wrapper.children.includes(gutter)).toBe(true);
-    expect(editor.element.style.padding).toBe('1px 4px 1px 12px');
+    expect(editor.element.style.padding).toBe('0 4px 0 12px');
 
     const down = makePointerEvent(100, 10, { pointerId: 7 });
     gutter.dispatch('pointerdown', down);
@@ -3725,7 +3751,7 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
     expect(editor.scrubElement).toBeNull();
     expect(gutter.parentNode).toBeNull();
     expect(wrapper.children).toHaveLength(2);
-    expect(editor.element.style.padding).toBe('1px 4px');
+    expect(editor.element.style.padding).toBe('0 4px');
     for (const type of [
       'pointerdown',
       'pointermove',
@@ -3747,7 +3773,7 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
     const wrapper2 = must(host.children[0], 'wrapper');
     expect(wrapper2.children).toHaveLength(2);
     expect(wrapper2.children.includes(gutter)).toBe(false);
-    expect(editor.element.style.padding).toBe('1px 4px');
+    expect(editor.element.style.padding).toBe('0 4px');
     editor.cancel();
   });
 

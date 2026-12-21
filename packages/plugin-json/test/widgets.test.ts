@@ -3276,4 +3276,113 @@ describe('lazy per-document default portal', () => {
     unmountWidget(descriptor, slotB1);
     unmountWidget(descriptor, slotB2);
   });
+
+  it('enforces crisp 12px SVG icons, 6px URL dot, 14px multiline badge, block-flex zoom sizing, and integer measure() across all 6 widgets', () => {
+    const store = createJsonDocStore({
+      theme: 'dark',
+      accentColor: '#4f9cf9',
+      updatedAt: '2026-12-20T18:00:00Z',
+      trafficPercent: 25,
+      homepage: 'https://typetree.dev',
+      notes: 'line one\nline two',
+    });
+    const reader = store.reader;
+    const themeId = findNodeAt(reader, '/theme');
+    const colorId = findNodeAt(reader, '/accentColor');
+    const dtId = findNodeAt(reader, '/updatedAt');
+    const sliderId = findNodeAt(reader, '/trafficPercent');
+    const urlId = findNodeAt(reader, '/homepage');
+    const multiId = findNodeAt(reader, '/notes');
+
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [
+        themeId,
+        makeEvaluated('/theme', {
+          types: ['string'],
+          enumValues: ['dark', 'light'],
+        }),
+      ],
+      [colorId, makeEvaluated('/accentColor', { format: 'color' })],
+      [dtId, makeEvaluated('/updatedAt', { format: 'date-time' })],
+      [
+        sliderId,
+        makeEvaluated('/trafficPercent', {
+          types: ['integer'],
+          minimum: 0,
+          maximum: 100,
+        }),
+      ],
+      [urlId, makeEvaluated('/homepage', { format: 'uri' })],
+      [
+        multiId,
+        makeEvaluated('/notes', { uiHint: { widget: 'multiline' } }),
+      ],
+    ]);
+    const harness = createWidgetHarness(evaluatedByNode);
+
+    const entries: Array<readonly [string, NodeId]> = [
+      [widgetsMod.JSON_WIDGET_ENUM, themeId],
+      [widgetsMod.JSON_WIDGET_COLOR, colorId],
+      [widgetsMod.JSON_WIDGET_DATETIME, dtId],
+      [widgetsMod.JSON_WIDGET_SLIDER, sliderId],
+      [widgetsMod.JSON_WIDGET_URL, urlId],
+      [widgetsMod.JSON_WIDGET_MULTILINE, multiId],
+    ];
+
+    for (const [slotKey, nodeId] of entries) {
+      const descriptor = requireSlot(harness.slots, slotKey);
+      // Fractional maxWidth must always produce exact integer { width, height: 18 }.
+      for (const maxW of [Number.POSITIVE_INFINITY, 300.7, 120.4, 70.9]) {
+        const measured = descriptor.measure(reader, nodeId, maxW);
+        expect(Number.isInteger(measured.width)).toBe(true);
+        expect(Number.isInteger(measured.height)).toBe(true);
+        expect(measured.height).toBe(18);
+        if (Number.isFinite(maxW)) {
+          expect(measured.width).toBeLessThanOrEqual(maxW);
+        }
+      }
+
+      const slot = mountWidget(descriptor, nodeId, reader);
+      const root = find(slot, '.tt-json-widget');
+      expect(root.style.display).toBe('flex');
+      expect(root.style.width).toBe('100%');
+      expect(root.style.height).toBe('100%');
+      expect(root.style.margin).toBe('0');
+      expect(root.style.boxSizing).toBe('border-box');
+      expect(root.style.fontSize).toBe('var(--tt-slot-font, 11px)');
+      expect(root.style.lineHeight).toBe('1');
+
+      // Every icon span inside the widget must render a crisp 12x12 SVG (never 10px or 11px).
+      for (const iconSpan of findAll(root, '[data-icon]')) {
+        const html = String(iconSpan.innerHTML ?? '');
+        expect(html).toContain('width="12"');
+        expect(html).toContain('height="12"');
+        expect(html).not.toContain('width="10"');
+        expect(html).not.toContain('width="11"');
+      }
+
+      if (slotKey === widgetsMod.JSON_WIDGET_SLIDER) {
+        const numEl = find(root, '.tt-num');
+        expect(numEl.style.width).toBe('100%');
+        expect(numEl.style.height).toBe('100%');
+        expect(numEl.style.fontSize).toBe('inherit');
+        expect(numEl.style.lineHeight).toBe('1');
+      }
+
+      if (slotKey === widgetsMod.JSON_WIDGET_URL) {
+        const dot = find(root, '.tt-json-url-dot');
+        expect(dot.style.width).toBe('6px');
+        expect(dot.style.height).toBe('6px');
+        expect(dot.style.flex).toBe('0 0 6px');
+      }
+
+      if (slotKey === widgetsMod.JSON_WIDGET_MULTILINE) {
+        const badge = find(root, '.tt-json-multiline-badge');
+        expect(badge.style.height).toBe('14px');
+        expect(badge.style.lineHeight).toBe('12px');
+      }
+
+      unmountWidget(descriptor, slot);
+    }
+  });
 });

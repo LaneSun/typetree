@@ -159,6 +159,7 @@ export interface PrimitiveDescriptor {
   readonly collapsible?: boolean;
   readonly collapsed?: boolean;
   readonly collapsedSummary?: string;
+  readonly collapsedPreview?: string;
   readonly booleanPill?: boolean;
 }
 
@@ -218,6 +219,11 @@ export interface SceneFrameRect {
   readonly booleanPill?: boolean;
   readonly diagnosticSeverity?: 'error' | 'warning';
   readonly customPainterId?: string;
+  readonly isCollapsedChip?: boolean;
+  readonly isHovered?: boolean;
+  readonly badgeText?: string;
+  readonly showArrow?: boolean;
+  readonly badgeAnchorY?: number;
 }
 
 export interface SceneDecor {
@@ -230,6 +236,7 @@ export interface SceneDecor {
   readonly lastLineBaselineY?: number;
   readonly label?: string;
   readonly collapsed?: boolean;
+  readonly isHovered?: boolean;
 }
 
 export interface SceneTextRun {
@@ -248,6 +255,8 @@ export interface SceneTextRun {
   readonly colKey?: string;
   readonly rowId?: NodeId;
   readonly badgeText?: string;
+  readonly collapsedPreview?: string;
+  readonly isCollapsedChip?: boolean;
 }
 
 export interface SceneWidgetSlot {
@@ -371,6 +380,10 @@ export interface ColResizeGuide {
   readonly y2: number;
 }
 
+export interface RenderHoverState {
+  readonly hoveredFoldNodeId?: NodeId | null;
+}
+
 export interface OverlayState {
   readonly range: OverlayRangeVisual | null;
   readonly cursor: OverlayCursorVisual | null;
@@ -379,6 +392,7 @@ export interface OverlayState {
   readonly searchHighlights: readonly Rect[];
   readonly activeSearchHighlight: Rect | null;
   readonly colResizeGuide?: ColResizeGuide | null;
+  readonly hoveredFoldNodeId?: NodeId | null;
 }
 
 export interface InlineCompletionItem {
@@ -414,6 +428,7 @@ export interface InlineEditRequest {
   readonly onAcceptCompletion?: (item: InlineCompletionItem) => void;
   readonly onTabCommit?: (direction: 1 | -1, nextText: string) => void;
   readonly portalRoot?: HTMLElement;
+  readonly forceMultiline?: boolean;
 }
 
 // ---------------------------------------------------------------------------

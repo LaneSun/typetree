@@ -426,7 +426,7 @@
           aria-label="Close"
           onclick={handleCancel}
         >
-          {@html renderIconSvg('x', 14)}
+          {@html renderIconSvg('x', 12)}
         </button>
       </div>
 
@@ -448,7 +448,7 @@
         {:else if request.kind === 'shortcuts'}
           <div class="tt-shortcut-search">
             <span class="tt-shortcut-search-icon" aria-hidden="true">
-              {@html renderIconSvg('search', 14)}
+              {@html renderIconSvg('search', 12)}
             </span>
             <input
               class="tt-shortcut-search-input"
@@ -685,13 +685,13 @@
   .tt-modal-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 960;
+    z-index: var(--tt-z-modal, 960);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 12px;
     box-sizing: border-box;
-    background: oklch(0 0 0 / 0.32);
+    background: var(--tt-backdrop-dim, oklch(0 0 0 / 0.35));
   }
 
   .tt-modal-dialog {
@@ -753,8 +753,8 @@
 
   .tt-modal-close :global(svg) {
     display: block;
-    width: 14px;
-    height: 14px;
+    width: 12px;
+    height: 12px;
   }
 
   .tt-modal-body {
@@ -872,16 +872,16 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 14px;
-    height: 14px;
-    flex: 0 0 14px;
+    width: 12px;
+    height: 12px;
+    flex: 0 0 12px;
     color: var(--tt-fg-muted);
   }
 
   .tt-shortcut-search-icon :global(svg) {
     display: block;
-    width: 14px;
-    height: 14px;
+    width: 12px;
+    height: 12px;
   }
 
   .tt-shortcut-search-input {

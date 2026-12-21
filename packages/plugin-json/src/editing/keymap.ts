@@ -1,7 +1,10 @@
 import {
+  FLAG_IS_KEY,
   FocusLayer,
   NONE_ID,
+  NodeKind,
   Prec,
+  ScalarSubKind,
   type DocReader,
   type DocStore,
   type NodeId,
@@ -19,6 +22,8 @@ import {
   computeJsonPath,
   computeJsonPointer,
   isJsonArray,
+  isJsonObject,
+  mappingPairsOf,
 } from '../contracts.js';
 import {
   navigateSelection,
@@ -96,7 +101,7 @@ export const JSON_I18N_ZH: Readonly<Record<string, string>> = {
   'json.cmd.restructArray': '转为数组',
   'json.cmd.restructObject': '转为对象',
   'json.cmd.extract': '原地展开',
-  'json.cmd.restructRows': '重排矩阵',
+  'json.cmd.restructRows': '重排矩阵行',
   'json.cmd.switchType': '切换类型',
   'json.cmd.clear': '清空',
   'json.cmd.toggleBoolean': '切换布尔值',
@@ -114,6 +119,7 @@ export const JSON_I18N_ZH: Readonly<Record<string, string>> = {
 
   'json.search.placeholder': '搜索键和值…',
   'json.search.jsonpath': 'JSONPath',
+  'json.search.jsonpathFilter': 'JSONPath 筛选…',
   'json.search.regex': '正则表达式',
   'json.search.caseSensitive': '区分大小写',
   'json.search.keysOnly': '仅键',
@@ -189,7 +195,7 @@ export const JSON_I18N_EN: Readonly<Record<string, string>> = {
   'json.cmd.restructArray': 'Wrap in Array',
   'json.cmd.restructObject': 'Wrap in Object',
   'json.cmd.extract': 'Extract in Place',
-  'json.cmd.restructRows': 'Restructure Rows',
+  'json.cmd.restructRows': 'Restructure Matrix Rows',
   'json.cmd.switchType': 'Switch Type',
   'json.cmd.clear': 'Clear',
   'json.cmd.toggleBoolean': 'Toggle Boolean',
@@ -207,6 +213,7 @@ export const JSON_I18N_EN: Readonly<Record<string, string>> = {
 
   'json.search.placeholder': 'Search keys and values…',
   'json.search.jsonpath': 'JSONPath',
+  'json.search.jsonpathFilter': 'JSONPath Filter…',
   'json.search.regex': 'Regular Expression',
   'json.search.caseSensitive': 'Case Sensitive',
   'json.search.keysOnly': 'Keys Only',
@@ -405,6 +412,79 @@ function resolveActionNodeIds(
   }
 }
 
+function resolveKeyTargetValue(
+  reader: DocReader,
+  nodeId: NodeId,
+): NodeId | undefined {
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return undefined;
+  if ((reader.flags(nodeId) & FLAG_IS_KEY) === 0) return nodeId;
+  const parentId = reader.parent(nodeId);
+  if (
+    parentId === NONE_ID ||
+    !reader.exists(parentId) ||
+    !isJsonObject(reader, parentId)
+  ) {
+    return undefined;
+  }
+  const pair = mappingPairsOf(reader, parentId).find(
+    (entry) => entry.keyId === nodeId,
+  );
+  return pair?.valueId;
+}
+
+function hasActionableSelection(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+): boolean {
+  return resolveActionNodeIds(reader, selection).some(
+    (id) => id !== NONE_ID && reader.exists(id),
+  );
+}
+
+function hasNonRootActionableSelection(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+): boolean {
+  return resolveActionNodeIds(reader, selection).some((id) => {
+    if (id === NONE_ID || !reader.exists(id)) return false;
+    const parentId = reader.parent(id);
+    return parentId !== NONE_ID && reader.exists(parentId);
+  });
+}
+
+function hasToggleableBooleanSelection(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+): boolean {
+  const ids = resolveActionNodeIds(reader, selection);
+  for (const id of ids) {
+    const target = resolveKeyTargetValue(reader, id);
+    if (target === undefined || !reader.exists(target)) continue;
+    if (reader.kind(target) !== NodeKind.Scalar) continue;
+    const sub = reader.subKind(target);
+    if (sub === ScalarSubKind.BoolTrue || sub === ScalarSubKind.BoolFalse) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function canExtractSelection(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+): boolean {
+  if (selection === null || selection.type !== 'nodes') return false;
+  const targetId = resolveKeyTargetValue(reader, selection.focusId);
+  if (targetId === undefined || !reader.exists(targetId)) return false;
+  const parentId = reader.parent(targetId);
+  if (parentId === NONE_ID || !reader.exists(parentId)) return false;
+  const targetIsContainer =
+    isJsonArray(reader, targetId) || isJsonObject(reader, targetId);
+  const parentIsContainer =
+    isJsonArray(reader, parentId) || isJsonObject(reader, parentId);
+  return targetIsContainer && parentIsContainer;
+}
+
 function dispatchIfPresent(store: DocStore, tx: Transaction | null): boolean {
   if (tx === null) return false;
   store.dispatch(tx);
@@ -500,10 +580,12 @@ export function createJsonCommands(
       store: DocStore,
       selection: SemanticSelection | null,
     ) => Transaction | null,
+    when?: (cmdCtx: CommandContext) => boolean,
   ): CommandDefinition => ({
     id,
     titleKey,
     category: 'json',
+    ...(when !== undefined ? { when } : {}),
     execute: (cmdCtx) => {
       const store = resolveStore(deps, cmdCtx);
       if (store === undefined) return false;
@@ -511,6 +593,49 @@ export function createJsonCommands(
       return dispatchIfPresent(store, tx);
     },
   });
+
+  const whenHasFocusNode = (cmdCtx: CommandContext): boolean => {
+    const store = resolveStore(deps, cmdCtx);
+    if (store === undefined) return false;
+    const focusId = focusNodeId(store.selection.peek());
+    return (
+      focusId !== undefined &&
+      focusId !== NONE_ID &&
+      store.reader.exists(focusId)
+    );
+  };
+
+  const whenHasActionable = (cmdCtx: CommandContext): boolean => {
+    const store = resolveStore(deps, cmdCtx);
+    if (store === undefined) return false;
+    return hasActionableSelection(store.reader, store.selection.peek());
+  };
+
+  const whenHasNonRootActionable = (cmdCtx: CommandContext): boolean => {
+    const store = resolveStore(deps, cmdCtx);
+    if (store === undefined) return false;
+    return hasNonRootActionableSelection(store.reader, store.selection.peek());
+  };
+
+  const whenHasFocusedArray = (cmdCtx: CommandContext): boolean => {
+    const store = resolveStore(deps, cmdCtx);
+    if (store === undefined) return false;
+    return (
+      resolveFocusedArrayId(store.reader, store.selection.peek()) !== undefined
+    );
+  };
+
+  const whenCanToggleBoolean = (cmdCtx: CommandContext): boolean => {
+    const store = resolveStore(deps, cmdCtx);
+    if (store === undefined) return false;
+    return hasToggleableBooleanSelection(store.reader, store.selection.peek());
+  };
+
+  const whenCanExtract = (cmdCtx: CommandContext): boolean => {
+    const store = resolveStore(deps, cmdCtx);
+    if (store === undefined) return false;
+    return canExtractSelection(store.reader, store.selection.peek());
+  };
 
   const adjustMatrixColumns = (delta: 1 | -1) => {
     return (cmdCtx: CommandContext): boolean => {
@@ -656,22 +781,26 @@ export function createJsonCommands(
       'json.cmd.restructArray',
       (store, selection) =>
         buildRestructTransaction(store, selection, 'array'),
+      whenHasNonRootActionable,
     ),
     makeSelectionEdit(
       'json.edit.restructObject',
       'json.cmd.restructObject',
       (store, selection) =>
         buildRestructTransaction(store, selection, 'object'),
+      whenHasNonRootActionable,
     ),
     makeSelectionEdit(
       'json.edit.extract',
       'json.cmd.extract',
       (store, selection) => buildExtractTransaction(store, selection),
+      whenCanExtract,
     ),
     {
       id: 'json.edit.restructRows',
       titleKey: 'json.cmd.restructRows',
       category: 'json',
+      when: whenHasFocusedArray,
       execute: (cmdCtx) => {
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
@@ -705,6 +834,7 @@ export function createJsonCommands(
       id: 'json.edit.switchType',
       titleKey: 'json.cmd.switchType',
       category: 'json',
+      when: whenHasActionable,
       execute: (cmdCtx) => {
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
@@ -724,23 +854,27 @@ export function createJsonCommands(
       'json.edit.clear',
       'json.cmd.clear',
       (store, selection) => buildClearTransaction(store, selection),
+      whenHasActionable,
     ),
     makeSelectionEdit(
       'json.edit.toggleBoolean',
       'json.cmd.toggleBoolean',
       (store, selection) => buildToggleBooleanTransaction(store, selection),
+      whenCanToggleBoolean,
     ),
     makeSelectionEdit(
       'json.edit.delete',
       'json.cmd.delete',
       (store, selection) =>
         buildDeleteSelectionTransaction(store, selection),
+      whenHasNonRootActionable,
     ),
     makeSelectionEdit(
       'json.edit.duplicate',
       'json.cmd.duplicate',
       (store, selection) =>
         buildDuplicateSelectionTransaction(store, selection),
+      whenHasNonRootActionable,
     ),
 
     // Matrix Columns
@@ -748,12 +882,14 @@ export function createJsonCommands(
       id: 'json.matrix.increaseCols',
       titleKey: 'json.matrix.increaseCols',
       category: 'json',
+      when: whenHasFocusedArray,
       execute: adjustMatrixColumns(1),
     },
     {
       id: 'json.matrix.decreaseCols',
       titleKey: 'json.matrix.decreaseCols',
       category: 'json',
+      when: whenHasFocusedArray,
       execute: adjustMatrixColumns(-1),
     },
 
@@ -762,6 +898,7 @@ export function createJsonCommands(
       id: 'json.clipboard.copy',
       titleKey: 'json.cmd.copy',
       category: 'json',
+      when: whenHasActionable,
       execute: async (cmdCtx) => {
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
@@ -772,6 +909,7 @@ export function createJsonCommands(
       id: 'json.clipboard.cut',
       titleKey: 'json.cmd.cut',
       category: 'json',
+      when: whenHasNonRootActionable,
       execute: async (cmdCtx) => {
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
@@ -813,6 +951,7 @@ export function createJsonCommands(
       id: 'json.clipboard.copyJsonPath',
       titleKey: 'json.cmd.copyJsonPath',
       category: 'json',
+      when: whenHasFocusNode,
       execute: async (cmdCtx) => {
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
@@ -829,6 +968,7 @@ export function createJsonCommands(
       id: 'json.clipboard.copyJsonPointer',
       titleKey: 'json.cmd.copyJsonPointer',
       category: 'json',
+      when: whenHasFocusNode,
       execute: async (cmdCtx) => {
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
@@ -890,6 +1030,10 @@ export function createJsonCommands(
       id: 'json.history.undo',
       titleKey: 'json.cmd.undo',
       category: 'json',
+      when: (cmdCtx) => {
+        const store = resolveStore(deps, cmdCtx);
+        return store !== undefined && store.history.canUndo.peek();
+      },
       execute: (cmdCtx) => {
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
@@ -900,6 +1044,10 @@ export function createJsonCommands(
       id: 'json.history.redo',
       titleKey: 'json.cmd.redo',
       category: 'json',
+      when: (cmdCtx) => {
+        const store = resolveStore(deps, cmdCtx);
+        return store !== undefined && store.history.canRedo.peek();
+      },
       execute: (cmdCtx) => {
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
@@ -955,23 +1103,23 @@ export const JSON_KEYMAP_BINDINGS: readonly KeymapBinding[] = [
   bind('d', 'json.nav.right'),
 
   // Ctrl+Arrow edge slot selection
-  bind('Ctrl+ArrowUp', 'json.nav.edgeUp'),
-  bind('Ctrl+ArrowDown', 'json.nav.edgeDown'),
-  bind('Ctrl+ArrowLeft', 'json.nav.edgeLeft'),
-  bind('Ctrl+ArrowRight', 'json.nav.edgeRight'),
+  bind('Ctrl+Up', 'json.nav.edgeUp'),
+  bind('Ctrl+Down', 'json.nav.edgeDown'),
+  bind('Ctrl+Left', 'json.nav.edgeLeft'),
+  bind('Ctrl+Right', 'json.nav.edgeRight'),
 
   // Shift+Arrow extend selection
-  bind('Shift+ArrowUp', 'json.nav.extendUp'),
-  bind('Shift+ArrowDown', 'json.nav.extendDown'),
-  bind('Shift+ArrowLeft', 'json.nav.extendLeft'),
-  bind('Shift+ArrowRight', 'json.nav.extendRight'),
+  bind('Shift+Up', 'json.nav.extendUp'),
+  bind('Shift+Down', 'json.nav.extendDown'),
+  bind('Shift+Left', 'json.nav.extendLeft'),
+  bind('Shift+Right', 'json.nav.extendRight'),
 
   // Navigation / traversal
   bind('Home', 'json.nav.home'),
   bind('End', 'json.nav.end'),
   bind('Enter', 'json.nav.child'),
   bind('Escape', 'json.nav.parent', FocusLayer.EdgeInsert),
-  bind('Ctrl+a', 'json.nav.selectAll'),
+  bind('Ctrl+A', 'json.nav.selectAll'),
 
   // Type selector & quick insert
   bind('Tab', 'json.ui.typeSelector'),
@@ -983,24 +1131,25 @@ export const JSON_KEYMAP_BINDINGS: readonly KeymapBinding[] = [
   bind(')', 'json.edit.extract'),
   bind('Delete', 'json.edit.delete'),
   bind('Backspace', 'json.edit.delete'),
-  bind('Ctrl+d', 'json.edit.duplicate'),
+  bind('Ctrl+D', 'json.edit.duplicate'),
 
-  // Search
-  bind('Ctrl+f', 'json.ui.search'),
+  // Search & transform
+  bind('Ctrl+F', 'json.ui.search'),
+  bind('Ctrl+Shift+T', 'json.ui.jsTransform'),
 
   // Paths & clipboard
-  bind('Ctrl+Shift+c', 'json.clipboard.copyJsonPath'),
-  bind('Ctrl+Alt+c', 'json.clipboard.copyJsonPointer'),
-  bind('Ctrl+c', 'json.clipboard.copy'),
-  bind('Ctrl+x', 'json.clipboard.cut'),
-  bind('Ctrl+v', 'json.clipboard.paste'),
-  bind('Ctrl+z', 'json.history.undo'),
-  bind('Ctrl+Shift+z', 'json.history.redo'),
-  bind('Ctrl+y', 'json.history.redo'),
+  bind('Ctrl+Shift+C', 'json.clipboard.copyJsonPath'),
+  bind('Ctrl+Alt+C', 'json.clipboard.copyJsonPointer'),
+  bind('Ctrl+C', 'json.clipboard.copy'),
+  bind('Ctrl+X', 'json.clipboard.cut'),
+  bind('Ctrl+V', 'json.clipboard.paste'),
+  bind('Ctrl+Z', 'json.history.undo'),
+  bind('Ctrl+Shift+Z', 'json.history.redo'),
+  bind('Ctrl+Y', 'json.history.redo'),
 
   // Matrix columns
-  bind('Ctrl+]', 'json.matrix.increaseCols'),
-  bind('Ctrl+[', 'json.matrix.decreaseCols'),
+  bind('Alt+Right', 'json.matrix.increaseCols'),
+  bind('Alt+Left', 'json.matrix.decreaseCols'),
 
   // Boolean toggle
   bind('Space', 'json.edit.toggleBoolean'),

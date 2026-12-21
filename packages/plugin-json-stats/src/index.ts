@@ -2,7 +2,6 @@ import {
   DocStoreKey,
   I18nRegistryKey,
   WorkbenchServiceKey,
-  createServiceKey,
   defineExtension,
   effect,
   signal,
@@ -11,8 +10,6 @@ import {
   type ExtensionAPI,
   type ExtensionDefinition,
   type ExtensionHostElement,
-  type ExtensionSidebarPanel,
-  type ExtensionStatusBarItem,
   type NodeId,
 } from '@typetree/plugin-sdk';
 import {
@@ -29,30 +26,46 @@ export * from './analyzer.js';
 export const JSON_STATS_I18N_EN: Readonly<Record<string, string>> = Object.freeze({
   'jsonStats.command.showSummary': 'Show Document Statistics',
   'jsonStats.command.refresh': 'Refresh Document Statistics',
-  'jsonStats.panel.title': 'Doc Stats',
+  'jsonStats.container.title': 'JSON Analytics',
+  'jsonStats.panel.title': 'Document Statistics',
+  'jsonStats.menu.analytics': 'JSON Analytics',
   'jsonStats.panel.nodes': 'Nodes',
   'jsonStats.panel.maxDepth': 'Max Depth',
   'jsonStats.panel.estimatedSize': 'Est. Size',
   'jsonStats.audit.title': 'Audit',
   'jsonStats.status.title': 'Document Statistics',
+  'jsonStats.section.types': 'Type Distribution',
+  'jsonStats.section.depth': 'Depth',
+  'jsonStats.section.subtrees': 'Top Subtrees',
+  'jsonStats.audit.duplicateKeys': 'Duplicate Keys',
+  'jsonStats.audit.emptyContainers': 'Empty Containers',
+  'jsonStats.empty.noNodes': 'No nodes',
+  'jsonStats.empty.noSubtrees': 'No nested containers',
+  'jsonStats.empty.noDuplicates': 'No duplicate keys',
+  'jsonStats.empty.noEmptyContainers': 'No empty containers',
 });
 
 export const JSON_STATS_I18N_ZH: Readonly<Record<string, string>> = Object.freeze({
   'jsonStats.command.showSummary': '显示文档统计',
   'jsonStats.command.refresh': '刷新文档统计',
+  'jsonStats.container.title': 'JSON 分析',
   'jsonStats.panel.title': '文档统计',
+  'jsonStats.menu.analytics': 'JSON 分析',
   'jsonStats.panel.nodes': '节点',
   'jsonStats.panel.maxDepth': '最大深度',
   'jsonStats.panel.estimatedSize': '估算大小',
   'jsonStats.audit.title': '审计',
   'jsonStats.status.title': '文档统计',
+  'jsonStats.section.types': '类型分布',
+  'jsonStats.section.depth': '深度',
+  'jsonStats.section.subtrees': '最大子树',
+  'jsonStats.audit.duplicateKeys': '重复键',
+  'jsonStats.audit.emptyContainers': '空容器',
+  'jsonStats.empty.noNodes': '无节点',
+  'jsonStats.empty.noSubtrees': '无嵌套容器',
+  'jsonStats.empty.noDuplicates': '无重复键',
+  'jsonStats.empty.noEmptyContainers': '无空容器',
 });
-
-interface JsonStatsUiHost {
-  setSidebarOpen?(open: boolean): void;
-}
-
-const JsonStatsUiHostKey = createServiceKey<JsonStatsUiHost>('typetree.ui');
 
 const AUDIT_DISPLAY_LIMIT = 20;
 
@@ -108,12 +121,11 @@ const PANEL_CSS = `
   --tt-radius: 2px;
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 1px;
-  background: var(--tt-bg-panel, var(--tt-bg));
+  gap: 0;
+  padding: 0;
+  background: transparent;
   color: var(--tt-fg);
-  border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border: 0;
   font-family: var(--tt-font-mono, ui-monospace, monospace);
   font-size: 11px;
   line-height: 1.35;
@@ -124,19 +136,22 @@ const PANEL_CSS = `
   box-sizing: border-box;
   box-shadow: none;
 }
+.tt-json-stats .tt-pane-grid,
 .tt-json-stats .tt-js-metrics {
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1px;
+  background: var(--tt-border);
+  border-bottom: 1px solid var(--tt-border);
 }
+.tt-json-stats .tt-pane-stat,
 .tt-json-stats .tt-js-metric {
-  flex: 1 1 0;
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding: 1px 2px;
-  background: var(--tt-bg-sunken);
-  border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  padding: 4px 6px;
+  background: var(--tt-bg-surface, var(--tt-bg-sunken));
+  border: 0;
 }
 .tt-json-stats .tt-js-metric-label {
   color: var(--tt-fg-muted);
@@ -147,14 +162,19 @@ const PANEL_CSS = `
   font-size: 11px;
   font-variant-numeric: tabular-nums;
 }
+.tt-json-stats .tt-pane-section,
 .tt-json-stats .tt-js-section {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 2px;
-  background: var(--tt-bg-elevated);
-  border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  gap: 4px;
+  padding: 6px 8px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--tt-border);
+}
+.tt-json-stats .tt-pane-section:last-child,
+.tt-json-stats .tt-js-section:last-child {
+  border-bottom: none;
 }
 .tt-json-stats .tt-js-section-title {
   color: var(--tt-fg-muted);
@@ -166,7 +186,7 @@ const PANEL_CSS = `
   height: 4px;
   gap: 1px;
   overflow: hidden;
-  background: var(--tt-bg-sunken);
+  background: var(--tt-bg-surface, var(--tt-bg-sunken));
   border-radius: var(--tt-radius, 2px);
 }
 .tt-json-stats .tt-js-seg {
@@ -178,12 +198,12 @@ const PANEL_CSS = `
 .tt-json-stats .tt-js-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 1px 6px;
+  gap: 2px 8px;
 }
 .tt-json-stats .tt-js-legend-item {
   display: inline-flex;
   align-items: center;
-  gap: 1px;
+  gap: 4px;
   white-space: nowrap;
 }
 .tt-json-stats .tt-js-muted {
@@ -199,7 +219,7 @@ const PANEL_CSS = `
 .tt-json-stats .tt-js-depth-row {
   display: flex;
   align-items: center;
-  gap: 1px;
+  gap: 4px;
 }
 .tt-json-stats .tt-js-depth-label {
   min-width: 22px;
@@ -209,7 +229,7 @@ const PANEL_CSS = `
   flex: 1 1 auto;
   height: 4px;
   overflow: hidden;
-  background: var(--tt-bg-sunken);
+  background: var(--tt-bg-surface, var(--tt-bg-sunken));
   border-radius: var(--tt-radius, 2px);
 }
 .tt-json-stats .tt-js-depth-bar {
@@ -222,25 +242,33 @@ const PANEL_CSS = `
   color: var(--tt-fg);
   text-align: right;
 }
+.tt-json-stats .tt-pane-row,
 .tt-json-stats .tt-js-row {
   display: flex;
   align-items: center;
-  gap: 1px;
+  gap: 4px;
   width: 100%;
-  padding: 1px 2px;
+  height: 20px;
+  padding: 0 4px;
   color: var(--tt-fg);
   font-family: var(--tt-font-mono, ui-monospace, monospace);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   text-align: left;
-  background: var(--tt-bg-sunken);
-  border: 1px solid var(--tt-border);
+  background: transparent;
+  border: 0;
   border-radius: var(--tt-radius, 2px);
   cursor: pointer;
   box-shadow: none;
 }
+.tt-json-stats .tt-pane-row:hover,
 .tt-json-stats .tt-js-row:hover {
   background: var(--tt-bg-hover);
+}
+.tt-json-stats .tt-pane-row:focus-visible,
+.tt-json-stats .tt-js-row:focus-visible {
+  outline: 1px solid var(--tt-accent, var(--tt-focus-ring, var(--tt-cursor-accent)));
+  outline-offset: -1px;
 }
 .tt-json-stats .tt-js-glyph {
   color: var(--tt-hue-blue-fg);
@@ -264,9 +292,13 @@ const PANEL_CSS = `
 }
 .tt-json-stats .tt-js-audit-summary {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 1px;
+  gap: 2px 8px;
   color: var(--tt-fg-muted);
+}
+.tt-json-stats .tt-js-audit-summary span {
+  white-space: nowrap;
 }
 .tt-json-stats .tt-js-audit-list {
   display: flex;
@@ -280,12 +312,25 @@ const PANEL_CSS = `
   color: var(--tt-fg);
 }
 .tt-json-stats .tt-js-more {
-  padding: 1px 2px;
+  padding: 1px 4px;
   color: var(--tt-fg-muted);
 }
 `;
 
 type ClickAdder = (node: HTMLElement, handler: () => void) => void;
+
+type Translate = (key: string, fallback: string) => string;
+
+function translate(
+  api: ExtensionAPI,
+  key: string,
+  fallback: string,
+): string {
+  const registry = api.ctx.getService(I18nRegistryKey);
+  if (registry === undefined) return fallback;
+  const value = registry.t(key);
+  return value === key ? fallback : value;
+}
 
 function makeElement<K extends keyof HTMLElementTagNameMap>(
   doc: Document,
@@ -305,7 +350,11 @@ function makeSection(
   sectionName: string,
   title: string,
 ): HTMLDivElement {
-  const section = makeElement(doc, 'div', `tt-js-section ${className}`);
+  const section = makeElement(
+    doc,
+    'div',
+    `tt-pane-section tt-js-section ${className}`,
+  );
   section.setAttribute('data-section', sectionName);
   section.appendChild(makeElement(doc, 'div', 'tt-js-section-title', title));
   return section;
@@ -318,7 +367,7 @@ function appendMetric(
   label: string,
   value: string,
 ): void {
-  const cell = makeElement(doc, 'div', 'tt-js-metric');
+  const cell = makeElement(doc, 'div', 'tt-pane-stat tt-js-metric');
   cell.setAttribute('data-metric', key);
   cell.appendChild(makeElement(doc, 'span', 'tt-js-metric-label', label));
   cell.appendChild(makeElement(doc, 'span', 'tt-js-metric-value', value));
@@ -329,8 +378,14 @@ function renderTypeDistribution(
   doc: Document,
   root: HTMLElement,
   stats: DocumentStats,
+  t: Translate,
 ): void {
-  const section = makeSection(doc, 'tt-js-types', 'types', 'Type Distribution');
+  const section = makeSection(
+    doc,
+    'tt-js-types',
+    'types',
+    t('jsonStats.section.types', 'Type Distribution'),
+  );
   const bar = makeElement(doc, 'div', 'tt-js-typebar');
   const legend = makeElement(doc, 'div', 'tt-js-legend');
   const displayCounts: Readonly<Record<DisplayTypeKey, number>> = {
@@ -377,10 +432,23 @@ function renderDepthHistogram(
   doc: Document,
   root: HTMLElement,
   stats: DocumentStats,
+  t: Translate,
 ): void {
-  const section = makeSection(doc, 'tt-js-depth', 'depth', 'Depth');
+  const section = makeSection(
+    doc,
+    'tt-js-depth',
+    'depth',
+    t('jsonStats.section.depth', 'Depth'),
+  );
   if (stats.depthHistogram.length === 0) {
-    section.appendChild(makeElement(doc, 'span', 'tt-js-muted', 'No nodes'));
+    section.appendChild(
+      makeElement(
+        doc,
+        'span',
+        'tt-js-muted',
+        t('jsonStats.empty.noNodes', 'No nodes'),
+      ),
+    );
     root.appendChild(section);
     return;
   }
@@ -418,18 +486,33 @@ function renderTopSubtrees(
   stats: DocumentStats,
   addClick: ClickAdder,
   onSelect: (nodeId: NodeId) => void,
+  t: Translate,
 ): void {
-  const section = makeSection(doc, 'tt-js-subtrees', 'subtrees', 'Top Subtrees');
+  const section = makeSection(
+    doc,
+    'tt-js-subtrees',
+    'subtrees',
+    t('jsonStats.section.subtrees', 'Top Subtrees'),
+  );
   if (stats.topSubtrees.length === 0) {
     section.appendChild(
-      makeElement(doc, 'span', 'tt-js-muted', 'No nested containers'),
+      makeElement(
+        doc,
+        'span',
+        'tt-js-muted',
+        t('jsonStats.empty.noSubtrees', 'No nested containers'),
+      ),
     );
     root.appendChild(section);
     return;
   }
 
   for (const entry of stats.topSubtrees as readonly SubtreeRankEntry[]) {
-    const row = makeElement(doc, 'button', 'tt-js-row tt-js-subtree');
+    const row = makeElement(
+      doc,
+      'button',
+      'tt-pane-row tt-js-row tt-js-subtree',
+    );
     row.setAttribute('type', 'button');
     row.setAttribute('data-node-id', String(entry.nodeId));
     row.appendChild(
@@ -462,18 +545,26 @@ function renderDuplicateKeys(
   duplicateKeys: readonly DuplicateKeyEntry[],
   addClick: ClickAdder,
   onSelect: (nodeId: NodeId) => void,
+  t: Translate,
 ): void {
   const list = makeElement(doc, 'div', 'tt-js-audit-list');
   list.setAttribute('data-audit-list', 'duplicate-keys');
   if (duplicateKeys.length === 0) {
-    list.appendChild(makeElement(doc, 'span', 'tt-js-muted', 'No duplicate keys'));
+    list.appendChild(
+      makeElement(
+        doc,
+        'span',
+        'tt-js-muted',
+        t('jsonStats.empty.noDuplicates', 'No duplicate keys'),
+      ),
+    );
   } else {
     const shown = duplicateKeys.slice(0, AUDIT_DISPLAY_LIMIT);
     for (const entry of shown) {
       const row = makeElement(
         doc,
         'button',
-        'tt-js-row tt-js-audit-row',
+        'tt-pane-row tt-js-row tt-js-audit-row',
       );
       row.setAttribute('type', 'button');
       row.setAttribute('data-audit-node-id', String(entry.nodeId));
@@ -503,12 +594,18 @@ function renderEmptyContainers(
   emptyContainers: readonly EmptyContainerEntry[],
   addClick: ClickAdder,
   onSelect: (nodeId: NodeId) => void,
+  t: Translate,
 ): void {
   const list = makeElement(doc, 'div', 'tt-js-audit-list');
   list.setAttribute('data-audit-list', 'empty-containers');
   if (emptyContainers.length === 0) {
     list.appendChild(
-      makeElement(doc, 'span', 'tt-js-muted', 'No empty containers'),
+      makeElement(
+        doc,
+        'span',
+        'tt-js-muted',
+        t('jsonStats.empty.noEmptyContainers', 'No empty containers'),
+      ),
     );
   } else {
     const shown = emptyContainers.slice(0, AUDIT_DISPLAY_LIMIT);
@@ -516,7 +613,7 @@ function renderEmptyContainers(
       const row = makeElement(
         doc,
         'button',
-        'tt-js-row tt-js-audit-row tt-js-empty-row',
+        'tt-pane-row tt-js-row tt-js-audit-row tt-js-empty-row',
       );
       row.setAttribute('type', 'button');
       row.setAttribute('data-audit-node-id', String(entry.nodeId));
@@ -553,15 +650,23 @@ function renderAudit(
   stats: DocumentStats,
   addClick: ClickAdder,
   onSelect: (nodeId: NodeId) => void,
+  t: Translate,
 ): void {
-  const section = makeSection(doc, 'tt-js-audit', 'audit', 'Audit');
+  const section = makeSection(
+    doc,
+    'tt-js-audit',
+    'audit',
+    t('jsonStats.audit.title', 'Audit'),
+  );
   const summary = makeElement(doc, 'div', 'tt-js-audit-summary');
   summary.appendChild(
     makeElement(
       doc,
       'span',
       undefined,
-      `Duplicate Keys: ${stats.duplicateKeys.length}`,
+      `${t('jsonStats.audit.duplicateKeys', 'Duplicate Keys')}: ${
+        stats.duplicateKeys.length
+      }`,
     ),
   );
   summary.appendChild(
@@ -569,17 +674,27 @@ function renderAudit(
       doc,
       'span',
       undefined,
-      `Empty Containers: ${stats.emptyContainers.length}`,
+      `${t('jsonStats.audit.emptyContainers', 'Empty Containers')}: ${
+        stats.emptyContainers.length
+      }`,
     ),
   );
   section.appendChild(summary);
-  renderDuplicateKeys(doc, section, stats.duplicateKeys, addClick, onSelect);
+  renderDuplicateKeys(
+    doc,
+    section,
+    stats.duplicateKeys,
+    addClick,
+    onSelect,
+    t,
+  );
   renderEmptyContainers(
     doc,
     section,
     stats.emptyContainers,
     addClick,
     onSelect,
+    t,
   );
   root.appendChild(section);
 }
@@ -590,24 +705,37 @@ function renderStatsPanel(
   stats: DocumentStats,
   addClick: ClickAdder,
   onSelect: (nodeId: NodeId) => void,
+  t: Translate,
 ): void {
-  const metrics = makeElement(doc, 'div', 'tt-js-metrics');
+  const metrics = makeElement(doc, 'div', 'tt-pane-grid tt-js-metrics');
   metrics.setAttribute('data-section', 'metrics');
-  appendMetric(doc, metrics, 'nodes', 'Nodes', String(stats.totalNodes));
-  appendMetric(doc, metrics, 'maxDepth', 'Max Depth', String(stats.maxDepth));
+  appendMetric(
+    doc,
+    metrics,
+    'nodes',
+    t('jsonStats.panel.nodes', 'Nodes'),
+    String(stats.totalNodes),
+  );
+  appendMetric(
+    doc,
+    metrics,
+    'maxDepth',
+    t('jsonStats.panel.maxDepth', 'Max Depth'),
+    String(stats.maxDepth),
+  );
   appendMetric(
     doc,
     metrics,
     'estimatedBytes',
-    'Est. Size',
+    t('jsonStats.panel.estimatedSize', 'Est. Size'),
     formatBytesCompact(stats.estimatedBytes),
   );
   root.appendChild(metrics);
 
-  renderTypeDistribution(doc, root, stats);
-  renderDepthHistogram(doc, root, stats);
-  renderTopSubtrees(doc, root, stats, addClick, onSelect);
-  renderAudit(doc, root, stats, addClick, onSelect);
+  renderTypeDistribution(doc, root, stats, t);
+  renderDepthHistogram(doc, root, stats, t);
+  renderTopSubtrees(doc, root, stats, addClick, onSelect, t);
+  renderAudit(doc, root, stats, addClick, onSelect, t);
 }
 
 export function createJsonStatsExtension(): ExtensionDefinition {
@@ -615,13 +743,22 @@ export function createJsonStatsExtension(): ExtensionDefinition {
     id: '@typetree/plugin-json-stats',
     version: '2.0.0-alpha.0',
     activate(api: ExtensionAPI): void {
+      const t: Translate = (key, fallback) => translate(api, key, fallback);
+
+      if (api.ctx.getService(I18nRegistryKey) !== undefined) {
+        api.registerI18n('en-US', JSON_STATS_I18N_EN);
+        api.registerI18n('zh-CN', JSON_STATS_I18N_ZH);
+      }
+
       let currentStats: DocumentStats = ZERO_STATS;
       let activeStore: DocStore | undefined;
       let storeBound = false;
       let computedOnce = false;
       let lastStore: DocStore | undefined;
       let lastRev = -1;
+      let lastLocale: string | undefined;
       let storeSubscription: Disposer | undefined;
+      let statusRegistered = false;
       let statusDisposer: Disposer | undefined;
       let stopReactive: Disposer | undefined;
       const serviceTick = signal(0);
@@ -656,41 +793,53 @@ export function createJsonStatsExtension(): ExtensionDefinition {
       };
 
       const syncStatus = (): void => {
-        if (statusDisposer !== undefined) {
-          const previous = statusDisposer;
-          statusDisposer = undefined;
-          previous();
-        }
         if (api.scope.disposed) return;
         const stats = currentStats;
         const hue = stats.duplicateKeys.length > 0 ? 'amber' : 'neutral';
-        const item: ExtensionStatusBarItem = {
-          id: 'json-stats.summary',
-          align: 'right',
-          order: 30,
-          icon: 'table',
-          text: `${stats.totalNodes}n · d${stats.maxDepth}`,
-          title: `Doc Stats: ${stats.totalNodes} nodes, max depth ${stats.maxDepth}, ${formatBytesCompact(stats.estimatedBytes)}`,
-          hue,
-          onClick: () => {
-            const host = api.ctx.getService(JsonStatsUiHostKey);
-            host?.setSidebarOpen?.(true);
-            recompute(true);
-            showSummary();
-          },
-        };
-        statusDisposer = api.registerStatusItem(item);
+        const text = `${stats.totalNodes}n · d${stats.maxDepth}`;
+        const title = `${t(
+          'jsonStats.status.title',
+          'Document Statistics',
+        )}: ${stats.totalNodes} nodes, max depth ${stats.maxDepth}, ${formatBytesCompact(stats.estimatedBytes)}`;
+        if (!statusRegistered) {
+          statusRegistered = true;
+          statusDisposer = api.registerStatusItem({
+            id: 'json-stats.summary',
+            align: 'right',
+            order: 30,
+            icon: 'bar-chart',
+            text,
+            title,
+            hue,
+            onClick: () => {
+              api.revealView('json-stats.overview');
+              recompute(true);
+            },
+          });
+        } else {
+          api.updateStatusItem('json-stats.summary', { text, title, hue });
+        }
       };
 
       const recompute = (force = false): void => {
         const store = activeStore;
         const rev = store?.rev ?? 0;
-        if (!force && computedOnce && store === lastStore && rev === lastRev) {
+        const i18n = api.ctx.getService(I18nRegistryKey);
+        const locale = i18n?.locale.peek() ?? '';
+        const localeChanged = locale !== lastLocale;
+        if (
+          !force &&
+          !localeChanged &&
+          computedOnce &&
+          store === lastStore &&
+          rev === lastRev
+        ) {
           return;
         }
         computedOnce = true;
         lastStore = store;
         lastRev = rev;
+        lastLocale = locale;
         currentStats =
           store !== undefined ? computeDocumentStats(store.reader) : ZERO_STATS;
         syncStatus();
@@ -727,12 +876,16 @@ export function createJsonStatsExtension(): ExtensionDefinition {
           (typeof globalThis.document !== 'undefined'
             ? globalThis.document
             : undefined);
-        if (doc === undefined || typeof (el as unknown as { appendChild?: unknown }).appendChild !== 'function') {
+        if (
+          doc === undefined ||
+          typeof (el as unknown as { appendChild?: unknown }).appendChild !==
+            'function'
+        ) {
           let disposed = false;
           const renderFallback = (): void => {
             if (disposed) return;
             const stats = currentStats;
-            el.innerHTML = `<div class="tt-json-stats">${stats.totalNodes} nodes · max depth ${stats.maxDepth} · ${formatBytesCompact(stats.estimatedBytes)}</div>`;
+            el.innerHTML = `<div class="tt-pane-root tt-json-stats">${stats.totalNodes} nodes · max depth ${stats.maxDepth} · ${formatBytesCompact(stats.estimatedBytes)}</div>`;
           };
           const dispose = (): void => {
             if (disposed) return;
@@ -753,7 +906,7 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         const style = doc.createElement('style');
         style.textContent = PANEL_CSS;
         const root = doc.createElement('div');
-        root.className = 'tt-json-stats';
+        root.className = 'tt-pane-root tt-json-stats';
         host.appendChild(style);
         host.appendChild(root);
 
@@ -776,7 +929,7 @@ export function createJsonStatsExtension(): ExtensionDefinition {
           if (disposed) return;
           clearListeners();
           root.replaceChildren();
-          renderStatsPanel(doc, root, currentStats, addClick, selectNode);
+          renderStatsPanel(doc, root, currentStats, addClick, selectNode, t);
         };
         const dispose = (): void => {
           if (disposed) return;
@@ -794,14 +947,35 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         return dispose;
       };
 
-      const panel: ExtensionSidebarPanel = {
-        id: 'json-stats',
-        title: 'Doc Stats',
-        icon: 'table',
-        order: 50,
+      api.registerViewContainer({
+        id: 'analytics',
+        title: t('jsonStats.container.title', 'JSON Analytics'),
+        icon: 'bar-chart',
+        location: 'sidebar',
+        order: 30,
+      });
+      api.registerView({
+        id: 'json-stats.overview',
+        containerId: 'analytics',
+        title: t('jsonStats.panel.title', 'Document Statistics'),
+        icon: 'bar-chart',
+        order: 10,
+        collapsible: true,
+        defaultCollapsed: false,
+        keepAlive: true,
         mount: mountStatsPanel,
-      };
-      api.registerSidebarPanel(panel);
+      });
+      api.registerMenuItem({
+        id: 'json-stats.view.analytics',
+        location: 'menubar/view',
+        group: '3_panels',
+        order: 30,
+        icon: 'bar-chart',
+        label: () => t('jsonStats.menu.analytics', 'JSON Analytics'),
+        run: () => {
+          api.revealView('json-stats.overview');
+        },
+      });
 
       api.registerCommand({
         id: 'jsonStats.showSummary',
@@ -820,16 +994,14 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         },
       });
 
-      if (api.ctx.getService(I18nRegistryKey) !== undefined) {
-        api.registerI18n('en-US', JSON_STATS_I18N_EN);
-        api.registerI18n('zh-CN', JSON_STATS_I18N_ZH);
-      }
-
       serviceOffs.push(
         api.ctx.onServiceChange(WorkbenchServiceKey, () => {
           serviceTick(serviceTick.peek() + 1);
         }),
         api.ctx.onServiceChange(DocStoreKey, () => {
+          serviceTick(serviceTick.peek() + 1);
+        }),
+        api.ctx.onServiceChange(I18nRegistryKey, () => {
           serviceTick(serviceTick.peek() + 1);
         }),
       );
@@ -848,6 +1020,7 @@ export function createJsonStatsExtension(): ExtensionDefinition {
           statusDisposer = undefined;
           disposeStatus();
         }
+        statusRegistered = false;
         for (const dispose of [...activePanelDisposers]) dispose();
         activePanelDisposers.clear();
         panelRenderers.clear();
@@ -855,6 +1028,8 @@ export function createJsonStatsExtension(): ExtensionDefinition {
 
       stopReactive = effect(() => {
         serviceTick();
+        const i18n = api.ctx.getService(I18nRegistryKey);
+        i18n?.locale();
         const workbench = api.ctx.getService(WorkbenchServiceKey);
         const directStore = api.ctx.getService(DocStoreKey);
         const nextStore =

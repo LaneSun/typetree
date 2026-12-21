@@ -954,30 +954,57 @@ describe('paintBackgroundCanvas', () => {
     );
     expect(rec.calls.filter((call) => call.op === 'stroke').length).toBeGreaterThanOrEqual(5);
 
-    // Header uses elevated fill.
+    // Header uses flat elevated fillRect + bold borderStrong bottom divider
+    // (no rounded-corner fill notch).
     expect(
       rec.calls.some(
-        (call) => call.op === 'fill' && call.fillStyle === defaultPalette.bgElevated,
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === defaultPalette.bgElevated &&
+          call.args[0] === 10 &&
+          call.args[1] === 400 &&
+          call.args[2] === 160 &&
+          call.args[3] === 30,
       ),
     ).toBe(true);
+    expect(
+      rec.calls.some(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === defaultPalette.borderStrong &&
+          call.args[0] === 10 &&
+          call.args[1] === 429 &&
+          call.args[2] === 160 &&
+          call.args[3] === 1,
+      ),
+    ).toBe(true);
+    expect(
+      rec.calls.filter(
+        (call) =>
+          call.op === 'fill' && call.fillStyle === defaultPalette.bgElevated,
+      ),
+    ).toHaveLength(0);
 
-    // Ghost uses sunken fillRect + diagonal hatch strokes clipped to the rect.
+    // Ghost uses muted sunken fillRect with zero diagonal hatch strokes.
     expect(
       rec.calls.some(
         (call) =>
           call.op === 'fillRect' &&
           call.fillStyle === defaultPalette.bgSunken &&
-          call.globalAlpha === 0.55,
+          call.globalAlpha === 0.55 &&
+          call.args[0] === 10 &&
+          call.args[1] === 440 &&
+          call.args[2] === 160 &&
+          call.args[3] === 30,
       ),
     ).toBe(true);
     const hatchStroke = rec.calls.find(
       (call) =>
         call.op === 'stroke' &&
         call.strokeStyle === defaultPalette.border &&
-        (call.path?.length ?? 0) > 4 &&
-        call.path?.some((cmd) => cmd.op === 'moveTo') === true,
+        (call.path?.filter((cmd) => cmd.op === 'moveTo').length ?? 0) > 1,
     );
-    expect(hatchStroke).toBeDefined();
+    expect(hatchStroke).toBeUndefined();
 
     // Every stroked frame path is pixel-snapped by 0.5px.
     const strokeCalls = rec.calls.filter((call) => call.op === 'stroke');
@@ -1092,8 +1119,13 @@ describe('paintBackgroundCanvas', () => {
     expect(closing).toBeDefined();
     if (opening === undefined || closing === undefined) return;
 
-    const firstBaselineY =
-      10 + Math.round(defaultPalette.lineHeightPx * 0.78);
+    // computeFontBaselineOffset fallback: (18 - 12) / 2 + 12 * 0.8 = 12.6.
+    const expectedBaselineOffset =
+      (defaultPalette.lineHeightPx - defaultPalette.fontSizePx) / 2 +
+      defaultPalette.fontSizePx * 0.8;
+    expect(expectedBaselineOffset).toBeCloseTo(12.6, 10);
+    const firstBaselineY = Math.round(10 + expectedBaselineOffset);
+    expect(firstBaselineY).toBe(23);
     expect(opening.args[1]).toBe(12);
     expect(opening.args[2]).toBe(firstBaselineY);
     expect(opening.globalAlpha).toBe(0.6);
@@ -1448,13 +1480,21 @@ describe('FlatDomPool', () => {
     expect(firstSpan.tagName).toBe('SPAN');
     expect(firstSpan.className).toBe('tt-dom-leaf');
     expect(firstSpan.style.display).toBe('');
-    expect(firstSpan.style.transform).toBe('translate3d(10px, 20px, 0)');
+    expect(firstSpan.style.transform).toBeUndefined();
+    expect(firstSpan.style.left).toBe('10px');
+    expect(firstSpan.style.top).toBe('20px');
     expect(firstSpan.style.width).toBe('100px');
     expect(firstSpan.style.height).toBe('20px');
     expect(firstSpan.textContent).toBe('Hello');
     expect(firstSpan.style.color).toBe(defaultPalette.resolveHue('blue').fg);
     expect(firstSpan.style.textAlign).toBe('left');
-    expect(firstSpan.style.font).toBe(`13px/20px ${defaultPalette.fontMono}`);
+    expect(firstSpan.style.font).toBe(`12px/20px ${defaultPalette.fontMono}`);
+    expect(secondSpan.style.transform).toBeUndefined();
+    expect(secondSpan.style.left).toBe('10px');
+    expect(secondSpan.style.top).toBe('50px');
+    expect(secondSpan.style.width).toBe('80px');
+    expect(secondSpan.style.height).toBe('20px');
+    expect(secondSpan.style.font).toBe(`12px/20px ${defaultPalette.fontSans}`);
 
     const runs2: SceneTextRun[] = [
       {
@@ -1478,13 +1518,15 @@ describe('FlatDomPool', () => {
     expect(container.children).toHaveLength(2);
     expect(container.children[0]).toBe(firstSpan);
     expect(container.children[1]).toBe(secondSpan);
-    expect(firstSpan.style.transform).toBe('translate3d(30px, 40px, 0)');
+    expect(firstSpan.style.transform).toBeUndefined();
+    expect(firstSpan.style.left).toBe('30px');
+    expect(firstSpan.style.top).toBe('40px');
     expect(firstSpan.style.width).toBe('120px');
     expect(firstSpan.style.height).toBe('25px');
     expect(firstSpan.textContent).toBe('Updated');
     expect(firstSpan.style.color).toBe(defaultPalette.resolveHue('red').fg);
     expect(firstSpan.style.textAlign).toBe('right');
-    expect(firstSpan.style.font).toBe(`13px/20px ${defaultPalette.fontSans}`);
+    expect(firstSpan.style.font).toBe(`12px/25px ${defaultPalette.fontSans}`);
 
     // Completely different node ids still recycle existing DOM elements.
     const runs3: SceneTextRun[] = Array.from({ length: 2 }, (_, index) => ({
@@ -1509,8 +1551,14 @@ describe('FlatDomPool', () => {
         (child) => child === firstSpan || child === secondSpan,
       ),
     ).toBe(true);
-    expect(firstSpan.textContent).toBe('recycled-1');
-    expect(secondSpan.textContent).toBe('recycled-0');
+    expect(container.children[0]).toBe(firstSpan);
+    expect(container.children[1]).toBe(secondSpan);
+    expect(firstSpan.textContent).toBe('recycled-0');
+    expect(secondSpan.textContent).toBe('recycled-1');
+    expect(firstSpan.style.left).toBe('15px');
+    expect(firstSpan.style.top).toBe('15px');
+    expect(secondSpan.style.left).toBe('15px');
+    expect(secondSpan.style.top).toBe('45px');
   });
 
   it('mounts/updates/unmounts Level C DOM slots, clears children and dedupes adopted styleSheets', () => {
@@ -1572,9 +1620,13 @@ describe('FlatDomPool', () => {
     if (slotEl === undefined) throw new Error('Missing widget slot element');
     expect(slotEl.className).toBe('tt-dom-slot');
     expect(slotEl.style.display).toBe('');
-    expect(slotEl.style.transform).toBe('translate3d(10px, 20px, 0)');
+    expect(slotEl.style.transform).toBeUndefined();
+    expect(slotEl.style.left).toBe('10px');
+    expect(slotEl.style.top).toBe('20px');
     expect(slotEl.style.width).toBe('80px');
     expect(slotEl.style.height).toBe('24px');
+    expect(slotEl.style['--tt-slot-h']).toBe('24px');
+    expect(slotEl.style['--tt-slot-font']).toBe('11px');
     expect(slotEl.children).toHaveLength(1);
     expect(slotEl.children[0]?.textContent).toBe('mounted-7');
     expect(doc.adoptedStyleSheets).toHaveLength(1);
@@ -1598,7 +1650,10 @@ describe('FlatDomPool', () => {
     expect(frame2.activeWidgetCount).toBe(1);
     expect(events).toEqual(['mount:7', 'update:7']);
     expect(container.children[0]).toBe(slotEl);
-    expect(slotEl.style.transform).toBe('translate3d(30px, 20px, 0)');
+    expect(slotEl.style.transform).toBeUndefined();
+    expect(slotEl.style.left).toBe('30px');
+    expect(slotEl.style.top).toBe('20px');
+    expect(slotEl.style['--tt-slot-h']).toBe('24px');
     expect(doc.adoptedStyleSheets).toHaveLength(1);
     expect(doc.adoptedStyleSheets[0]).toBe(styleSheet);
 
@@ -1668,7 +1723,7 @@ describe('HybridRenderer', () => {
     expect(bgMock.style.display).toBe('block');
     expect(domLayer.style.position).toBe('absolute');
     expect(domLayer.style.inset).toBe('0');
-    expect(domLayer.style.overflow).toBe('hidden');
+    expect(domLayer.style.overflow).toBe('clip');
     expect(domLayer.style.pointerEvents).toBe('none');
     expect(overlayMock.style.position).toBe('absolute');
     expect(overlayMock.style.inset).toBe('0');

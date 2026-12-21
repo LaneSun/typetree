@@ -154,6 +154,7 @@
 
 {#if open}
   <aside class="tt-inspector-dock" style:width={`${width}px`} aria-label={dockLabel}>
+    <div class="tt-id-inner">
     <div class="tt-id-header">
       <div class="tt-id-tabs" role="tablist" aria-label={dockLabel}>
         {#each tabs as tab (tab.id)}
@@ -200,6 +201,7 @@
       data-inspector-tab={activeTabKey ?? ''}
       bind:this={bodyEl}
     ></div>
+    </div>
 
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div
@@ -230,8 +232,7 @@
     height: 100%;
     min-height: 0;
     box-sizing: border-box;
-    padding-left: 4px;
-    overflow: hidden;
+    overflow: visible;
     background: var(--tt-bg-sunken);
     border-left: 1px solid var(--tt-border);
     color: var(--tt-fg);
@@ -240,12 +241,20 @@
     box-shadow: none;
   }
 
+  .tt-id-inner {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
   .tt-id-header {
     display: flex;
     align-items: stretch;
     flex: 0 0 auto;
-    height: 24px;
-    min-height: 24px;
+    height: 23px;
+    min-height: 23px;
     box-sizing: border-box;
     border-bottom: 1px solid var(--tt-border);
     background: var(--tt-bg-elevated);
@@ -405,11 +414,11 @@
 
   .tt-id-resizer {
     position: absolute;
-    left: 0;
+    left: -2px;
     top: 0;
     bottom: 0;
-    z-index: 5;
-    width: 4px;
+    z-index: 20;
+    width: 5px;
     background: transparent;
     cursor: col-resize;
     touch-action: none;

@@ -103,6 +103,8 @@ export class ViewportLayoutController {
 
   private host: HTMLElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private dprMediaQuery: MediaQueryList | null = null;
+  private dprMediaListener: (() => void) | null = null;
 
   private panning = false;
   private panPointerId: number | null = null;
@@ -252,16 +254,22 @@ export class ViewportLayoutController {
         : rect.y - safePad / nextZoom;
 
     const clamped = this.clampXY(rawX, rawY, nextZoom);
+    const scale = nextZoom * this.getDpr();
+    const snapped = this.clampXY(
+      Math.round(clamped.x * scale) / scale,
+      Math.round(clamped.y * scale) / scale,
+      nextZoom,
+    );
     if (
-      clamped.x === (this.camera[0] ?? 0) &&
-      clamped.y === (this.camera[1] ?? 0) &&
+      snapped.x === (this.camera[0] ?? 0) &&
+      snapped.y === (this.camera[1] ?? 0) &&
       nextZoom === (this.camera[2] ?? 1)
     ) {
       return;
     }
     this.camera[2] = nextZoom;
-    this.camera[0] = clamped.x;
-    this.camera[1] = clamped.y;
+    this.camera[0] = snapped.x;
+    this.camera[1] = snapped.y;
     this.notifyCameraChange();
     this.markDirty();
   }
@@ -611,20 +619,54 @@ export class ViewportLayoutController {
       const observer = new ResizeObserver((entries: ResizeObserverEntry[]): void => {
         if (!this.host) return;
         const entry = entries[0];
-        let width = entry ? entry.contentRect.width : 0;
-        let height = entry ? entry.contentRect.height : 0;
-        if (!(width > 0)) width = this.host.clientWidth;
-        if (!(height > 0)) height = this.host.clientHeight;
+        const dpr = this.getDpr();
+        const devBox = (
+          entry as
+            | (ResizeObserverEntry & {
+                readonly devicePixelContentBoxSize?: ReadonlyArray<{
+                  readonly inlineSize: number;
+                  readonly blockSize: number;
+                }>;
+              })
+            | undefined
+        )?.devicePixelContentBoxSize?.[0];
+        let width = 0;
+        let height = 0;
+        if (
+          devBox !== undefined &&
+          devBox.inlineSize > 0 &&
+          devBox.blockSize > 0
+        ) {
+          width = devBox.inlineSize / dpr;
+          height = devBox.blockSize / dpr;
+        } else {
+          width = entry ? entry.contentRect.width : 0;
+          height = entry ? entry.contentRect.height : 0;
+          if (!(width > 0)) width = this.host.clientWidth;
+          if (!(height > 0)) height = this.host.clientHeight;
+          const physW = Math.round(width * dpr);
+          const physH = Math.round(height * dpr);
+          if (physW > 0 && physH > 0) {
+            width = physW / dpr;
+            height = physH / dpr;
+          }
+        }
         this.syncHostSize(width, height);
       });
-      observer.observe(host);
+      try {
+        observer.observe(host, { box: 'device-pixel-content-box' });
+      } catch {
+        observer.observe(host);
+      }
       this.resizeObserver = observer;
     }
 
+    this.watchDpr();
     this.syncHostSize(host.clientWidth, host.clientHeight);
   }
 
   detach(): void {
+    this.unwatchDpr();
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
@@ -658,6 +700,7 @@ export class ViewportLayoutController {
   }
 
   dispose(): void {
+    this.unwatchDpr();
     this.detach();
     if (this.rafHandle !== null) {
       this.cancelFrame(this.rafHandle);
@@ -703,6 +746,73 @@ export class ViewportLayoutController {
     if (typeof window === 'undefined') return 1;
     const dpr = window.devicePixelRatio;
     return typeof dpr === 'number' && dpr > 0 ? dpr : 1;
+  }
+
+  private watchDpr(): void {
+    this.unwatchDpr();
+    const host = this.host;
+    if (host === null) return;
+    const docWin = host.ownerDocument?.defaultView ?? null;
+    const dpr = this.getDpr();
+    const queryStr = '(resolution: ' + dpr + 'dppx)';
+    let query: MediaQueryList;
+    if (typeof docWin?.matchMedia === 'function') {
+      try {
+        query = docWin.matchMedia(queryStr);
+      } catch {
+        return;
+      }
+    } else if (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function'
+    ) {
+      try {
+        query = window.matchMedia(queryStr);
+      } catch {
+        return;
+      }
+    } else {
+      return;
+    }
+    const listener = (): void => {
+      this.watchDpr();
+      const currentHost = this.host;
+      if (currentHost === null) return;
+      const width = this.camera[3] || currentHost.clientWidth;
+      const height = this.camera[4] || currentHost.clientHeight;
+      this.syncHostSize(width, height);
+    };
+    try {
+      if (typeof query.addEventListener === 'function') {
+        query.addEventListener('change', listener);
+      } else {
+        query.addListener?.(listener);
+      }
+    } catch {
+      return;
+    }
+    this.dprMediaQuery = query;
+    this.dprMediaListener = listener;
+  }
+
+  private unwatchDpr(): void {
+    const query = this.dprMediaQuery;
+    const listener = this.dprMediaListener;
+    this.dprMediaQuery = null;
+    this.dprMediaListener = null;
+    if (query === null || listener === null) return;
+    try {
+      if (typeof query.removeEventListener === 'function') {
+        query.removeEventListener('change', listener);
+      }
+    } catch {
+      // ignore media query listener removal failures
+    }
+    try {
+      query.removeListener?.(listener);
+    } catch {
+      // ignore deprecated listener removal failures
+    }
   }
 
   private syncHostSize(width: number, height: number): void {

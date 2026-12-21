@@ -117,7 +117,7 @@ export function createOverlayPortalManager(
     el.className = 'tt-portal-root';
     el.setAttribute('data-tt-portal-root', 'true');
     el.style.cssText =
-      'position: fixed; inset: 0; pointer-events: none; z-index: 900; contain: none; transform: none;';
+      'position: fixed; inset: 0; pointer-events: none; z-index: var(--tt-z-portal-root, 900); contain: none; transform: none;';
     body.appendChild(el);
     rootEl = el;
     return el;
@@ -178,7 +178,10 @@ export function createOverlayPortalManager(
 
     const id = options.id;
     const layer: PortalLayer = options.layer ?? 'popover';
-    const zIndex = PORTAL_LAYER_Z_INDEX[layer];
+    const zIndex =
+      options.parentPortalId !== undefined && layer === 'popover'
+        ? 945
+        : PORTAL_LAYER_Z_INDEX[layer];
     const outsideClick = options.outsideClick ?? 'passthrough';
     const scrollBehavior = options.scrollBehavior ?? 'reposition';
 

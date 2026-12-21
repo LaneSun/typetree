@@ -692,6 +692,24 @@ const REQUIRED_ICON_NAMES = [
   'replace',
   'folder-minus',
   'folder-plus',
+  'explorer',
+  'files',
+  'bar-chart',
+  'analytics',
+  'puzzle',
+  'extensions',
+  'panel-bottom',
+  'panel-left',
+  'panel-right',
+  'ellipsis',
+  'more-horizontal',
+  'alert-triangle',
+  'refresh',
+  'file',
+  'edit',
+  'layers',
+  'list',
+  'keyboard',
 ] as const;
 
 function assertValidSvgPath(path: string): void {
@@ -703,8 +721,8 @@ function assertValidSvgPath(path: string): void {
 }
 
 describe('icons', () => {
-  it('defines all 57 required icon paths as valid SVG path strings', () => {
-    expect(REQUIRED_ICON_NAMES).toHaveLength(57);
+  it('defines all 75 required icon paths as valid SVG path strings', () => {
+    expect(REQUIRED_ICON_NAMES).toHaveLength(75);
     expect(Object.keys(ICON_PATHS).sort()).toEqual(
       [...REQUIRED_ICON_NAMES].sort(),
     );
@@ -718,12 +736,12 @@ describe('icons', () => {
     }
   });
 
-  it('renders default 14px SVG markup with exact accessible attributes and path', () => {
+  it('renders default 12px SVG markup with exact accessible attributes and path', () => {
     const svg = renderIconSvg('search');
-    const expected = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON_PATHS.search}"/></svg>`;
+    const expected = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON_PATHS.search}"/></svg>`;
 
     expect(svg).toBe(expected);
-    expect(svg).toContain('width="14" height="14"');
+    expect(svg).toContain('width="12" height="12"');
     expect(svg).toContain('stroke-width="2"');
     expect(svg).toContain('viewBox="0 0 24 24"');
     expect(svg).toContain('fill="none"');
@@ -732,15 +750,34 @@ describe('icons', () => {
     expect(svg).toContain(`<path d="${ICON_PATHS.search}"/>`);
   });
 
-  it('honors valid custom sizes and falls back to 14 for invalid sizes', () => {
+  it('honors valid custom sizes, custom stroke widths, and falls back to 12 for invalid sizes', () => {
     const custom = renderIconSvg('check', 18);
     expect(custom).toContain('width="18" height="18"');
+    expect(custom).toContain('stroke-width="2"');
     expect(custom).toContain(`<path d="${ICON_PATHS.check}"/>`);
+
+    const customStroke = renderIconSvg('explorer', 16, 1.5);
+    expect(customStroke).toContain('width="16" height="16"');
+    expect(customStroke).toContain('stroke-width="1.5"');
+    expect(customStroke).toContain(`<path d="${ICON_PATHS.explorer}"/>`);
+    expect(customStroke).toBe(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON_PATHS.explorer}"/></svg>`,
+    );
 
     for (const invalid of [0, -4, Number.NaN, Number.POSITIVE_INFINITY]) {
       const svg = renderIconSvg('check', invalid);
-      expect(svg).toContain('width="14" height="14"');
+      expect(svg).toContain('width="12" height="12"');
       expect(svg).toContain(`<path d="${ICON_PATHS.check}"/>`);
+    }
+
+    for (const invalidStroke of [
+      0,
+      -1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ]) {
+      const svg = renderIconSvg('check', 12, invalidStroke);
+      expect(svg).toContain('stroke-width="2"');
     }
   });
 
@@ -752,7 +789,7 @@ describe('icons', () => {
 
     for (const invalidName of ['toString', '__proto__', 'constructor']) {
       const svg = renderIconSvg(invalidName);
-      const expected = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>`;
+      const expected = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>`;
       expect(svg).toBe(expected);
       expect(svg).not.toContain('<path');
       expect(svg).not.toContain('undefined');
@@ -919,6 +956,78 @@ describe('tokens.css static visual constitution', () => {
     );
     expect(webkit).toMatch(/width:\s*4px;/);
     expect(webkit).toMatch(/height:\s*4px;/);
+  });
+
+  it('defines all 9 z-index custom properties in the canonical stacking order', () => {
+    const root = findCssBlock(css, /:root(?=\s*\{)/);
+    const expectedZIndexes: readonly (readonly [string, string])[] = [
+      ['--tt-z-canvas-overlay', '420'],
+      ['--tt-z-drop-overlay', '800'],
+      ['--tt-z-portal-root', '900'],
+      ['--tt-z-menu', '940'],
+      ['--tt-z-submenu', '945'],
+      ['--tt-z-modal', '960'],
+      ['--tt-z-commander', '970'],
+      ['--tt-z-toast', '980'],
+      ['--tt-z-modal-popover', '985'],
+    ];
+    for (const [name, value] of expectedZIndexes) {
+      expect(root).toContain(`${name}: ${value};`);
+    }
+    const zIndexDeclarations = [
+      ...root.matchAll(/(--tt-z-[\w-]+)\s*:\s*([^;]+);/g),
+    ].map((match) => `${match[1]!}:${match[2]!.trim()}`);
+    expect(zIndexDeclarations).toEqual(
+      expectedZIndexes.map(([name, value]) => `${name}:${value}`),
+    );
+  });
+
+  it('defines the Parity Law chrome height tokens', () => {
+    const root = findCssBlock(css, /:root(?=\s*\{)/);
+    const chromeTokens = [
+      '--tt-header-h: 27px;',
+      '--tt-tabbar-h: 25px;',
+      '--tt-breadcrumb-h: 23px;',
+      '--tt-status-h: 23px;',
+      '--tt-activity-w: 32px;',
+    ];
+    for (const declaration of chromeTokens) {
+      expect(root).toContain(declaration);
+    }
+  });
+
+  it('defines all shared flat pane utility classes', () => {
+    const paneClasses = [
+      'tt-pane-body',
+      'tt-pane-section',
+      'tt-pane-row',
+      'tt-pane-kv',
+      'tt-pane-btn',
+      'tt-pane-badge',
+      'tt-pane-empty',
+      'tt-pane-list',
+      'tt-pane-item',
+    ];
+    for (const className of paneClasses) {
+      const block = findCssBlock(
+        css,
+        new RegExp(`\\.${className}(?=\\s*\\{)`),
+      );
+      expect(block.trim().length).toBeGreaterThan(0);
+    }
+
+    const body = findCssBlock(css, /\.tt-pane-body(?=\s*\{)/);
+    expect(body).toContain('display: flex;');
+    expect(body).toContain('flex-direction: column;');
+    const list = findCssBlock(css, /\.tt-pane-list(?=\s*\{)/);
+    expect(list).toContain('display: flex;');
+    expect(list).toContain('flex-direction: column;');
+    const kv = findCssBlock(css, /\.tt-pane-kv(?=\s*\{)/);
+    expect(kv).toContain('display: grid;');
+    const btn = findCssBlock(css, /\.tt-pane-btn(?=\s*\{)/);
+    expect(btn).toContain('box-shadow: none;');
+    const item = findCssBlock(css, /\.tt-pane-item(?=\s*\{)/);
+    expect(item).toContain('box-shadow: none;');
   });
 
   it('contains zero non-none box-shadow declarations', () => {

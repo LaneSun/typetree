@@ -15,7 +15,8 @@
   ],
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b"
+    "typecheck": "tsc -b",
+    "test": "vitest run --root ../.. --config vitest.config.ts packages/plugin-sdk/test"
   },
   "dependencies": {
     "@typetree/core": "workspace:*",

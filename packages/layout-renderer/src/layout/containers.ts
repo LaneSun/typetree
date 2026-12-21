@@ -189,6 +189,7 @@ export interface MatrixGridOptions {
   readonly originY?: number;
   readonly gutterX?: number; // default MICRO_GUTTER (1)
   readonly gutterY?: number; // default MICRO_GUTTER (1)
+  readonly minColWidths?: readonly number[];
 }
 
 export interface MatrixCellPlacement {
@@ -255,6 +256,15 @@ export function layoutMatrixGrid(
     if (item.size.width > currentColWidth) colWidths[col] = item.size.width;
     const currentRowHeight = rowHeights[row] ?? 0;
     if (item.size.height > currentRowHeight) rowHeights[row] = item.size.height;
+  }
+
+  if (options.minColWidths !== undefined) {
+    for (let c = 0; c < activeCols; c++) {
+      const minW = options.minColWidths[c];
+      if (minW !== undefined && Number.isFinite(minW) && minW > (colWidths[c] ?? 0)) {
+        colWidths[c] = minW;
+      }
+    }
   }
 
   const colX: number[] = new Array<number>(activeCols);
@@ -430,9 +440,11 @@ export function layoutDataTable(
   const originY = options?.originY ?? 0;
   const gutterX = options?.gutterX ?? MICRO_GUTTER;
   const gutterY = options?.gutterY ?? MICRO_GUTTER;
-  const headerHeight = options?.headerHeight ?? TABLE_HEADER_HEIGHT;
-  const rowHeight = options?.rowHeight ?? TABLE_ROW_HEIGHT;
-  const drillDownHeight = options?.drillDownHeight ?? TABLE_DRILLDOWN_HEIGHT;
+  const headerHeight = options?.headerHeight ?? measurer.lineHeight + 2;
+  const rowHeight = options?.rowHeight ?? measurer.lineHeight;
+  const drillDownHeight = options?.drillDownHeight ?? measurer.lineHeight + 2;
+  const footerHeight =
+    options?.footerHeight ?? meta.footerHeight ?? measurer.lineHeight;
 
   const requestedPreview = meta.maxPreviewRows ?? TABLE_DEFAULT_MAX_PREVIEW_ROWS;
   const maxPreview =
@@ -696,8 +708,6 @@ export function layoutDataTable(
   let footerRect: Rect | undefined;
   let footerCells: TableFooterCellLayout[] | undefined;
   if (hasFooterSummary) {
-    const footerHeight =
-      options?.footerHeight ?? meta.footerHeight ?? TABLE_FOOTER_HEIGHT;
     const footerY = lastDataBottom + gutterY;
     footerRect = {
       x: originX,

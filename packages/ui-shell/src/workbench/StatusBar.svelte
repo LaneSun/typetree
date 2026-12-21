@@ -22,6 +22,8 @@
     onZoomFit?: () => void;
     inspectorOpen?: boolean;
     onToggleInspector?: () => void;
+    bottomPanelOpen?: boolean;
+    onToggleBottomPanel?: () => void;
   }
 
   let {
@@ -44,6 +46,8 @@
     onZoomFit,
     inspectorOpen,
     onToggleInspector,
+    bottomPanelOpen,
+    onToggleBottomPanel,
   }: Props = $props();
 
   const leftItems = $derived(items.filter((item) => item.align === 'left'));
@@ -185,7 +189,7 @@
         title={`Slow plugin: ${slowPlugin.id}`}
       >
         <span class="tt-status-icon" aria-hidden="true">
-          {@html renderIconSvg('alert', 11)}
+          {@html renderIconSvg('alert', 12)}
         </span>
         <span>{slowPlugin.id} {slowPlugin.ms.toFixed(1)}ms</span>
       </span>
@@ -214,6 +218,22 @@
       <span class="tt-status-text">{isDark ? 'Dark' : 'Light'}</span>
     </button>
 
+    {#if onToggleBottomPanel !== undefined}
+      <button
+        type="button"
+        class={'tt-status-item tt-status-item--button tt-status-panel' +
+          (bottomPanelOpen === true ? ' tt-status-panel--active' : '')}
+        aria-label="Toggle bottom panel"
+        aria-pressed={bottomPanelOpen === true}
+        title="Toggle Panel (Ctrl+J)"
+        onclick={() => onToggleBottomPanel?.()}
+      >
+        <span class="tt-status-icon" aria-hidden="true">
+          {@html renderIconSvg('panel-bottom', 12)}
+        </span>
+      </button>
+    {/if}
+
     {#if onToggleInspector !== undefined}
       <button
         type="button"
@@ -223,8 +243,8 @@
         title="Toggle inspector"
         onclick={() => onToggleInspector?.()}
       >
-        <span class="tt-status-icon tt-status-icon--mirror" aria-hidden="true">
-          {@html renderIconSvg('sidebar', 12)}
+        <span class="tt-status-icon" aria-hidden="true">
+          {@html renderIconSvg('panel-right', 12)}
         </span>
       </button>
     {/if}
@@ -238,8 +258,8 @@
     justify-content: space-between;
     gap: 8px;
     flex: 0 0 auto;
-    height: var(--tt-status-h, 22px);
-    min-height: var(--tt-status-h, 22px);
+    height: var(--tt-status-h, 23px);
+    min-height: var(--tt-status-h, 23px);
     padding: 0 6px;
     box-sizing: border-box;
     border-top: 1px solid var(--tt-border);
@@ -247,7 +267,7 @@
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: var(--tt-font-size-xs, 11px);
-    line-height: var(--tt-status-h, 22px);
+    line-height: 22px;
     box-shadow: none;
   }
 
@@ -265,7 +285,9 @@
   }
 
   .tt-status-right {
-    flex: 0 0 auto;
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
   }
 
   .tt-status-format {
@@ -273,7 +295,7 @@
     align-items: center;
     justify-content: center;
     flex: 0 0 auto;
-    height: 16px;
+    height: 18px;
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
@@ -281,7 +303,7 @@
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 10px;
-    line-height: 14px;
+    line-height: 16px;
     white-space: nowrap;
   }
 
@@ -375,11 +397,14 @@
   }
 
   .tt-status-frame {
+    display: inline-flex;
+    align-items: center;
     flex: 0 0 auto;
+    height: 18px;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 10px;
-    line-height: var(--tt-status-h, 22px);
+    line-height: 18px;
     white-space: nowrap;
   }
 
@@ -392,7 +417,7 @@
     align-items: center;
     gap: 3px;
     flex: 0 0 auto;
-    height: 16px;
+    height: 18px;
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
@@ -401,18 +426,8 @@
     color: var(--tt-hue-amber-fg);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 10px;
-    line-height: 14px;
+    line-height: 16px;
     white-space: nowrap;
-  }
-
-  .tt-status-slow .tt-status-icon {
-    width: 11px;
-    height: 11px;
-  }
-
-  .tt-status-slow .tt-status-icon :global(svg) {
-    width: 11px;
-    height: 11px;
   }
 
   .tt-status-locale {
@@ -428,7 +443,7 @@
     display: inline-flex;
     align-items: stretch;
     flex: 0 0 auto;
-    height: 16px;
+    height: 18px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
     border-radius: var(--tt-radius, 2px);
@@ -453,7 +468,7 @@
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: 10px;
-    line-height: 14px;
+    line-height: 16px;
     white-space: nowrap;
     cursor: pointer;
     box-shadow: none;
@@ -485,6 +500,15 @@
     cursor: default;
   }
 
+  .tt-status-panel {
+    color: var(--tt-fg-muted);
+  }
+
+  .tt-status-panel--active {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
+  }
+
   .tt-status-inspector {
     color: var(--tt-fg-muted);
   }
@@ -492,9 +516,5 @@
   .tt-status-inspector--active {
     background: var(--tt-selection-fill);
     color: var(--tt-fg-bright);
-  }
-
-  .tt-status-icon--mirror {
-    transform: scaleX(-1);
   }
 </style>

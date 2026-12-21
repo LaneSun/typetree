@@ -2,6 +2,11 @@
   import { untrack, type Snippet } from 'svelte';
   import type { Disposer } from '@typetree/kernel';
   import type {
+    ExtensionViewDescriptor,
+    PluginContext,
+    WorkbenchExtensionHost,
+  } from '@typetree/plugin-sdk';
+  import type {
     AnchorRect,
     BreadcrumbSegmentView,
     FileMenuAction,
@@ -11,6 +16,7 @@
     WorkbenchTabView,
   } from '../contracts.js';
   import { getUiShellInternalState } from '../service.js';
+  import { resolveMenuEntries } from '../menus/menu-registry.js';
   import { bindGlobalKeyboardToFocusStack } from '../overlays/focus-bridge.js';
   import Commander from '../overlays/Commander.svelte';
   import ContextMenu from '../overlays/ContextMenu.svelte';
@@ -24,6 +30,12 @@
   import BreadcrumbBar from './BreadcrumbBar.svelte';
   import InspectorDock from './InspectorDock.svelte';
   import StatusBar from './StatusBar.svelte';
+  import MenuBar, { type MenuBarEntry } from '../menus/MenuBar.svelte';
+  import ActivityBar, {
+    type ActivityBarUtilityAction,
+  } from './ActivityBar.svelte';
+  import ViewContainerHost from './ViewContainerHost.svelte';
+  import PanelDock from './PanelDock.svelte';
 
   interface Props {
     service: UiShellService;
@@ -66,6 +78,25 @@
     onZoomOut?: () => void;
     onZoomReset?: () => void;
     onZoomFit?: () => void;
+    extensionHost?: WorkbenchExtensionHost;
+    pluginContext?: PluginContext;
+    menubar?: Snippet;
+    showMenuBar?: boolean;
+    menuBarEntries?: readonly MenuBarEntry[];
+    menuContext?: unknown | (() => unknown);
+    activityBar?: Snippet;
+    activityBarBottomActions?: readonly ActivityBarUtilityAction[];
+    activityBarBottomSlot?: Snippet;
+    showActivityBar?: boolean;
+    sidebar?: Snippet;
+    secondarySidebar?: Snippet;
+    bottomPanel?: Snippet;
+    renderView?: Snippet<[ExtensionViewDescriptor]>;
+    onTabContextMenu?: (tabId: string, ev: MouseEvent) => void;
+    onCloseOtherTabs?: (tabId: string) => void;
+    onCloseAllTabs?: () => void;
+    onDuplicateTab?: (tabId: string) => void;
+    onCopyTabPath?: (tabId: string) => void;
   }
 
   let {
@@ -109,6 +140,25 @@
     onZoomOut,
     onZoomReset,
     onZoomFit,
+    extensionHost,
+    pluginContext,
+    menubar,
+    showMenuBar,
+    menuBarEntries,
+    menuContext,
+    activityBar,
+    activityBarBottomActions,
+    activityBarBottomSlot,
+    showActivityBar,
+    sidebar,
+    secondarySidebar,
+    bottomPanel,
+    renderView,
+    onTabContextMenu,
+    onCloseOtherTabs,
+    onCloseAllTabs,
+    onDuplicateTab,
+    onCopyTabPath,
   }: Props = $props();
 
   const internal = untrack(() => getUiShellInternalState(service));
@@ -126,11 +176,71 @@
   const toasts = fromSignal(internal.toasts);
   const sidebarPanels = fromSignal(internal.sidebarPanels);
   const statusItems = fromSignal(internal.statusItems);
+  const activeActivityId = fromSignal(internal.activeActivityId);
+  const bottomPanelOpen = fromSignal(internal.bottomPanelOpen);
+  const bottomPanelHeight = fromSignal(internal.bottomPanelHeight);
+  const bottomPanelMaximized = fromSignal(internal.bottomPanelMaximized);
+  const activeBottomViewId = fromSignal(internal.activeBottomViewId);
+  const viewContainers = fromSignal(internal.viewContainers);
+  const views = fromSignal(internal.views);
+  const menuItems = fromSignal(internal.menuItems);
+  const lastRevealedViewId = fromSignal(internal.lastRevealedViewId);
 
   const activeCommander = $derived(commander());
   const activeContextMenu = $derived(contextMenu());
   const activeModal = $derived(modal());
   const activeToasts = $derived(toasts());
+
+  const sidebarContainers = $derived(
+    viewContainers().filter((c) => c.location === 'sidebar'),
+  );
+  const secondaryContainers = $derived(
+    viewContainers().filter((c) => c.location === 'secondary'),
+  );
+  const bottomContainerIds = $derived(
+    new Set(
+      viewContainers()
+        .filter((c) => c.location === 'bottom')
+        .map((c) => c.id),
+    ),
+  );
+  const activeSidebarContainer = $derived(
+    sidebarContainers.find((c) => c.id === activeActivityId()) ??
+      sidebarContainers[0] ??
+      null,
+  );
+  const activeSidebarViews = $derived(
+    activeSidebarContainer !== null
+      ? views().filter((v) => v.containerId === activeSidebarContainer.id)
+      : [],
+  );
+  const activeSecondaryContainer = $derived(secondaryContainers[0] ?? null);
+  const activeSecondaryViews = $derived(
+    activeSecondaryContainer !== null
+      ? views().filter((v) => v.containerId === activeSecondaryContainer.id)
+      : [],
+  );
+  const bottomViews = $derived(
+    views().filter(
+      (v) => v.containerId === 'bottom' || bottomContainerIds.has(v.containerId),
+    ),
+  );
+  const hasRightSidebar = $derived(
+    secondarySidebar !== undefined ||
+      secondaryContainers.length > 0 ||
+      inspectorTabs().length > 0,
+  );
+  const hasBottomPanel = $derived(
+    bottomPanel !== undefined || bottomViews.length > 0,
+  );
+  const resolvedMenuCtx = $derived(
+    typeof menuContext === 'function'
+      ? (menuContext as () => unknown)()
+      : menuContext,
+  );
+  const editorTitleActions = $derived(
+    resolveMenuEntries(menuItems(), 'editor/title', resolvedMenuCtx),
+  );
 
   let viewportEl: HTMLElement | undefined = $state();
 
@@ -138,6 +248,35 @@
     const dispose = bindGlobalKeyboardToFocusStack(service.focusStack);
     return () => {
       dispose();
+    };
+  });
+
+  $effect(() => {
+    if (extensionHost === undefined) return;
+    const dispose = service.attachExtensionHost(extensionHost);
+    return () => {
+      dispose();
+    };
+  });
+
+  $effect(() => {
+    if (!hasBottomPanel) return;
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (
+        (ev.ctrlKey || ev.metaKey) &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        ev.key.toLowerCase() === 'j' &&
+        !ev.defaultPrevented
+      ) {
+        ev.preventDefault();
+        service.toggleBottomPanel();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
     };
   });
 
@@ -152,6 +291,15 @@
   });
 </script>
 
+{#snippet defaultMenubar()}
+  <MenuBar
+    menus={menuBarEntries}
+    registry={service.menuRegistry}
+    context={menuContext}
+    focusStack={service.focusStack}
+  />
+{/snippet}
+
 <div class="tt-workbench">
   <Header
     {fileName}
@@ -163,36 +311,82 @@
     onOpenCommander={(anchor) => onOpenCommander?.(anchor)}
     leftActions={headerLeftActions}
     rightActions={headerRightActions}
+    editorTitleActions={editorTitleActions}
+    actionContext={resolvedMenuCtx}
+    focusStack={service.focusStack}
+    menubar={menubar ??
+      (showMenuBar === true || menuBarEntries !== undefined
+        ? defaultMenubar
+        : undefined)}
   />
 
-  {#if tabs && tabs.length > 0}
-    <TabBar
-      {tabs}
-      presets={tabPresets}
-      {locale}
-      focusStack={service.focusStack}
-      {onSelectTab}
-      {onCloseTab}
-      {onNewTab}
-      {onSelectPreset}
-      onClickDirty={onClickTabDirty}
-    />
-  {/if}
-
   <div class="tt-wb-body">
-    <Sidebar
-      open={sidebarOpen()}
-      width={sidebarWidth()}
-      {locale}
-      {timeline}
-      {timelineEmptyText}
-      {fileActions}
-      panels={sidebarPanels()}
-      onWidthChange={(width) => service.setSidebarWidth(width)}
-      {onJumpHistory}
-    />
+    {#if activityBar !== undefined}
+      {@render activityBar()}
+    {:else if showActivityBar === true || sidebarContainers.length > 0}
+      <ActivityBar
+        containers={sidebarContainers}
+        activeId={activeSidebarContainer?.id ?? activeActivityId()}
+        sidebarOpen={sidebarOpen()}
+        onSelect={(id) => service.selectActivity(id)}
+        bottomActions={activityBarBottomActions}
+        bottomSlot={activityBarBottomSlot}
+      />
+    {/if}
+
+    {#if sidebar !== undefined}
+      {@render sidebar()}
+    {:else if sidebarContainers.length > 0}
+      <ViewContainerHost
+        side="left"
+        open={sidebarOpen()}
+        width={sidebarWidth()}
+        container={activeSidebarContainer}
+        views={activeSidebarViews}
+        menuRegistry={service.menuRegistry}
+        {menuContext}
+        focusStack={service.focusStack}
+        {pluginContext}
+        revealedViewId={lastRevealedViewId()}
+        onWidthChange={(w) => service.setSidebarWidth(w)}
+        {renderView}
+      />
+    {:else}
+      <Sidebar
+        open={sidebarOpen()}
+        width={sidebarWidth()}
+        {locale}
+        {timeline}
+        {timelineEmptyText}
+        {fileActions}
+        panels={sidebarPanels()}
+        onWidthChange={(width) => service.setSidebarWidth(width)}
+        {onJumpHistory}
+      />
+    {/if}
 
     <div class="tt-wb-center">
+      {#if tabs && tabs.length > 0}
+        <TabBar
+          {tabs}
+          presets={tabPresets}
+          {locale}
+          focusStack={service.focusStack}
+          menuRegistry={service.menuRegistry}
+          {menuContext}
+          {onSelectTab}
+          {onCloseTab}
+          {onNewTab}
+          {onSelectPreset}
+          onClickDirty={onClickTabDirty}
+          {onTabContextMenu}
+          {onCloseOtherTabs}
+          {onCloseAllTabs}
+          {onDuplicateTab}
+          {onCopyTabPath}
+        />
+      {/if}
+
       {#if (breadcrumbs && breadcrumbs.length > 0) || (drillLabel !== undefined && drillLabel !== null && drillLabel !== '')}
         <BreadcrumbBar
           segments={breadcrumbs ?? []}
@@ -214,9 +408,47 @@
         bind:this={viewportEl}
         aria-label="Viewport"
       ></main>
+
+      {#if bottomPanel !== undefined}
+        {@render bottomPanel()}
+      {:else if bottomViews.length > 0}
+        <PanelDock
+          open={bottomPanelOpen()}
+          height={bottomPanelHeight()}
+          maximized={bottomPanelMaximized()}
+          views={bottomViews}
+          activeViewId={activeBottomViewId()}
+          menuRegistry={service.menuRegistry}
+          {menuContext}
+          {pluginContext}
+          onHeightChange={(h) => service.setBottomPanelHeight(h)}
+          onSelectView={(id) => service.setActiveBottomViewId(id)}
+          onToggleMaximize={() => service.toggleBottomPanelMaximized()}
+          onClose={() => service.setBottomPanelOpen(false)}
+          {renderView}
+        />
+      {/if}
     </div>
 
-    {#if inspectorTabs().length > 0}
+    {#if secondarySidebar !== undefined}
+      {@render secondarySidebar()}
+    {:else if secondaryContainers.length > 0}
+      <ViewContainerHost
+        side="right"
+        open={inspectorOpen()}
+        width={inspectorWidth()}
+        container={activeSecondaryContainer}
+        views={activeSecondaryViews}
+        menuRegistry={service.menuRegistry}
+        {menuContext}
+        focusStack={service.focusStack}
+        {pluginContext}
+        revealedViewId={lastRevealedViewId()}
+        onWidthChange={(w) => service.setInspectorWidth(w)}
+        onClose={() => service.setInspectorOpen(false)}
+        {renderView}
+      />
+    {:else if inspectorTabs().length > 0}
       <InspectorDock
         open={inspectorOpen()}
         width={inspectorWidth()}
@@ -249,7 +481,13 @@
     {onZoomReset}
     {onZoomFit}
     inspectorOpen={inspectorOpen()}
-    onToggleInspector={inspectorTabs().length > 0 ? () => service.toggleInspector() : undefined}
+    onToggleInspector={hasRightSidebar
+      ? () => service.toggleInspector()
+      : undefined}
+    bottomPanelOpen={bottomPanelOpen()}
+    onToggleBottomPanel={hasBottomPanel
+      ? () => service.toggleBottomPanel()
+      : undefined}
   />
 
   <Commander

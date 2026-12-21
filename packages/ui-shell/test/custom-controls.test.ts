@@ -2279,10 +2279,13 @@ describe('overlay-portal', () => {
     expect(root!.getAttribute('data-tt-portal-root')).toBe('true');
     expect(root!.parentNode).toBe(doc.body);
     expect(root!.style.cssText).toBe(
-      'position: fixed; inset: 0; pointer-events: none; z-index: 900; contain: none; transform: none;',
+      'position: fixed; inset: 0; pointer-events: none; z-index: var(--tt-z-portal-root, 900); contain: none; transform: none;',
+    );
+    expect(root!.style.cssText).toContain(
+      'z-index: var(--tt-z-portal-root, 900);',
     );
     expect(root!.style.position).toBe('fixed');
-    expect(root!.style.zIndex).toBe('900');
+    expect(root!.style.zIndex).toBe('var(--tt-z-portal-root, 900)');
     expect(root!.style.contain).toBe('none');
     expect(handle.isOpen).toBe(true);
     expect(handle.panelEl.parentNode).toBe(root);
@@ -2327,6 +2330,51 @@ describe('overlay-portal', () => {
       expect(handle.panelEl.style.boxShadow).toBe('none');
       void index;
     }
+    portal.dispose();
+  });
+
+  it('gives nested parentPortalId popovers the submenu z-index 945 while top-level popovers stay at 940', () => {
+    const { portal } = createPortalHarness();
+    const parent = portal.open({
+      id: 'root-menu',
+      layer: 'popover',
+      anchor: { kind: 'rect', rect: { x: 20, y: 30, width: 40, height: 20 } },
+      render: (panel) => {
+        const sized = panel as unknown as {
+          offsetWidth: number;
+          offsetHeight: number;
+        };
+        sized.offsetWidth = 120;
+        sized.offsetHeight = 60;
+      },
+    });
+    expect(parent.panelEl.style.zIndex).toBe('940');
+    expect(parent.panelEl.style.cssText).toContain('z-index: 940;');
+
+    const nested = portal.open({
+      id: 'submenu-menu',
+      layer: 'popover',
+      parentPortalId: 'root-menu',
+      anchor: { kind: 'rect', rect: { x: 160, y: 30, width: 40, height: 20 } },
+      render: (panel) => {
+        const sized = panel as unknown as {
+          offsetWidth: number;
+          offsetHeight: number;
+        };
+        sized.offsetWidth = 100;
+        sized.offsetHeight = 50;
+      },
+    });
+    expect(nested.panelEl.style.zIndex).toBe('945');
+    expect(nested.panelEl.style.cssText).toContain('z-index: 945;');
+    expect(nested.panelEl.style.cssText).not.toContain('z-index: 940;');
+
+    const tokensCss = readFileSync(
+      new URL('../src/tokens/tokens.css', import.meta.url),
+      'utf8',
+    );
+    expect(tokensCss).toContain('--tt-z-submenu: 945;');
+
     portal.dispose();
   });
 
@@ -4129,6 +4177,17 @@ const WAVE_A_VISUAL_AUDIT_FILES = [
   'overlays/Commander.svelte',
   'overlays/ContextMenu.svelte',
   'overlays/ToastHost.svelte',
+  'menus/MenuSurface.svelte',
+  'menus/MenuBar.svelte',
+  'workbench/ActivityBar.svelte',
+  'workbench/ViewPane.svelte',
+  'workbench/ViewContainerHost.svelte',
+  'workbench/PanelDock.svelte',
+  'workbench/Header.svelte',
+  'workbench/TabBar.svelte',
+  'workbench/BreadcrumbBar.svelte',
+  'workbench/StatusBar.svelte',
+  'workbench/Workbench.svelte',
 ] as const;
 
 describe('Wave A static visual constitution audit', () => {

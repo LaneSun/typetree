@@ -5,8 +5,8 @@
   --tt-micro-gutter: 1px;
   --tt-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --tt-font-sans: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-  --tt-font-size: 13px;
-  --tt-line-height: 20px;
+  --tt-font-size: 12px;
+  --tt-line-height: 18px;
 
   /* Dark mode (default) */
   --c-bg: oklch(0.22 0 0);
@@ -21,6 +21,7 @@
   --tt-fg-bright: oklch(0.92 0 0);
   --tt-fg-muted: oklch(0.56 0 0);
   --tt-selection: oklch(0.68 0.16 240);
+  --tt-accent: var(--tt-selection);
   --tt-selection-fill: oklch(0.62 0.16 240 / 0.22);
   --tt-cursor-accent: oklch(0.74 0.20 240);
   --tt-search-highlight: oklch(0.78 0.15 85 / 0.28);
@@ -124,6 +125,7 @@
   position: absolute;
   inset: 0;
   overflow: hidden;
+  overflow: clip;
   pointer-events: none;
   contain: layout style paint;
 }
@@ -135,7 +137,6 @@
   contain: layout style paint;
   white-space: pre;
   pointer-events: none;
-  will-change: transform;
   box-sizing: border-box;
   margin: 0;
   padding: 0;
@@ -145,7 +146,6 @@
   font-family: var(--tt-font-mono);
   font-size: var(--tt-font-size);
   line-height: var(--tt-line-height);
-  transform-origin: 0 0;
 }
 
 .tt-dom-leaf.tt-mono {
@@ -175,8 +175,56 @@
   left: 0;
   contain: layout style paint;
   pointer-events: auto;
-  will-change: transform;
   box-sizing: border-box;
   border-radius: var(--tt-radius);
   box-shadow: none;
+}
+
+.tt-dom-leaf.tt-collapsed-chip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tt-chip-summary {
+  font-weight: 500;
+}
+
+.tt-chip-preview {
+  color: var(--tt-fg-muted);
+}
+
+.tt-inline-single {
+  overflow: hidden !important;
+  scrollbar-width: none !important;
+  resize: none;
+}
+
+.tt-inline-single::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.tt-inline-multi {
+  resize: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--tt-border-strong) transparent;
+}
+
+.tt-inline-multi::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+.tt-inline-multi::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tt-inline-multi::-webkit-scrollbar-thumb {
+  background: var(--tt-border-strong);
+  border-radius: var(--tt-radius, 2px);
+}
+
+.tt-inline-multi::-webkit-scrollbar-corner {
+  background: transparent;
 }

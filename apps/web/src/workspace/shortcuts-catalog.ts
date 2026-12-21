@@ -101,7 +101,17 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
     group: 'View & Fold',
   },
   {
-    keys: 'Alt+← / Alt+→',
+    keys: 'Ctrl/⌘ B',
+    description: 'Toggle sidebar',
+    group: 'View & Fold',
+  },
+  {
+    keys: 'Ctrl/⌘ J',
+    description: 'Toggle bottom panel',
+    group: 'View & Fold',
+  },
+  {
+    keys: 'Alt+Left / Alt+Right',
     description: 'Decrease or increase matrix columns',
     group: 'View & Fold',
   },
@@ -263,7 +273,17 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
     group: '视图与折叠',
   },
   {
-    keys: 'Alt+← / Alt+→',
+    keys: 'Ctrl/⌘ B',
+    description: '切换侧边栏',
+    group: '视图与折叠',
+  },
+  {
+    keys: 'Ctrl/⌘ J',
+    description: '切换底部面板',
+    group: '视图与折叠',
+  },
+  {
+    keys: 'Alt+Left / Alt+Right',
     description: '减少或增加矩阵列数',
     group: '视图与折叠',
   },

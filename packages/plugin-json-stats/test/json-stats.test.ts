@@ -16,15 +16,21 @@ import {
   NodeKind,
   ScalarSubKind,
   TapeBuilder,
+  UiShellHostKey,
   WorkbenchServiceKey,
-  createServiceKey,
+  ensureWorkbenchExtensionHost,
   signal,
   type ExtensionHostElement,
+  type ExtensionMenuItemDescriptor,
   type ExtensionNotifyOptions,
-  type ExtensionSidebarPanel,
   type ExtensionStatusBarItem,
+  type ExtensionStatusBarItemPatch,
+  type ExtensionUiShellHost,
+  type ExtensionViewDescriptor,
   type NodeId,
   type SemanticSelection,
+  type ViewContainerDescriptor,
+  type WorkbenchExtensionHost,
   type WorkbenchService,
 } from '@typetree/plugin-sdk';
 import defaultExtension, {
@@ -679,33 +685,57 @@ function byAttribute(root: MockElement, attr: string): MockElement[] {
 // Extension host harness
 // ---------------------------------------------------------------------------
 
-interface TestUiHost {
-  registerSidebarPanel(panel: ExtensionSidebarPanel): () => void;
+interface TestUiHost extends ExtensionUiShellHost {
+  registerViewContainer(desc: ViewContainerDescriptor): () => void;
+  registerView(desc: ExtensionViewDescriptor): () => void;
+  registerMenuItem(desc: ExtensionMenuItemDescriptor): () => void;
   registerStatusItem(item: ExtensionStatusBarItem): () => void;
+  updateStatusItem(
+    id: string,
+    patch: ExtensionStatusBarItemPatch,
+    item?: ExtensionStatusBarItem,
+  ): void;
   notify(message: string, opts?: ExtensionNotifyOptions): void;
+  revealView?(viewId: string): void;
   setSidebarOpen?(open: boolean): void;
 }
 
-const TestUiHostKey = createServiceKey<TestUiHost>('typetree.ui');
+interface CreateHostOptions {
+  readonly legacyReveal?: boolean;
+  readonly locale?: string;
+}
 
 interface HostHarness {
   readonly rootCtx: Context;
   readonly facets: FacetRegistry;
   readonly i18n: I18nRegistry;
+  readonly workbenchHost: WorkbenchExtensionHost;
   readonly storeSignal: ReturnType<typeof signal<DocStore>>;
   readonly revSignal: ReturnType<typeof signal<number>>;
   readonly jumped: NodeId[];
-  readonly panels: Map<string, ExtensionSidebarPanel>;
+  readonly viewContainers: Map<string, ViewContainerDescriptor>;
+  readonly views: Map<string, ExtensionViewDescriptor>;
+  readonly menuItems: Map<string, ExtensionMenuItemDescriptor>;
   readonly statusItems: Map<string, ExtensionStatusBarItem>;
+  readonly statusRegisterCalls: string[];
+  readonly statusUpdates: Array<{
+    id: string;
+    patch: ExtensionStatusBarItemPatch;
+    item?: ExtensionStatusBarItem;
+  }>;
+  readonly revealedViewIds: string[];
   readonly notifications: Array<{ message: string; opts?: ExtensionNotifyOptions }>;
   readonly sidebarOpen: boolean[];
   readonly uiHost: TestUiHost;
 }
 
-function createHost(initialStore: DocStore): HostHarness {
+function createHost(
+  initialStore: DocStore,
+  options: CreateHostOptions = {},
+): HostHarness {
   const rootCtx = new Context('json-stats-test');
   const facets = new FacetRegistry(rootCtx);
-  const i18n = new I18nRegistry('en-US');
+  const i18n = new I18nRegistry(options.locale ?? 'en-US');
   rootCtx.provideService(FacetRegistryKey, facets);
   rootCtx.provideService(I18nRegistryKey, i18n);
   rootCtx.provideService(DocStoreKey, initialStore);
@@ -734,8 +764,17 @@ function createHost(initialStore: DocStore): HostHarness {
   };
   rootCtx.provideService(WorkbenchServiceKey, workbench);
 
-  const panels = new Map<string, ExtensionSidebarPanel>();
+  const viewContainers = new Map<string, ViewContainerDescriptor>();
+  const views = new Map<string, ExtensionViewDescriptor>();
+  const menuItems = new Map<string, ExtensionMenuItemDescriptor>();
   const statusItems = new Map<string, ExtensionStatusBarItem>();
+  const statusRegisterCalls: string[] = [];
+  const statusUpdates: Array<{
+    id: string;
+    patch: ExtensionStatusBarItemPatch;
+    item?: ExtensionStatusBarItem;
+  }> = [];
+  const revealedViewIds: string[] = [];
   const notifications: Array<{
     message: string;
     opts?: ExtensionNotifyOptions;
@@ -743,40 +782,86 @@ function createHost(initialStore: DocStore): HostHarness {
   const sidebarOpen: boolean[] = [];
 
   const uiHost: TestUiHost = {
-    registerSidebarPanel(panel) {
-      panels.set(panel.id, panel);
+    registerViewContainer(desc) {
+      viewContainers.set(desc.id, desc);
       return () => {
-        if (panels.get(panel.id) === panel) panels.delete(panel.id);
+        if (viewContainers.get(desc.id) === desc) viewContainers.delete(desc.id);
+      };
+    },
+    registerView(desc) {
+      views.set(desc.id, desc);
+      return () => {
+        if (views.get(desc.id) === desc) views.delete(desc.id);
+      };
+    },
+    registerMenuItem(desc) {
+      menuItems.set(desc.id, desc);
+      return () => {
+        if (menuItems.get(desc.id) === desc) menuItems.delete(desc.id);
       };
     },
     registerStatusItem(item) {
+      statusRegisterCalls.push(item.id);
       statusItems.set(item.id, item);
       return () => {
-        if (statusItems.get(item.id) === item) statusItems.delete(item.id);
+        statusItems.delete(item.id);
       };
+    },
+    updateStatusItem(id, patch, item) {
+      statusUpdates.push(
+        item === undefined ? { id, patch } : { id, patch, item },
+      );
+      if (item !== undefined) {
+        statusItems.set(id, item);
+        return;
+      }
+      const existing = statusItems.get(id);
+      if (existing !== undefined) {
+        statusItems.set(id, { ...existing, ...patch, id: existing.id });
+      }
     },
     notify(message, opts) {
       notifications.push(opts === undefined ? { message } : { message, opts });
     },
-    setSidebarOpen(open) {
-      sidebarOpen.push(open);
-    },
+    ...(options.legacyReveal === true
+      ? {
+          setSidebarOpen(open: boolean) {
+            sidebarOpen.push(open);
+          },
+        }
+      : {
+          revealView(viewId: string) {
+            revealedViewIds.push(viewId);
+          },
+        }),
   };
-  rootCtx.provideService(TestUiHostKey, uiHost);
+  rootCtx.provideService(UiShellHostKey, uiHost);
+  const workbenchHost = ensureWorkbenchExtensionHost(rootCtx);
 
   return {
     rootCtx,
     facets,
     i18n,
+    workbenchHost,
     storeSignal,
     revSignal,
     jumped,
-    panels,
+    viewContainers,
+    views,
+    menuItems,
     statusItems,
+    statusRegisterCalls,
+    statusUpdates,
+    revealedViewIds,
     notifications,
     sidebarOpen,
     uiHost,
   };
+}
+
+function resolveMenuLabel(item: ExtensionMenuItemDescriptor | undefined): string {
+  if (item === undefined) return '';
+  return typeof item.label === 'function' ? item.label() : item.label;
 }
 
 interface FixtureDoc {
@@ -785,6 +870,7 @@ interface FixtureDoc {
   readonly duplicateKeyNodeId: NodeId;
   readonly emptyObjectId: NodeId;
   readonly emptyArrayId: NodeId;
+  readonly okValueId: NodeId;
 }
 
 function buildFixtureDoc(): FixtureDoc {
@@ -816,7 +902,8 @@ function buildFixtureDoc(): FixtureDoc {
   const emptyArr = d.array();
   d.pair(d.rootId, 'emptyArr', emptyArr);
 
-  d.pair(d.rootId, 'ok', d.scalar(ScalarSubKind.String));
+  const okValue = d.scalar(ScalarSubKind.String);
+  d.pair(d.rootId, 'ok', okValue);
   const dupKey = d.pair(
     d.rootId,
     'ok',
@@ -833,6 +920,7 @@ function buildFixtureDoc(): FixtureDoc {
     duplicateKeyNodeId: dupKey,
     emptyObjectId: emptyObj,
     emptyArrayId: emptyArr,
+    okValueId: okValue,
   };
 }
 
@@ -862,15 +950,51 @@ describe('json-stats extension', () => {
     expect(createJsonStatsExtension().version).toBe('2.0.0-alpha.0');
     expect(jsonStatsPluginExtension.id).toBe('@typetree/plugin-json-stats');
     expect(defaultExtension).toBe(jsonStatsPluginExtension);
-    expect(JSON_STATS_I18N_EN['jsonStats.command.showSummary']).toBe(
-      'Show Document Statistics',
-    );
-    expect(JSON_STATS_I18N_ZH['jsonStats.command.showSummary']).toBe(
-      '显示文档统计',
-    );
+    expect(JSON_STATS_I18N_EN).toMatchObject({
+      'jsonStats.command.showSummary': 'Show Document Statistics',
+      'jsonStats.command.refresh': 'Refresh Document Statistics',
+      'jsonStats.container.title': 'JSON Analytics',
+      'jsonStats.panel.title': 'Document Statistics',
+      'jsonStats.menu.analytics': 'JSON Analytics',
+      'jsonStats.panel.nodes': 'Nodes',
+      'jsonStats.panel.maxDepth': 'Max Depth',
+      'jsonStats.panel.estimatedSize': 'Est. Size',
+      'jsonStats.audit.title': 'Audit',
+      'jsonStats.status.title': 'Document Statistics',
+      'jsonStats.section.types': 'Type Distribution',
+      'jsonStats.section.depth': 'Depth',
+      'jsonStats.section.subtrees': 'Top Subtrees',
+      'jsonStats.audit.duplicateKeys': 'Duplicate Keys',
+      'jsonStats.audit.emptyContainers': 'Empty Containers',
+      'jsonStats.empty.noNodes': 'No nodes',
+      'jsonStats.empty.noSubtrees': 'No nested containers',
+      'jsonStats.empty.noDuplicates': 'No duplicate keys',
+      'jsonStats.empty.noEmptyContainers': 'No empty containers',
+    });
+    expect(JSON_STATS_I18N_ZH).toMatchObject({
+      'jsonStats.command.showSummary': '显示文档统计',
+      'jsonStats.command.refresh': '刷新文档统计',
+      'jsonStats.container.title': 'JSON 分析',
+      'jsonStats.panel.title': '文档统计',
+      'jsonStats.menu.analytics': 'JSON 分析',
+      'jsonStats.panel.nodes': '节点',
+      'jsonStats.panel.maxDepth': '最大深度',
+      'jsonStats.panel.estimatedSize': '估算大小',
+      'jsonStats.audit.title': '审计',
+      'jsonStats.status.title': '文档统计',
+      'jsonStats.section.types': '类型分布',
+      'jsonStats.section.depth': '深度',
+      'jsonStats.section.subtrees': '最大子树',
+      'jsonStats.audit.duplicateKeys': '重复键',
+      'jsonStats.audit.emptyContainers': '空容器',
+      'jsonStats.empty.noNodes': '无节点',
+      'jsonStats.empty.noSubtrees': '无嵌套容器',
+      'jsonStats.empty.noDuplicates': '无重复键',
+      'jsonStats.empty.noEmptyContainers': '无空容器',
+    });
   });
 
-  it('mounts live status pill, panel, commands, and i18n with accurate stats', () => {
+  it('registers analytics workbench contracts, updates status in place, and renders live panel', () => {
     const fixture = buildFixtureDoc();
     const host = createHost(fixture.store);
     const mounted = createJsonStatsExtension().mount(host.rootCtx);
@@ -884,37 +1008,79 @@ describe('json-stats extension', () => {
       statusItems: 1,
     });
 
-    // Status pill
+    // View container contract
+    const containerDesc = host.viewContainers.get('analytics');
+    expect(containerDesc).toEqual({
+      id: 'analytics',
+      title: 'JSON Analytics',
+      icon: 'bar-chart',
+      location: 'sidebar',
+      order: 30,
+    });
+    expect(
+      host.workbenchHost.viewContainers().map((container) => container.id),
+    ).toContain('analytics');
+
+    // View contract
+    const viewDesc = host.views.get('json-stats.overview');
+    expect(viewDesc).toBeDefined();
+    expect(viewDesc?.containerId).toBe('analytics');
+    expect(viewDesc?.title).toBe('Document Statistics');
+    expect(viewDesc?.icon).toBe('bar-chart');
+    expect(viewDesc?.order).toBe(10);
+    expect(viewDesc?.collapsible).toBe(true);
+    expect(viewDesc?.defaultCollapsed).toBe(false);
+    expect(viewDesc?.keepAlive).toBe(true);
+    expect(typeof viewDesc?.mount).toBe('function');
+    expect(
+      host.workbenchHost
+        .getViewsForContainer('analytics')
+        .map((view) => view.id),
+    ).toEqual(['json-stats.overview']);
+
+    // View menu contribution
+    const menu = host.menuItems.get('json-stats.view.analytics');
+    expect(menu).toBeDefined();
+    expect(menu?.location).toBe('menubar/view');
+    expect(menu?.group).toBe('3_panels');
+    expect(menu?.order).toBe(30);
+    expect(menu?.icon).toBe('bar-chart');
+    expect(resolveMenuLabel(menu)).toBe('JSON Analytics');
+    expect(
+      host.workbenchHost
+        .getMenuItemsForLocation('menubar/view')
+        .map((item) => item.id),
+    ).toContain('json-stats.view.analytics');
+    menu?.run?.();
+    expect(host.revealedViewIds).toContain('json-stats.overview');
+    expect(host.workbenchHost.lastRevealedViewId()).toBe(
+      'json-stats.overview',
+    );
+
+    // Status pill registered once with the new contract
     const statusItem = host.statusItems.get('json-stats.summary');
     expect(statusItem).toBeDefined();
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
     expect(statusItem?.align).toBe('right');
     expect(statusItem?.order).toBe(30);
-    expect(statusItem?.icon).toBe('table');
+    expect(statusItem?.icon).toBe('bar-chart');
     expect(statusItem?.text).toBe(`${stats.totalNodes}n · d${stats.maxDepth}`);
-    expect(statusItem?.title).toContain(`${stats.totalNodes} nodes`);
+    expect(statusItem?.title).toBe(
+      `Document Statistics: ${stats.totalNodes} nodes, max depth ${
+        stats.maxDepth
+      }, ${formatBytesCompact(stats.estimatedBytes)}`,
+    );
     expect(statusItem?.hue).toBe('amber');
 
-    // Panel registration
-    const panel = host.panels.get('json-stats');
-    expect(panel).toBeDefined();
-    expect(panel?.title).toBe('Doc Stats');
-    expect(panel?.icon).toBe('table');
-    expect(panel?.order).toBe(50);
-    expect(typeof panel?.mount).toBe('function');
-
-    // I18n
+    // I18n registry
     expect(host.i18n.t('jsonStats.command.showSummary')).toBe(
       JSON_STATS_I18N_EN['jsonStats.command.showSummary'],
     );
-    host.i18n.setLocale('zh-CN');
-    expect(host.i18n.t('jsonStats.command.showSummary')).toBe(
-      JSON_STATS_I18N_ZH['jsonStats.command.showSummary'],
-    );
-    host.i18n.setLocale('en-US');
+    expect(host.i18n.t('jsonStats.container.title')).toBe('JSON Analytics');
 
     // Mount panel DOM
     const container = mockDocument.createElement('div');
-    const disposePanel = panel?.mount?.(
+    const disposePanel = viewDesc?.mount(
       container as unknown as ExtensionHostElement,
     );
     expect(typeof disposePanel).toBe('function');
@@ -922,37 +1088,77 @@ describe('json-stats extension', () => {
     const styleEl = byTag(container, 'style')[0];
     expect(styleEl).toBeDefined();
     const css = styleEl?.textContent ?? '';
-    expect(css).toContain('box-shadow: none');
+    const rootRule =
+      css.match(/\.tt-json-stats\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(rootRule).toContain('border: 0');
+    expect(rootRule).toContain('background: transparent');
+    expect(rootRule).toContain('padding: 0');
+    expect(rootRule).toContain('box-shadow: none');
     const shadowValues = [...css.matchAll(/box-shadow:\s*([^;]+)/g)].map(
       (match) => (match[1] ?? '').trim(),
     );
     expect(shadowValues.length).toBeGreaterThan(0);
     expect(shadowValues.every((value) => value === 'none')).toBe(true);
+    expect(css).toContain('grid-template-columns: repeat(3, minmax(0, 1fr))');
+    expect(css).toContain('var(--tt-bg-surface, var(--tt-bg-sunken))');
+    expect(css).toContain('var(--tt-bg-sunken)');
+    expect(css).toContain('var(--tt-bg-hover)');
+    expect(css).toContain('var(--tt-fg-bright)');
+    expect(css).toContain('var(--tt-fg-muted)');
     expect(css).toContain('border-radius: var(--tt-radius, 2px)');
-    expect(css).toContain('1px solid var(--tt-border)');
+    expect(css).toContain(
+      '1px solid var(--tt-accent, var(--tt-focus-ring, var(--tt-cursor-accent)))',
+    );
+    expect(css).toContain(':focus-visible');
+    expect(css).toContain('text-overflow: ellipsis');
+    expect(css).toContain('border-bottom: 1px solid var(--tt-border)');
+    expect(css).toContain('height: 20px');
+    expect(css).toContain('height: 4px');
+    expect(css).toContain('gap: 1px');
+    expect(css).toContain('padding: 4px 6px');
+    expect(css).toContain('padding: 6px 8px');
+    expect(css).toContain('padding: 0 4px');
+    expect(css).toContain('.tt-pane-grid');
+    expect(css).toContain('.tt-pane-stat');
+    expect(css).toContain('.tt-pane-section');
+    expect(css).toContain('.tt-pane-section:last-child');
+    expect(css).toContain('.tt-pane-row');
     expect(css).toContain('var(--tt-font-mono, ui-monospace, monospace)');
     expect(css).toContain('font-variant-numeric: tabular-nums');
     expect(css).toContain('font-size: 11px');
-    expect(css).toContain('gap: 1px');
-    expect(css).toContain('height: 4px');
-    expect(css).toContain('--tt-bg-panel, var(--tt-bg)');
-    expect(css).toContain('--tt-bg-elevated');
-    expect(css).toContain('--tt-bg-sunken');
-    expect(css).toContain('--tt-bg-hover');
-    expect(css).toContain('--tt-fg-bright');
-    expect(css).toContain('--tt-fg-muted');
+    expect(css).toContain('.tt-js-typebar');
+    expect(css).toContain('.tt-js-depth-track');
+    expect(css).toContain('.tt-js-depth-bar');
     for (const hue of ['blue', 'purple', 'green', 'amber', 'cyan', 'red']) {
       expect(css).toContain(`--tt-hue-${hue}-fg`);
     }
-    expect(css.startsWith('\n.tt-json-stats')).toBe(true);
 
     const root = byClass(container, 'tt-json-stats')[0];
     expect(root).toBeDefined();
     if (root === undefined) throw new Error('panel root missing');
+    expect(root.className).toBe('tt-pane-root tt-json-stats');
 
     const panelElements = descendants(container);
     expect(panelElements.some((node) => node.tagName === 'SELECT')).toBe(false);
     expect(panelElements.some((node) => node.tagName === 'INPUT')).toBe(false);
+    expect(byClass(root, 'tt-pane-grid')[0]?.className).toBe(
+      'tt-pane-grid tt-js-metrics',
+    );
+    expect(
+      byClass(root, 'tt-pane-stat').every((node) =>
+        node.className.split(/\s+/).includes('tt-js-metric'),
+      ),
+    ).toBe(true);
+    expect(
+      byClass(root, 'tt-pane-section').every((node) =>
+        node.className.split(/\s+/).includes('tt-js-section'),
+      ),
+    ).toBe(true);
+    expect(
+      byClass(root, 'tt-pane-row').every((node) =>
+        node.className.split(/\s+/).includes('tt-js-row'),
+      ),
+    ).toBe(true);
 
     // 3-metric strip
     const metrics = byAttribute(root, 'data-metric');
@@ -1080,7 +1286,7 @@ describe('json-stats extension', () => {
     });
     expect(host.jumped.at(-1)).toBe(emptyNodeId);
 
-    // Show summary command notifies with fresh accurate summary
+    // Commands
     const commands = host.facets.query(CommandFacet, NodeKind.None);
     expect(commands.map((cmd) => cmd.id).sort()).toEqual([
       'jsonStats.refresh',
@@ -1099,31 +1305,82 @@ describe('json-stats extension', () => {
       formatBytesCompact(stats.estimatedBytes),
     );
 
-    // Refresh command re-registers live status without leaking capability counts
+    // Refresh updates status in place without re-registering
     const refreshCmd = commands.find((cmd) => cmd.id === 'jsonStats.refresh');
     expect(refreshCmd?.titleKey).toBe('jsonStats.command.refresh');
-    const statusBeforeRefresh = host.statusItems.get('json-stats.summary');
+    const updatesBeforeRefresh = host.statusUpdates.length;
     refreshCmd?.execute({ ctx: mounted.context, store: fixture.store });
-    expect(host.statusItems.size).toBe(1);
-    expect(host.statusItems.get('json-stats.summary')).not.toBe(
-      statusBeforeRefresh,
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+    expect(host.statusUpdates).toHaveLength(updatesBeforeRefresh + 1);
+    expect(host.statusUpdates.at(-1)).toMatchObject({
+      id: 'json-stats.summary',
+      patch: {
+        text: `${stats.totalNodes}n · d${stats.maxDepth}`,
+        hue: 'amber',
+      },
+    });
+    expect(host.statusUpdates.at(-1)?.patch.title).toBe(
+      `Document Statistics: ${stats.totalNodes} nodes, max depth ${
+        stats.maxDepth
+      }, ${formatBytesCompact(stats.estimatedBytes)}`,
     );
-    expect(mounted.capabilities.statusItems).toBe(1);
-
-    // Status pill click opens sidebar and triggers summary
-    const statusForClick = host.statusItems.get('json-stats.summary');
-    const notifBeforeClick = host.notifications.length;
-    statusForClick?.onClick?.();
-    expect(host.sidebarOpen).toEqual([true]);
-    expect(host.notifications.length).toBe(notifBeforeClick + 1);
     expect(host.statusItems.size).toBe(1);
     expect(mounted.capabilities.statusItems).toBe(1);
 
-    // Live update on store mutation
+    // Live locale switching re-renders panel headings and labels
+    host.i18n.setLocale('zh-CN');
+    expect(host.i18n.t('jsonStats.panel.title')).toBe('文档统计');
+    expect(resolveMenuLabel(menu)).toBe('JSON 分析');
+    expect(
+      byClass(root, 'tt-js-section-title').map((node) => node.textContent),
+    ).toEqual(['类型分布', '深度', '最大子树', '审计']);
+    const zhMetrics = byAttribute(root, 'data-metric');
+    const zhMetricText = (key: string): string =>
+      zhMetrics.find((node) => node.getAttribute('data-metric') === key)
+        ?.textContent ?? '';
+    expect(zhMetricText('nodes')).toContain('节点');
+    expect(zhMetricText('maxDepth')).toContain('最大深度');
+    expect(zhMetricText('estimatedBytes')).toContain('估算大小');
+    expect(byClass(root, 'tt-js-audit')[0]?.textContent).toContain('重复键');
+    expect(byClass(root, 'tt-js-audit')[0]?.textContent).toContain('空容器');
+    expect(host.statusItems.get('json-stats.summary')?.title).toContain(
+      '文档统计',
+    );
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+    host.i18n.setLocale('en-US');
+    expect(resolveMenuLabel(menu)).toBe('JSON Analytics');
+    expect(
+      byClass(root, 'tt-js-section-title').map((node) => node.textContent),
+    ).toEqual(['Type Distribution', 'Depth', 'Top Subtrees', 'Audit']);
+    expect(host.statusItems.get('json-stats.summary')?.title).toContain(
+      'Document Statistics',
+    );
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+
+    // Status pill click reveals the view via SDK and refreshes
+    host.workbenchHost.revealView('sentinel.other');
+    expect(host.workbenchHost.lastRevealedViewId()).toBe('sentinel.other');
+    const statusForClick = host.statusItems.get('json-stats.summary');
+    const revealsBeforeClick = host.revealedViewIds.length;
+    const updatesBeforeClick = host.statusUpdates.length;
+    statusForClick?.onClick?.();
+    expect(host.revealedViewIds).toHaveLength(revealsBeforeClick + 1);
+    expect(host.revealedViewIds.at(-1)).toBe('json-stats.overview');
+    expect(host.workbenchHost.lastRevealedViewId()).toBe(
+      'json-stats.overview',
+    );
+    expect(host.sidebarOpen).toEqual([]);
+    expect(host.statusUpdates).toHaveLength(updatesBeforeClick + 1);
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+    expect(host.statusItems.size).toBe(1);
+    expect(mounted.capabilities.statusItems).toBe(1);
+
+    // Live update on first store mutation
     const keyIndex = findRootKeyIndex(fixture.store, 'editable');
     expect(keyIndex).toBeGreaterThanOrEqual(0);
     const oldStatusText = host.statusItems.get('json-stats.summary')?.text;
     const oldButton = byClass(root, 'tt-js-subtree')[0]!;
+    const updatesBeforeMutation = host.statusUpdates.length;
     fixture.store.dispatch({
       steps: [
         {
@@ -1144,6 +1401,8 @@ describe('json-stats extension', () => {
       `${updatedStats.totalNodes}n · d${updatedStats.maxDepth}`,
     );
     expect(updatedStatus?.text).not.toBe(oldStatusText);
+    expect(host.statusUpdates).toHaveLength(updatesBeforeMutation + 1);
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
     expect(host.statusItems.size).toBe(1);
     expect(mounted.capabilities.statusItems).toBe(1);
     const updatedMetrics = byAttribute(root, 'data-metric');
@@ -1153,11 +1412,31 @@ describe('json-stats extension', () => {
     ).toContain(String(updatedStats.totalNodes));
     expect(oldButton.activeListenerCount()).toBe(0);
 
+    // Second store edit still updates in place without re-registering
+    const updatesBeforeSecondMutation = host.statusUpdates.length;
+    fixture.store.dispatch({
+      steps: [
+        {
+          type: 'SetScalar',
+          nodeId: fixture.okValueId,
+          value: '"ok-value-longer"',
+          subKind: ScalarSubKind.String,
+        },
+      ],
+      label: 'grow ok value',
+    });
+    host.revSignal.set(fixture.store.rev);
+    expect(host.statusUpdates).toHaveLength(updatesBeforeSecondMutation + 1);
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+    expect(mounted.capabilities.statusItems).toBe(1);
+
     // Dispose cleans everything with zero leaks
     const stillMountedContainer = container;
     mounted.dispose();
     expect(mounted.scope.disposed).toBe(true);
-    expect(host.panels.size).toBe(0);
+    expect(host.viewContainers.size).toBe(0);
+    expect(host.views.size).toBe(0);
+    expect(host.menuItems.size).toBe(0);
     expect(host.statusItems.size).toBe(0);
     expect(host.facets.query(CommandFacet, NodeKind.None)).toEqual([]);
     expect(host.i18n.t('jsonStats.command.showSummary')).toBe(
@@ -1176,6 +1455,7 @@ describe('json-stats extension', () => {
     // Disposing panel again is harmless; further store mutations are ignored
     expect(() => disposePanel?.()).not.toThrow();
     const beforeNotify = host.notifications.length;
+    const beforeStatusUpdates = host.statusUpdates.length;
     fixture.store.dispatch({
       steps: [
         {
@@ -1187,16 +1467,13 @@ describe('json-stats extension', () => {
       label: 'post-dispose noop',
     });
     expect(host.notifications.length).toBe(beforeNotify);
+    expect(host.statusUpdates.length).toBe(beforeStatusUpdates);
     expect(host.statusItems.size).toBe(0);
   });
 
-  it('updates status pill and panel when active store switches and unsubscribes old store', () => {
+  it('updates status pill in place and panel when active store switches and unsubscribes old store', () => {
     const docA = new TestDoc('object');
-    docA.pair(
-      docA.rootId,
-      'a',
-      docA.scalar(ScalarSubKind.String),
-    );
+    docA.pair(docA.rootId, 'a', docA.scalar(ScalarSubKind.String));
     const storeA = docA.finish('{"a":"x"}').store;
 
     const docB = new TestDoc('array');
@@ -1207,12 +1484,14 @@ describe('json-stats extension', () => {
 
     const host = createHost(storeA);
     const mounted = createJsonStatsExtension().mount(host.rootCtx);
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+    expect(host.statusUpdates).toHaveLength(0);
     expect(host.statusItems.get('json-stats.summary')?.hue).toBe('neutral');
     expect(host.statusItems.get('json-stats.summary')?.text).toBe('2n · d1');
 
-    const panel = host.panels.get('json-stats');
+    const view = host.views.get('json-stats.overview');
     const container = mockDocument.createElement('div');
-    const disposePanel = panel?.mount?.(
+    const disposePanel = view?.mount(
       container as unknown as ExtensionHostElement,
     );
     const root = byClass(container, 'tt-json-stats')[0]!;
@@ -1221,9 +1500,16 @@ describe('json-stats extension', () => {
     host.revSignal.set(storeB.rev);
     const statsB = computeDocumentStats(storeB.reader);
     expect(host.statusItems.size).toBe(1);
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+    expect(host.statusUpdates).toHaveLength(1);
+    expect(host.statusUpdates[0]?.id).toBe('json-stats.summary');
+    expect(host.statusUpdates[0]?.patch.text).toBe(
+      `${statsB.totalNodes}n · d${statsB.maxDepth}`,
+    );
     expect(host.statusItems.get('json-stats.summary')?.text).toBe(
       `${statsB.totalNodes}n · d${statsB.maxDepth}`,
     );
+    expect(mounted.capabilities.statusItems).toBe(1);
     expect(
       byAttribute(root, 'data-metric').find(
         (node) => node.getAttribute('data-metric') === 'nodes',
@@ -1232,6 +1518,7 @@ describe('json-stats extension', () => {
 
     // Mutating the old store must not affect active stats/status.
     const textBefore = host.statusItems.get('json-stats.summary')?.text;
+    const updatesBeforeOldMutation = host.statusUpdates.length;
     storeA.dispatch({
       steps: [
         {
@@ -1245,6 +1532,8 @@ describe('json-stats extension', () => {
       label: 'mutate old store',
     });
     expect(host.statusItems.get('json-stats.summary')?.text).toBe(textBefore);
+    expect(host.statusUpdates).toHaveLength(updatesBeforeOldMutation);
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
 
     // Mutating the new active store does update.
     storeB.dispatch({
@@ -1260,8 +1549,14 @@ describe('json-stats extension', () => {
       label: 'mutate active store',
     });
     expect(host.statusItems.get('json-stats.summary')?.text).toBe('4n · d1');
+    expect(host.statusUpdates).toHaveLength(updatesBeforeOldMutation + 1);
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+    expect(host.statusItems.size).toBe(1);
+    expect(mounted.capabilities.statusItems).toBe(1);
 
     mounted.dispose();
+    expect(host.views.size).toBe(0);
+    expect(host.statusItems.size).toBe(0);
     expect(container.children).toHaveLength(0);
     expect(() => disposePanel?.()).not.toThrow();
   });
@@ -1291,9 +1586,9 @@ describe('json-stats extension', () => {
 
     const host = createHost(finished.store);
     const mounted = createJsonStatsExtension().mount(host.rootCtx);
-    const panel = host.panels.get('json-stats');
+    const view = host.views.get('json-stats.overview');
     const container = mockDocument.createElement('div');
-    panel?.mount?.(container as unknown as ExtensionHostElement);
+    view?.mount(container as unknown as ExtensionHostElement);
     const root = byClass(container, 'tt-json-stats')[0]!;
 
     const auditButtons = byAttribute(root, 'data-audit-node-id');
@@ -1333,6 +1628,53 @@ describe('json-stats extension', () => {
     mounted.dispose();
   });
 
+  it('falls back to setSidebarOpen on legacy hosts without revealView when status is clicked', () => {
+    const d = new TestDoc('object');
+    d.pair(d.rootId, 'plain', d.scalar(ScalarSubKind.String));
+    const store = d.finish('{"plain":"ok"}').store;
+
+    const host = createHost(store, { legacyReveal: true });
+    const mounted = createJsonStatsExtension().mount(host.rootCtx);
+    expect(host.uiHost.revealView).toBeUndefined();
+    expect(host.uiHost.setSidebarOpen).toBeDefined();
+    expect(host.revealedViewIds).toEqual([]);
+
+    const status = host.statusItems.get('json-stats.summary');
+    expect(status).toBeDefined();
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+    status?.onClick?.();
+    expect(host.sidebarOpen).toEqual([true]);
+    expect(host.workbenchHost.lastRevealedViewId()).toBe(
+      'json-stats.overview',
+    );
+    expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
+    expect(host.statusUpdates).toHaveLength(1);
+    expect(host.statusItems.size).toBe(1);
+    expect(mounted.capabilities.statusItems).toBe(1);
+
+    mounted.dispose();
+    expect(host.statusItems.size).toBe(0);
+    expect(host.sidebarOpen).toEqual([true]);
+  });
+
+  it('registers localized metadata when the initial locale is zh-CN', () => {
+    const d = new TestDoc('object');
+    d.pair(d.rootId, 'plain', d.scalar(ScalarSubKind.String));
+    const store = d.finish('{"plain":"ok"}').store;
+
+    const host = createHost(store, { locale: 'zh-CN' });
+    const mounted = createJsonStatsExtension().mount(host.rootCtx);
+    expect(host.viewContainers.get('analytics')?.title).toBe('JSON 分析');
+    expect(host.views.get('json-stats.overview')?.title).toBe('文档统计');
+    expect(
+      resolveMenuLabel(host.menuItems.get('json-stats.view.analytics')),
+    ).toBe('JSON 分析');
+    expect(host.statusItems.get('json-stats.summary')?.title).toContain(
+      '文档统计',
+    );
+    mounted.dispose();
+  });
+
   it('uses neutral status hue without duplicates and mounts headless without I18nRegistry', () => {
     const d = new TestDoc('object');
     d.pair(d.rootId, 'plain', d.scalar(ScalarSubKind.String));
@@ -1343,34 +1685,78 @@ describe('json-stats extension', () => {
     rootCtx.provideService(FacetRegistryKey, facets);
     rootCtx.provideService(DocStoreKey, store);
 
+    const viewContainers = new Map<string, ViewContainerDescriptor>();
+    const views = new Map<string, ExtensionViewDescriptor>();
+    const menuItems = new Map<string, ExtensionMenuItemDescriptor>();
     const statusItems = new Map<string, ExtensionStatusBarItem>();
-    const panels = new Map<string, ExtensionSidebarPanel>();
+    const statusRegisterCalls: string[] = [];
     const uiHost: TestUiHost = {
-      registerSidebarPanel(panel) {
-        panels.set(panel.id, panel);
+      registerViewContainer(desc) {
+        viewContainers.set(desc.id, desc);
         return () => {
-          if (panels.get(panel.id) === panel) panels.delete(panel.id);
+          if (viewContainers.get(desc.id) === desc) viewContainers.delete(desc.id);
+        };
+      },
+      registerView(desc) {
+        views.set(desc.id, desc);
+        return () => {
+          if (views.get(desc.id) === desc) views.delete(desc.id);
+        };
+      },
+      registerMenuItem(desc) {
+        menuItems.set(desc.id, desc);
+        return () => {
+          if (menuItems.get(desc.id) === desc) menuItems.delete(desc.id);
         };
       },
       registerStatusItem(item) {
+        statusRegisterCalls.push(item.id);
         statusItems.set(item.id, item);
         return () => {
-          if (statusItems.get(item.id) === item) statusItems.delete(item.id);
+          statusItems.delete(item.id);
         };
+      },
+      updateStatusItem(id, patch, item) {
+        if (item !== undefined) {
+          statusItems.set(id, item);
+          return;
+        }
+        const existing = statusItems.get(id);
+        if (existing !== undefined) {
+          statusItems.set(id, { ...existing, ...patch, id: existing.id });
+        }
       },
       notify() {},
     };
-    rootCtx.provideService(TestUiHostKey, uiHost);
+    rootCtx.provideService(UiShellHostKey, uiHost);
+    const workbenchHost = ensureWorkbenchExtensionHost(rootCtx);
 
     const mounted = createJsonStatsExtension().mount(rootCtx);
     expect(statusItems.get('json-stats.summary')?.hue).toBe('neutral');
+    expect(statusItems.get('json-stats.summary')?.icon).toBe('bar-chart');
     expect(statusItems.get('json-stats.summary')?.text).toBe('2n · d1');
+    expect(statusItems.get('json-stats.summary')?.title).toContain(
+      'Document Statistics',
+    );
+    expect(statusRegisterCalls).toEqual(['json-stats.summary']);
     expect(facets.query(CommandFacet, NodeKind.None)).toHaveLength(2);
-    expect(panels.size).toBe(1);
+    expect(viewContainers.get('analytics')?.title).toBe('JSON Analytics');
+    expect(views.get('json-stats.overview')?.title).toBe(
+      'Document Statistics',
+    );
+    expect(
+      resolveMenuLabel(menuItems.get('json-stats.view.analytics')),
+    ).toBe('JSON Analytics');
 
     mounted.dispose();
     expect(statusItems.size).toBe(0);
-    expect(panels.size).toBe(0);
+    expect(views.size).toBe(0);
+    expect(viewContainers.size).toBe(0);
+    expect(menuItems.size).toBe(0);
     expect(facets.query(CommandFacet, NodeKind.None)).toEqual([]);
+    expect(workbenchHost.views()).toEqual([]);
+    expect(workbenchHost.viewContainers()).toEqual([]);
+    expect(workbenchHost.menuItems()).toEqual([]);
   });
 });
+

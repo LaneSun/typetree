@@ -11,7 +11,7 @@
 
   let { notices, onDismiss }: Props = $props();
 
-  const HUE_ICON: Record<ToastHue, IconName> = {
+  const HUE_ICON: Record<string, IconName> = {
     neutral: 'info',
     cyan: 'info',
     blue: 'info',
@@ -52,7 +52,7 @@
       role={roleOf(notice)}
     >
       <span class="tt-toast-icon" aria-hidden="true">
-        {@html renderIconSvg(iconOf(notice), 14)}
+        {@html renderIconSvg(iconOf(notice), 12)}
       </span>
       <span class="tt-toast-message">{notice.message}</span>
       {#if notice.actionLabel}
@@ -81,7 +81,7 @@
     position: fixed;
     right: 10px;
     bottom: 28px;
-    z-index: 980;
+    z-index: var(--tt-z-toast, 980);
     pointer-events: none;
     display: flex;
     flex-direction: column;
@@ -143,16 +143,16 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 14px;
-    height: 14px;
-    flex: 0 0 14px;
+    width: 12px;
+    height: 12px;
+    flex: 0 0 12px;
     color: var(--tt-toast-accent);
   }
 
   .tt-toast-icon :global(svg) {
     display: block;
-    width: 14px;
-    height: 14px;
+    width: 12px;
+    height: 12px;
   }
 
   .tt-toast-message {

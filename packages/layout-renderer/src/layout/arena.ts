@@ -28,12 +28,14 @@ import {
 import { hitTestLayout } from './hit-test.js';
 import {
   CELL_PAD_X,
+  COLLAPSED_PREVIEW_GAP,
+  COLLAPSED_PREVIEW_MAX_WIDTH,
   DECOR_FOLD_GUTTER,
-  DEFAULT_LINE_HEIGHT,
   MIN_PLACEHOLDER_HEIGHT,
   MIN_PLACEHOLDER_WIDTH,
   TextMeasurer,
   getDecorInsets,
+  truncateTextToWidth,
   type DecorInsets,
   type TextMetrics,
 } from './measure.js';
@@ -80,6 +82,7 @@ export interface LayoutNodeExtras {
   readonly matrixMeta?: MatrixLayoutMeta;
   readonly foldRect?: Rect;
   readonly isCollapsed?: boolean;
+  readonly collapsedPreview?: string;
 }
 
 type NodeLayoutKind =
@@ -119,6 +122,7 @@ interface MeasureNode {
   readonly isEmptyContainer?: boolean;
   readonly isCollapsed?: boolean;
   readonly isCollapsible?: boolean;
+  readonly collapsedPreview?: string;
   readonly isCycle?: boolean;
   readonly customPainter?: CustomPainter;
   readonly childIds?: readonly NodeId[];
@@ -241,6 +245,109 @@ export class LayoutArena implements LayoutReader {
         const descriptor = describer(reader, nodeId, store);
         const isCollapsible =
           descriptor.collapsible === true || descriptor.collapsed === true;
+
+        // 0. Collapsed node: short-circuit before measuring children/slots/etc.
+        if (descriptor.collapsed === true) {
+          const decorInsets = getDecorInsets(
+            'fold-chevron',
+            descriptor.showArrow === true,
+            undefined,
+            measurer,
+            true,
+          );
+          const base = {
+            nodeId,
+            descriptor,
+            decorInsets,
+            padLeft: 0,
+            padRight: 0,
+            badgeExtraW: 0,
+            ...(isCollapsible ? { isCollapsible: true } : {}),
+          } as const;
+          const text =
+            descriptor.collapsedSummary ??
+            descriptor.text ??
+            descriptor.placeholderText ??
+            '…';
+          const mono = descriptor.mono ?? true;
+          const padLeft = DECOR_FOLD_GUTTER + CELL_PAD_X;
+          const padRight =
+            decorInsets.right > 0 ? decorInsets.right : CELL_PAD_X;
+          const summaryMetrics = measurer.measure(text, mono);
+          const summaryW = summaryMetrics.width;
+          const badgeExtraW =
+            descriptor.badgeText !== undefined &&
+            descriptor.badgeText.length > 0
+              ? Math.ceil(measurer.measureLineWidth(descriptor.badgeText, true)) +
+                CELL_PAD_X * 2 +
+                4
+              : 0;
+          let collapsedPreview: string | undefined;
+          let previewW = 0;
+          if (descriptor.collapsedPreview !== undefined) {
+            const rawPreview = descriptor.collapsedPreview.trim();
+            if (rawPreview.length > 0) {
+              const maxPreviewW =
+                maxW !== undefined
+                  ? Math.min(
+                      COLLAPSED_PREVIEW_MAX_WIDTH,
+                      Math.max(
+                        0,
+                        maxW -
+                          padLeft -
+                          padRight -
+                          badgeExtraW -
+                          summaryW -
+                          COLLAPSED_PREVIEW_GAP,
+                      ),
+                    )
+                  : COLLAPSED_PREVIEW_MAX_WIDTH;
+              if (maxPreviewW > 0) {
+                const truncated = truncateTextToWidth(
+                  rawPreview,
+                  maxPreviewW,
+                  measurer,
+                  mono,
+                );
+                if (truncated.length > 0) {
+                  collapsedPreview = truncated;
+                  previewW = measurer.measureLineWidth(truncated, mono);
+                }
+              }
+            }
+          }
+          const contentW =
+            summaryW +
+            (collapsedPreview !== undefined
+              ? COLLAPSED_PREVIEW_GAP + previewW
+              : 0);
+          const size: Size = {
+            width: Math.max(
+              MIN_PLACEHOLDER_WIDTH,
+              contentW + padLeft + padRight + badgeExtraW,
+            ),
+            height: measurer.lineHeight,
+          };
+          return {
+            ...base,
+            size,
+            layout: 'collapsed',
+            padLeft,
+            padRight,
+            badgeExtraW,
+            text,
+            ...(collapsedPreview !== undefined ? { collapsedPreview } : {}),
+            textMetrics: {
+              width: contentW,
+              height: measurer.lineHeight,
+              lineCount: 1,
+              lastLineWidth: contentW,
+            },
+            isCollapsed: true,
+            isCollapsible: true,
+          };
+        }
+
         const decorInsets = getDecorInsets(
           descriptor.decor,
           descriptor.showArrow === true,
@@ -258,54 +365,6 @@ export class LayoutArena implements LayoutReader {
           ...(isCollapsible ? { isCollapsible: true } : {}),
         } as const;
 
-        // 0. Collapsed node: short-circuit before measuring children/slots/etc.
-        if (descriptor.collapsed === true) {
-          const text =
-            descriptor.collapsedSummary ??
-            descriptor.text ??
-            descriptor.placeholderText ??
-            '…';
-          const mono = descriptor.mono ?? true;
-          const padLeft =
-            decorInsets.left > 0 ? decorInsets.left : CELL_PAD_X;
-          const padRight =
-            decorInsets.right > 0 ? decorInsets.right : CELL_PAD_X;
-          const badgeExtraW =
-            descriptor.badgeText !== undefined &&
-            descriptor.badgeText.length > 0
-              ? Math.ceil(measurer.measureLineWidth(descriptor.badgeText, true)) +
-                CELL_PAD_X * 2 +
-                4
-              : 0;
-          const availW =
-            maxW !== undefined
-              ? Math.max(1, maxW - padLeft - padRight - badgeExtraW)
-              : undefined;
-          const textMetrics = measurer.measure(text, mono, availW);
-          const size: Size = {
-            width: Math.max(
-              MIN_PLACEHOLDER_WIDTH,
-              textMetrics.width + padLeft + padRight + badgeExtraW,
-            ),
-            height: Math.max(
-              MIN_PLACEHOLDER_HEIGHT,
-              textMetrics.height + decorInsets.top + decorInsets.bottom,
-            ),
-          };
-          return {
-            ...base,
-            size,
-            layout: 'collapsed',
-            padLeft,
-            padRight,
-            badgeExtraW,
-            text,
-            textMetrics,
-            isCollapsed: true,
-            isCollapsible: true,
-          };
-        }
-
         // 1. DOM slot
         const slot =
           descriptor.domSlotId !== undefined
@@ -321,7 +380,7 @@ export class LayoutArena implements LayoutReader {
             width:
               Math.max(0, raw.width) + decorInsets.left + decorInsets.right,
             height:
-              Math.max(DEFAULT_LINE_HEIGHT, raw.height) +
+              Math.max(measurer.lineHeight, raw.height) +
               decorInsets.top +
               decorInsets.bottom,
           };
@@ -347,7 +406,7 @@ export class LayoutArena implements LayoutReader {
             width:
               Math.max(0, raw.width) + decorInsets.left + decorInsets.right,
             height:
-              Math.max(DEFAULT_LINE_HEIGHT, raw.height) +
+              Math.max(measurer.lineHeight, raw.height) +
               decorInsets.top +
               decorInsets.bottom,
           };
@@ -500,9 +559,73 @@ export class LayoutArena implements LayoutReader {
           }
 
           if (descriptor.container === 'matrix-grid') {
+            const cols = Math.max(
+              1,
+              Math.floor(
+                Number.isFinite(descriptor.columns)
+                  ? (descriptor.columns ?? 1)
+                  : 1,
+              ),
+            );
+            let effectiveChildren = measuredChildren;
+            if (cols === 1 && measuredChildren.length > 1) {
+              const singleRowRows = measuredChildren.filter(
+                (child) =>
+                  child.layout === 'matrix' &&
+                  child.matrixResult !== undefined &&
+                  child.matrixResult.rows === 1 &&
+                  child.matrixResult.columns > 1,
+              );
+              if (singleRowRows.length >= 2) {
+                const sharedColWidths: number[] = [];
+                for (const child of singleRowRows) {
+                  const mr = child.matrixResult;
+                  if (mr === undefined) continue;
+                  for (let c = 0; c < mr.colWidths.length; c++) {
+                    const w = mr.colWidths[c];
+                    if (w !== undefined && w > (sharedColWidths[c] ?? 0)) {
+                      sharedColWidths[c] = w;
+                    }
+                  }
+                }
+                effectiveChildren = measuredChildren.map((child) => {
+                  if (
+                    child.layout !== 'matrix' ||
+                    child.matrixResult === undefined ||
+                    child.matrixResult.rows !== 1 ||
+                    child.matrixResult.columns <= 1
+                  ) {
+                    return child;
+                  }
+                  const rebuilt = layoutMatrixGrid(
+                    toChildInputs(child.measuredChildren ?? []),
+                    {
+                      columns:
+                        child.descriptor.columns ??
+                        child.matrixResult.columns,
+                      minColWidths: sharedColWidths,
+                    },
+                  );
+                  return {
+                    ...child,
+                    matrixResult: rebuilt,
+                    size: {
+                      width:
+                        child.decorInsets.left +
+                        rebuilt.width +
+                        child.decorInsets.right,
+                      height:
+                        child.decorInsets.top +
+                        rebuilt.height +
+                        child.decorInsets.bottom,
+                    },
+                  };
+                });
+              }
+            }
             const matrixResult = layoutMatrixGrid(
-              toChildInputs(measuredChildren),
-              { columns: descriptor.columns ?? 1 },
+              toChildInputs(effectiveChildren),
+              { columns: cols },
             );
             const size: Size = {
               width:
@@ -515,7 +638,7 @@ export class LayoutArena implements LayoutReader {
               size,
               layout: 'matrix',
               childIds,
-              measuredChildren,
+              measuredChildren: effectiveChildren,
               matrixResult,
             };
           }
@@ -584,7 +707,7 @@ export class LayoutArena implements LayoutReader {
         const textMetrics = measurer.measure(text, mono, availW);
         let width = textMetrics.width + padLeft + padRight + badgeExtraW;
         let height = Math.max(
-          DEFAULT_LINE_HEIGHT,
+          measurer.lineHeight,
           textMetrics.height + decorInsets.top + decorInsets.bottom,
         );
         if (isPlaceholder || descriptor.surface === 'error') {
@@ -663,12 +786,15 @@ export class LayoutArena implements LayoutReader {
             x: worldX,
             y: worldY,
             width: DECOR_FOLD_GUTTER,
-            height: Math.min(rect.height, DEFAULT_LINE_HEIGHT),
+            height: Math.min(rect.height, measurer.lineHeight),
           },
         };
       }
       if (m.isCollapsed === true) {
         extras = { ...extras, isCollapsed: true };
+      }
+      if (m.collapsedPreview !== undefined) {
+        extras = { ...extras, collapsedPreview: m.collapsedPreview };
       }
 
       const textMetrics = m.textMetrics;

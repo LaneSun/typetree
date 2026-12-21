@@ -11,7 +11,9 @@ export const DECOR_HINT_BAR_LEFT = 7; // 3px color bar + 4px gap
 export const DECOR_BRACKET_X = 8; // sbracket/cbracket/pbracket/abracket left & right
 export const DECOR_QUOTES_X = 7; // quotes leading & trailing
 export const DECOR_ARROW_RIGHT = 14; // right reserve for '→'
-export const DECOR_FOLD_GUTTER = 14; // left reserve for fold chevron
+export const DECOR_FOLD_GUTTER = 16; // left reserve for fold chevron
+export const COLLAPSED_PREVIEW_MAX_WIDTH = 220;
+export const COLLAPSED_PREVIEW_GAP = 8;
 export const MIN_PLACEHOLDER_WIDTH = 28;
 export const MIN_PLACEHOLDER_HEIGHT = 18;
 
@@ -31,6 +33,7 @@ export interface TextMeasurerOptions {
   readonly sansCharWidth?: number;
   readonly maxCacheSize?: number;
   readonly measureFn?: CustomMeasureFn;
+  readonly baselineOffset?: number;
 }
 
 export interface DecorInsets {
@@ -95,6 +98,7 @@ export class TextMeasurer {
   private _monoProbeState: 'unprobed' | 'mono' | 'proportional' = 'unprobed';
   private _monoAdvance = 0;
   private _monoWarmupCount = 0;
+  private readonly _baselineOffset: number | undefined;
 
   constructor(options?: TextMeasurerOptions) {
     this.fontSize = options?.fontSize ?? DEFAULT_FONT_SIZE;
@@ -104,6 +108,7 @@ export class TextMeasurer {
     const rawMaxCache = options?.maxCacheSize ?? DEFAULT_MAX_CACHE_SIZE;
     this._maxCacheSize = Number.isFinite(rawMaxCache) ? Math.floor(rawMaxCache) : 0;
     this._measureFn = options?.measureFn;
+    this._baselineOffset = options?.baselineOffset;
   }
 
   get cacheSize(): number {
@@ -126,6 +131,13 @@ export class TextMeasurer {
   }
 
   getBaselineOffset(): number {
+    if (
+      this._baselineOffset !== undefined &&
+      Number.isFinite(this._baselineOffset) &&
+      this._baselineOffset > 0
+    ) {
+      return this._baselineOffset;
+    }
     return (this.lineHeight - this.fontSize) / 2 + this.fontSize * 0.8;
   }
 
@@ -384,6 +396,49 @@ export class TextMeasurer {
       }
     }
   }
+}
+
+export function truncateTextToWidth(
+  text: string,
+  maxWidth: number,
+  measurer: TextMeasurer,
+  mono = true,
+): string {
+  if (text.length === 0 || !Number.isFinite(maxWidth) || maxWidth <= 0) {
+    return '';
+  }
+  if (measurer.measureLineWidth(text, mono) <= maxWidth) {
+    return text;
+  }
+  const ellipsis = '…';
+  if (measurer.measureLineWidth(ellipsis, mono) > maxWidth) {
+    return ellipsis;
+  }
+  const boundaries: number[] = [0];
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i);
+    const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+    i += step;
+    boundaries.push(i);
+  }
+  let lo = 0;
+  let hi = boundaries.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const end = boundaries[mid]!;
+    const prefix = text.slice(0, end);
+    if (measurer.measureLineWidth(prefix + ellipsis, mono) <= maxWidth) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const end = boundaries[best]!;
+  const prefix = text.slice(0, end);
+  const trimmed = prefix.trimEnd();
+  return (trimmed.length > 0 ? trimmed : prefix) + ellipsis;
 }
 
 export function getDecorInsets(

@@ -16,7 +16,8 @@
   },
   "scripts": {
     "build": "tsc -b tsconfig.controls.json",
-    "typecheck": "svelte-check --tsconfig ./tsconfig.json"
+    "typecheck": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "vitest run --root ../.. --config vitest.config.ts packages/ui-shell/test"
   },
   "dependencies": {
     "@typetree/core": "workspace:*",

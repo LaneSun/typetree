@@ -49,7 +49,7 @@ function attachIconStyles(root: ShadowRoot): void {
 }
 
 function sanitizeSize(value: number): number {
-  return Number.isFinite(value) && value > 0 ? value : 14;
+  return Number.isFinite(value) && value > 0 ? value : 12;
 }
 
 export class TtIconElement extends BaseHTMLElement {
@@ -74,7 +74,7 @@ export class TtIconElement extends BaseHTMLElement {
 
   get size(): number {
     const raw = this.getAttribute('size');
-    if (raw === null) return 14;
+    if (raw === null) return 12;
     return sanitizeSize(Number(raw));
   }
 

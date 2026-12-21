@@ -5,6 +5,7 @@ import type {
   ResolvedHueColors,
   ThemePaletteSnapshot,
 } from '../contracts.js';
+import { DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT } from '../layout/measure.js';
 
 const freezeSpec = (spec: ColorSpec): ColorSpec => Object.freeze({ ...spec });
 
@@ -174,8 +175,8 @@ export function createThemePalette(
     radius: 2,
     fontMono: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     fontSans: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-    fontSizePx: 13,
-    lineHeightPx: 20,
+    fontSizePx: DEFAULT_FONT_SIZE,
+    lineHeightPx: DEFAULT_LINE_HEIGHT,
     resolveHue,
   };
 

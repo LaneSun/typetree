@@ -742,7 +742,7 @@ export function buildJsonDataTableMeta(
   if (shouldIncludeSummary && columns.length > 0) {
     const footerSummary = computeTableFooterSummary(reader, baseMeta, config);
     if (Object.keys(footerSummary).length > 0) {
-      return { ...baseMeta, footerSummary, footerHeight: 18 };
+      return { ...baseMeta, footerSummary };
     }
   }
   return baseMeta;

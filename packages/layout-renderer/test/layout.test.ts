@@ -1604,6 +1604,25 @@ describe('DataTable fixed columns, overflow badges, ghosts, drill-down, and nest
       expect(frame.hue).toBe('amber');
       expect(frame.nodeId).toBe(tableId);
     }
+    for (const badge of region.extraBadges) {
+      const cellRect = badge.rect;
+      const expectedFrameRect: Rect = {
+        x: cellRect.x + 2,
+        y: cellRect.y + 1,
+        width: Math.max(4, cellRect.width - 4),
+        height: Math.max(4, cellRect.height - 2),
+      };
+      const frame = findOrThrow(
+        badgeFrames,
+        (candidate) =>
+          candidate.rect.x === expectedFrameRect.x &&
+          candidate.rect.y === expectedFrameRect.y &&
+          candidate.rect.width === expectedFrameRect.width &&
+          candidate.rect.height === expectedFrameRect.height,
+        `badge frame for row ${badge.rowId}`,
+      );
+      expect(frame.rect).toEqual(expectedFrameRect);
+    }
     const badgeRuns = packet.textRuns.filter(
       (run) => run.badgeText !== undefined,
     );
@@ -1620,9 +1639,11 @@ describe('DataTable fixed columns, overflow badges, ghosts, drill-down, and nest
     expect(badgeRun3.align).toBe('center');
     expect(badgeRun3.mono).toBe(true);
     expect(badgeRun3.rect).toEqual(
-      must(
-        arena.getCellRect(tableId, fixture.row0, '_extra'),
-        'extra cell rect row0',
+      paddedRect(
+        must(
+          arena.getCellRect(tableId, fixture.row0, '_extra'),
+          'extra cell rect row0',
+        ),
       ),
     );
     const badgeRun1 = findOrThrow(
@@ -1632,9 +1653,11 @@ describe('DataTable fixed columns, overflow badges, ghosts, drill-down, and nest
     );
     expect(badgeRun1.rowId).toBe(fixture.row2);
     expect(badgeRun1.rect).toEqual(
-      must(
-        arena.getCellRect(tableId, fixture.row2, '_extra'),
-        'extra cell rect row2',
+      paddedRect(
+        must(
+          arena.getCellRect(tableId, fixture.row2, '_extra'),
+          'extra cell rect row2',
+        ),
       ),
     );
 
@@ -1672,7 +1695,7 @@ describe('DataTable fixed columns, overflow badges, ghosts, drill-down, and nest
       .filter((line) => line.y1 === line.y2 && line.x1 < line.x2)
       .map((line) => line.y1)
       .sort((a, b) => a - b);
-    expect(horizontal).toEqual([20, 39, 58, 77, 96, 115]);
+    expect(horizontal).toEqual([39, 58, 77, 96, 115]);
     for (const line of packet.gridLines.filter(
       (item) => item.y1 === item.y2,
     )) {
@@ -1695,7 +1718,7 @@ describe('DataTable fixed columns, overflow badges, ghosts, drill-down, and nest
       expect(line.y1).toBe(0);
       expect(line.y2).toBe(115);
     }
-    expect(packet.gridLines).toHaveLength(10);
+    expect(packet.gridLines).toHaveLength(9);
   });
 
   it('emits zero duplicate horizontal grid lines when maxPreviewRows is 0', () => {
@@ -1735,9 +1758,12 @@ describe('DataTable fixed columns, overflow badges, ghosts, drill-down, and nest
     const horizontal = packet.gridLines.filter(
       (line) => line.y1 === line.y2,
     );
-    expect(horizontal).toHaveLength(1);
-    expect(horizontal[0]?.y1).toBe(20);
-    expect(horizontal[0]?.x1).toBe(region.rect.x);
+    expect(horizontal).toHaveLength(0);
+    expect(
+      packet.gridLines.some(
+        (line) => line.y1 === 20 && line.y2 === 20,
+      ),
+    ).toBe(false);
     const seen = new Set<string>();
     for (const line of packet.gridLines) {
       const key = `${line.x1},${line.y1},${line.x2},${line.y2}`;

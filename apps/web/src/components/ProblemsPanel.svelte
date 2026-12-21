@@ -5,6 +5,8 @@
     readonly source: 'syntax' | 'duplicate' | 'schema';
     readonly message: string;
     readonly path: string;
+    readonly line?: number;
+    readonly column?: number;
     readonly code?: string;
     readonly missingKey?: string;
     readonly additionalKey?: string;
@@ -80,6 +82,12 @@
     }
   }
 
+  function formatLocation(item: ProblemItemView): string {
+    if (item.line === undefined) return '—';
+    if (item.column === undefined) return String(item.line);
+    return `${item.line}:${item.column}`;
+  }
+
   function hasQuickFix(item: ProblemItemView): boolean {
     return (
       (item.missingKey !== undefined && item.missingKey.length > 0) ||
@@ -129,6 +137,13 @@
   function clearQuery(): void {
     query = '';
   }
+
+  function handleRowKeyDown(event: KeyboardEvent, item: ProblemItemView): void {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      onJump(item.nodeId);
+    }
+  }
 </script>
 
 <div class="tt-problems">
@@ -168,7 +183,7 @@
 
     <div class="tt-prob-search">
       <span class="tt-prob-search-icon" aria-hidden="true">
-        {@html renderIconSvg('search', 11)}
+        {@html renderIconSvg('search', 12)}
       </span>
       <input
         type="text"
@@ -195,7 +210,19 @@
     </div>
   </div>
 
-  <div class="tt-prob-list tt-scrollbar">
+  <div
+    class="tt-prob-list tt-scrollbar"
+    role="table"
+    aria-label={isEn ? 'Problems' : '问题'}
+  >
+    <div class="tt-prob-head" role="row">
+      <span class="tt-prob-head-cell tt-prob-head-sev" role="columnheader" aria-label={isEn ? 'Severity' : '级别'}></span>
+      <span class="tt-prob-head-cell" role="columnheader">{isEn ? 'Message' : '消息'}</span>
+      <span class="tt-prob-head-cell" role="columnheader">{isEn ? 'Node Path' : '节点路径'}</span>
+      <span class="tt-prob-head-cell tt-prob-head-loc" role="columnheader">Ln:Col</span>
+      <span class="tt-prob-head-cell tt-prob-head-act" role="columnheader">{isEn ? 'Action' : '操作'}</span>
+    </div>
+
     {#if problems.length === 0}
       <div class="tt-prob-empty tt-prob-empty-ok">
         <span class="tt-prob-empty-icon" aria-hidden="true">
@@ -209,34 +236,40 @@
       </div>
     {:else}
       {#each filteredProblems as item, index (`${item.nodeId}:${item.source}:${index}`)}
-        <div class="tt-prob-row">
-          <button
-            type="button"
-            class="tt-prob-main"
-            title={`${item.path} — ${item.message}`}
-            onclick={() => onJump(item.nodeId)}
-          >
-            <span class="tt-prob-badge" data-sev={item.severity}>
+        <div
+          class="tt-prob-row"
+          role="row"
+          tabindex="0"
+          title={`${item.path} — ${item.message}`}
+          onclick={() => onJump(item.nodeId)}
+          onkeydown={(event) => handleRowKeyDown(event, item)}
+        >
+          <span class="tt-prob-sev" role="cell" data-sev={item.severity} aria-label={item.severity}>
+            {@html renderIconSvg(item.severity === 'hint' ? 'info' : 'alert', 12)}
+          </span>
+          <span class="tt-prob-msg-cell" role="cell">
+            <span class="tt-prob-source tt-prob-badge" data-source={item.source}>
               {sourceTag(item.source)}
             </span>
-            <span class="tt-prob-text">
-              <span class="tt-prob-path" title={item.path}>{item.path}</span>
-              <span class="tt-prob-msg">{item.message}</span>
-              {#if item.code !== undefined && item.code.length > 0}
-                <span class="tt-prob-code">{item.code}</span>
-              {/if}
-            </span>
-          </button>
-          {#if onQuickFix !== undefined && hasQuickFix(item)}
-            <button
-              type="button"
-              class="tt-prob-fix"
-              title={quickFixTitle(item)}
-              onclick={() => onQuickFix?.(item)}
-            >
-              {quickFixLabel(item)}
-            </button>
-          {/if}
+            <span class="tt-prob-msg" title={item.message}>{item.message}</span>
+          </span>
+          <span class="tt-prob-path" role="cell" title={item.path}>{item.path}</span>
+          <span class="tt-prob-loc" role="cell">{formatLocation(item)}</span>
+          <span class="tt-prob-action" role="cell">
+            {#if onQuickFix !== undefined && hasQuickFix(item)}
+              <button
+                type="button"
+                class="tt-prob-fix"
+                title={quickFixTitle(item)}
+                onclick={(event) => {
+                  event.stopPropagation();
+                  onQuickFix?.(item);
+                }}
+              >
+                {quickFixLabel(item)}
+              </button>
+            {/if}
+          </span>
         </div>
       {/each}
     {/if}
@@ -261,11 +294,14 @@
     flex: 0 0 auto;
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
     gap: 4px;
-    padding: 4px 6px;
+    height: 24px;
+    min-height: 24px;
+    padding: 0 4px;
     box-sizing: border-box;
     border-bottom: 1px solid var(--tt-border);
+    overflow: hidden;
+    white-space: nowrap;
   }
 
   .tt-prob-filters {
@@ -279,6 +315,7 @@
     display: inline-flex;
     align-items: center;
     height: 18px;
+    min-height: 18px;
     margin: 0;
     padding: 0 5px;
     box-sizing: border-box;
@@ -315,9 +352,10 @@
     display: flex;
     align-items: center;
     gap: 3px;
-    flex: 1 1 90px;
-    min-width: 70px;
-    height: 20px;
+    flex: 1 1 80px;
+    min-width: 60px;
+    height: 18px;
+    min-height: 18px;
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
@@ -340,8 +378,8 @@
   }
 
   .tt-prob-search-icon {
-    width: 11px;
-    height: 11px;
+    width: 12px;
+    height: 12px;
     pointer-events: none;
   }
 
@@ -357,7 +395,7 @@
     flex: 1 1 auto;
     min-width: 0;
     width: 100%;
-    height: 18px;
+    height: 100%;
     margin: 0;
     padding: 0;
     box-sizing: border-box;
@@ -367,7 +405,7 @@
     color: var(--tt-fg-bright);
     font-family: inherit;
     font-size: 11px;
-    line-height: 18px;
+    line-height: 16px;
     outline: none;
   }
 
@@ -405,6 +443,159 @@
     overflow-x: hidden;
   }
 
+  .tt-prob-head,
+  .tt-prob-row {
+    display: grid;
+    grid-template-columns: 24px minmax(0, 1fr) minmax(80px, 28%) 52px 64px;
+    align-items: center;
+    column-gap: 4px;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  .tt-prob-head {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    height: 19px;
+    min-height: 19px;
+    padding: 0 4px;
+    border-bottom: 1px solid var(--tt-border);
+    background: var(--tt-bg-panel, var(--tt-bg-sunken));
+    color: var(--tt-fg-muted);
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    line-height: 14px;
+    text-transform: uppercase;
+    white-space: nowrap;
+  }
+
+  .tt-prob-head-cell {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tt-prob-head-loc,
+  .tt-prob-head-act {
+    text-align: right;
+  }
+
+  .tt-prob-row {
+    height: 21px;
+    min-height: 21px;
+    padding: 0 4px;
+    border-bottom: 1px solid var(--tt-border);
+    color: var(--tt-fg);
+    cursor: pointer;
+    outline: none;
+    overflow: hidden;
+  }
+
+  .tt-prob-row:hover {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-prob-row:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
+  }
+
+  .tt-prob-sev {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    justify-self: center;
+    width: 12px;
+    height: 12px;
+    color: var(--tt-fg-muted);
+  }
+
+  .tt-prob-sev :global(svg) {
+    display: block;
+    width: 12px;
+    height: 12px;
+  }
+
+  .tt-prob-sev[data-sev='error'] {
+    color: var(--tt-hue-red-fg);
+  }
+
+  .tt-prob-sev[data-sev='warning'] {
+    color: var(--tt-hue-amber-fg);
+  }
+
+  .tt-prob-sev[data-sev='hint'] {
+    color: var(--tt-hue-cyan-fg);
+  }
+
+  .tt-prob-msg-cell {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .tt-prob-source {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    height: 14px;
+    padding: 0 3px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: var(--tt-radius, 2px);
+    background: var(--tt-bg-sunken);
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    line-height: 12px;
+    white-space: nowrap;
+  }
+
+  .tt-prob-msg {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: inherit;
+  }
+
+  .tt-prob-path {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    line-height: 15px;
+  }
+
+  .tt-prob-loc {
+    text-align: right;
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    line-height: 15px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .tt-prob-action {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: 0;
+  }
+
   .tt-prob-empty {
     display: flex;
     align-items: center;
@@ -426,128 +617,13 @@
     color: inherit;
   }
 
-  .tt-prob-row {
-    display: flex;
-    align-items: stretch;
-    min-height: 20px;
-    border-bottom: 1px solid var(--tt-border);
-    box-sizing: border-box;
-  }
-
-  .tt-prob-row:hover {
-    background: var(--tt-bg-hover);
-  }
-
-  .tt-prob-main {
-    flex: 1 1 auto;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-height: 20px;
-    margin: 0;
-    padding: 2px 6px;
-    box-sizing: border-box;
-    border: 0;
-    background: transparent;
-    color: var(--tt-fg);
-    font-family: inherit;
-    font-size: 11px;
-    line-height: 15px;
-    text-align: left;
-    cursor: pointer;
-    outline: none;
-  }
-
-  .tt-prob-main:hover {
-    color: var(--tt-fg-bright);
-  }
-
-  .tt-prob-main:focus-visible {
-    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
-    outline-offset: -1px;
-  }
-
-  .tt-prob-badge {
-    flex: 0 0 auto;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 14px;
-    padding: 0 3px;
-    box-sizing: border-box;
-    border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
-    background: var(--tt-bg-sunken);
-    color: var(--tt-fg-muted);
-    font-family: var(--tt-font-mono, ui-monospace, monospace);
-    font-size: 10px;
-    line-height: 12px;
-    font-weight: 600;
-    letter-spacing: 0.03em;
-    white-space: nowrap;
-  }
-
-  .tt-prob-badge[data-sev='error'] {
-    color: var(--tt-hue-red-fg);
-    background: var(--tt-hue-red-bg);
-    border-color: var(--tt-hue-red-stroke);
-  }
-
-  .tt-prob-badge[data-sev='warning'] {
-    color: var(--tt-hue-amber-fg);
-    background: var(--tt-hue-amber-bg);
-    border-color: var(--tt-hue-amber-stroke);
-  }
-
-  .tt-prob-badge[data-sev='hint'] {
-    color: var(--tt-hue-cyan-fg);
-    background: var(--tt-hue-cyan-bg);
-    border-color: var(--tt-hue-cyan-stroke);
-  }
-
-  .tt-prob-text {
-    flex: 1 1 auto;
-    min-width: 0;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    gap: 4px;
-  }
-
-  .tt-prob-path {
-    flex: 0 1 auto;
-    max-width: 45%;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--tt-fg-muted);
-    font-family: var(--tt-font-mono, ui-monospace, monospace);
-    font-size: 10px;
-    line-height: 15px;
-  }
-
-  .tt-prob-msg {
-    flex: 1 1 auto;
-    min-width: 0;
-    color: inherit;
-    overflow-wrap: anywhere;
-  }
-
-  .tt-prob-code {
-    flex: 0 0 auto;
-    color: var(--tt-fg-disabled);
-    font-family: var(--tt-font-mono, ui-monospace, monospace);
-    font-size: 10px;
-    line-height: 15px;
-    white-space: nowrap;
-  }
-
   .tt-prob-fix {
     flex: 0 0 auto;
-    align-self: center;
+    max-width: 64px;
+    overflow: hidden;
+    text-overflow: ellipsis;
     height: 16px;
-    margin: 0 4px 0 0;
+    margin: 0;
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-amber-stroke);
