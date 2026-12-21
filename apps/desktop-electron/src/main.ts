@@ -1,6 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  statSync,
+  watch as fsWatch,
+  writeFileSync,
+} from 'node:fs';
+import type { FSWatcher } from 'node:fs';
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -9,6 +24,7 @@ import {
   IPC_CHANNELS,
   TYPETREE_APP_ORIGIN,
   TYPETREE_APP_SCHEME,
+  TYPETREE_PLUGIN_LOCAL_HOST,
   TYPETREE_PLUGIN_SCHEME,
   createLocalPluginStore,
   readFileBytes,
@@ -20,7 +36,15 @@ import type {
   AtomicChunk,
   DialogFilter,
   FileFingerprintEvent,
+  HostFsDirEntry,
+  HostFsStatResult,
+  HostNetFetchOptions,
+  HostNetFetchRequest,
+  HostNetFetchResponse,
   HostPluginInstallOptions,
+  HostPluginTarGzOptions,
+  HostProcExecOptions,
+  HostProcExecResult,
   HostWindowState,
   LocalPluginManifest,
   LocalPluginStore,
@@ -36,6 +60,7 @@ export {
   IPC_CHANNELS,
   TYPETREE_APP_ORIGIN,
   TYPETREE_APP_SCHEME,
+  TYPETREE_PLUGIN_LOCAL_HOST,
   TYPETREE_PLUGIN_SCHEME,
 };
 
@@ -226,6 +251,11 @@ type WatcherDisposer = ReturnType<typeof watchFileFingerprint>;
 interface WatcherEntry {
   readonly sender: ElectronWebContents;
   readonly dispose: WatcherDisposer;
+}
+
+interface LocalWatcherEntry {
+  readonly sender: ElectronWebContents;
+  readonly dispose: () => void;
 }
 
 type Disposer = () => void;
@@ -947,6 +977,296 @@ function parsePluginInstallOptions(
   };
 }
 
+function parseBytes(value: unknown, label: string): Uint8Array {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(
+      value.buffer,
+      value.byteOffset,
+      value.byteLength,
+    );
+  }
+  throw new TypeError(`${label} must be a Uint8Array`);
+}
+
+function parseOptionsRecord(
+  value: unknown,
+  label: string,
+): Record<string, unknown> {
+  if (value === undefined || value === null) return {};
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new TypeError(`${label} must be an object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function parsePluginTarGzOptions(
+  value: unknown,
+): HostPluginTarGzOptions | undefined {
+  if (value === undefined || value === null) return undefined;
+  const record = parseOptionsRecord(value, 'plugin tar.gz options');
+  const result: {
+    stripComponents?: number;
+    installSource?: Record<string, unknown>;
+  } = {};
+  if (record.stripComponents !== undefined) {
+    if (
+      typeof record.stripComponents !== 'number' ||
+      !Number.isInteger(record.stripComponents) ||
+      record.stripComponents < 0
+    ) {
+      throw new TypeError('stripComponents must be a non-negative integer');
+    }
+    result.stripComponents = record.stripComponents;
+  }
+  if (record.installSource !== undefined) {
+    if (
+      typeof record.installSource !== 'object' ||
+      record.installSource === null ||
+      Array.isArray(record.installSource)
+    ) {
+      throw new TypeError('installSource must be an object');
+    }
+    result.installSource = record.installSource as Record<string, unknown>;
+  }
+  return result;
+}
+
+function parseMkdirOptions(
+  value: unknown,
+): { readonly recursive?: boolean } | undefined {
+  if (value === undefined || value === null) return undefined;
+  const record = parseOptionsRecord(value, 'mkdir options');
+  if (
+    record.recursive !== undefined &&
+    typeof record.recursive !== 'boolean'
+  ) {
+    throw new TypeError('mkdir recursive must be a boolean');
+  }
+  return record.recursive === undefined
+    ? {}
+    : { recursive: record.recursive };
+}
+
+function parseRmOptions(
+  value: unknown,
+): { readonly recursive?: boolean; readonly force?: boolean } | undefined {
+  if (value === undefined || value === null) return undefined;
+  const record = parseOptionsRecord(value, 'rm options');
+  if (record.recursive !== undefined && typeof record.recursive !== 'boolean') {
+    throw new TypeError('rm recursive must be a boolean');
+  }
+  if (record.force !== undefined && typeof record.force !== 'boolean') {
+    throw new TypeError('rm force must be a boolean');
+  }
+  return {
+    ...(record.recursive !== undefined
+      ? { recursive: record.recursive as boolean }
+      : {}),
+    ...(record.force !== undefined ? { force: record.force as boolean } : {}),
+  };
+}
+
+function parseHostProcExecOptions(
+  value: unknown,
+): HostProcExecOptions | undefined {
+  if (value === undefined || value === null) return undefined;
+  const record = parseOptionsRecord(value, 'proc exec options');
+  const result: {
+    -readonly [K in keyof HostProcExecOptions]: HostProcExecOptions[K];
+  } = {};
+  if (record.args !== undefined) {
+    if (
+      !Array.isArray(record.args) ||
+      !record.args.every((entry) => typeof entry === 'string')
+    ) {
+      throw new TypeError('proc args must be an array of strings');
+    }
+    result.args = [...record.args];
+  }
+  if (record.cwd !== undefined) {
+    if (typeof record.cwd !== 'string') {
+      throw new TypeError('proc cwd must be a string');
+    }
+    result.cwd = record.cwd;
+  }
+  if (record.env !== undefined) {
+    if (
+      typeof record.env !== 'object' ||
+      record.env === null ||
+      Array.isArray(record.env)
+    ) {
+      throw new TypeError('proc env must be an object');
+    }
+    const env: Record<string, string> = {};
+    for (const [key, entry] of Object.entries(
+      record.env as Record<string, unknown>,
+    )) {
+      if (typeof entry !== 'string') {
+        throw new TypeError('proc env values must be strings');
+      }
+      env[key] = entry;
+    }
+    result.env = env;
+  }
+  if (record.timeoutMs !== undefined) {
+    if (
+      typeof record.timeoutMs !== 'number' ||
+      !Number.isFinite(record.timeoutMs) ||
+      record.timeoutMs < 0
+    ) {
+      throw new TypeError('proc timeoutMs must be a non-negative number');
+    }
+    result.timeoutMs = record.timeoutMs;
+  }
+  if (record.stdin !== undefined) {
+    if (typeof record.stdin !== 'string') {
+      throw new TypeError('proc stdin must be a string');
+    }
+    result.stdin = record.stdin;
+  }
+  return result;
+}
+
+function parseHostNetFetchRequest(value: unknown): HostNetFetchRequest {
+  const record = parseOptionsRecord(value, 'net fetch request');
+  const url = requireNonEmptyString(record.url, 'net fetch url');
+  let options: HostNetFetchOptions | undefined;
+  if (record.options !== undefined && record.options !== null) {
+    const optionRecord = parseOptionsRecord(
+      record.options,
+      'net fetch options',
+    );
+    const parsed: {
+      -readonly [K in keyof HostNetFetchOptions]: HostNetFetchOptions[K];
+    } = {};
+    if (optionRecord.method !== undefined) {
+      if (typeof optionRecord.method !== 'string') {
+        throw new TypeError('net fetch method must be a string');
+      }
+      parsed.method = optionRecord.method;
+    }
+    if (optionRecord.headers !== undefined) {
+      if (
+        typeof optionRecord.headers !== 'object' ||
+        optionRecord.headers === null ||
+        Array.isArray(optionRecord.headers)
+      ) {
+        throw new TypeError('net fetch headers must be an object');
+      }
+      const headers: Record<string, string> = {};
+      for (const [key, entry] of Object.entries(
+        optionRecord.headers as Record<string, unknown>,
+      )) {
+        if (typeof entry !== 'string') {
+          throw new TypeError('net fetch header values must be strings');
+        }
+        headers[key] = entry;
+      }
+      parsed.headers = headers;
+    }
+    if (optionRecord.body !== undefined) {
+      if (typeof optionRecord.body === 'string') {
+        parsed.body = optionRecord.body;
+      } else if (optionRecord.body instanceof Uint8Array) {
+        parsed.body = optionRecord.body;
+      } else if (optionRecord.body instanceof ArrayBuffer) {
+        parsed.body = new Uint8Array(optionRecord.body);
+      } else if (ArrayBuffer.isView(optionRecord.body)) {
+        parsed.body = new Uint8Array(
+          optionRecord.body.buffer,
+          optionRecord.body.byteOffset,
+          optionRecord.body.byteLength,
+        );
+      } else {
+        throw new TypeError('net fetch body must be a string or Uint8Array');
+      }
+    }
+    options = parsed;
+  }
+  return options !== undefined ? { url, options } : { url };
+}
+
+function execHostProcess(
+  command: string,
+  options: HostProcExecOptions | undefined,
+): Promise<HostProcExecResult> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const args = options?.args !== undefined ? [...options.args] : [];
+    const env =
+      options?.env !== undefined
+        ? { ...process.env, ...options.env }
+        : undefined;
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(command, args, {
+        ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+        ...(env !== undefined ? { env } : {}),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (error) {
+      rejectPromise(error);
+      return;
+    }
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      stdoutChunks.push(
+        typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk,
+      );
+    });
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      stderrChunks.push(
+        typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk,
+      );
+    });
+    child.stdin?.on('error', () => {
+      // Ignore EPIPE when a process exits without reading stdin.
+    });
+    if (options?.stdin !== undefined) {
+      child.stdin?.end(options.stdin, 'utf8');
+    } else {
+      child.stdin?.end();
+    }
+    if (options?.timeoutMs !== undefined && options.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // Ignore kill failures for already-exited processes.
+        }
+      }, options.timeoutMs);
+      timer.unref?.();
+    }
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectPromise(error);
+    });
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolvePromise({
+        exitCode: typeof code === 'number' ? code : null,
+        signal: typeof signal === 'string' ? signal : null,
+        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+      });
+    });
+  });
+}
+
 function getProtocolErrorCode(error: unknown): string | undefined {
   if (typeof error === 'object' && error !== null && 'code' in error) {
     const code = (error as { readonly code?: unknown }).code;
@@ -960,6 +1280,41 @@ function parsePluginProtocolUrl(
 ): { readonly pluginId: string; readonly relPath: string } | null {
   const prefix = `${TYPETREE_PLUGIN_SCHEME}://`;
   if (url.slice(0, prefix.length).toLowerCase() !== prefix) return null;
+
+  // Canonical form: typetree-plugin://local/<encodedPluginId>/<relPath>
+  // A fixed `local` host avoids Chromium's standard-scheme host
+  // normalization/truncation of scoped plugin ids such as `@scope/name`.
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.toLowerCase() === TYPETREE_PLUGIN_LOCAL_HOST) {
+      const rawPath = parsed.pathname.replace(/^\/+/, '');
+      if (rawPath.length === 0) return null;
+      const segments = rawPath.split('/');
+      const encodedPluginId = segments[0] ?? '';
+      if (encodedPluginId.length === 0) return null;
+      let pluginId: string;
+      try {
+        pluginId = decodeURIComponent(encodedPluginId);
+      } catch {
+        return null;
+      }
+      const decodedSegments: string[] = [];
+      for (const segment of segments.slice(1)) {
+        try {
+          decodedSegments.push(decodeURIComponent(segment));
+        } catch {
+          return null;
+        }
+      }
+      const relPath = decodedSegments.join('/');
+      if (pluginId.length === 0 || relPath.length === 0) return null;
+      return { pluginId, relPath };
+    }
+  } catch {
+    // Fall through to legacy parsing.
+  }
+
+  // Legacy form: typetree-plugin://<pluginId>/<relPath>
   let rest = url.slice(prefix.length);
   let cutIndex = -1;
   for (const marker of ['?', '#']) {
@@ -994,13 +1349,6 @@ function parsePluginProtocolUrl(
   return { pluginId, relPath };
 }
 
-function pluginContentType(relativePath: string): string {
-  const lower = relativePath.toLowerCase();
-  if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
-  if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
-  return 'application/javascript; charset=utf-8';
-}
-
 function protocolErrorResponse(status: number, message: string): Response {
   return new Response(message, {
     status,
@@ -1011,7 +1359,7 @@ function protocolErrorResponse(status: number, message: string): Response {
   });
 }
 
-function appAssetContentType(relativePath: string): string {
+export function assetContentType(relativePath: string): string {
   const lower = relativePath.toLowerCase();
   if (lower.endsWith('.html')) return 'text/html; charset=utf-8';
   if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
@@ -1076,7 +1424,7 @@ export function registerAppProtocol(
       return new Response(bytes, {
         status: 200,
         headers: {
-          'content-type': appAssetContentType(relPath),
+          'content-type': assetContentType(relPath),
           'cache-control': 'no-cache',
         },
       });
@@ -1111,7 +1459,7 @@ export function registerPluginProtocol(
       return new Response(bytes, {
         status: 200,
         headers: {
-          'content-type': pluginContentType(parsed.relPath),
+          'content-type': assetContentType(parsed.relPath),
           'cache-control': 'no-store',
         },
       });
@@ -1146,6 +1494,7 @@ export function registerHostIpcHandlers(
       electron.app.getPath?.('userData') ?? join(homedir(), '.typetree'),
     );
   const watchers = new Map<string, WatcherEntry>();
+  const localWatchers = new Map<string, LocalWatcherEntry>();
   const watchedSenders = new WeakSet<ElectronWebContents>();
   const registeredChannels = new Set<string>();
   let disposed = false;
@@ -1163,11 +1512,25 @@ export function registerHostIpcHandlers(
     }
   };
 
+  const disposeLocalWatcher = (entry: LocalWatcherEntry): void => {
+    try {
+      entry.dispose();
+    } catch {
+      // Ignore watcher disposal errors while tearing down IPC state.
+    }
+  };
+
   const removeWatchersForSender = (sender: ElectronWebContents): void => {
     for (const [watchId, entry] of watchers) {
       if (entry.sender === sender) {
         watchers.delete(watchId);
         disposeWatcher(entry);
+      }
+    }
+    for (const [watchId, entry] of localWatchers) {
+      if (entry.sender === sender) {
+        localWatchers.delete(watchId);
+        disposeLocalWatcher(entry);
       }
     }
   };
@@ -1362,6 +1725,220 @@ export function registerHostIpcHandlers(
     return pluginStore.readPluginFile(id, relativePath);
   });
 
+  registerHandler(IPC_CHANNELS.pluginsInstallTarGz, (_event, ...args) => {
+    const manifest = parsePluginManifest(args[0]);
+    const bytes = parseBytes(args[1], 'plugin archive');
+    const options = parsePluginTarGzOptions(args[2]);
+    return pluginStore.installTarGz(manifest, bytes, options);
+  });
+
+  registerHandler(IPC_CHANNELS.pluginsInstallLocalDir, (_event, ...args) => {
+    const dirPath = requireNonEmptyString(args[0], 'dirPath');
+    return pluginStore.installLocalDir(dirPath);
+  });
+
+  registerHandler(IPC_CHANNELS.pluginsLoadState, () =>
+    pluginStore.readState(),
+  );
+
+  registerHandler(IPC_CHANNELS.pluginsSaveState, (_event, ...args) => {
+    const state = args[0];
+    if (typeof state !== 'object' || state === null || Array.isArray(state)) {
+      throw new TypeError('plugin state must be an object');
+    }
+    return pluginStore.writeState(state as Record<string, unknown>);
+  });
+
+  registerHandler(IPC_CHANNELS.pluginsWatchLocal, (event, ...args) => {
+    const pluginId = requireNonEmptyString(args[0], 'pluginId');
+    const dirPath = requireNonEmptyString(args[1], 'dirPath');
+    const sender = event.sender;
+    attachSenderCleanup(sender);
+
+    const watcher: FSWatcher = fsWatch(dirPath, { recursive: false });
+    const watchId = randomUUID();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let pendingPath = '';
+    let closed = false;
+    const flush = (): void => {
+      timer = undefined;
+      if (closed || sender.isDestroyed()) return;
+      const changedPath = pendingPath;
+      pendingPath = '';
+      sender.send(IPC_CHANNELS.pluginsLocalChange, {
+        pluginId,
+        path: changedPath,
+      });
+    };
+    const handleChange = (
+      _eventType: string,
+      filename: string | Buffer | null,
+    ): void => {
+      if (closed) return;
+      pendingPath =
+        typeof filename === 'string'
+          ? filename
+          : filename !== null
+            ? filename.toString('utf8')
+            : '';
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(flush, 150);
+      timer.unref?.();
+    };
+    watcher.on('change', handleChange);
+    watcher.on('error', () => {
+      // Ignore transient watcher errors; the renderer can re-watch if needed.
+    });
+    const dispose = (): void => {
+      if (closed) return;
+      closed = true;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      watcher.removeListener('change', handleChange);
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close failures during teardown.
+      }
+    };
+    localWatchers.set(watchId, { sender, dispose });
+    return watchId;
+  });
+
+  registerHandler(IPC_CHANNELS.pluginsUnwatchLocal, (_event, ...args) => {
+    const watchId = requireNonEmptyString(args[0], 'watchId');
+    const entry = localWatchers.get(watchId);
+    if (entry === undefined) return;
+    localWatchers.delete(watchId);
+    disposeLocalWatcher(entry);
+  });
+
+  registerHandler(IPC_CHANNELS.hostFsRead, (_event, ...args) => {
+    const targetPath = requireNonEmptyString(args[0], 'path');
+    return readFileBytes(targetPath);
+  });
+
+  registerHandler(IPC_CHANNELS.hostFsWrite, async (_event, ...args) => {
+    const targetPath = requireNonEmptyString(args[0], 'path');
+    const data = args[1];
+    if (typeof data === 'string') {
+      await writeFile(targetPath, data, 'utf8');
+      return;
+    }
+    if (data instanceof Uint8Array) {
+      await writeFile(targetPath, data);
+      return;
+    }
+    if (data instanceof ArrayBuffer) {
+      await writeFile(targetPath, new Uint8Array(data));
+      return;
+    }
+    if (ArrayBuffer.isView(data)) {
+      await writeFile(
+        targetPath,
+        new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
+      );
+      return;
+    }
+    throw new TypeError('host fs write data must be a string or Uint8Array');
+  });
+
+  registerHandler(IPC_CHANNELS.hostFsStat, async (_event, ...args) => {
+    const targetPath = requireNonEmptyString(args[0], 'path');
+    try {
+      const info = await stat(targetPath);
+      const result: HostFsStatResult = {
+        exists: true,
+        isFile: info.isFile(),
+        isDirectory: info.isDirectory(),
+        size: info.size,
+        mtimeMs: info.mtimeMs,
+      };
+      return result;
+    } catch (error) {
+      const code = getProtocolErrorCode(error);
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        const missing: HostFsStatResult = {
+          exists: false,
+          isFile: false,
+          isDirectory: false,
+          size: 0,
+          mtimeMs: 0,
+        };
+        return missing;
+      }
+      throw error;
+    }
+  });
+
+  registerHandler(IPC_CHANNELS.hostFsReaddir, async (_event, ...args) => {
+    const targetPath = requireNonEmptyString(args[0], 'path');
+    const entries = await readdir(targetPath, { withFileTypes: true });
+    const result: HostFsDirEntry[] = entries.map((entry) => ({
+      name: entry.name,
+      isFile: entry.isFile(),
+      isDirectory: entry.isDirectory(),
+    }));
+    return result;
+  });
+
+  registerHandler(IPC_CHANNELS.hostFsMkdir, async (_event, ...args) => {
+    const targetPath = requireNonEmptyString(args[0], 'path');
+    const options = parseMkdirOptions(args[1]);
+    if (options === undefined) {
+      await mkdir(targetPath);
+    } else {
+      await mkdir(targetPath, options);
+    }
+  });
+
+  registerHandler(IPC_CHANNELS.hostFsRm, async (_event, ...args) => {
+    const targetPath = requireNonEmptyString(args[0], 'path');
+    const options = parseRmOptions(args[1]);
+    if (options === undefined) {
+      await rm(targetPath);
+    } else {
+      await rm(targetPath, options);
+    }
+  });
+
+  registerHandler(IPC_CHANNELS.hostProcExec, (_event, ...args) => {
+    const command = requireNonEmptyString(args[0], 'command');
+    const options = parseHostProcExecOptions(args[1]);
+    return execHostProcess(command, options);
+  });
+
+  registerHandler(IPC_CHANNELS.hostNetFetch, async (_event, ...args) => {
+    const request = parseHostNetFetchRequest(args[0]);
+    const init: RequestInit = {};
+    const fetchOptions = request.options;
+    if (fetchOptions?.method !== undefined) init.method = fetchOptions.method;
+    if (fetchOptions?.headers !== undefined) {
+      init.headers = { ...fetchOptions.headers };
+    }
+    if (fetchOptions?.body !== undefined) {
+      init.body =
+        typeof fetchOptions.body === 'string'
+          ? fetchOptions.body
+          : Buffer.from(fetchOptions.body);
+    }
+    const response = await globalThis.fetch(request.url, init);
+    const body = new Uint8Array(await response.arrayBuffer());
+    const headers: Record<string, string> = {};
+    response.headers.forEach((value, key) => {
+      headers[key] = value;
+    });
+    const result: HostNetFetchResponse = {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+      bodyBase64: Buffer.from(body).toString('base64'),
+    };
+    return result;
+  });
+
   const disposeProtocol =
     electron.protocol !== undefined
       ? registerPluginProtocol(electron.protocol, pluginStore)
@@ -1382,6 +1959,11 @@ export function registerHostIpcHandlers(
     watchers.clear();
     for (const entry of activeWatchers) {
       disposeWatcher(entry);
+    }
+    const activeLocalWatchers = [...localWatchers.values()];
+    localWatchers.clear();
+    for (const entry of activeLocalWatchers) {
+      disposeLocalWatcher(entry);
     }
   };
 }
@@ -1519,6 +2101,7 @@ export async function bootDesktopApp(): Promise<void> {
         secure: true,
         supportFetchAPI: true,
         corsEnabled: true,
+        stream: true,
       },
     },
   ]);

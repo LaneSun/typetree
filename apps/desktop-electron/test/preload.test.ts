@@ -189,4 +189,218 @@ describe('desktop-electron preload bridge', () => {
       args: [manifest, files, { installSource }],
     });
   });
+
+  it('forwards plugin tar.gz, local directory, and state bridge calls', async () => {
+    const ipc = new FakeIpcRenderer();
+    const bridge = createHostBridge(ipc);
+    const manifest = {
+      id: 'sample-plugin',
+      name: 'Sample',
+      version: '1.0.0',
+      entry: 'index.js',
+    };
+    const archive = new Uint8Array([1, 2, 3]);
+    const tarOptions = {
+      stripComponents: 1,
+      installSource: { type: 'url', url: 'https://example.test/a.tgz' },
+    };
+    ipc.invokeResult = { id: 'sample-plugin' };
+
+    await bridge.plugins?.installTarGz(manifest, archive);
+    expect(ipc.invokeCalls[0]).toEqual({
+      channel: 'typetree:plugins:installTarGz',
+      args: [manifest, archive],
+    });
+    await bridge.plugins?.installTarGz(manifest, archive, tarOptions);
+    expect(ipc.invokeCalls[1]).toEqual({
+      channel: 'typetree:plugins:installTarGz',
+      args: [manifest, archive, tarOptions],
+    });
+
+    await bridge.plugins?.installLocalDir('/tmp/local-plugin');
+    expect(ipc.invokeCalls[2]).toEqual({
+      channel: 'typetree:plugins:installLocalDir',
+      args: ['/tmp/local-plugin'],
+    });
+
+    ipc.invokeResult = { enabled: ['a'] };
+    await expect(bridge.plugins?.loadState()).resolves.toEqual({
+      enabled: ['a'],
+    });
+    expect(ipc.invokeCalls[3]).toEqual({
+      channel: 'typetree:plugins:loadState',
+      args: [],
+    });
+    ipc.invokeResult = null;
+    await expect(bridge.plugins?.loadState()).resolves.toBeNull();
+
+    ipc.invokeResult = undefined;
+    await bridge.plugins?.saveState({ enabled: ['b'] });
+    expect(ipc.invokeCalls[5]).toEqual({
+      channel: 'typetree:plugins:saveState',
+      args: [{ enabled: ['b'] }],
+    });
+  });
+
+  it('watches local plugin folders, filters by plugin id, and unsubscribes', async () => {
+    const ipc = new FakeIpcRenderer();
+    ipc.invokeResult = 'local-watch-1';
+    const bridge = createHostBridge(ipc);
+    const changes: Array<{ readonly pluginId: string; readonly path: string }> =
+      [];
+
+    const dispose = bridge.plugins?.watchLocal(
+      'sample-plugin',
+      '/tmp/local-plugin',
+      (change) => {
+        changes.push(change);
+      },
+    );
+    expect(ipc.invokeCalls[0]).toEqual({
+      channel: 'typetree:plugins:watchLocal',
+      args: ['sample-plugin', '/tmp/local-plugin'],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    ipc.emit('typetree:plugins:localChange', {
+      pluginId: 'sample-plugin',
+      path: 'index.ts',
+    });
+    ipc.emit('typetree:plugins:localChange', {
+      pluginId: 'other-plugin',
+      path: 'ignored.ts',
+    });
+    ipc.emit('typetree:plugins:localChange', 'invalid');
+    expect(changes).toEqual([
+      { pluginId: 'sample-plugin', path: 'index.ts' },
+    ]);
+
+    dispose?.();
+    expect(ipc.listenerCount('typetree:plugins:localChange')).toBe(0);
+    expect(ipc.invokeCalls[1]).toEqual({
+      channel: 'typetree:plugins:unwatchLocal',
+      args: ['local-watch-1'],
+    });
+    ipc.emit('typetree:plugins:localChange', {
+      pluginId: 'sample-plugin',
+      path: 'after-dispose.ts',
+    });
+    expect(changes).toHaveLength(1);
+  });
+
+  it('exposes high-privilege host fs, proc, and net bridges', async () => {
+    const ipc = new FakeIpcRenderer();
+    const bridge = createHostBridge(ipc);
+
+    ipc.invokeResult = new Uint8Array([1, 2, 3]);
+    await expect(bridge.host.fs.readFile('/tmp/a.bin')).resolves.toEqual(
+      new Uint8Array([1, 2, 3]),
+    );
+    expect(ipc.invokeCalls[0]).toEqual({
+      channel: 'typetree:host:fs:read',
+      args: ['/tmp/a.bin'],
+    });
+
+    ipc.invokeResult = undefined;
+    await bridge.host.fs.writeFile('/tmp/a.txt', 'hello');
+    expect(ipc.invokeCalls[1]).toEqual({
+      channel: 'typetree:host:fs:write',
+      args: ['/tmp/a.txt', 'hello'],
+    });
+    await bridge.host.fs.writeFile('/tmp/a.bin', new Uint8Array([4, 5]));
+    expect(ipc.invokeCalls[2]).toEqual({
+      channel: 'typetree:host:fs:write',
+      args: ['/tmp/a.bin', new Uint8Array([4, 5])],
+    });
+
+    ipc.invokeResult = {
+      exists: true,
+      isFile: false,
+      isDirectory: true,
+      size: 0,
+      mtimeMs: 123,
+    };
+    await expect(bridge.host.fs.stat('/tmp')).resolves.toEqual({
+      exists: true,
+      isFile: false,
+      isDirectory: true,
+      size: 0,
+      mtimeMs: 123,
+    });
+    expect(ipc.invokeCalls[3]).toEqual({
+      channel: 'typetree:host:fs:stat',
+      args: ['/tmp'],
+    });
+
+    ipc.invokeResult = [{ name: 'a.txt', isFile: true, isDirectory: false }];
+    await expect(bridge.host.fs.readdir('/tmp')).resolves.toEqual([
+      { name: 'a.txt', isFile: true, isDirectory: false },
+    ]);
+    expect(ipc.invokeCalls[4]).toEqual({
+      channel: 'typetree:host:fs:readdir',
+      args: ['/tmp'],
+    });
+
+    ipc.invokeResult = undefined;
+    await bridge.host.fs.mkdir('/tmp/new', { recursive: true });
+    expect(ipc.invokeCalls[5]).toEqual({
+      channel: 'typetree:host:fs:mkdir',
+      args: ['/tmp/new', { recursive: true }],
+    });
+    await bridge.host.fs.rm('/tmp/new', { recursive: true, force: true });
+    expect(ipc.invokeCalls[6]).toEqual({
+      channel: 'typetree:host:fs:rm',
+      args: ['/tmp/new', { recursive: true, force: true }],
+    });
+
+    ipc.invokeResult = {
+      exitCode: 0,
+      signal: null,
+      stdout: 'out',
+      stderr: 'err',
+    };
+    await expect(
+      bridge.host.proc.exec('echo', { args: ['hi'], timeoutMs: 1000 }),
+    ).resolves.toEqual({
+      exitCode: 0,
+      signal: null,
+      stdout: 'out',
+      stderr: 'err',
+    });
+    expect(ipc.invokeCalls[7]).toEqual({
+      channel: 'typetree:host:proc:exec',
+      args: ['echo', { args: ['hi'], timeoutMs: 1000 }],
+    });
+
+    const bodyJson = JSON.stringify({ ok: true });
+    ipc.invokeResult = {
+      status: 200,
+      statusText: 'OK',
+      headers: { 'content-type': 'application/json' },
+      bodyBase64: Buffer.from(bodyJson, 'utf8').toString('base64'),
+    };
+    const response = await bridge.host.net.fetch('https://example.test', {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+    });
+    expect(ipc.invokeCalls[8]).toEqual({
+      channel: 'typetree:host:net:fetch',
+      args: [
+        {
+          url: 'https://example.test',
+          options: {
+            method: 'GET',
+            headers: { accept: 'application/json' },
+          },
+        },
+      ],
+    });
+    expect(response.status).toBe(200);
+    expect(response.statusText).toBe('OK');
+    expect(response.headers['content-type']).toBe('application/json');
+    expect(new TextDecoder().decode(response.body)).toBe(bodyJson);
+    expect(response.text()).toBe(bodyJson);
+    expect(response.json()).toEqual({ ok: true });
+  });
 });

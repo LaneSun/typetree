@@ -41,6 +41,7 @@ import {
   I18nRegistryKey,
   KeymapFacet,
   LensFacet,
+  PluginHostKey,
   SchemaFacet,
   TableExporterFacet,
   TransformFacet,
@@ -10885,6 +10886,17 @@ export function createJsonWorkbenchState(
   kernelCtx.provideService(ThemeServiceKey, theme);
   kernelCtx.provideService(UiShellServiceKey, ui);
   kernelCtx.provideService(WorkbenchServiceKey, workbenchService);
+  kernelCtx.provideService(PluginHostKey, {
+    runtime: platformHost.isDesktop ? 'desktop' : 'web',
+    platform: platformHost.platform,
+    ...(platformHost.host?.fs !== undefined ? { fs: platformHost.host.fs } : {}),
+    ...(platformHost.host?.proc !== undefined
+      ? { proc: platformHost.host.proc }
+      : {}),
+    ...(platformHost.host?.net !== undefined
+      ? { net: platformHost.host.net }
+      : {}),
+  });
 
   switchDocStoreService(emptyDocStore);
 
@@ -10917,8 +10929,49 @@ export function createJsonWorkbenchState(
   const pluginManager = new PluginManager({
     context: kernelCtx,
     adapter: pluginAdapter,
+    runtime: platformHost.isDesktop ? 'desktop' : 'web',
   });
   kernelCtx.provideService(PluginManagerKey, pluginManager);
+
+  const localPluginWatchers = new Map<
+    string,
+    { readonly path: string; readonly dispose: () => void }
+  >();
+  const stopLocalPluginWatchSync = effect(() => {
+    const watchLocal = platformHost.plugins?.watchLocal;
+    if (!platformHost.isDesktop || typeof watchLocal !== 'function') return;
+    const records = pluginManager.plugins();
+    const desired = new Map<string, string>();
+    for (const rec of records) {
+      if (rec.enabled && rec.source.kind === 'local') {
+        desired.set(rec.id, rec.source.path);
+      }
+    }
+    for (const [id, active] of [...localPluginWatchers.entries()]) {
+      if (desired.get(id) !== active.path) {
+        localPluginWatchers.delete(id);
+        try {
+          active.dispose();
+        } catch {
+          // Ignore watcher teardown failures.
+        }
+      }
+    }
+    for (const [id, dirPath] of desired) {
+      if (localPluginWatchers.has(id)) continue;
+      try {
+        const disposeWatch = watchLocal(id, dirPath, () => {
+          if (disposed) return;
+          void pluginManager
+            .install({ kind: 'local', path: dirPath })
+            .catch(() => {});
+        });
+        localPluginWatchers.set(id, { path: dirPath, dispose: disposeWatch });
+      } catch {
+        // Ignore watch registration failures on unavailable paths.
+      }
+    }
+  });
 
   const builtinViewBindings = new Map<string, BuiltinViewBinding>();
   const builtinContainerBadges = new Map<
@@ -12273,6 +12326,15 @@ export function createJsonWorkbenchState(
       stopLayoutPersist();
       stopThemeSettingsSync();
       stopPluginLogSync();
+      stopLocalPluginWatchSync();
+      for (const active of localPluginWatchers.values()) {
+        try {
+          active.dispose();
+        } catch {
+          // Ignore watcher teardown failures.
+        }
+      }
+      localPluginWatchers.clear();
       stopCatalogSync();
       disposeOpenFilesListener();
       disposeMenuCommandListener();

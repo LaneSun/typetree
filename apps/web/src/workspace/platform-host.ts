@@ -5,6 +5,11 @@ import type {
   OpenDialogOptions,
   SaveDialogOptions,
 } from '@typetree/node-host/ipc-protocol';
+import type {
+  PluginHostFs,
+  PluginHostNet,
+  PluginHostProc,
+} from '@typetree/plugin-sdk';
 
 export interface PlatformFileFingerprint {
   readonly size: number;
@@ -29,6 +34,17 @@ export type PlatformSaveDialogOptions = SaveDialogOptions;
 
 export type PlatformWindowState = HostWindowState;
 
+export interface PlatformNativeHostCapabilities {
+  readonly fs?: PluginHostFs;
+  readonly proc?: PluginHostProc;
+  readonly net?: PluginHostNet;
+}
+
+export interface PlatformLocalPluginChangeEvent {
+  readonly pluginId: string;
+  readonly path: string;
+}
+
 export interface PlatformHostPluginsBridge {
   list(): Promise<readonly unknown[]>;
   install(
@@ -38,6 +54,22 @@ export interface PlatformHostPluginsBridge {
   ): Promise<unknown>;
   remove(id: string): Promise<boolean>;
   readFile(id: string, relativePath: string): Promise<Uint8Array>;
+  installTarGz?(
+    manifest: Record<string, unknown>,
+    tgzBytes: Uint8Array,
+    options?: {
+      readonly stripComponents?: number;
+      readonly installSource?: Record<string, unknown>;
+    },
+  ): Promise<unknown>;
+  installLocalDir?(dirPath: string): Promise<unknown>;
+  loadState?(): Promise<Record<string, unknown> | null>;
+  saveState?(state: Record<string, unknown>): Promise<void>;
+  watchLocal?(
+    pluginId: string,
+    dirPath: string,
+    onChange: (ev: PlatformLocalPluginChangeEvent) => void,
+  ): () => void;
 }
 
 export interface PlatformHost {
@@ -78,6 +110,7 @@ export interface PlatformHost {
     onMenuCommand(callback: (commandId: string) => void): () => void;
   };
   readonly plugins?: PlatformHostPluginsBridge;
+  readonly host?: PlatformNativeHostCapabilities;
 }
 
 interface RawFingerprintLike {
@@ -133,7 +166,24 @@ interface RawHostBridge {
     ): Promise<unknown>;
     remove(id: string): Promise<boolean>;
     readFile(id: string, relativePath: string): Promise<Uint8Array>;
+    installTarGz?(
+      manifest: Record<string, unknown>,
+      tgzBytes: Uint8Array,
+      options?: {
+        readonly stripComponents?: number;
+        readonly installSource?: Record<string, unknown>;
+      },
+    ): Promise<unknown>;
+    installLocalDir?(dirPath: string): Promise<unknown>;
+    loadState?(): Promise<Record<string, unknown> | null>;
+    saveState?(state: Record<string, unknown>): Promise<void>;
+    watchLocal?(
+      pluginId: string,
+      dirPath: string,
+      onChange: (ev: PlatformLocalPluginChangeEvent) => void,
+    ): () => void;
   };
+  readonly host?: unknown;
   readonly platform?: unknown;
 }
 
@@ -196,6 +246,29 @@ function normalizeWatchEvent(value: unknown): PlatformWatchEvent {
   };
 }
 
+function normalizeNativeHostCapabilities(
+  value: unknown,
+): PlatformNativeHostCapabilities | undefined {
+  if (!isObjectRecord(value)) return undefined;
+  const fs = isObjectRecord(value['fs'])
+    ? (value['fs'] as unknown as PluginHostFs)
+    : undefined;
+  const proc = isObjectRecord(value['proc'])
+    ? (value['proc'] as unknown as PluginHostProc)
+    : undefined;
+  const net = isObjectRecord(value['net'])
+    ? (value['net'] as unknown as PluginHostNet)
+    : undefined;
+  if (fs === undefined && proc === undefined && net === undefined) {
+    return undefined;
+  }
+  return {
+    ...(fs !== undefined ? { fs } : {}),
+    ...(proc !== undefined ? { proc } : {}),
+    ...(net !== undefined ? { net } : {}),
+  };
+}
+
 function normalizeWindowState(value: unknown): PlatformWindowState {
   if (!isObjectRecord(value)) {
     return { isMaximized: false, isFocused: true, isFullScreen: false };
@@ -244,17 +317,66 @@ export function createElectronPlatformHost(rawHost: unknown): PlatformHost {
     throw new TypeError('Invalid TypeTree host bridge');
   }
 
-  const plugins: PlatformHostPluginsBridge | undefined =
-    isObjectRecord(raw.plugins)
-      ? {
-          list: () => raw.plugins!.list(),
-          install: (manifest, files, options) =>
-            raw.plugins!.install(manifest, files, options),
-          remove: (id) => raw.plugins!.remove(id),
-          readFile: (id, relativePath) =>
-            raw.plugins!.readFile(id, relativePath),
-        }
-      : undefined;
+  const rawPlugins = raw.plugins;
+  const plugins: PlatformHostPluginsBridge | undefined = isObjectRecord(
+    rawPlugins,
+  )
+    ? {
+        list: () => rawPlugins.list(),
+        install: (manifest, files, options) =>
+          rawPlugins.install(manifest, files, options),
+        remove: (id) => rawPlugins.remove(id),
+        readFile: (id, relativePath) =>
+          rawPlugins.readFile(id, relativePath),
+        ...(typeof rawPlugins.installTarGz === 'function'
+          ? {
+              installTarGz: (
+                manifest: Record<string, unknown>,
+                tgzBytes: Uint8Array,
+                options?: {
+                  readonly stripComponents?: number;
+                  readonly installSource?: Record<string, unknown>;
+                },
+              ) =>
+                rawPlugins.installTarGz!(manifest, tgzBytes, options),
+            }
+          : {}),
+        ...(typeof rawPlugins.installLocalDir === 'function'
+          ? {
+              installLocalDir: (dirPath: string) =>
+                rawPlugins.installLocalDir!(dirPath),
+            }
+          : {}),
+        ...(typeof rawPlugins.loadState === 'function'
+          ? {
+              loadState: async (): Promise<Record<
+                string,
+                unknown
+              > | null> => {
+                const state = await rawPlugins.loadState!();
+                return isObjectRecord(state) ? state : null;
+              },
+            }
+          : {}),
+        ...(typeof rawPlugins.saveState === 'function'
+          ? {
+              saveState: (state: Record<string, unknown>) =>
+                rawPlugins.saveState!(state),
+            }
+          : {}),
+        ...(typeof rawPlugins.watchLocal === 'function'
+          ? {
+              watchLocal: (
+                pluginId: string,
+                dirPath: string,
+                onChange: (ev: PlatformLocalPluginChangeEvent) => void,
+              ) => rawPlugins.watchLocal!(pluginId, dirPath, onChange),
+            }
+          : {}),
+      }
+    : undefined;
+
+  const host = normalizeNativeHostCapabilities(raw.host);
 
   const platform =
     typeof raw.platform === 'string' && raw.platform.length > 0
@@ -374,6 +496,7 @@ export function createElectronPlatformHost(rawHost: unknown): PlatformHost {
           : () => undefined,
     },
     ...(plugins !== undefined ? { plugins } : {}),
+    ...(host !== undefined ? { host } : {}),
   };
 }
 

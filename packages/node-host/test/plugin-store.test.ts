@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import {
+  mkdir,
   mkdtemp,
   readdir,
   readFile,
@@ -726,5 +727,220 @@ describe('installTarGz', () => {
         stripComponents: -1,
       }),
     ).rejects.toThrow();
+  });
+});
+
+describe('registry state and local directory installs', () => {
+  it('persists registry state across install/update/remove and preserves plugins across writeState', async () => {
+    const rootDir = await makeTempDir();
+    const store = createLocalPluginStore(rootDir);
+
+    expect(await store.readState()).toBeNull();
+    const initialState = {
+      schema: 1,
+      enabled: ['plugin-a'],
+      preferences: { nested: true },
+    };
+    await store.writeState(initialState);
+    expect(await store.readState()).toEqual(initialState);
+
+    await store.installFiles(makeManifest('state-plugin'), {
+      'index.js': 'export default 1;',
+    });
+    expect(await store.readState()).toEqual(initialState);
+
+    const updatedState = { schema: 1, enabled: ['plugin-a', 'state-plugin'] };
+    await store.writeState(updatedState);
+    expect((await store.list()).map((entry) => entry.id)).toEqual([
+      'state-plugin',
+    ]);
+    expect(await store.readState()).toEqual(updatedState);
+
+    await store.installFiles(
+      makeManifest('state-plugin', { version: '2.0.0' }),
+      { 'index.js': 'export default 2;' },
+    );
+    expect(await store.readState()).toEqual(updatedState);
+
+    expect(await store.remove('state-plugin')).toBe(true);
+    expect(await store.readState()).toEqual(updatedState);
+
+    const registry = JSON.parse(
+      await readFile(join(rootDir, 'plugins', 'registry.json'), 'utf8'),
+    ) as { state?: Record<string, unknown>; plugins: unknown[] };
+    expect(registry.state).toEqual(updatedState);
+    expect(registry.plugins).toEqual([]);
+  });
+
+  it('bundles a local TypeScript directory with relative imports while preserving assets', async () => {
+    const rootDir = await makeTempDir();
+    const pluginDir = join(rootDir, 'local-source');
+    await mkdir(join(pluginDir, 'src'), { recursive: true });
+    await mkdir(join(pluginDir, 'assets'), { recursive: true });
+    await writeFile(
+      join(pluginDir, 'typetree-plugin.json'),
+      JSON.stringify({
+        id: '@scope/local-plugin',
+        name: 'Local Plugin',
+        version: '1.2.3',
+        description: 'local dev plugin',
+        entry: './src/index.ts',
+        runtime: 'browser',
+        contributes: { commands: ['local.hello'] },
+      }),
+      'utf8',
+    );
+    await writeFile(
+      join(pluginDir, 'src', 'helper.ts'),
+      'export const answer: number = 42;\n',
+      'utf8',
+    );
+    await writeFile(
+      join(pluginDir, 'src', 'index.ts'),
+      [
+        "import { answer } from './helper.js';",
+        "import { defineExtension } from '@typetree/plugin-sdk';",
+        'export default defineExtension({',
+        "  id: 'local-plugin',",
+        '  activate(api) {',
+        '    return answer;',
+        '  },',
+        '});',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await writeFile(
+      join(pluginDir, 'assets', 'data.bin'),
+      new Uint8Array([1, 2, 3]),
+    );
+    await writeFile(join(pluginDir, 'styles.css'), 'body {}', 'utf8');
+    await writeFile(
+      join(pluginDir, 'plugin.wasm'),
+      new Uint8Array([0, 97, 115, 109]),
+    );
+
+    const storeRoot = join(rootDir, 'store');
+    const store = createLocalPluginStore(storeRoot);
+    const entry = await store.installLocalDir(pluginDir);
+
+    expect(entry.id).toBe('@scope/local-plugin');
+    expect(entry.manifest.entry).toBe('index.js');
+    expect(entry.manifest.name).toBe('Local Plugin');
+    expect(entry.manifest.version).toBe('1.2.3');
+    expect(entry.manifest.description).toBe('local dev plugin');
+    expect(entry.manifest.runtime).toBe('browser');
+    expect(entry.manifest.contributes).toEqual({
+      commands: ['local.hello'],
+    });
+    expect(entry.installSource).toEqual({
+      type: 'local',
+      path: resolve(pluginDir),
+    });
+
+    const bundled = new TextDecoder().decode(
+      await store.readPluginFile('@scope/local-plugin', 'index.js'),
+    );
+    expect(bundled).toContain('@typetree/plugin-sdk');
+    expect(bundled).toContain('42');
+    expect(bundled).not.toContain("from './helper");
+    expect(
+      new TextDecoder().decode(
+        await store.readPluginFile('@scope/local-plugin', 'styles.css'),
+      ),
+    ).toBe('body {}');
+    expectBytesEqual(
+      await store.readPluginFile('@scope/local-plugin', 'assets/data.bin'),
+      new Uint8Array([1, 2, 3]),
+    );
+    expectBytesEqual(
+      await store.readPluginFile('@scope/local-plugin', 'plugin.wasm'),
+      new Uint8Array([0, 97, 115, 109]),
+    );
+    await expect(
+      store.readPluginFile('@scope/local-plugin', 'src/index.ts'),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await listStagingLeftovers(join(storeRoot, 'plugins'))).toEqual([]);
+  });
+
+  it('falls back to copying files when local bundling fails and reads package.json manifests', async () => {
+    const rootDir = await makeTempDir();
+    const pluginDir = join(rootDir, 'pkg-fallback');
+    await mkdir(pluginDir, { recursive: true });
+    await writeFile(
+      join(pluginDir, 'package.json'),
+      JSON.stringify({
+        name: 'pkg-fallback',
+        version: '2.0.0',
+        main: 'index.js',
+      }),
+      'utf8',
+    );
+    await writeFile(
+      join(pluginDir, 'index.js'),
+      "import './missing.js';\nexport default 1;\n",
+      'utf8',
+    );
+    await writeFile(join(pluginDir, 'extra.js'), 'export const extra = 1;\n', 'utf8');
+
+    const store = createLocalPluginStore(join(rootDir, 'store'));
+    const entry = await store.installLocalDir(pluginDir);
+    expect(entry.id).toBe('pkg-fallback');
+    expect(entry.manifest.name).toBe('pkg-fallback');
+    expect(entry.manifest.version).toBe('2.0.0');
+    expect(entry.manifest.entry).toBe('index.js');
+    expect(
+      new TextDecoder().decode(
+        await store.readPluginFile('pkg-fallback', 'index.js'),
+      ),
+    ).toContain("import './missing.js'");
+    expect(
+      new TextDecoder().decode(
+        await store.readPluginFile('pkg-fallback', 'extra.js'),
+      ),
+    ).toBe('export const extra = 1;\n');
+  });
+
+  it('bundles multi-module tarball plugins into a self-contained index.js while keeping assets', async () => {
+    const rootDir = await makeTempDir();
+    const store = createLocalPluginStore(rootDir);
+    const tar = buildStandardTar([
+      {
+        path: 'package/typetree-plugin.json',
+        content: JSON.stringify({
+          id: 'multi-tar',
+          name: 'Multi',
+          version: '1.0.0',
+          entry: 'index.js',
+        }),
+      },
+      {
+        path: 'package/index.js',
+        content:
+          "import { helper } from './helper.js';\nexport const value = helper();\n",
+      },
+      {
+        path: 'package/helper.js',
+        content: "export function helper() { return 'bundled-helper'; }\n",
+      },
+      {
+        path: 'package/asset.wasm',
+        content: new Uint8Array([0, 97, 115, 109]),
+      },
+    ]);
+    const entry = await store.installTarGz(
+      makeManifest('multi-tar'),
+      gzipSync(tar),
+    );
+    expect(entry.manifest.entry).toBe('index.js');
+    const code = new TextDecoder().decode(
+      await store.readPluginFile('multi-tar', 'index.js'),
+    );
+    expect(code).toContain('bundled-helper');
+    expect(code).not.toContain("from './helper");
+    expectBytesEqual(
+      await store.readPluginFile('multi-tar', 'asset.wasm'),
+      new Uint8Array([0, 97, 115, 109]),
+    );
   });
 });

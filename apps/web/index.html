@@ -10,6 +10,7 @@
     />
     <link rel="icon" type="image/svg+xml" href="./icon.svg" />
     <title>TypeTree</title>
+    <!-- typetree:importmap:start -->
     <script type="importmap">
       {
         "imports": {
@@ -17,10 +18,12 @@
           "@typetree/core": "./sdk-bridge/core.js",
           "@typetree/plugin-sdk": "./sdk-bridge/plugin-sdk.js",
           "@typetree/ui-shell": "./sdk-bridge/ui-shell.js",
-          "@typetree/ui-shell/controls": "./sdk-bridge/ui-shell.js"
+          "@typetree/ui-shell/controls": "./sdk-bridge/ui-shell-controls.js",
+          "@typetree/layout-renderer": "./sdk-bridge/layout-renderer.js"
         }
       }
     </script>
+    <!-- typetree:importmap:end -->
     <link rel="stylesheet" href="./fonts/jetbrains-mono/font.css" />
     <style>
       html,

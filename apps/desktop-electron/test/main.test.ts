@@ -1,17 +1,32 @@
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { createLocalPluginStore } from '@typetree/node-host';
+import type {
+  HostFsDirEntry,
+  HostFsStatResult,
+  HostNetFetchResponse,
+  HostProcExecResult,
+  LocalPluginStore,
+} from '@typetree/node-host';
 import type {
   ElectronBrowserWindow,
   ElectronIpcMain,
   ElectronIpcMainHandler,
   ElectronMainRuntime,
+  ElectronProtocol,
   ElectronWebContents,
 } from '../src/main.js';
 import {
+  assetContentType,
   attachDesktopWindowLifecycle,
   createApplicationMenuTemplate,
   createMainWindow,
   extractCliFilePaths,
   registerHostIpcHandlers,
+  registerPluginProtocol,
   sanitizeWindowState,
 } from '../src/main.js';
 
@@ -186,6 +201,41 @@ function createFakeElectron() {
     ipcMain,
     electron: { ipcMain } as unknown as ElectronMainRuntime,
   };
+}
+
+function createFakePluginStore(
+  overrides: Partial<LocalPluginStore> = {},
+): LocalPluginStore {
+  return {
+    rootDir: '/tmp/plugins',
+    list: vi.fn(async () => []),
+    get: vi.fn(async () => null),
+    getPluginDir: vi.fn((id: string) => `/tmp/plugins/${encodeURIComponent(id)}`),
+    getPluginEntryPath: vi.fn(
+      (_id: string, entry: string) => `/tmp/plugins/${entry}`,
+    ),
+    readPluginFile: vi.fn(async () => new Uint8Array()),
+    installFiles: vi.fn(),
+    installTarGz: vi.fn(),
+    installLocalDir: vi.fn(),
+    readState: vi.fn(async () => null),
+    writeState: vi.fn(async () => {}),
+    remove: vi.fn(async () => true),
+    ...overrides,
+  } as unknown as LocalPluginStore;
+}
+
+async function waitFor(
+  predicate: () => boolean,
+  timeoutMs = 2000,
+): Promise<void> {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error('Timed out waiting for condition');
+    }
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
+  }
 }
 
 const DISPLAYS = [{ bounds: { x: 0, y: 0, width: 1920, height: 1080 } }];
@@ -475,17 +525,9 @@ describe('main process menu and plugin IPC', () => {
   it('forwards plugin install options to the plugin store', async () => {
     const { electron, ipcMain } = createFakeElectron();
     const installFiles = vi.fn(async () => ({ id: 'sample-plugin' }));
-    const pluginStore = {
-      rootDir: '/tmp/plugins',
-      list: vi.fn(async () => []),
-      get: vi.fn(async () => null),
-      getPluginDir: vi.fn(() => '/tmp/plugins/sample'),
-      getPluginEntryPath: vi.fn(() => '/tmp/plugins/sample/index.js'),
-      readPluginFile: vi.fn(async () => new Uint8Array()),
-      installFiles,
-      installTarGz: vi.fn(),
-      remove: vi.fn(async () => true),
-    };
+    const pluginStore = createFakePluginStore({
+      installFiles: installFiles as unknown as LocalPluginStore['installFiles'],
+    });
     const runtime = {
       ...electron,
       app: { getPath: () => '/tmp/user-data' },
@@ -517,5 +559,326 @@ describe('main process menu and plugin IPC', () => {
     expect(installFiles.mock.calls[0]?.[2]).toEqual({ installSource });
 
     dispose();
+  });
+});
+
+describe('plugin protocol and high-privilege host IPC', () => {
+  it('serves canonical local plugin URLs with scoped ids, legacy URLs, and unified MIME types', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'typetree-protocol-'));
+    try {
+      const store = createLocalPluginStore(rootDir);
+      await store.installFiles(
+        {
+          id: '@scope/demo',
+          name: 'Demo',
+          version: '1.0.0',
+          entry: 'index.js',
+        },
+        {
+          'index.js': 'export default {};',
+          'plugin.wasm': new Uint8Array([0, 97, 115, 109]),
+        },
+      );
+      const handlers = new Map<
+        string,
+        (request: { readonly url: string }) => Response | Promise<Response>
+      >();
+      const protocol = {
+        handle(
+          scheme: string,
+          handler: (request: {
+            readonly url: string;
+          }) => Response | Promise<Response>,
+        ): void {
+          handlers.set(scheme, handler);
+        },
+        unhandle(scheme: string): void {
+          handlers.delete(scheme);
+        },
+      };
+      const dispose = registerPluginProtocol(
+        protocol as unknown as ElectronProtocol,
+        store,
+      );
+      const handler = handlers.get('typetree-plugin');
+      expect(handler).toBeDefined();
+
+      const canonical = await handler!({
+        url: 'typetree-plugin://local/%40scope%2Fdemo/index.js',
+      });
+      expect(canonical.status).toBe(200);
+      expect(canonical.headers.get('content-type')).toBe(
+        'application/javascript; charset=utf-8',
+      );
+      expect(await canonical.text()).toBe('export default {};');
+
+      const wasm = await handler!({
+        url: 'typetree-plugin://local/%40scope%2Fdemo/plugin.wasm',
+      });
+      expect(wasm.status).toBe(200);
+      expect(wasm.headers.get('content-type')).toBe('application/wasm');
+
+      const legacy = await handler!({
+        url: 'typetree-plugin://@scope/demo/index.js',
+      });
+      expect(legacy.status).toBe(200);
+      expect(await legacy.text()).toBe('export default {};');
+
+      expect(assetContentType('nested/file.WASM')).toBe('application/wasm');
+      expect(assetContentType('unknown.bin')).toBe(
+        'application/octet-stream',
+      );
+
+      dispose();
+      expect(handlers.size).toBe(0);
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('forwards new plugin install, state, and local directory IPC channels', async () => {
+    const { electron, ipcMain } = createFakeElectron();
+    const installTarGz = vi.fn(async () => ({ id: 'tar-plugin' }));
+    const installLocalDir = vi.fn(async () => ({ id: 'local-plugin' }));
+    const readState = vi.fn(async () => ({ enabled: ['a'] }));
+    const writeState = vi.fn(async () => {});
+    const pluginStore = createFakePluginStore({
+      installTarGz: installTarGz as unknown as LocalPluginStore['installTarGz'],
+      installLocalDir:
+        installLocalDir as unknown as LocalPluginStore['installLocalDir'],
+      readState: readState as unknown as LocalPluginStore['readState'],
+      writeState: writeState as unknown as LocalPluginStore['writeState'],
+    });
+    const runtime = {
+      ...electron,
+      app: { getPath: () => '/tmp/user-data' },
+      BrowserWindow: { fromWebContents: () => null },
+      dialog: {},
+      shell: {},
+    } as unknown as ElectronMainRuntime;
+    const dispose = registerHostIpcHandlers(runtime, { pluginStore });
+    const sender = new FakeWebContents();
+    const manifest = {
+      id: 'tar-plugin',
+      name: 'Tar',
+      version: '1.0.0',
+      entry: 'index.js',
+    };
+    const archive = new Uint8Array([1, 2, 3]);
+    const options = {
+      stripComponents: 1,
+      installSource: { type: 'url', url: 'https://example.test/a.tgz' },
+    };
+
+    await ipcMain.invoke(
+      'typetree:plugins:installTarGz',
+      sender,
+      manifest,
+      archive,
+      options,
+    );
+    expect(installTarGz).toHaveBeenCalledWith(manifest, archive, options);
+
+    await ipcMain.invoke(
+      'typetree:plugins:installLocalDir',
+      sender,
+      '/tmp/local-plugin',
+    );
+    expect(installLocalDir).toHaveBeenCalledWith('/tmp/local-plugin');
+
+    const state = await ipcMain.invoke(
+      'typetree:plugins:loadState',
+      sender,
+    );
+    expect(state).toEqual({ enabled: ['a'] });
+
+    await ipcMain.invoke('typetree:plugins:saveState', sender, {
+      enabled: ['b'],
+    });
+    expect(writeState).toHaveBeenCalledWith({ enabled: ['b'] });
+
+    dispose();
+  });
+
+  it('watches local plugin directories with debounced change events and cleanup', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'typetree-watch-'));
+    try {
+      const { electron, ipcMain } = createFakeElectron();
+      const runtime = {
+        ...electron,
+        app: { getPath: () => '/tmp/user-data' },
+        BrowserWindow: { fromWebContents: () => null },
+        dialog: {},
+        shell: {},
+      } as unknown as ElectronMainRuntime;
+      const dispose = registerHostIpcHandlers(runtime, {
+        pluginStore: createFakePluginStore(),
+      });
+      const sender = new FakeWebContents();
+      const watchId = ipcMain.invoke(
+        'typetree:plugins:watchLocal',
+        sender,
+        'watch-plugin',
+        rootDir,
+      );
+      expect(typeof watchId).toBe('string');
+
+      await writeFile(join(rootDir, 'changed.ts'), 'export const x = 1;', 'utf8');
+      await waitFor(() =>
+        sender.sent.some(
+          (entry) => entry.channel === 'typetree:plugins:localChange',
+        ),
+      );
+      const change = sender.sent.find(
+        (entry) => entry.channel === 'typetree:plugins:localChange',
+      );
+      expect(change?.args[0]).toEqual({
+        pluginId: 'watch-plugin',
+        path: 'changed.ts',
+      });
+
+      ipcMain.invoke('typetree:plugins:unwatchLocal', sender, watchId);
+      dispose();
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('exposes unrestricted host fs, proc, and net IPC handlers', async () => {
+    const rootDir = await mkdtemp(join(tmpdir(), 'typetree-host-'));
+    try {
+      const { electron, ipcMain } = createFakeElectron();
+      const runtime = {
+        ...electron,
+        app: { getPath: () => '/tmp/user-data' },
+        BrowserWindow: { fromWebContents: () => null },
+        dialog: {},
+        shell: {},
+      } as unknown as ElectronMainRuntime;
+      const dispose = registerHostIpcHandlers(runtime, {
+        pluginStore: createFakePluginStore(),
+      });
+      const sender = new FakeWebContents();
+
+      const nestedDir = join(rootDir, 'a', 'b');
+      await ipcMain.invoke('typetree:host:fs:mkdir', sender, nestedDir, {
+        recursive: true,
+      });
+      const filePath = join(nestedDir, 'hello.txt');
+      await ipcMain.invoke(
+        'typetree:host:fs:write',
+        sender,
+        filePath,
+        'hello world',
+      );
+      const readBytes = (await ipcMain.invoke(
+        'typetree:host:fs:read',
+        sender,
+        filePath,
+      )) as Uint8Array;
+      expect(new TextDecoder().decode(readBytes)).toBe('hello world');
+
+      const statResult = (await ipcMain.invoke(
+        'typetree:host:fs:stat',
+        sender,
+        filePath,
+      )) as HostFsStatResult;
+      expect(statResult).toMatchObject({
+        exists: true,
+        isFile: true,
+        isDirectory: false,
+        size: 11,
+      });
+      const missing = (await ipcMain.invoke(
+        'typetree:host:fs:stat',
+        sender,
+        join(rootDir, 'missing'),
+      )) as HostFsStatResult;
+      expect(missing.exists).toBe(false);
+
+      const entries = (await ipcMain.invoke(
+        'typetree:host:fs:readdir',
+        sender,
+        nestedDir,
+      )) as HostFsDirEntry[];
+      expect(entries).toEqual([
+        { name: 'hello.txt', isFile: true, isDirectory: false },
+      ]);
+
+      await ipcMain.invoke('typetree:host:fs:rm', sender, nestedDir, {
+        recursive: true,
+        force: true,
+      });
+      expect(existsSync(nestedDir)).toBe(false);
+
+      const procResult = (await ipcMain.invoke(
+        'typetree:host:proc:exec',
+        sender,
+        process.execPath,
+        {
+          args: [
+            '-e',
+            'process.stdout.write("out"); process.stderr.write("err"); process.exit(3);',
+          ],
+        },
+      )) as HostProcExecResult;
+      expect(procResult).toEqual({
+        exitCode: 3,
+        signal: null,
+        stdout: 'out',
+        stderr: 'err',
+      });
+
+      const stdinResult = (await ipcMain.invoke(
+        'typetree:host:proc:exec',
+        sender,
+        process.execPath,
+        {
+          args: ['-e', 'process.stdin.pipe(process.stdout);'],
+          stdin: 'ping',
+        },
+      )) as HostProcExecResult;
+      expect(stdinResult.exitCode).toBe(0);
+      expect(stdinResult.stdout).toBe('ping');
+
+      const fetchMock = vi.fn(
+        async () =>
+          new Response('hello', {
+            status: 201,
+            statusText: 'Created',
+            headers: { 'x-test': 'yes' },
+          }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      try {
+        const netResult = (await ipcMain.invoke(
+          'typetree:host:net:fetch',
+          sender,
+          {
+            url: 'https://example.test/data',
+            options: {
+              method: 'POST',
+              headers: { 'x-req': '1' },
+              body: 'payload',
+            },
+          },
+        )) as HostNetFetchResponse;
+        expect(netResult.status).toBe(201);
+        expect(netResult.statusText).toBe('Created');
+        expect(netResult.headers['x-test']).toBe('yes');
+        expect(
+          new TextDecoder().decode(
+            Buffer.from(netResult.bodyBase64, 'base64'),
+          ),
+        ).toBe('hello');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
+      dispose();
+    } finally {
+      await rm(rootDir, { recursive: true, force: true });
+    }
   });
 });

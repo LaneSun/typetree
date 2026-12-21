@@ -1,5 +1,7 @@
 import type { ExtensionCapabilities } from '@typetree/plugin-sdk';
 
+export type PluginRuntimeTarget = 'universal' | 'desktop';
+
 export type PluginSourceSpec =
   | {
       readonly kind: 'index';
@@ -23,6 +25,10 @@ export type PluginSourceSpec =
   | {
       readonly kind: 'url';
       readonly url: string;
+    }
+  | {
+      readonly kind: 'local';
+      readonly path: string;
     }
   | {
       readonly kind: 'inline';
@@ -55,6 +61,7 @@ export interface PluginManifest {
   readonly tags?: readonly string[];
   readonly contributes?: PluginContributesSummary;
   readonly icon?: string;
+  readonly runtime?: PluginRuntimeTarget;
 }
 
 export interface PluginIndexEntry extends PluginManifest {
@@ -305,6 +312,17 @@ function validateManifestRecord(raw: unknown, label: string): PluginManifest {
     }
   }
 
+  let runtime: PluginRuntimeTarget | undefined;
+  if (hasOwn(record, 'runtime')) {
+    const runtimeValue = record['runtime'];
+    if (runtimeValue !== undefined) {
+      if (runtimeValue !== 'universal' && runtimeValue !== 'desktop') {
+        invalid(`${label}.runtime must be "universal" or "desktop".`);
+      }
+      runtime = runtimeValue;
+    }
+  }
+
   return {
     id,
     name,
@@ -318,6 +336,7 @@ function validateManifestRecord(raw: unknown, label: string): PluginManifest {
     ...(tags !== undefined ? { tags } : {}),
     ...(contributes !== undefined ? { contributes } : {}),
     ...(icon !== undefined ? { icon } : {}),
+    ...(runtime !== undefined ? { runtime } : {}),
   };
 }
 
@@ -430,6 +449,16 @@ function validateSourceRecord(raw: unknown, label: string): PluginSourceSpec {
       const url = requireTrimmedString(readOwn(record, 'url'), `${label}.url`);
       return { kind: 'url', url };
     }
+    case 'local': {
+      const path = requireTrimmedString(
+        readOwn(record, 'path'),
+        `${label}.path`,
+      );
+      if (path.includes('\0')) {
+        invalid(`${label}.path contains invalid characters.`);
+      }
+      return { kind: 'local', path };
+    }
     case 'inline': {
       const id = requireTrimmedString(readOwn(record, 'id'), `${label}.id`);
       if (
@@ -453,7 +482,9 @@ function validateSourceRecord(raw: unknown, label: string): PluginSourceSpec {
       };
     }
     default:
-      invalid(`${label}.kind must be one of "index", "npm", "github", "url", or "inline".`);
+      invalid(
+        `${label}.kind must be one of "index", "npm", "github", "url", "local", or "inline".`,
+      );
   }
 }
 

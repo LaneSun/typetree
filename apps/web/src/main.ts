@@ -5,6 +5,7 @@ import * as core from '@typetree/core';
 import * as pluginSdk from '@typetree/plugin-sdk';
 import * as uiShell from '@typetree/ui-shell';
 import * as uiShellControls from '@typetree/ui-shell/controls';
+import * as layoutRenderer from '@typetree/layout-renderer';
 import { createThemeService, registerAllElements } from '@typetree/ui-shell';
 import { installTypeTreeRuntimeBridge } from '@typetree/plugin-manager';
 import { loadWorkbenchSettings } from './workspace/settings.js';
@@ -24,6 +25,7 @@ installTypeTreeRuntimeBridge({
   pluginSdk,
   uiShell: { ...uiShellControls, ...uiShell },
   uiShellControls,
+  layoutRenderer,
 });
 
 registerAllElements();

@@ -40,6 +40,7 @@ import {
   TableExporterFacet,
   type TableExporterContribution,
 } from './exporter.js';
+import { PluginHostKey, type PluginHostCapabilities } from './host.js';
 import { LensFacet, type LensPlugin } from './lens.js';
 import { SchemaFacet, SchemaServiceKey, type SchemaProvider } from './schema.js';
 import { TransformFacet, type TransformPlugin } from './transform.js';
@@ -76,6 +77,7 @@ export * from './workbench.js';
 export * from './keymap-dispatcher.js';
 export * from './editor-language.js';
 export * from './exporter.js';
+export * from './host.js';
 
 export interface OpenDocumentOptions {
   readonly fileName: string;
@@ -165,6 +167,7 @@ declare module '@typetree/kernel' {
     'typetree.schema': SchemaProvider;
     'typetree.workbench': WorkbenchService;
     'typetree.workbench.host': WorkbenchExtensionHost;
+    'typetree.host': PluginHostCapabilities;
   }
 }
 
@@ -316,6 +319,7 @@ export interface ExtensionAPI {
   readonly ctx: Context;
   readonly scope: PluginScope;
   readonly capabilities: ExtensionCapabilities;
+  readonly host?: PluginHostCapabilities;
   registerFacet<T>(
     facet: Facet<T>,
     value: NoInfer<T>,
@@ -585,6 +589,9 @@ function createExtensionApi(childCtx: Context): {
     ctx: childCtx,
     scope: childCtx.scope,
     capabilities,
+    get host(): PluginHostCapabilities | undefined {
+      return childCtx.getService(PluginHostKey);
+    },
     registerFacet,
     registerLens<TView = unknown>(
       lens: LensPlugin<TView>,

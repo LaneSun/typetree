@@ -124,6 +124,49 @@ async function main() {
   cpSync(webDistDir, join(stageDir, 'web'), { recursive: true });
   copyFileSync(join(repoRoot, 'res/icons/512x512.png'), join(stageDir, 'icon.png'));
 
+  const offlinePluginsDir = join(stageDir, 'offline-plugins');
+  mkdirSync(offlinePluginsDir, { recursive: true });
+  const offlinePluginPackages = [
+    '@typetree/plugin-csv',
+    '@typetree/plugin-inspector-extras',
+    '@typetree/plugin-json-stats',
+  ];
+  const offlinePluginIndex = [];
+  for (const packageName of offlinePluginPackages) {
+    const dirName = packageName.replace(/^@typetree\//, '');
+    const packageDir = join(repoRoot, 'packages', dirName);
+    const metadata = JSON.parse(
+      readFileSync(join(packageDir, 'package.json'), 'utf8'),
+    );
+    const sourceEntry = join(packageDir, 'src/index.ts');
+    const distEntry = join(packageDir, 'dist/index.js');
+    const entryPoint = existsSync(sourceEntry) ? sourceEntry : distEntry;
+    const outfile = join(offlinePluginsDir, dirName, 'index.js');
+    mkdirSync(dirname(outfile), { recursive: true });
+    await esbuild.build({
+      entryPoints: [entryPoint],
+      outfile,
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      external: ['@typetree/*'],
+      sourcemap: false,
+      minify: false,
+    });
+    offlinePluginIndex.push({
+      id: packageName,
+      dirName,
+      entry: `${dirName}/index.js`,
+      package: metadata,
+      ...metadata,
+    });
+  }
+  writeFileSync(
+    join(offlinePluginsDir, 'index.json'),
+    `${JSON.stringify({ schemaVersion: 1, plugins: offlinePluginIndex }, null, 2)}\n`,
+    'utf8',
+  );
+
   writeFileSync(
     join(stageDir, 'package.json'),
     `${JSON.stringify(
@@ -132,8 +175,7 @@ async function main() {
         productName: APP_NAME,
         desktopName: `${EXEC_NAME}.desktop`,
         version: VERSION,
-        description:
-          'High-density structural JSON, JSONC, and CSV data workbench',
+        description: 'High-density structural data workbench',
         homepage: rootPkg.homepage ?? 'https://anlbrain.com/',
         author:
           rootPkg.author ??

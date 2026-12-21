@@ -21,6 +21,7 @@
     indexes: readonly PluginIndexDocument[];
     loading?: boolean;
     safeMode?: boolean;
+    isDesktop?: boolean;
     locale?: string;
     requestedTab?: 'installed' | 'discover' | 'sources';
     requestedTabNonce?: number;
@@ -43,6 +44,7 @@
     indexes,
     loading = false,
     safeMode = false,
+    isDesktop = false,
     locale,
     requestedTab,
     requestedTabNonce = 0,
@@ -88,6 +90,12 @@
     { label: 'https://', value: 'https://' },
     { label: 'index:', value: 'index:' },
   ];
+
+  const installPresets = $derived<readonly InstallPreset[]>(
+    isDesktop
+      ? [...INSTALL_PRESETS, { label: 'local:', value: 'local:' }]
+      : INSTALL_PRESETS,
+  );
 
   const isEn = $derived((locale ?? 'zh-CN').toLowerCase().startsWith('en'));
 
@@ -188,6 +196,25 @@
       plugin.source.kind === 'index' &&
       plugin.source.indexUrl.startsWith('builtin://')
     );
+  }
+
+  function isDesktopRuntime(entry: unknown): boolean {
+    if (typeof entry !== 'object' || entry === null) return false;
+    const record = entry as {
+      readonly runtime?: unknown;
+      readonly manifest?: { readonly runtime?: unknown };
+    };
+    return (
+      record.runtime === 'desktop' || record.manifest?.runtime === 'desktop'
+    );
+  }
+
+  function requiresDesktop(entry: unknown): boolean {
+    return isDesktopRuntime(entry) && !isDesktop;
+  }
+
+  function desktopRequirementTitle(): string {
+    return isEn ? 'Requires TypeTree Desktop' : '需要 TypeTree 桌面版';
   }
 
   function isHighlighted(pluginId: string): boolean {
@@ -624,7 +651,10 @@
                   <button
                     type="button"
                     class="tt-ext-btn tt-ext-btn--primary"
-                    disabled={isBusy}
+                    disabled={isBusy || requiresDesktop(plugin)}
+                    title={requiresDesktop(plugin)
+                      ? desktopRequirementTitle()
+                      : undefined}
                     onclick={() => handleEnable(plugin)}
                   >
                     {isEn ? 'Enable' : '启用'}
@@ -652,6 +682,14 @@
               <span class="tt-ext-badge tt-ext-badge--version">
                 v{plugin.manifest.version}
               </span>
+              {#if isDesktopRuntime(plugin)}
+                <span
+                  class="tt-ext-badge tt-ext-badge--desktop"
+                  title={isEn ? 'Desktop runtime' : '桌面端运行时'}
+                >
+                  {isEn ? 'Desktop' : '桌面端'}
+                </span>
+              {/if}
               {#if isBuiltinPlugin(plugin)}
                 <span class="tt-ext-badge tt-ext-badge--builtin">
                   {isEn ? 'Built-in' : '内置'}
@@ -753,7 +791,10 @@
                   <button
                     type="button"
                     class="tt-ext-btn tt-ext-btn--primary"
-                    disabled={isBusy}
+                    disabled={isBusy || requiresDesktop(item.entry)}
+                    title={requiresDesktop(item.entry)
+                      ? desktopRequirementTitle()
+                      : undefined}
                     onclick={() => handleInstall(item)}
                   >
                     {isEn ? 'Install' : '安装'}
@@ -787,7 +828,10 @@
                   <button
                     type="button"
                     class="tt-ext-btn tt-ext-btn--primary"
-                    disabled={isBusy}
+                    disabled={isBusy || requiresDesktop(item.entry)}
+                    title={requiresDesktop(item.entry)
+                      ? desktopRequirementTitle()
+                      : undefined}
                     onclick={() => handleEnableItem(item)}
                   >
                     {isEn ? 'Enable' : '启用'}
@@ -815,6 +859,14 @@
               <span class="tt-ext-badge tt-ext-badge--version">
                 v{item.entry.version}
               </span>
+              {#if isDesktopRuntime(item.entry)}
+                <span
+                  class="tt-ext-badge tt-ext-badge--desktop"
+                  title={isEn ? 'Desktop runtime' : '桌面端运行时'}
+                >
+                  {isEn ? 'Desktop' : '桌面端'}
+                </span>
+              {/if}
               {#if item.entry.builtin === true}
                 <span class="tt-ext-badge tt-ext-badge--builtin">
                   {isEn ? 'Built-in' : '内置'}
@@ -870,7 +922,7 @@
               : '从 URL / GitHub / NPM 安装'}
           </div>
           <div class="tt-ext-presets">
-            {#each INSTALL_PRESETS as preset (preset.label)}
+            {#each installPresets as preset (preset.label)}
               <button
                 type="button"
                 class="tt-ext-preset"
@@ -1508,6 +1560,14 @@
     border-color: var(--tt-hue-amber-stroke);
     background: var(--tt-hue-amber-bg);
     color: var(--tt-hue-amber-fg);
+  }
+
+  .tt-ext-badge--desktop {
+    border-color: var(--tt-hue-purple-stroke);
+    background: var(--tt-hue-purple-bg);
+    color: var(--tt-hue-purple-fg);
+    border-radius: 0px;
+    box-shadow: none;
   }
 
   .tt-ext-badge--source {

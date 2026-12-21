@@ -442,6 +442,7 @@
     indexes: ReturnType<typeof pluginIndexes>;
     loading: boolean;
     safeMode: boolean;
+    isDesktop: boolean;
     locale: string;
     requestedTab?: 'installed' | 'discover' | 'sources';
     requestedTabNonce: number;
@@ -462,6 +463,7 @@
     indexes: [],
     loading: false,
     safeMode: false,
+    isDesktop: wb.isDesktop,
     locale: 'zh-CN',
     requestedTab: undefined,
     requestedTabNonce: 0,

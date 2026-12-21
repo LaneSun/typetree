@@ -26,11 +26,14 @@ import { parseInstallSpec } from './spec-parser.js';
 
 export const SLOW_PLUGIN_THRESHOLD_MS = 50;
 
+export type PluginManagerRuntime = 'web' | 'desktop';
+
 export interface PluginManagerOptions {
   readonly context: Context;
   readonly adapter: PluginHostAdapter;
   readonly defaultIndexUrls?: readonly string[];
   readonly slowPluginThresholdMs?: number;
+  readonly runtime?: PluginManagerRuntime;
 }
 
 function errorMessage(error: unknown): string {
@@ -124,12 +127,14 @@ export class PluginManager {
     this._indexesSignal;
   readonly safeMode: ReadonlySignal<boolean> = this._safeModeSignal;
   readonly loading: ReadonlySignal<boolean> = this._loadingSignal;
+  readonly runtime: PluginManagerRuntime;
 
   constructor(options: PluginManagerOptions) {
     this._context = options.context;
     this._adapter = options.adapter;
     this._slowPluginThresholdMs =
       options.slowPluginThresholdMs ?? SLOW_PLUGIN_THRESHOLD_MS;
+    this.runtime = options.runtime ?? 'web';
     this._appendIndexUrl(BUILTIN_OFFICIAL_INDEX_URL);
     for (const url of options.defaultIndexUrls ?? []) {
       this._appendIndexUrl(url);
@@ -504,6 +509,17 @@ export class PluginManager {
     this._disposeMount(id);
     const epoch = this._cancelEpoch;
     const startMs = nowMs();
+    if (existing.manifest.runtime === 'desktop' && this.runtime === 'web') {
+      this._replaceRecord(id, (current) => ({
+        ...clearTransient(current),
+        status: 'error',
+        activateMs: Math.max(0, nowMs() - startMs),
+        slowPlugin: false,
+        error:
+          'This plugin requires TypeTree Desktop (native host capabilities).',
+      }));
+      return;
+    }
     const loadingRecord: InstalledPluginRecord = {
       ...clearTransient(existing),
       status: 'loading',

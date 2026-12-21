@@ -1,5 +1,15 @@
 import { randomBytes } from 'node:crypto';
-import { mkdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { readFileBytes, writeFileAtomic } from './atomic-fs.js';
@@ -29,6 +39,7 @@ export interface LocalPluginInstallOptions {
 export interface LocalPluginRegistryFile {
   readonly schemaVersion: 1;
   readonly plugins: readonly LocalPluginEntry[];
+  readonly state?: Record<string, unknown>;
 }
 
 export interface LocalPluginStore {
@@ -53,6 +64,9 @@ export interface LocalPluginStore {
       readonly installSource?: Record<string, unknown>;
     },
   ): Promise<LocalPluginEntry>;
+  installLocalDir(dirPath: string): Promise<LocalPluginEntry>;
+  readState(): Promise<Record<string, unknown> | null>;
+  writeState(state: Record<string, unknown>): Promise<void>;
   remove(id: string): Promise<boolean>;
 }
 
@@ -84,6 +98,239 @@ function getErrorCode(error: unknown): string | undefined {
 
 function decodeUtf8(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString('utf8');
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+interface EsbuildModule {
+  build(options: Record<string, unknown>): Promise<{
+    readonly outputFiles?: readonly { readonly contents: Uint8Array }[];
+  }>;
+}
+
+async function loadEsbuild(): Promise<EsbuildModule | null> {
+  try {
+    const moduleName = 'esbuild';
+    const imported: unknown = await import(moduleName);
+    if (typeof imported === 'object' && imported !== null) {
+      const record = imported as {
+        readonly build?: unknown;
+        readonly default?: unknown;
+      };
+      if (typeof record.build === 'function') {
+        return record as unknown as EsbuildModule;
+      }
+      const fallback = record.default;
+      if (
+        typeof fallback === 'object' &&
+        fallback !== null &&
+        typeof (fallback as { readonly build?: unknown }).build === 'function'
+      ) {
+        return fallback as EsbuildModule;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function bundlePluginEntry(
+  entryAbsPath: string,
+): Promise<Uint8Array | null> {
+  const esbuild = await loadEsbuild();
+  if (esbuild === null) return null;
+  try {
+    const result = await esbuild.build({
+      entryPoints: [entryAbsPath],
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      target: 'es2022',
+      external: ['@typetree/*'],
+      write: false,
+      logLevel: 'silent',
+    });
+    const output = result.outputFiles?.[0]?.contents;
+    if (!(output instanceof Uint8Array)) return null;
+    return new Uint8Array(output);
+  } catch {
+    return null;
+  }
+}
+
+const SCRIPT_FILE_PATTERN = /\.(?:[cm]?[jt]sx?)$/i;
+const IGNORED_DIRECTORY_NAMES = new Set(['node_modules', '.git']);
+const ENTRY_CANDIDATES = [
+  'index.ts',
+  'index.tsx',
+  'index.mts',
+  'index.js',
+  'index.mjs',
+  'src/index.ts',
+  'src/index.tsx',
+  'src/index.mts',
+  'src/index.js',
+  'src/index.mjs',
+] as const;
+
+async function pathIsFile(targetPath: string): Promise<boolean> {
+  try {
+    return (await stat(targetPath)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function pathIsDirectory(targetPath: string): Promise<boolean> {
+  try {
+    return (await stat(targetPath)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function readJsonRecord(
+  filePath: string,
+): Promise<Record<string, unknown> | null> {
+  let bytes: Uint8Array;
+  try {
+    bytes = await readFileBytes(filePath);
+  } catch (error) {
+    if (getErrorCode(error) === 'ENOENT') return null;
+    throw error;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(decodeUtf8(bytes));
+  } catch {
+    throw new Error(`Invalid plugin manifest JSON at ${filePath}`);
+  }
+  if (!isRecordValue(parsed)) {
+    throw new Error(`Invalid plugin manifest format at ${filePath}`);
+  }
+  return parsed;
+}
+
+async function collectDirectoryFiles(
+  dirPath: string,
+  relativePrefix: string,
+  files: Map<string, Uint8Array>,
+): Promise<void> {
+  const entries = await readdir(dirPath, { withFileTypes: true });
+  for (const entry of entries) {
+    if (IGNORED_DIRECTORY_NAMES.has(entry.name)) continue;
+    const absPath = join(dirPath, entry.name);
+    const relPath =
+      relativePrefix.length > 0 ? `${relativePrefix}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) {
+      await collectDirectoryFiles(absPath, relPath, files);
+    } else if (entry.isFile()) {
+      files.set(relPath, await readFileBytes(absPath));
+    }
+  }
+}
+
+async function readLocalPluginManifest(dirPath: string): Promise<{
+  readonly manifest: LocalPluginManifest;
+  readonly entryAbsPath: string;
+}> {
+  let raw = await readJsonRecord(join(dirPath, 'typetree-plugin.json'));
+  if (raw === null) raw = await readJsonRecord(join(dirPath, 'package.json'));
+  if (raw === null) {
+    throw validationError(
+      'Plugin directory must contain typetree-plugin.json or package.json',
+    );
+  }
+  let merged: Record<string, unknown> = { ...raw };
+  for (const candidate of [raw.typetreePlugin, raw.typetree]) {
+    if (isRecordValue(candidate)) {
+      merged = { ...merged, ...candidate };
+    }
+  }
+  const idValue = merged.id ?? merged.name;
+  if (typeof idValue !== 'string' || idValue.length === 0) {
+    throw validationError('Plugin manifest must provide an id or name');
+  }
+  const id = idValue;
+  assertValidPluginId(id);
+  const nameValue =
+    typeof merged.name === 'string' && merged.name.length > 0
+      ? merged.name
+      : id;
+  const versionValue =
+    typeof merged.version === 'string' && merged.version.length > 0
+      ? merged.version
+      : '0.0.0';
+  const rawEntry =
+    typeof merged.entry === 'string' && merged.entry.length > 0
+      ? merged.entry
+      : typeof merged.main === 'string' && merged.main.length > 0
+        ? merged.main
+        : undefined;
+
+  const resolveCandidate = (
+    candidate: string,
+  ): { readonly absPath: string; readonly relPath: string } => {
+    const absPath = resolve(dirPath, candidate);
+    const rel = relative(dirPath, absPath);
+    if (
+      rel.length === 0 ||
+      rel === '..' ||
+      rel.startsWith(`..${sep}`) ||
+      isAbsolute(rel)
+    ) {
+      throw validationError(
+        `Plugin entry escapes the plugin directory: ${candidate}`,
+      );
+    }
+    const relPath = rel.split(sep).join('/');
+    validateRelativePluginPath(relPath);
+    return { absPath, relPath };
+  };
+
+  let resolvedEntry:
+    | { readonly absPath: string; readonly relPath: string }
+    | undefined;
+  if (rawEntry !== undefined) {
+    const candidate = resolveCandidate(rawEntry);
+    if (await pathIsFile(candidate.absPath)) {
+      resolvedEntry = candidate;
+    }
+  }
+  if (resolvedEntry === undefined) {
+    for (const candidateName of ENTRY_CANDIDATES) {
+      const candidate = resolveCandidate(candidateName);
+      if (await pathIsFile(candidate.absPath)) {
+        resolvedEntry = candidate;
+        break;
+      }
+    }
+  }
+  if (resolvedEntry === undefined) {
+    throw validationError(`Plugin entry file was not found in ${dirPath}`);
+  }
+
+  const manifestRecord: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(merged)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      continue;
+    }
+    if (key === 'id' || key === 'name' || key === 'version' || key === 'entry') {
+      continue;
+    }
+    manifestRecord[key] = value;
+  }
+  manifestRecord.id = id;
+  manifestRecord.name = nameValue;
+  manifestRecord.version = versionValue;
+  manifestRecord.entry = resolvedEntry.relPath;
+  const manifest = validateManifest(
+    manifestRecord as unknown as LocalPluginManifest,
+  );
+  return { manifest, entryAbsPath: resolvedEntry.absPath };
 }
 
 function readCString(bytes: Uint8Array, start: number, length: number): string {
@@ -501,16 +748,19 @@ async function readRegistryFile(
   return {
     schemaVersion: 1,
     plugins: record.plugins as readonly LocalPluginEntry[],
+    ...(isRecordValue(record.state) ? { state: record.state } : {}),
   };
 }
 
 async function writeRegistryFile(
   registryPath: string,
   plugins: readonly LocalPluginEntry[],
+  state?: Record<string, unknown>,
 ): Promise<void> {
   const registry: LocalPluginRegistryFile = {
     schemaVersion: 1,
     plugins,
+    ...(state !== undefined ? { state } : {}),
   };
   await writeFileAtomic(registryPath, `${JSON.stringify(registry, null, 2)}\n`);
 }
@@ -630,7 +880,7 @@ export function createLocalPluginStore(rootDir: string): LocalPluginStore {
               plugin.id === entry.id ? entry : plugin,
             )
           : [...registry.plugins, entry];
-        await writeRegistryFile(registryPath, nextPlugins);
+        await writeRegistryFile(registryPath, nextPlugins, registry.state);
 
         if (backupActive) {
           await rm(backupDir, { recursive: true, force: true }).catch(() => {});
@@ -736,13 +986,93 @@ export function createLocalPluginStore(rootDir: string): LocalPluginStore {
           files.set(path, bytes);
         }
       }
+
+      let installManifest = manifest;
+      const entryPath = manifest.entry;
+      const hasEntry = files.has(entryPath);
+      const entryIsTypeScript = /\.(?:ts|tsx|mts)$/i.test(entryPath);
+      let jsFileCount = 0;
+      for (const path of files.keys()) {
+        if (/\.(?:js|mjs)$/i.test(path)) jsFileCount++;
+      }
+      if (hasEntry && (entryIsTypeScript || jsFileCount > 1)) {
+        const tempDir = await mkdtemp(join(tmpdir(), 'typetree-plugin-bundle-'));
+        try {
+          for (const [path, bytes] of files) {
+            const targetPath = resolveInsidePluginDir(tempDir, path);
+            await mkdir(dirname(targetPath), { recursive: true });
+            await writeFile(targetPath, bytes);
+          }
+          const entryAbsPath = resolveInsidePluginDir(tempDir, entryPath);
+          const bundled = await bundlePluginEntry(entryAbsPath);
+          if (bundled !== null) {
+            files.set('index.js', bundled);
+            installManifest = { ...manifest, entry: 'index.js' };
+          }
+        } catch {
+          // Fall back to installing the extracted files unchanged.
+        } finally {
+          await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+        }
+      }
+
       return installFiles(
-        manifest,
+        installManifest,
         files,
         options?.installSource !== undefined
           ? { installSource: options.installSource }
           : undefined,
       );
+    },
+
+    async installLocalDir(dirPath: string): Promise<LocalPluginEntry> {
+      if (typeof dirPath !== 'string' || dirPath.length === 0) {
+        throw validationError('Plugin directory path must be a non-empty string');
+      }
+      const resolvedDir = resolve(dirPath);
+      if (!(await pathIsDirectory(resolvedDir))) {
+        throw validationError(`Plugin directory does not exist: ${resolvedDir}`);
+      }
+      const { manifest, entryAbsPath } =
+        await readLocalPluginManifest(resolvedDir);
+      const allFiles = new Map<string, Uint8Array>();
+      await collectDirectoryFiles(resolvedDir, '', allFiles);
+      const bundled = await bundlePluginEntry(entryAbsPath);
+      let files: Map<string, Uint8Array>;
+      let installedManifest: LocalPluginManifest;
+      if (bundled !== null) {
+        files = new Map<string, Uint8Array>();
+        for (const [relativePath, bytes] of allFiles) {
+          if (SCRIPT_FILE_PATTERN.test(relativePath)) continue;
+          files.set(relativePath, bytes);
+        }
+        files.set('index.js', bundled);
+        installedManifest = { ...manifest, entry: 'index.js' };
+      } else {
+        files = allFiles;
+        installedManifest = manifest;
+      }
+      return installFiles(installedManifest, files, {
+        installSource: { type: 'local', path: resolvedDir },
+      });
+    },
+
+    async readState(): Promise<Record<string, unknown> | null> {
+      return withLock(async () => {
+        const registry = await readRegistryFile(registryPath);
+        return registry.state ?? null;
+      });
+    },
+
+    async writeState(state: Record<string, unknown>): Promise<void> {
+      if (!isRecordValue(state)) {
+        throw validationError('Plugin state must be an object');
+      }
+      return withLock(async () => {
+        await mkdir(pluginsDir, { recursive: true });
+        const registry = await readRegistryFile(registryPath);
+        await writeRegistryFile(registryPath, registry.plugins, state);
+      });
     },
 
     remove(id: string): Promise<boolean> {
@@ -754,7 +1084,7 @@ export function createLocalPluginStore(rootDir: string): LocalPluginStore {
         const nextPlugins = registry.plugins.filter(
           (plugin) => plugin.id !== id,
         );
-        await writeRegistryFile(registryPath, nextPlugins);
+        await writeRegistryFile(registryPath, nextPlugins, registry.state);
         await rm(getPluginDir(id), { recursive: true, force: true });
         return true;
       });

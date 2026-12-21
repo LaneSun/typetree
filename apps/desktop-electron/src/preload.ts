@@ -4,7 +4,14 @@ import type {
   AtomicChunk,
   FileFingerprint,
   FileFingerprintEvent,
+  HostFsDirEntry,
+  HostFsStatResult,
+  HostNetFetchOptions,
+  HostNetFetchRequest,
   HostPluginInstallOptions,
+  HostPluginTarGzOptions,
+  HostProcExecOptions,
+  HostProcExecResult,
   HostWindowState,
   LocalPluginEntry,
   LocalPluginManifest,
@@ -17,7 +24,14 @@ import type {
 
 export type {
   DialogFilter,
+  HostFsDirEntry,
+  HostFsStatResult,
+  HostNetFetchOptions,
+  HostNetFetchRequest,
   HostPluginInstallOptions,
+  HostPluginTarGzOptions,
+  HostProcExecOptions,
+  HostProcExecResult,
   HostWindowState,
   OpenDialogOptions,
   SaveDialogOptions,
@@ -101,6 +115,11 @@ export interface HostAppBridge {
   onMenuCommand?(callback: (commandId: string) => void): () => void;
 }
 
+export interface HostPluginLocalChange {
+  readonly pluginId: string;
+  readonly path: string;
+}
+
 export interface HostPluginsBridge {
   list(): Promise<readonly LocalPluginEntry[]>;
   install(
@@ -110,8 +129,65 @@ export interface HostPluginsBridge {
       | ReadonlyMap<string, string | Uint8Array>,
     options?: HostPluginInstallOptions,
   ): Promise<LocalPluginEntry>;
+  installTarGz(
+    manifest: LocalPluginManifest,
+    tgzBytes: Uint8Array,
+    options?: HostPluginTarGzOptions,
+  ): Promise<LocalPluginEntry>;
+  installLocalDir(dirPath: string): Promise<LocalPluginEntry>;
   remove(id: string): Promise<boolean>;
   readFile(id: string, relativePath: string): Promise<Uint8Array>;
+  loadState(): Promise<Record<string, unknown> | null>;
+  saveState(state: Record<string, unknown>): Promise<void>;
+  watchLocal(
+    pluginId: string,
+    dirPath: string,
+    onChange: (change: HostPluginLocalChange) => void,
+  ): () => void;
+}
+
+export interface HostCapabilityFsBridge {
+  readFile(path: string): Promise<Uint8Array>;
+  writeFile(path: string, data: Uint8Array | string): Promise<void>;
+  stat(path: string): Promise<HostFsStatResult>;
+  readdir(path: string): Promise<readonly HostFsDirEntry[]>;
+  mkdir(
+    path: string,
+    options?: { readonly recursive?: boolean },
+  ): Promise<void>;
+  rm(
+    path: string,
+    options?: { readonly recursive?: boolean; readonly force?: boolean },
+  ): Promise<void>;
+}
+
+export interface HostCapabilityProcBridge {
+  exec(
+    command: string,
+    options?: HostProcExecOptions,
+  ): Promise<HostProcExecResult>;
+}
+
+export interface HostCapabilityNetResponse {
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly body: Uint8Array;
+  text(): string;
+  json(): unknown;
+}
+
+export interface HostCapabilityNetBridge {
+  fetch(
+    url: string,
+    options?: HostNetFetchOptions,
+  ): Promise<HostCapabilityNetResponse>;
+}
+
+export interface HostCapabilitiesBridge {
+  readonly fs: HostCapabilityFsBridge;
+  readonly proc: HostCapabilityProcBridge;
+  readonly net: HostCapabilityNetBridge;
 }
 
 export interface TypeTreeHostBridge {
@@ -121,6 +197,7 @@ export interface TypeTreeHostBridge {
   readonly window: HostWindowBridge;
   readonly plugins?: HostPluginsBridge;
   readonly app: HostAppBridge;
+  readonly host: HostCapabilitiesBridge;
   readonly platform: NodeJS.Platform;
 }
 
@@ -147,12 +224,93 @@ function normalizeHostWindowState(value: unknown): HostWindowState | null {
   };
 }
 
+function normalizeHostFsStat(value: unknown): HostFsStatResult {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return {
+      exists: false,
+      isFile: false,
+      isDirectory: false,
+      size: 0,
+      mtimeMs: 0,
+    };
+  }
+  const record = value as Record<string, unknown>;
+  return {
+    exists: record.exists === true,
+    isFile: record.isFile === true,
+    isDirectory: record.isDirectory === true,
+    size:
+      typeof record.size === 'number' && Number.isFinite(record.size)
+        ? record.size
+        : 0,
+    mtimeMs:
+      typeof record.mtimeMs === 'number' && Number.isFinite(record.mtimeMs)
+        ? record.mtimeMs
+        : 0,
+  };
+}
+
+function normalizeHostDirEntries(value: unknown): HostFsDirEntry[] {
+  if (!Array.isArray(value)) {
+    throw new TypeError('Invalid directory listing returned from host');
+  }
+  const entries: HostFsDirEntry[] = [];
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      continue;
+    }
+    const record = item as Record<string, unknown>;
+    if (typeof record.name !== 'string') continue;
+    entries.push({
+      name: record.name,
+      isFile: record.isFile === true,
+      isDirectory: record.isDirectory === true,
+    });
+  }
+  return entries;
+}
+
+function normalizeHostHeaders(
+  value: unknown,
+): Readonly<Record<string, string>> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return {};
+  }
+  const headers: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(
+    value as Record<string, unknown>,
+  )) {
+    if (typeof entry === 'string') headers[key] = entry;
+  }
+  return headers;
+}
+
+function decodeBase64(value: string): Uint8Array {
+  return new Uint8Array(Buffer.from(value, 'base64'));
+}
+
+function requirePluginEntry(result: unknown): LocalPluginEntry {
+  if (typeof result !== 'object' || result === null) {
+    throw new TypeError('Invalid plugin entry returned from host');
+  }
+  return result as LocalPluginEntry;
+}
+
+interface LocalWatchSubscription {
+  readonly pluginId: string;
+  readonly onChange: (change: HostPluginLocalChange) => void;
+  disposed: boolean;
+  watchId: string | undefined;
+}
+
 export function createHostBridge(
   ipcRenderer: ElectronIpcRenderer,
   webUtils?: ElectronWebUtils,
 ): TypeTreeHostBridge {
   const watchListeners = new Map<string, (event: FileFingerprintEvent) => void>();
   let changeListenerAttached = false;
+  const localWatchSubscriptions = new Set<LocalWatchSubscription>();
+  let localChangeListenerAttached = false;
 
   const handleWatcherChange = (
     _event: ElectronIpcRendererEvent,
@@ -163,6 +321,29 @@ export function createHostBridge(
     const listener = watchListeners.get(payload.watchId);
     if (listener !== undefined) {
       listener(payload.event);
+    }
+  };
+
+  const handleLocalChange = (
+    _event: ElectronIpcRendererEvent,
+    ...args: unknown[]
+  ): void => {
+    const payload = args[0];
+    if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) {
+      return;
+    }
+    const record = payload as Record<string, unknown>;
+    if (typeof record.pluginId !== 'string' || typeof record.path !== 'string') {
+      return;
+    }
+    const change: HostPluginLocalChange = {
+      pluginId: record.pluginId,
+      path: record.path,
+    };
+    for (const subscription of [...localWatchSubscriptions]) {
+      if (!subscription.disposed && subscription.pluginId === change.pluginId) {
+        subscription.onChange(change);
+      }
     }
   };
 
@@ -431,10 +612,36 @@ export function createHostBridge(
               files,
               options,
             );
-      if (typeof result !== 'object' || result === null) {
-        throw new TypeError('Invalid plugin entry returned from host');
-      }
-      return result as LocalPluginEntry;
+      return requirePluginEntry(result);
+    },
+
+    async installTarGz(
+      manifest: LocalPluginManifest,
+      tgzBytes: Uint8Array,
+      options?: HostPluginTarGzOptions,
+    ): Promise<LocalPluginEntry> {
+      const result =
+        options === undefined
+          ? await ipcRenderer.invoke(
+              IPC_CHANNELS.pluginsInstallTarGz,
+              manifest,
+              tgzBytes,
+            )
+          : await ipcRenderer.invoke(
+              IPC_CHANNELS.pluginsInstallTarGz,
+              manifest,
+              tgzBytes,
+              options,
+            );
+      return requirePluginEntry(result);
+    },
+
+    async installLocalDir(dirPath: string): Promise<LocalPluginEntry> {
+      const result = await ipcRenderer.invoke(
+        IPC_CHANNELS.pluginsInstallLocalDir,
+        dirPath,
+      );
+      return requirePluginEntry(result);
     },
 
     async remove(id: string): Promise<boolean> {
@@ -455,6 +662,206 @@ export function createHostBridge(
       if (result instanceof ArrayBuffer) return new Uint8Array(result);
       throw new TypeError('Invalid byte payload returned from host');
     },
+
+    async loadState(): Promise<Record<string, unknown> | null> {
+      const result = await ipcRenderer.invoke(IPC_CHANNELS.pluginsLoadState);
+      if (result === null || result === undefined) return null;
+      if (typeof result !== 'object' || Array.isArray(result)) {
+        throw new TypeError('Invalid plugin state returned from host');
+      }
+      return result as Record<string, unknown>;
+    },
+
+    async saveState(state: Record<string, unknown>): Promise<void> {
+      await invokeVoid(IPC_CHANNELS.pluginsSaveState, state);
+    },
+
+    watchLocal(
+      pluginId: string,
+      dirPath: string,
+      onChange: (change: HostPluginLocalChange) => void,
+    ): () => void {
+      const subscription: LocalWatchSubscription = {
+        pluginId,
+        onChange,
+        disposed: false,
+        watchId: undefined,
+      };
+      localWatchSubscriptions.add(subscription);
+      if (!localChangeListenerAttached) {
+        ipcRenderer.on(IPC_CHANNELS.pluginsLocalChange, handleLocalChange);
+        localChangeListenerAttached = true;
+      }
+      void ipcRenderer
+        .invoke(IPC_CHANNELS.pluginsWatchLocal, pluginId, dirPath)
+        .then((watchId) => {
+          if (typeof watchId !== 'string' || watchId.length === 0) {
+            throw new TypeError(
+              'Invalid local plugin watch identifier returned from host',
+            );
+          }
+          if (subscription.disposed) {
+            void ipcRenderer
+              .invoke(IPC_CHANNELS.pluginsUnwatchLocal, watchId)
+              .catch(() => {});
+            return;
+          }
+          subscription.watchId = watchId;
+        })
+        .catch(() => {
+          // Ignore watch setup failures; callers can retry or remove the plugin.
+        });
+      return () => {
+        if (subscription.disposed) return;
+        subscription.disposed = true;
+        localWatchSubscriptions.delete(subscription);
+        if (
+          localWatchSubscriptions.size === 0 &&
+          localChangeListenerAttached
+        ) {
+          ipcRenderer.removeListener(
+            IPC_CHANNELS.pluginsLocalChange,
+            handleLocalChange,
+          );
+          localChangeListenerAttached = false;
+        }
+        if (subscription.watchId !== undefined) {
+          void ipcRenderer
+            .invoke(IPC_CHANNELS.pluginsUnwatchLocal, subscription.watchId)
+            .catch(() => {});
+        }
+      };
+    },
+  };
+
+  const hostFs: HostCapabilityFsBridge = {
+    async readFile(filePath: string): Promise<Uint8Array> {
+      const result = await ipcRenderer.invoke(
+        IPC_CHANNELS.hostFsRead,
+        filePath,
+      );
+      if (result instanceof Uint8Array) return result;
+      if (result instanceof ArrayBuffer) return new Uint8Array(result);
+      if (ArrayBuffer.isView(result)) {
+        return new Uint8Array(
+          result.buffer,
+          result.byteOffset,
+          result.byteLength,
+        );
+      }
+      throw new TypeError('Invalid byte payload returned from host');
+    },
+
+    async writeFile(
+      filePath: string,
+      data: Uint8Array | string,
+    ): Promise<void> {
+      await invokeVoid(IPC_CHANNELS.hostFsWrite, filePath, data);
+    },
+
+    async stat(filePath: string): Promise<HostFsStatResult> {
+      const result = await ipcRenderer.invoke(
+        IPC_CHANNELS.hostFsStat,
+        filePath,
+      );
+      return normalizeHostFsStat(result);
+    },
+
+    async readdir(filePath: string): Promise<readonly HostFsDirEntry[]> {
+      const result = await ipcRenderer.invoke(
+        IPC_CHANNELS.hostFsReaddir,
+        filePath,
+      );
+      return normalizeHostDirEntries(result);
+    },
+
+    async mkdir(
+      filePath: string,
+      options?: { readonly recursive?: boolean },
+    ): Promise<void> {
+      if (options === undefined) {
+        await invokeVoid(IPC_CHANNELS.hostFsMkdir, filePath);
+      } else {
+        await invokeVoid(IPC_CHANNELS.hostFsMkdir, filePath, options);
+      }
+    },
+
+    async rm(
+      filePath: string,
+      options?: { readonly recursive?: boolean; readonly force?: boolean },
+    ): Promise<void> {
+      if (options === undefined) {
+        await invokeVoid(IPC_CHANNELS.hostFsRm, filePath);
+      } else {
+        await invokeVoid(IPC_CHANNELS.hostFsRm, filePath, options);
+      }
+    },
+  };
+
+  const hostProc: HostCapabilityProcBridge = {
+    async exec(
+      command: string,
+      options?: HostProcExecOptions,
+    ): Promise<HostProcExecResult> {
+      const result =
+        options === undefined
+          ? await ipcRenderer.invoke(IPC_CHANNELS.hostProcExec, command)
+          : await ipcRenderer.invoke(
+              IPC_CHANNELS.hostProcExec,
+              command,
+              options,
+            );
+      if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+        throw new TypeError('Invalid process result returned from host');
+      }
+      const record = result as Record<string, unknown>;
+      return {
+        exitCode: typeof record.exitCode === 'number' ? record.exitCode : null,
+        signal: typeof record.signal === 'string' ? record.signal : null,
+        stdout: typeof record.stdout === 'string' ? record.stdout : '',
+        stderr: typeof record.stderr === 'string' ? record.stderr : '',
+      };
+    },
+  };
+
+  const hostNet: HostCapabilityNetBridge = {
+    async fetch(
+      url: string,
+      options?: HostNetFetchOptions,
+    ): Promise<HostCapabilityNetResponse> {
+      const request: HostNetFetchRequest =
+        options === undefined ? { url } : { url, options };
+      const result = await ipcRenderer.invoke(
+        IPC_CHANNELS.hostNetFetch,
+        request,
+      );
+      if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+        throw new TypeError('Invalid network response returned from host');
+      }
+      const record = result as Record<string, unknown>;
+      const status = typeof record.status === 'number' ? record.status : 0;
+      const statusText =
+        typeof record.statusText === 'string' ? record.statusText : '';
+      const headers = normalizeHostHeaders(record.headers);
+      const bodyBase64 =
+        typeof record.bodyBase64 === 'string' ? record.bodyBase64 : '';
+      const body = decodeBase64(bodyBase64);
+      const text = (): string => new TextDecoder().decode(body);
+      return {
+        status,
+        statusText,
+        headers,
+        body,
+        text,
+        json: (): unknown => JSON.parse(text()) as unknown,
+      };
+    },
+  };
+
+  const host: HostCapabilitiesBridge = {
+    fs: hostFs,
+    proc: hostProc,
+    net: hostNet,
   };
 
   return {
@@ -464,6 +871,7 @@ export function createHostBridge(
     window: windowBridge,
     plugins,
     app,
+    host,
     platform: process.platform,
   };
 }

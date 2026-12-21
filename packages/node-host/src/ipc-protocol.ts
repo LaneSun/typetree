@@ -7,6 +7,7 @@
 export const TYPETREE_APP_SCHEME = 'typetree-app' as const;
 export const TYPETREE_APP_ORIGIN = 'typetree-app://app' as const;
 export const TYPETREE_PLUGIN_SCHEME = 'typetree-plugin' as const;
+export const TYPETREE_PLUGIN_LOCAL_HOST = 'local' as const;
 
 export const IPC_CHANNELS = {
   fsReadBytes: 'typetree:fs:readBytes',
@@ -35,6 +36,21 @@ export const IPC_CHANNELS = {
   pluginsInstall: 'typetree:plugins:install',
   pluginsRemove: 'typetree:plugins:remove',
   pluginsReadFile: 'typetree:plugins:readFile',
+  pluginsInstallTarGz: 'typetree:plugins:installTarGz',
+  pluginsInstallLocalDir: 'typetree:plugins:installLocalDir',
+  pluginsLoadState: 'typetree:plugins:loadState',
+  pluginsSaveState: 'typetree:plugins:saveState',
+  pluginsWatchLocal: 'typetree:plugins:watchLocal',
+  pluginsUnwatchLocal: 'typetree:plugins:unwatchLocal',
+  pluginsLocalChange: 'typetree:plugins:localChange',
+  hostFsRead: 'typetree:host:fs:read',
+  hostFsWrite: 'typetree:host:fs:write',
+  hostFsStat: 'typetree:host:fs:stat',
+  hostFsReaddir: 'typetree:host:fs:readdir',
+  hostFsMkdir: 'typetree:host:fs:mkdir',
+  hostFsRm: 'typetree:host:fs:rm',
+  hostProcExec: 'typetree:host:proc:exec',
+  hostNetFetch: 'typetree:host:net:fetch',
 } as const;
 
 export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
@@ -73,4 +89,56 @@ export interface HostWindowState {
 
 export interface HostPluginInstallOptions {
   readonly installSource?: Record<string, unknown>;
+}
+
+export interface HostPluginTarGzOptions {
+  readonly stripComponents?: number;
+  readonly installSource?: Record<string, unknown>;
+}
+
+export interface HostFsStatResult {
+  readonly exists: boolean;
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+export interface HostFsDirEntry {
+  readonly name: string;
+  readonly isFile: boolean;
+  readonly isDirectory: boolean;
+}
+
+export interface HostProcExecOptions {
+  readonly args?: readonly string[];
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly timeoutMs?: number;
+  readonly stdin?: string;
+}
+
+export interface HostProcExecResult {
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface HostNetFetchOptions {
+  readonly method?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly body?: string | Uint8Array;
+}
+
+export interface HostNetFetchRequest {
+  readonly url: string;
+  readonly options?: HostNetFetchOptions;
+}
+
+export interface HostNetFetchResponse {
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly bodyBase64: string;
 }

@@ -5,6 +5,15 @@ import * as pluginSdkRuntime from '@typetree/plugin-sdk';
 export const TYPETREE_RUNTIME_GLOBAL = '__TYPETREE_RUNTIME__' as const;
 export const TYPETREE_BRIDGE_VERSION = '2.0.0-alpha.1' as const;
 
+export const TYPETREE_HOST_IMPORT_SPECIFIERS = [
+  '@typetree/kernel',
+  '@typetree/core',
+  '@typetree/plugin-sdk',
+  '@typetree/ui-shell',
+  '@typetree/ui-shell/controls',
+  '@typetree/layout-renderer',
+] as const;
+
 export interface TypeTreeRuntimeBridge {
   readonly version: string;
   readonly kernel: unknown;
@@ -12,6 +21,7 @@ export interface TypeTreeRuntimeBridge {
   readonly pluginSdk: unknown;
   readonly uiShell?: unknown;
   readonly uiShellControls?: unknown;
+  readonly layoutRenderer?: unknown;
 }
 
 function getGlobalHost(): Record<string, unknown> {
@@ -40,6 +50,9 @@ export function installTypeTreeRuntimeBridge(
     ...(bridge.uiShell !== undefined ? { uiShell: bridge.uiShell } : {}),
     ...(bridge.uiShellControls !== undefined
       ? { uiShellControls: bridge.uiShellControls }
+      : {}),
+    ...(bridge.layoutRenderer !== undefined
+      ? { layoutRenderer: bridge.layoutRenderer }
       : {}),
   });
   getGlobalHost()[TYPETREE_RUNTIME_GLOBAL] = frozen;

@@ -14,6 +14,10 @@ const HOST_SPECIFIER_EXPRESSIONS: ReadonlyMap<string, string> = new Map([
     '@typetree/ui-shell/controls',
     '(globalThis.__TYPETREE_RUNTIME__.uiShellControls ?? globalThis.__TYPETREE_RUNTIME__.uiShell)',
   ],
+  [
+    '@typetree/layout-renderer',
+    'globalThis.__TYPETREE_RUNTIME__.layoutRenderer',
+  ],
 ]);
 
 const REGEX_PREFIX_KEYWORDS = new Set([
@@ -51,6 +55,8 @@ interface NamedImportPair {
 interface ParsedStaticImport {
   readonly kind: 'sideEffect' | 'clause';
   readonly specifier: string;
+  readonly specifierStart: number;
+  readonly specifierEnd: number;
   readonly end: number;
   readonly defaultLocal?: string;
   readonly namespaceLocal?: string;
@@ -59,6 +65,8 @@ interface ParsedStaticImport {
 
 interface ParsedDynamicImport {
   readonly specifier: string;
+  readonly specifierStart: number;
+  readonly specifierEnd: number;
   readonly end: number;
 }
 
@@ -301,7 +309,13 @@ function tryParseStaticImport(
     if (src.charAt(afterLiteral) === ';') {
       end = afterLiteral + 1;
     }
-    return { kind: 'sideEffect', specifier: literal.value, end };
+    return {
+      kind: 'sideEffect',
+      specifier: literal.value,
+      specifierStart: index,
+      specifierEnd: literal.end,
+      end,
+    };
   }
 
   let defaultLocal: string | undefined;
@@ -349,6 +363,7 @@ function tryParseStaticImport(
     return undefined;
   }
   index = skipTrivia(src, fromToken.end);
+  const specifierStart = index;
   const specifierLiteral = readStringLiteral(src, index);
   if (specifierLiteral === undefined) return undefined;
 
@@ -361,6 +376,8 @@ function tryParseStaticImport(
   return {
     kind: 'clause',
     specifier: specifierLiteral.value,
+    specifierStart,
+    specifierEnd: specifierLiteral.end,
     end,
     ...(defaultLocal !== undefined ? { defaultLocal } : {}),
     ...(namespaceLocal !== undefined ? { namespaceLocal } : {}),
@@ -374,6 +391,7 @@ function tryParseDynamicImport(
 ): ParsedDynamicImport | undefined {
   if (src.charAt(parenIndex) !== '(') return undefined;
   let index = skipTrivia(src, parenIndex + 1);
+  const specifierStart = index;
   const literal = readStringLiteral(src, index);
   if (literal === undefined) return undefined;
   index = skipTrivia(src, literal.end);
@@ -381,7 +399,12 @@ function tryParseDynamicImport(
     index = skipTrivia(src, index + 1);
   }
   if (src.charAt(index) !== ')') return undefined;
-  return { specifier: literal.value, end: index + 1 };
+  return {
+    specifier: literal.value,
+    specifierStart,
+    specifierEnd: literal.end,
+    end: index + 1,
+  };
 }
 
 function formatNamedImportProperty(imported: string, local: string): string {
@@ -731,6 +754,363 @@ export function rewriteHostBareSpecifiers(sourceCode: string): string {
   return out.join('');
 }
 
+function encodeStringLiteral(value: string, quote: string): string {
+  const json = JSON.stringify(value) ?? '""';
+  if (quote === '"') return json;
+  const inner = json
+    .slice(1, -1)
+    .replace(/\\"/g, '"')
+    .replace(/'/g, "\\'");
+  return `'${inner}'`;
+}
+
+function tryParseExportFrom(
+  src: string,
+  keywordEnd: number,
+):
+  | {
+      readonly specifier: string;
+      readonly specifierStart: number;
+      readonly specifierEnd: number;
+      readonly end: number;
+    }
+  | undefined {
+  let index = skipTrivia(src, keywordEnd);
+  const maybeType = readIdentifier(src, index);
+  if (maybeType !== undefined && maybeType.value === 'type') {
+    const afterType = skipTrivia(src, maybeType.end);
+    const afterTypeChar = src.charAt(afterType);
+    if (afterTypeChar === '{' || afterTypeChar === '*') {
+      index = afterType;
+    }
+  }
+
+  const first = src.charAt(index);
+  if (first === '*') {
+    index = skipTrivia(src, index + 1);
+    const asToken = readIdentifier(src, index);
+    if (asToken !== undefined && asToken.value === 'as') {
+      index = skipTrivia(src, asToken.end);
+      const alias = readIdentifier(src, index);
+      if (alias === undefined) return undefined;
+      index = skipTrivia(src, alias.end);
+    }
+  } else if (first === '{') {
+    index++;
+    let closed = false;
+    while (index < src.length) {
+      index = skipTrivia(src, index);
+      const current = src.charAt(index);
+      if (current === '}') {
+        index++;
+        closed = true;
+        break;
+      }
+      if (current === '"' || current === "'") {
+        const literal = readStringLiteral(src, index);
+        if (literal === undefined) return undefined;
+        index = literal.end;
+        continue;
+      }
+      index++;
+    }
+    if (!closed) return undefined;
+    index = skipTrivia(src, index);
+  } else {
+    return undefined;
+  }
+
+  const fromToken = readIdentifier(src, index);
+  if (fromToken === undefined || fromToken.value !== 'from') {
+    return undefined;
+  }
+  index = skipTrivia(src, fromToken.end);
+  const specifierStart = index;
+  const literal = readStringLiteral(src, index);
+  if (literal === undefined) return undefined;
+  return {
+    specifier: literal.value,
+    specifierStart,
+    specifierEnd: literal.end,
+    end: literal.end,
+  };
+}
+
+export function rewriteEsmShRelativeSpecifiers(
+  code: string,
+  moduleUrl: string,
+): string {
+  let baseUrl: URL;
+  try {
+    baseUrl = new URL(moduleUrl);
+  } catch {
+    return code;
+  }
+
+  const rewriteSpecifier = (specifier: string): string | undefined => {
+    if (specifier.startsWith('/') && !specifier.startsWith('//')) {
+      if (baseUrl.origin === 'null' || baseUrl.origin.length === 0) {
+        return undefined;
+      }
+      return `${baseUrl.origin}${specifier}`;
+    }
+    if (specifier.startsWith('./') || specifier.startsWith('../')) {
+      try {
+        return new URL(specifier, baseUrl).href;
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  };
+
+  interface SpecifierRange {
+    readonly specifier: string;
+    readonly start: number;
+    readonly end: number;
+  }
+
+  interface SourceEdit {
+    readonly start: number;
+    readonly end: number;
+    readonly replacement: string;
+  }
+
+  const src = code;
+  const length = src.length;
+  const edits: SourceEdit[] = [];
+  let cursor = 0;
+
+  const recordSpecifier = (range: SpecifierRange): void => {
+    const rewritten = rewriteSpecifier(range.specifier);
+    if (rewritten === undefined || rewritten === range.specifier) return;
+    const quote = src.charAt(range.start);
+    if (quote !== '"' && quote !== "'") return;
+    edits.push({
+      start: range.start,
+      end: range.end,
+      replacement: encodeStringLiteral(rewritten, quote),
+    });
+  };
+
+  function scanTemplateLiteral(): void {
+    cursor++;
+    while (cursor < length) {
+      const ch = src.charAt(cursor);
+      if (ch === '\\') {
+        cursor += 2;
+        continue;
+      }
+      if (ch === '`') {
+        cursor++;
+        return;
+      }
+      if (ch === '$' && src.charAt(cursor + 1) === '{') {
+        cursor += 2;
+        scanCode(true);
+        if (cursor < length && src.charAt(cursor) === '}') {
+          cursor++;
+        }
+        continue;
+      }
+      cursor++;
+    }
+  }
+
+  function scanCode(stopAtClosingBrace: boolean): void {
+    let braceDepth = 0;
+    let last: LastToken = { kind: 'start', text: '' };
+
+    while (cursor < length) {
+      const ch = src.charAt(cursor);
+      const codeNum = ch.charCodeAt(0);
+
+      if (stopAtClosingBrace && ch === '}' && braceDepth === 0) {
+        return;
+      }
+
+      if (isWhitespaceCode(codeNum)) {
+        cursor++;
+        continue;
+      }
+
+      if (ch === '/' && cursor + 1 < length) {
+        const next = src.charAt(cursor + 1);
+        if (next === '/') {
+          cursor += 2;
+          while (
+            cursor < length &&
+            src.charAt(cursor) !== '\n' &&
+            src.charAt(cursor) !== '\r'
+          ) {
+            cursor++;
+          }
+          continue;
+        }
+        if (next === '*') {
+          cursor += 2;
+          while (
+            cursor + 1 < length &&
+            !(src.charAt(cursor) === '*' && src.charAt(cursor + 1) === '/')
+          ) {
+            cursor++;
+          }
+          if (cursor + 1 < length) {
+            cursor += 2;
+          } else {
+            cursor = length;
+          }
+          continue;
+        }
+        if (canStartRegexAfter(last)) {
+          const regexEnd = tryScanRegexLiteral(src, cursor);
+          if (regexEnd !== -1) {
+            cursor = regexEnd;
+            last = { kind: 'value', text: '' };
+            continue;
+          }
+        }
+        cursor++;
+        last = { kind: 'punct', text: '/' };
+        continue;
+      }
+
+      if (ch === '"' || ch === "'") {
+        const literal = readStringLiteral(src, cursor);
+        if (literal !== undefined) {
+          cursor = literal.end;
+        } else {
+          cursor++;
+        }
+        last = { kind: 'value', text: '' };
+        continue;
+      }
+
+      if (ch === '`') {
+        scanTemplateLiteral();
+        last = { kind: 'value', text: '' };
+        continue;
+      }
+
+      if (isIdentifierStartCode(codeNum)) {
+        const identifier = readIdentifier(src, cursor);
+        if (identifier !== undefined) {
+          const atTopLevel = !stopAtClosingBrace && braceDepth === 0;
+          if (identifier.value === 'import' && last.text !== '.') {
+            const nextSignificant = skipTrivia(src, identifier.end);
+            if (nextSignificant < length) {
+              const nextChar = src.charAt(nextSignificant);
+              if (nextChar === '(') {
+                const dynamicImport = tryParseDynamicImport(
+                  src,
+                  nextSignificant,
+                );
+                if (dynamicImport !== undefined) {
+                  recordSpecifier({
+                    specifier: dynamicImport.specifier,
+                    start: dynamicImport.specifierStart,
+                    end: dynamicImport.specifierEnd,
+                  });
+                  cursor = dynamicImport.end;
+                  last = { kind: 'value', text: '' };
+                  continue;
+                }
+              } else if (
+                atTopLevel &&
+                (nextChar === '"' ||
+                  nextChar === "'" ||
+                  nextChar === '{' ||
+                  nextChar === '*' ||
+                  isIdentifierStartCode(nextChar.charCodeAt(0)))
+              ) {
+                const staticImport = tryParseStaticImport(src, identifier.end);
+                if (staticImport !== undefined) {
+                  recordSpecifier({
+                    specifier: staticImport.specifier,
+                    start: staticImport.specifierStart,
+                    end: staticImport.specifierEnd,
+                  });
+                  cursor = staticImport.end;
+                  last = { kind: 'punct', text: ';' };
+                  continue;
+                }
+              }
+            }
+          } else if (
+            identifier.value === 'export' &&
+            last.text !== '.' &&
+            atTopLevel
+          ) {
+            const exportFrom = tryParseExportFrom(src, identifier.end);
+            if (exportFrom !== undefined) {
+              recordSpecifier({
+                specifier: exportFrom.specifier,
+                start: exportFrom.specifierStart,
+                end: exportFrom.specifierEnd,
+              });
+              cursor = exportFrom.end;
+              last = { kind: 'punct', text: ';' };
+              continue;
+            }
+          }
+          cursor = identifier.end;
+          last = { kind: 'ident', text: identifier.value };
+          continue;
+        }
+      }
+
+      if (isDigitCode(codeNum)) {
+        cursor++;
+        while (
+          cursor < length &&
+          isNumberPartCode(src.charCodeAt(cursor))
+        ) {
+          cursor++;
+        }
+        last = { kind: 'value', text: '' };
+        continue;
+      }
+
+      if (ch === '{') {
+        braceDepth++;
+        cursor++;
+        last = { kind: 'punct', text: '{' };
+        continue;
+      }
+
+      if (ch === '}') {
+        if (braceDepth > 0) braceDepth--;
+        cursor++;
+        last = { kind: 'punct', text: '}' };
+        continue;
+      }
+
+      if ((ch === '+' || ch === '-') && src.charAt(cursor + 1) === ch) {
+        cursor += 2;
+        last = { kind: 'value', text: ch + ch };
+        continue;
+      }
+
+      cursor++;
+      last = { kind: 'punct', text: ch };
+    }
+  }
+
+  scanCode(false);
+  if (edits.length === 0) return code;
+
+  edits.sort((left, right) => left.start - right.start);
+  const out: string[] = [];
+  let lastEnd = 0;
+  for (const edit of edits) {
+    if (edit.start < lastEnd) continue;
+    out.push(src.slice(lastEnd, edit.start), edit.replacement);
+    lastEnd = edit.end;
+  }
+  out.push(src.slice(lastEnd));
+  return out.join('');
+}
+
 type UnknownRecord = Record<string, unknown>;
 
 function readProp(value: unknown, key: string): unknown {
@@ -886,6 +1266,17 @@ function isNodeRuntime(): boolean {
   return typeof (versionsValue as Record<string, unknown>)['node'] === 'string';
 }
 
+export function hasActiveBrowserImportMap(): boolean {
+  if (isNodeRuntime()) return false;
+  if (typeof document === 'undefined') return false;
+  if (typeof document.querySelector !== 'function') return false;
+  try {
+    return document.querySelector('script[type="importmap"]') !== null;
+  } catch {
+    return false;
+  }
+}
+
 function encodeDataUrl(source: string): string {
   const bytes = new TextEncoder().encode(source);
   let binary = '';
@@ -918,20 +1309,32 @@ async function importModuleUrl(url: string): Promise<unknown> {
   return mod;
 }
 
+export async function loadEsmFromUrl(
+  url: string,
+  meta: { readonly id: string; readonly version?: string },
+): Promise<ExtensionDefinition> {
+  ensureDefaultRuntimeBridge();
+  const mod: unknown = await importModuleUrl(url);
+  return normalizePluginModule(mod, meta.id, meta.version);
+}
+
 export async function loadEsmFromCode(
   code: string,
   meta: {
     readonly id: string;
     readonly version?: string;
     readonly reloadNonce: number;
+    readonly baseUrl?: string;
   },
 ): Promise<ExtensionDefinition> {
   ensureDefaultRuntimeBridge();
 
-  const rewritten = rewriteHostBareSpecifiers(code);
-  const source = `${rewritten}\n//# sourceURL=typetree-plugin://${meta.id}?v=${meta.reloadNonce}\n`;
+  const baseCode =
+    meta.baseUrl !== undefined &&
+    (meta.baseUrl.startsWith('http://') || meta.baseUrl.startsWith('https://'))
+      ? rewriteEsmShRelativeSpecifiers(code, meta.baseUrl)
+      : code;
 
-  let mod: unknown;
   const canUseBlobUrl =
     !isNodeRuntime() &&
     typeof Blob === 'function' &&
@@ -939,10 +1342,20 @@ export async function loadEsmFromCode(
     typeof URL.createObjectURL === 'function' &&
     typeof URL.revokeObjectURL === 'function';
 
+  const buildSource = (rewriteHost: boolean): string => {
+    const body = rewriteHost ? rewriteHostBareSpecifiers(baseCode) : baseCode;
+    return `${body}\n//# sourceURL=typetree-plugin://${meta.id}?v=${meta.reloadNonce}\n`;
+  };
+
+  let mod: unknown;
+
   if (canUseBlobUrl) {
     let blobUrl: string | undefined;
     try {
-      const blob = new Blob([source], { type: 'text/javascript' });
+      const skipHostRewrite = hasActiveBrowserImportMap();
+      const blob = new Blob([buildSource(!skipHostRewrite)], {
+        type: 'text/javascript',
+      });
       blobUrl = URL.createObjectURL(blob);
       try {
         mod = await importModuleUrl(blobUrl);
@@ -950,7 +1363,7 @@ export async function loadEsmFromCode(
         if (!isUnsupportedBlobImportError(importError)) {
           throw importError;
         }
-        mod = await importModuleUrl(encodeDataUrl(source));
+        mod = await importModuleUrl(encodeDataUrl(buildSource(true)));
       }
     } finally {
       if (blobUrl !== undefined) {
@@ -962,7 +1375,7 @@ export async function loadEsmFromCode(
       }
     }
   } else {
-    mod = await importModuleUrl(encodeDataUrl(source));
+    mod = await importModuleUrl(encodeDataUrl(buildSource(true)));
   }
 
   return normalizePluginModule(mod, meta.id, meta.version);

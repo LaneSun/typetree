@@ -1,3 +1,4 @@
+import { gzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   CommandFacet,
@@ -17,14 +18,20 @@ import {
   OFFICIAL_BUILTIN_INDEX,
   PluginManager,
   TYPETREE_BRIDGE_VERSION,
+  TYPETREE_HOST_IMPORT_SPECIFIERS,
+  buildPluginProtocolUrl,
   createElectronPluginHostAdapter,
+  createIdbPluginStateStore,
   createWebPluginHostAdapter,
   formatInstallSpec,
+  installTypeTreeRuntimeBridge,
   normalizePluginModule,
   parseInstallSpec,
+  rewriteEsmShRelativeSpecifiers,
   rewriteHostBareSpecifiers,
   validatePluginIndexDocument,
   validatePluginManifest,
+  validatePluginSourceSpec,
   type ElectronHostPluginEntry,
   type ElectronHostPluginManifest,
   type ElectronHostPluginsBridge,
@@ -1032,9 +1039,9 @@ describe('Web host adapter source resolution', () => {
     });
     const metadataUrl = 'https://registry.npmjs.org/@acme/hello/1.0.0';
     const esmUrl =
-      'https://esm.sh/@acme/hello@1.0.0?bundle&external=@typetree/kernel,@typetree/core,@typetree/plugin-sdk,@typetree/ui-shell';
+      'https://esm.sh/@acme/hello@1.0.0?bundle&external=@typetree/kernel,@typetree/core,@typetree/plugin-sdk,@typetree/ui-shell,@typetree/layout-renderer';
     const fallbackEsmUrl =
-      'https://esm.sh/@acme/fallback?bundle&external=@typetree/kernel,@typetree/core,@typetree/plugin-sdk,@typetree/ui-shell';
+      'https://esm.sh/@acme/fallback?bundle&external=@typetree/kernel,@typetree/core,@typetree/plugin-sdk,@typetree/ui-shell,@typetree/layout-renderer';
     const fallbackCode = makePluginCode({
       id: '@acme/fallback',
       commandId: 'npm.fallback.cmd',
@@ -1093,7 +1100,7 @@ describe('Web host adapter source resolution', () => {
     });
     const base = 'https://cdn.jsdelivr.net/gh/acme/hello-repo@v1';
     const esmUrl =
-      'https://esm.sh/gh/acme/hello-repo@v1/dist/index.js?bundle&external=@typetree/kernel,@typetree/core,@typetree/plugin-sdk,@typetree/ui-shell';
+      'https://esm.sh/gh/acme/hello-repo@v1/dist/index.js?bundle&external=@typetree/kernel,@typetree/core,@typetree/plugin-sdk,@typetree/ui-shell,@typetree/layout-renderer';
     const fallbackCode = makePluginCode({
       id: '@acme/fallback-repo',
       commandId: 'gh.fallback.cmd',
@@ -1101,7 +1108,7 @@ describe('Web host adapter source resolution', () => {
       facetValue: 'gh-fallback',
     });
     const fallbackEsmUrl =
-      'https://esm.sh/gh/acme/fallback-repo@main/index.js?bundle&external=@typetree/kernel,@typetree/core,@typetree/plugin-sdk,@typetree/ui-shell';
+      'https://esm.sh/gh/acme/fallback-repo@main/index.js?bundle&external=@typetree/kernel,@typetree/core,@typetree/plugin-sdk,@typetree/ui-shell,@typetree/layout-renderer';
     const fallbackCdnUrl =
       'https://cdn.jsdelivr.net/gh/acme/fallback-repo@main/index.js';
     const { fetcher, calls } = createFetcher((url) => {
@@ -1597,3 +1604,849 @@ describe('createElectronPluginHostAdapter', () => {
     manager1.dispose();
   });
 });
+
+describe('Wave 2A plugin runtime target (Decision 3A)', () => {
+  it('validates runtime on manifests and index entries and local source specs', () => {
+    const baseManifest = {
+      id: '@acme/runtime-plugin',
+      name: 'Runtime Plugin',
+      version: '1.0.0',
+      description: 'Runtime target test',
+      entry: 'index.js',
+    };
+    const universal = validatePluginManifest({
+      ...baseManifest,
+      runtime: 'universal',
+    });
+    expect(universal.ok).toBe(true);
+    if (universal.ok) expect(universal.manifest.runtime).toBe('universal');
+
+    const desktop = validatePluginManifest({
+      ...baseManifest,
+      runtime: 'desktop',
+    });
+    expect(desktop.ok).toBe(true);
+    if (desktop.ok) expect(desktop.manifest.runtime).toBe('desktop');
+
+    expect(
+      validatePluginManifest({ ...baseManifest, runtime: 'web' }).ok,
+    ).toBe(false);
+    expect(
+      validatePluginManifest({ ...baseManifest, runtime: 42 }).ok,
+    ).toBe(false);
+
+    const index = validatePluginIndexDocument(
+      {
+        schemaVersion: 1,
+        name: 'Runtime Index',
+        url: 'https://example.com/index.json',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        plugins: [{ ...baseManifest, runtime: 'desktop' }],
+      },
+      'https://fallback.example.com/index.json',
+    );
+    expect(index.ok).toBe(true);
+    if (index.ok) {
+      expect(index.index.plugins[0]?.runtime).toBe('desktop');
+    }
+
+    expect(
+      validatePluginSourceSpec({
+        kind: 'local',
+        path: ' /abs/path/to/plugin ',
+      }),
+    ).toEqual({
+      ok: true,
+      source: { kind: 'local', path: '/abs/path/to/plugin' },
+    });
+    expect(validatePluginSourceSpec({ kind: 'local', path: '' }).ok).toBe(
+      false,
+    );
+    expect(
+      validatePluginSourceSpec({ kind: 'local', path: '/bad\0path' }).ok,
+    ).toBe(false);
+  });
+
+  it('parses and formats local: and file:// plugin specs', () => {
+    expect(parseInstallSpec('local:/abs/path/to/plugin')).toEqual({
+      kind: 'local',
+      path: '/abs/path/to/plugin',
+    });
+    expect(parseInstallSpec('local:./my-plugin')).toEqual({
+      kind: 'local',
+      path: './my-plugin',
+    });
+    expect(parseInstallSpec('file:///path/to/plugin')).toEqual({
+      kind: 'local',
+      path: '/path/to/plugin',
+    });
+    expect(
+      formatInstallSpec({ kind: 'local', path: '/abs/path/to/plugin' }),
+    ).toBe('local:/abs/path/to/plugin');
+    const local: PluginSourceSpec = { kind: 'local', path: './my-plugin' };
+    expect(parseInstallSpec(formatInstallSpec(local))).toEqual(local);
+
+    expect(() => parseInstallSpec('local:')).toThrow();
+    expect(() => parseInstallSpec('file://')).toThrow();
+    expect(() => parseInstallSpec('local:/bad\0path')).toThrow();
+  });
+
+  it('blocks desktop-only plugins cleanly on web and accepts them on desktop', async () => {
+    const manifest = {
+      id: 'desktop-only-plugin',
+      name: 'Desktop Only',
+      version: '1.0.0',
+      description: 'Requires native host capabilities',
+      entry: 'https://example.com/desktop-only.js',
+      runtime: 'desktop' as const,
+    };
+    let loadCalls = 0;
+    const adapter = {
+      async fetchIndex(url: string) {
+        return {
+          schemaVersion: 1 as const,
+          name: 'test',
+          url,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          plugins: [],
+        };
+      },
+      async resolveSource() {
+        return { manifest, code: 'export default {}' };
+      },
+      async loadExtension() {
+        loadCalls++;
+        return defineExtension({
+          id: manifest.id,
+          version: manifest.version,
+          activate() {},
+        });
+      },
+      async loadPersistedState() {
+        return null;
+      },
+      async savePersistedState() {},
+    };
+
+    const webHost = createHost();
+    const webManager = new PluginManager({
+      context: webHost.context,
+      adapter,
+    });
+    expect(webManager.runtime).toBe('web');
+    const blocked = await webManager.install({
+      kind: 'url',
+      url: manifest.entry,
+    });
+    expect(blocked.status).toBe('error');
+    expect(blocked.error).toBe(
+      'This plugin requires TypeTree Desktop (native host capabilities).',
+    );
+    expect(loadCalls).toBe(0);
+    webManager.dispose();
+
+    const desktopHost = createHost();
+    const desktopManager = new PluginManager({
+      context: desktopHost.context,
+      adapter,
+      runtime: 'desktop',
+    });
+    expect(desktopManager.runtime).toBe('desktop');
+    const accepted = await desktopManager.install({
+      kind: 'url',
+      url: manifest.entry,
+    });
+    expect(accepted.status).toBe('active');
+    expect(accepted.error).toBeUndefined();
+    expect(loadCalls).toBe(1);
+    desktopManager.dispose();
+  });
+
+  it('rewrites esm.sh root-relative and relative specifiers only in import/export clauses', () => {
+    const input = [
+      'import { a } from "/v135/pkg@1.0.0/es2022/pkg.mjs";',
+      'import "./sub.js";',
+      "export { b } from './more.js';",
+      'export * from "../chunk.js";',
+      'const lazy = await import("/v135/lazy.js");',
+      'const notImport = "/v135/string-literal.js";',
+      '// import "./comment.js";',
+    ].join('\n');
+    const output = rewriteEsmShRelativeSpecifiers(
+      input,
+      'https://esm.sh/pkg@1.0.0',
+    );
+    expect(output).toContain(
+      'from "https://esm.sh/v135/pkg@1.0.0/es2022/pkg.mjs";',
+    );
+    expect(output).toContain('import "https://esm.sh/sub.js";');
+    expect(output).toContain("from 'https://esm.sh/more.js';");
+    expect(output).toContain('from "https://esm.sh/chunk.js";');
+    expect(output).toContain('import("https://esm.sh/v135/lazy.js")');
+    expect(output).toContain('const notImport = "/v135/string-literal.js";');
+    expect(output).toContain('// import "./comment.js";');
+
+    expect(
+      rewriteEsmShRelativeSpecifiers(
+        'import "./sub.js";',
+        'https://esm.sh/v135/pkg/index.js',
+      ),
+    ).toBe('import "https://esm.sh/v135/pkg/sub.js";');
+  });
+
+  it('builds native protocol URLs and exposes layoutRenderer on the runtime bridge', () => {
+    expect(
+      buildPluginProtocolUrl('@typetree/plugin-csv', 'index.js', 2),
+    ).toBe('typetree-plugin://local/%40typetree%2Fplugin-csv/index.js?v=2');
+    expect(buildPluginProtocolUrl('demo-plugin', './dist/index.js')).toBe(
+      'typetree-plugin://local/demo-plugin/dist/index.js',
+    );
+    expect(TYPETREE_HOST_IMPORT_SPECIFIERS).toContain(
+      '@typetree/layout-renderer',
+    );
+    expect(
+      rewriteHostBareSpecifiers(
+        "import { LayoutArena } from '@typetree/layout-renderer';",
+      ),
+    ).toBe(
+      'const { LayoutArena } = globalThis.__TYPETREE_RUNTIME__.layoutRenderer;',
+    );
+
+    const globalKey = '__TYPETREE_RUNTIME__';
+    const globalRecord = globalThis as unknown as Record<string, unknown>;
+    const previous = globalRecord[globalKey];
+    const marker = { renderer: 'layout-renderer-marker' };
+    try {
+      installTypeTreeRuntimeBridge({
+        version: 'test-bridge',
+        kernel: {},
+        core: {},
+        pluginSdk: {},
+        layoutRenderer: marker,
+      });
+      const bridge = globalRecord[globalKey] as
+        | { readonly layoutRenderer?: unknown }
+        | undefined;
+      expect(bridge?.layoutRenderer).toBe(marker);
+    } finally {
+      if (previous === undefined) {
+        delete globalRecord[globalKey];
+      } else {
+        globalRecord[globalKey] = previous;
+      }
+    }
+  });
+
+  it('falls back cleanly to Storage when IndexedDB is unavailable', async () => {
+    const fallback = new MemoryStorage();
+    const store = createIdbPluginStateStore({
+      fallbackStorage: fallback,
+      fallbackStorageKey: 'plugin-state-key',
+    });
+    await store.save('serialized-state');
+    expect(fallback.getItem('plugin-state-key')).toBe('serialized-state');
+    expect(await store.load()).toBe('serialized-state');
+  });
+
+  it('migrates a legacy localStorage state into IndexedDB on first load', async () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(
+      globalThis,
+      'indexedDB',
+    );
+    const factory = createFakeIndexedDbFactory();
+    Object.defineProperty(globalThis, 'indexedDB', {
+      value: factory,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const legacy = new MemoryStorage();
+      const legacyValue = JSON.stringify({
+        schemaVersion: 1,
+        indexUrls: [],
+        plugins: [],
+      });
+      legacy.setItem('typetree.plugins.v1', legacyValue);
+      const store = createIdbPluginStateStore({
+        dbName: 'typetree-plugin-test-migration',
+        fallbackStorage: legacy,
+        fallbackStorageKey: 'typetree.plugins.v1',
+      });
+      expect(await store.load()).toBe(legacyValue);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      const migrated = createIdbPluginStateStore({
+        dbName: 'typetree-plugin-test-migration',
+        fallbackStorageKey: 'typetree.plugins.v1',
+      });
+      expect(await migrated.load()).toBe(legacyValue);
+
+      const nextValue = JSON.stringify({
+        schemaVersion: 1,
+        indexUrls: [],
+        plugins: [{ id: 'idb-plugin' }],
+      });
+      await migrated.save(nextValue);
+      expect(await migrated.load()).toBe(nextValue);
+      expect(legacy.getItem('typetree.plugins.v1')).toBe(legacyValue);
+    } finally {
+      if (originalDescriptor !== undefined) {
+        Object.defineProperty(globalThis, 'indexedDB', originalDescriptor);
+      } else {
+        delete (globalThis as { indexedDB?: unknown }).indexedDB;
+      }
+    }
+  });
+
+  it('extracts CORS .tgz URL plugins through DecompressionStream and ustar parsing', async () => {
+    const facetName = 'plugin-manager.test.tarball';
+    const code = makePluginCode({
+      id: '@acme/tar-plugin',
+      commandId: 'tar.cmd',
+      facetName,
+      facetValue: 'tar-facet',
+    });
+    const tar = buildTestTar({
+      'package/package.json': JSON.stringify({
+        name: '@acme/tar-plugin',
+        version: '2.3.4',
+      }),
+      'package/typetree-plugin.json': JSON.stringify({
+        id: '@acme/tar-plugin',
+        name: 'Tar Plugin',
+        version: '2.3.4',
+        description: 'From tarball',
+        entry: 'dist/index.js',
+        runtime: 'universal',
+        contributes: { commands: ['tar.cmd'] },
+      }),
+      'package/dist/index.js': code,
+    });
+    const gz = gzipSync(tar);
+    const url = 'https://cdn.example.com/plugins/tar-plugin.tgz';
+    const { fetcher } = createFetcher((requested) => {
+      if (requested === url) return new Response(gz, { status: 200 });
+      return textResponse('not found', 404);
+    });
+    const adapter = createWebPluginHostAdapter({
+      storage: new MemoryStorage(),
+      fetcher,
+    });
+    const resolved = await adapter.resolveSource(
+      { kind: 'url', url },
+      [],
+    );
+    expect(resolved.manifest).toMatchObject({
+      id: '@acme/tar-plugin',
+      name: 'Tar Plugin',
+      version: '2.3.4',
+      description: 'From tarball',
+      entry: url,
+      runtime: 'universal',
+      contributes: { commands: ['tar.cmd'] },
+    });
+    expect(resolved.code).toBe(code);
+
+    const { context, facets } = createHost();
+    const manager = new PluginManager({ context, adapter });
+    const record = await manager.install(url);
+    expect(record.status).toBe('active');
+    expect(commandIds(facets)).toEqual(['tar.cmd']);
+    expect(facetValues(facets, facetName)).toEqual(['tar-facet']);
+    manager.dispose();
+  });
+
+  it('rejects local: plugin specs on the web runtime adapter', async () => {
+    const adapter = createWebPluginHostAdapter({
+      storage: new MemoryStorage(),
+      fetcher: async () => textResponse('not called', 404),
+    });
+    await expect(
+      adapter.resolveSource({ kind: 'local', path: '/tmp/plugin' }, []),
+    ).rejects.toThrow(
+      'Local directory plugins (local:) require TypeTree Desktop.',
+    );
+  });
+
+  it('uses desktop disk state as single SSOT and never writes localStorage when saveState exists', async () => {
+    const storage = new MemoryStorage();
+    const legacyState = {
+      schemaVersion: 1,
+      indexUrls: [],
+      plugins: [
+        {
+          id: 'legacy-localstorage-plugin',
+          manifest: {
+            id: 'legacy-localstorage-plugin',
+            name: 'Legacy',
+            version: '1.0.0',
+            description: 'Should be ignored',
+            entry: 'index.js',
+          },
+          source: { kind: 'url', url: 'https://example.com/legacy.js' },
+          enabled: true,
+          status: 'active',
+          installedAt: '2026-01-01T00:00:00.000Z',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          reloadNonce: 1,
+        },
+      ],
+    };
+    storage.setItem(DEFAULT_STORAGE_KEY, JSON.stringify(legacyState));
+
+    let diskState: Record<string, unknown> | null = null;
+    let loadStateCalls = 0;
+    let saveStateCalls = 0;
+    let listCalls = 0;
+    const entries = new Map<string, ElectronHostPluginEntry>();
+    const files = new Map<string, Map<string, Uint8Array>>();
+    const bridge: ElectronHostPluginsBridge = {
+      async list() {
+        listCalls++;
+        return [...entries.values()];
+      },
+      async install(manifest, installFiles) {
+        const now = Date.now();
+        const existing = entries.get(manifest.id);
+        const stored = new Map<string, Uint8Array>();
+        for (const [relativePath, content] of Object.entries(installFiles)) {
+          stored.set(
+            relativePath,
+            typeof content === 'string'
+              ? new TextEncoder().encode(content)
+              : content,
+          );
+        }
+        files.set(manifest.id, stored);
+        entries.set(manifest.id, {
+          id: manifest.id,
+          manifest,
+          dirName: encodeURIComponent(manifest.id),
+          installedAt: existing?.installedAt ?? now,
+          updatedAt: now,
+        });
+        return manifest;
+      },
+      async remove(id) {
+        files.delete(id);
+        return entries.delete(id);
+      },
+      async readFile(id, relativePath) {
+        const bytes = files.get(id)?.get(relativePath);
+        if (bytes === undefined) throw new Error('missing file');
+        return bytes;
+      },
+      async loadState() {
+        loadStateCalls++;
+        return diskState;
+      },
+      async saveState(state) {
+        saveStateCalls++;
+        diskState = state;
+      },
+    };
+
+    const facetName = 'plugin-manager.test.desktop.ssot';
+    const code = makePluginCode({
+      id: 'desktop-ssot-plugin',
+      commandId: 'desktop.ssot.cmd',
+      facetName,
+      facetValue: 'desktop-ssot',
+    });
+    const { fetcher } = createFetcher((requested) => {
+      if (requested === 'https://cdn.example.com/desktop-ssot.js') {
+        return textResponse(code);
+      }
+      return textResponse('not found', 404);
+    });
+    const fallback = createWebPluginHostAdapter({ storage, fetcher });
+    const adapter = createElectronPluginHostAdapter(bridge, fallback);
+
+    expect(await adapter.loadPersistedState()).toBeNull();
+    expect(loadStateCalls).toBe(1);
+    expect(listCalls).toBe(1);
+
+    const { context, facets } = createHost();
+    const manager = new PluginManager({
+      context,
+      adapter,
+      runtime: 'desktop',
+    });
+    const record = await manager.install(
+      'https://cdn.example.com/desktop-ssot.js',
+    );
+    expect(record.status).toBe('active');
+    expect(saveStateCalls).toBeGreaterThan(0);
+    expect(
+      (diskState?.['plugins'] as readonly { id: string }[] | undefined)?.some(
+        (plugin) => plugin.id === record.id,
+      ),
+    ).toBe(true);
+    expect(storage.getItem(DEFAULT_STORAGE_KEY)).toContain(
+      'legacy-localstorage-plugin',
+    );
+    expect(storage.getItem(DEFAULT_STORAGE_KEY)).not.toContain(record.id);
+    manager.dispose();
+
+    diskState = {
+      schemaVersion: 1,
+      indexUrls: [],
+      plugins: [],
+    };
+    expect(await adapter.loadPersistedState()).toEqual({
+      schemaVersion: 1,
+      indexUrls: [],
+      plugins: [],
+    });
+  });
+
+  it('delegates local: installs to installLocalDir and preserves runtime/contributes', async () => {
+    const localDirCalls: string[] = [];
+    const localEntry: ElectronHostPluginEntry = {
+      id: 'local-directory-plugin',
+      dirName: 'local-directory-plugin',
+      installedAt: 1000,
+      updatedAt: 2000,
+      manifest: {
+        id: 'local-directory-plugin',
+        name: 'Local Directory Plugin',
+        version: '1.2.3',
+        description: 'Local plugin',
+        entry: 'index.js',
+        runtime: 'desktop',
+        contributes: { commands: ['local.cmd'] },
+      },
+      installSource: { type: 'local', path: '/abs/local-directory-plugin' },
+    };
+    const bridge: ElectronHostPluginsBridge = {
+      async list() {
+        return [localEntry];
+      },
+      async install() {
+        return {};
+      },
+      async remove() {
+        return true;
+      },
+      async readFile() {
+        return new Uint8Array();
+      },
+      async installLocalDir(dirPath) {
+        localDirCalls.push(dirPath);
+        return localEntry;
+      },
+      async loadState() {
+        return null;
+      },
+      async saveState() {},
+    };
+    const adapter = createElectronPluginHostAdapter(
+      bridge,
+      createWebPluginHostAdapter({
+        storage: new MemoryStorage(),
+        fetcher: async () => textResponse('not called', 404),
+      }),
+    );
+    const resolved = await adapter.resolveSource(
+      { kind: 'local', path: '/abs/local-directory-plugin' },
+      [],
+    );
+    expect(localDirCalls).toEqual(['/abs/local-directory-plugin']);
+    expect(resolved.manifest).toMatchObject({
+      id: 'local-directory-plugin',
+      name: 'Local Directory Plugin',
+      version: '1.2.3',
+      runtime: 'desktop',
+      contributes: { commands: ['local.cmd'] },
+      entry: 'index.js',
+    });
+
+    const state = await adapter.loadPersistedState();
+    expect(state?.plugins[0]?.manifest).toMatchObject({
+      id: 'local-directory-plugin',
+      runtime: 'desktop',
+      contributes: { commands: ['local.cmd'] },
+    });
+    expect(state?.plugins[0]?.source).toEqual({
+      kind: 'local',
+      path: '/abs/local-directory-plugin',
+    });
+
+    const noLocalBridge: ElectronHostPluginsBridge = {
+      list: async () => [],
+      install: async () => ({}),
+      remove: async () => true,
+      readFile: async () => new Uint8Array(),
+    };
+    await expect(
+      createElectronPluginHostAdapter(
+        noLocalBridge,
+        createWebPluginHostAdapter({
+          storage: new MemoryStorage(),
+          fetcher: async () => textResponse('not called', 404),
+        }),
+      ).resolveSource({ kind: 'local', path: '/tmp/foo' }, []),
+    ).rejects.toThrow(/installLocalDir|Local directory/);
+  });
+
+  it('preserves manifest runtime and contributes when installing remote plugins into the host', async () => {
+    const installs: {
+      readonly manifest: ElectronHostPluginManifest;
+      readonly files: Readonly<Record<string, string | Uint8Array>>;
+    }[] = [];
+    const bridge: ElectronHostPluginsBridge = {
+      list: async () => [],
+      install: async (manifest, files) => {
+        installs.push({ manifest, files });
+        return manifest;
+      },
+      remove: async () => true,
+      readFile: async () => new Uint8Array(),
+      loadState: async () => null,
+      saveState: async () => {},
+    };
+    const remoteManifest = {
+      id: 'remote-runtime-plugin',
+      name: 'Remote Runtime Plugin',
+      version: '1.0.0',
+      description: 'Remote manifest with runtime metadata',
+      entry: 'https://cdn.example.com/remote-runtime-plugin.js',
+      runtime: 'desktop' as const,
+      contributes: { commands: ['remote.cmd'] },
+    };
+    const fallback = {
+      async fetchIndex(url: string) {
+        return {
+          schemaVersion: 1 as const,
+          name: 'fallback',
+          url,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+          plugins: [],
+        };
+      },
+      async resolveSource() {
+        return { manifest: remoteManifest, code: 'export default {}' };
+      },
+      async loadExtension() {
+        throw new Error('not used');
+      },
+      async loadPersistedState() {
+        return null;
+      },
+      async savePersistedState() {},
+    };
+    const adapter = createElectronPluginHostAdapter(bridge, fallback);
+    const resolved = await adapter.resolveSource(
+      { kind: 'url', url: remoteManifest.entry },
+      [],
+    );
+    expect(resolved.manifest.runtime).toBe('desktop');
+    expect(installs).toHaveLength(1);
+    expect(installs[0]?.manifest).toMatchObject({
+      id: 'remote-runtime-plugin',
+      runtime: 'desktop',
+      contributes: { commands: ['remote.cmd'] },
+      entry: 'index.js',
+      installSource: { type: 'url', url: remoteManifest.entry },
+    });
+  });
+
+  it('routes host bridge fetch through CORS-free source resolution when provided', async () => {
+    const code = makePluginCode({
+      id: 'host-fetched-plugin',
+      commandId: 'host.fetched.cmd',
+      facetName: 'plugin-manager.test.host-fetch',
+      facetValue: 'host-fetched',
+    });
+    const requested: string[] = [];
+    const bridge: ElectronHostPluginsBridge = {
+      list: async () => [],
+      install: async () => ({}),
+      remove: async () => true,
+      readFile: async () => new Uint8Array(),
+      loadState: async () => null,
+      saveState: async () => {},
+      async fetch(url) {
+        requested.push(url);
+        if (url === 'https://cdn.example.com/host-fetched.js') {
+          return new Response(code, { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    };
+    const fallback = createWebPluginHostAdapter({
+      storage: new MemoryStorage(),
+      fetcher: async () => {
+        throw new Error('ambient fetch must not be used');
+      },
+    });
+    const adapter = createElectronPluginHostAdapter(bridge, fallback);
+    const resolved = await adapter.resolveSource(
+      { kind: 'url', url: 'https://cdn.example.com/host-fetched.js' },
+      [],
+    );
+    expect(resolved.code).toBe(code);
+    expect(requested).toEqual([
+      'https://cdn.example.com/host-fetched.js',
+    ]);
+  });
+});
+
+function buildTestTar(entries: Readonly<Record<string, string>>): Uint8Array {
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const writeAscii = (target: Uint8Array, offset: number, text: string) => {
+    for (let index = 0; index < text.length; index++) {
+      target[offset + index] = text.charCodeAt(index) & 0xff;
+    }
+  };
+  const writeOctal = (
+    target: Uint8Array,
+    offset: number,
+    length: number,
+    value: number,
+  ) => {
+    const digits = value
+      .toString(8)
+      .padStart(length - 1, '0')
+      .slice(-(length - 1));
+    writeAscii(target, offset, digits);
+    target[offset + length - 1] = 0;
+  };
+  for (const [name, content] of Object.entries(entries)) {
+    const data = encoder.encode(content);
+    const header = new Uint8Array(512);
+    writeAscii(header, 0, name);
+    writeAscii(header, 100, '0000644\0');
+    writeAscii(header, 108, '0000000\0');
+    writeAscii(header, 116, '0000000\0');
+    writeOctal(header, 124, 12, data.byteLength);
+    writeOctal(header, 136, 12, 0);
+    header.fill(0x20, 148, 156);
+    header[156] = '0'.charCodeAt(0);
+    writeAscii(header, 257, 'ustar\0');
+    writeAscii(header, 263, '00');
+    let checksum = 0;
+    for (let index = 0; index < 512; index++) {
+      checksum += header[index] ?? 0;
+    }
+    const checksumText = checksum.toString(8).padStart(6, '0').slice(-6);
+    writeAscii(header, 148, checksumText);
+    header[154] = 0;
+    header[155] = 0x20;
+    chunks.push(header);
+    chunks.push(data);
+    const remainder = data.byteLength % 512;
+    if (remainder !== 0) {
+      chunks.push(new Uint8Array(512 - remainder));
+    }
+  }
+  chunks.push(new Uint8Array(1024));
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  const output = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    output.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return output;
+}
+
+function createFakeIndexedDbFactory(): IDBFactory {
+  const databases = new Map<string, Map<string, Map<string, unknown>>>();
+  const factory = {
+    open(dbName: string) {
+      const request: {
+        result?: unknown;
+        onupgradeneeded?: () => void;
+        onsuccess?: () => void;
+        onerror?: () => void;
+        onblocked?: () => void;
+      } = {};
+      queueMicrotask(() => {
+        let dbStores = databases.get(dbName);
+        const isNew = dbStores === undefined;
+        if (dbStores === undefined) {
+          dbStores = new Map<string, Map<string, unknown>>();
+          databases.set(dbName, dbStores);
+        }
+        const currentDbStores = dbStores;
+        let hasStores = !isNew;
+        const transaction = (storeName: string) => {
+          let storeData = currentDbStores.get(storeName);
+          if (storeData === undefined) {
+            storeData = new Map<string, unknown>();
+            currentDbStores.set(storeName, storeData);
+          }
+          const activeStore = storeData;
+          const tx: {
+            oncomplete?: () => void;
+            onerror?: () => void;
+            onabort?: () => void;
+            objectStore: (name: string) => {
+              get: (key: string) => unknown;
+              put: (value: unknown, key: string) => unknown;
+            };
+          } = {
+            objectStore(_name: string) {
+              return {
+                get(key: string) {
+                  const getRequest: {
+                    result?: unknown;
+                    onsuccess?: () => void;
+                    onerror?: () => void;
+                  } = {};
+                  queueMicrotask(() => {
+                    getRequest.result = activeStore.get(key);
+                    getRequest.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return getRequest;
+                },
+                put(value: unknown, key: string) {
+                  const putRequest: {
+                    onsuccess?: () => void;
+                    onerror?: () => void;
+                  } = {};
+                  queueMicrotask(() => {
+                    activeStore.set(key, value);
+                    putRequest.onsuccess?.();
+                    tx.oncomplete?.();
+                  });
+                  return putRequest;
+                },
+              };
+            },
+          };
+          return tx;
+        };
+        const db = {
+          objectStoreNames: {
+            contains(storeName: string) {
+              return hasStores || currentDbStores.has(storeName);
+            },
+          },
+          createObjectStore(storeName: string) {
+            if (!currentDbStores.has(storeName)) {
+              currentDbStores.set(storeName, new Map<string, unknown>());
+            }
+            hasStores = true;
+          },
+          close() {},
+          transaction(storeName: string) {
+            return transaction(storeName);
+          },
+        };
+        request.result = db;
+        if (isNew) {
+          request.onupgradeneeded?.();
+          hasStores = true;
+        }
+        request.onsuccess?.();
+      });
+      return request;
+    },
+  };
+  return factory as unknown as IDBFactory;
+}

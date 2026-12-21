@@ -361,6 +361,20 @@ function validateSubpath(raw: string, original: string): string {
   return raw;
 }
 
+function parseLocalPathSpec(path: string, original: string): PluginSourceSpec {
+  if (path.length === 0) {
+    throw new Error(
+      `Invalid plugin spec "${original}": missing local plugin path.`,
+    );
+  }
+  if (path.includes('\0')) {
+    throw new Error(
+      `Invalid plugin spec "${original}": local plugin path contains a NUL byte.`,
+    );
+  }
+  return { kind: 'local', path };
+}
+
 function parseNpmSpec(payload: string, original: string): PluginSourceSpec {
   if (payload.length === 0) {
     throw new Error(
@@ -513,12 +527,20 @@ export function parseInstallSpec(
     return parseNpmSpec(trimmed.slice('npm:'.length), trimmed);
   }
 
+  if (trimmed.startsWith('local:')) {
+    return parseLocalPathSpec(trimmed.slice('local:'.length), trimmed);
+  }
+
+  if (trimmed.startsWith('file://')) {
+    return parseLocalPathSpec(trimmed.slice('file://'.length), trimmed);
+  }
+
   if (trimmed.startsWith('@')) {
     return parseNpmSpec(trimmed, trimmed);
   }
 
   throw new Error(
-    `Unsupported plugin install spec "${trimmed}". Use index:, builtin://, npm:, gh:, an http(s) URL, or inline source.`,
+    `Unsupported plugin install spec "${trimmed}". Use index:, builtin://, npm:, gh:, local:, file://, an http(s) URL, or inline source.`,
   );
 }
 
@@ -538,6 +560,8 @@ export function formatInstallSpec(source: PluginSourceSpec): string {
       }${source.entry !== undefined ? `#${source.entry}` : ''}`;
     case 'url':
       return source.url;
+    case 'local':
+      return `local:${source.path}`;
     case 'inline':
       return `inline:${source.id}`;
     default: {
