@@ -69,6 +69,8 @@
     onClearSort?: () => void;
     onToggleSummaryRow: () => void;
     onExport: (format: TableExportFormat) => void;
+    flattenNestedPaths?: boolean;
+    onToggleFlattenNestedPaths?: () => void;
   }
 
   let {
@@ -103,6 +105,8 @@
     onClearSort,
     onToggleSummaryRow,
     onExport,
+    flattenNestedPaths = false,
+    onToggleFlattenNestedPaths,
   }: Props = $props();
 
   const isEn = $derived((locale ?? 'zh-CN').toLowerCase().startsWith('en'));
@@ -945,6 +949,19 @@
         >{hiddenCount}</span>
       {/if}
     </button>
+
+    {#if onToggleFlattenNestedPaths !== undefined}
+      <button
+        type="button"
+        class={`tt-toolbar-btn${flattenNestedPaths ? ' tt-toolbar-btn--active' : ''}`}
+        aria-pressed={flattenNestedPaths}
+        aria-label={isEn ? 'Flatten nested columns' : '扁平展开嵌套列'}
+        title={isEn ? 'Flatten nested object columns (a.b.c)' : '扁平展开嵌套对象列 (a.b.c)'}
+        onclick={onToggleFlattenNestedPaths}
+      >
+        <span class="tt-toolbar-btn-text">{isEn ? 'Flat' : '扁平'}</span>
+      </button>
+    {/if}
 
     <button
       type="button"

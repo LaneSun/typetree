@@ -391,10 +391,8 @@ describe('Wave 5D-4 JsonWorkbenchApp wiring', () => {
     expect(source).toContain('wb.supportedExtensions');
     expect(source).toContain('<TableToolbar');
     expect(source).toMatch(/<TableToolbar[\s\S]*?exporters=\{(?!\[)[^}]+\}/);
-    expect(source).toContain('mount(StartSurface');
-    expect(source).toMatch(
-      /(?:startSurfaceProps\.supportedExtensions\s*=|supportedExtensions=\{)/,
-    );
+    expect(source).toContain('mountSvelteView(StartSurface');
+    expect(source).toMatch(/supportedExtensions:\s*read\(wb\.supportedExtensions\)/);
     expect(readSource('components/StartSurface.svelte')).toContain(
       'supportedExtensions?: readonly string[];',
     );
@@ -516,6 +514,48 @@ describe('Wave 5D-4 JsonWorkbenchApp wiring', () => {
     ]) {
       expect(source, method).toContain(method);
     }
+  });
+
+  it('mounts every built-in view through mountSvelteView without $state prop mirrors', () => {
+    for (const component of [
+      'ExplorerEditorsView',
+      'OutlineView',
+      'RecentFilesView',
+      'TimelinePanel',
+      'ExtensionsSidebarView',
+      'NodeInspectorPanel',
+      'ProblemsPanel',
+      'OutputPanel',
+      'StartSurface',
+    ]) {
+      expect(source, component).toContain(`mountSvelteView(${component}`);
+    }
+    for (const proxy of [
+      'inspectorPanelProps',
+      'problemsPanelProps',
+      'explorerEditorsProps',
+      'explorerOutlineProps',
+      'recentFilesViewProps',
+      'startSurfaceProps',
+      'timelinePanelProps',
+      'extensionsSidebarProps',
+      'outputPanelProps',
+    ]) {
+      expect(source, proxy).not.toContain(proxy);
+    }
+    expect(source).not.toContain('fromSignal(wb.documentOutline)');
+    expect(source).toContain('read(wb.documentOutline)');
+  });
+
+  it('wires flattenNestedPaths and onToggleFlattenNestedPaths onto TableToolbar', () => {
+    expect(source).toContain(
+      'flattenNestedPaths={activeTableInfo()!.flattenNestedPaths ?? false}',
+    );
+    expect(source).toContain('onToggleFlattenNestedPaths=');
+    expect(source).toContain('wb.toggleTableFlattenNestedPaths');
+    expect(source).toMatch(
+      /<TableToolbar[\s\S]*?onToggleFlattenNestedPaths=\{/,
+    );
   });
 
   it('renders external file change banner with localized messages and actions', () => {

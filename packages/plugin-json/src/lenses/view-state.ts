@@ -26,12 +26,18 @@ import {
 export { VIEW_KEY_COLLAPSED } from '../contracts.js';
 
 function isJsonLensMode(value: unknown): value is JsonLensMode {
-  return (
+  if (
     value === 'auto' ||
     value === 'block' ||
     value === 'table' ||
     value === 'matrix' ||
     value === 'raw'
+  ) {
+    return true;
+  }
+  return (
+    typeof value === 'string' &&
+    /^[A-Za-z0-9@_/-]+[.:][A-Za-z0-9._:/-]+$/.test(value)
   );
 }
 
@@ -69,6 +75,7 @@ function normalizeTableConfig(
   const hasSort = config.sort !== undefined;
   const hasFilter = config.filter !== undefined;
   const hasMaxPreviewRows = config.maxPreviewRows !== undefined;
+  const hasFlattenNestedPaths = config.flattenNestedPaths !== undefined;
 
   if (
     !hasPromotedColumns &&
@@ -79,7 +86,8 @@ function normalizeTableConfig(
     !hasShowSummaryRow &&
     !hasSort &&
     !hasFilter &&
-    !hasMaxPreviewRows
+    !hasMaxPreviewRows &&
+    !hasFlattenNestedPaths
   ) {
     return undefined;
   }
@@ -98,6 +106,9 @@ function normalizeTableConfig(
     ...(hasSort ? { sort: config.sort } : {}),
     ...(hasFilter ? { filter: config.filter } : {}),
     ...(hasMaxPreviewRows ? { maxPreviewRows: config.maxPreviewRows } : {}),
+    ...(hasFlattenNestedPaths
+      ? { flattenNestedPaths: config.flattenNestedPaths }
+      : {}),
   };
 }
 

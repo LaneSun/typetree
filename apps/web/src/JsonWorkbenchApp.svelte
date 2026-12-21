@@ -1,9 +1,6 @@
 <script lang="ts">
-  import { mount, unmount, untrack } from 'svelte';
-  import {
-    effect as runCoreEffect,
-    type TriviaSlot,
-  } from '@typetree/core';
+  import { untrack } from 'svelte';
+  import { effect as runCoreEffect } from '@typetree/core';
   import type { Disposer } from '@typetree/kernel';
   import {
     MenuBar,
@@ -12,12 +9,11 @@
     createThemeService,
     fromSignal,
     isEditableEventTarget,
+    mountSvelteView,
     renderIconSvg,
     type ActivityBarUtilityAction,
     type MenuBarEntry,
     type ThemeService,
-    type TimelineItemView,
-    type WorkbenchTabView,
   } from '@typetree/ui-shell';
   import {
     CloseConfirmModal,
@@ -35,9 +31,6 @@
     StartSurface,
     TableToolbar,
     type ColumnRenameConflictStrategy,
-    type NodeInspectorSummary,
-    type NodeSwitchTargetType,
-    type ProblemItemView,
     type SettingsModalValues,
     type TableExportFormat,
     type TableExporterOption,
@@ -76,10 +69,7 @@
   const selectionSummary = fromSignal(wb.selectionSummary);
   const hasOpenDocument = fromSignal(wb.hasOpenDocument);
   const hasComments = fromSignal(wb.hasComments);
-  const recentFiles = fromSignal(wb.recentFiles);
   const pendingCloseConfirm = fromSignal(wb.pendingCloseConfirm);
-  const documentOutline = fromSignal(wb.documentOutline);
-  const schemaCatalog = fromSignal(wb.schemaCatalog);
   const errorCount = fromSignal(wb.errorCount);
   const warningCount = fromSignal(wb.warningCount);
   const activeTabExternalChange = fromSignal(wb.activeTabExternalChange);
@@ -114,13 +104,6 @@
   const searchTruncated = fromSignal(wb.searchTruncated);
   const rawSearchMatches = fromSignal(wb.rawSearchMatches);
 
-  // Inspector & Schema signals
-  const activeSchemaUri = fromSignal(wb.activeSchemaUri);
-  const selectedSchemaType = fromSignal(wb.selectedSchemaType);
-  const missingRequiredKeys = fromSignal(wb.missingRequiredKeys);
-  const selectedNodeStats = fromSignal(wb.selectedNodeStats);
-  const selectedNodeVariants = fromSignal(wb.selectedNodeVariants);
-
   // Modals signals
   const settingsModalOpen = fromSignal(wb.settingsModalOpen);
   const jsTransformModalOpen = fromSignal(wb.jsTransformModalOpen);
@@ -131,17 +114,8 @@
 
   // PluginManager reactive signals
   const installedPlugins = fromSignal(wb.pluginManager.plugins);
-  const pluginIndexes = fromSignal(wb.pluginManager.indexes);
-  const pluginSafeMode = fromSignal(wb.pluginManager.safeMode);
-  const pluginLoading = fromSignal(wb.pluginManager.loading);
   const supportedExtensions = fromSignal(wb.supportedExtensions);
   const tableExporters = fromSignal(wb.tableExporters);
-  const recommendedPlugin = fromSignal(wb.recommendedPlugin);
-  const extensionsRequestedTab = fromSignal(wb.extensionsRequestedTab);
-  const extensionsRequestedTabNonce = fromSignal(wb.extensionsRequestedTabNonce);
-  const extensionsHighlightPluginId = fromSignal(
-    wb.extensionsHighlightPluginId,
-  );
 
   const isMacPlatform =
     wb.platformHost.platform === 'darwin' ||
@@ -177,13 +151,6 @@
       ? `拖放 ${joined} 文件以打开`
       : '拖放文件以打开';
   });
-  const schemaOptions = $derived(
-    schemaCatalog().map((entry) => ({
-      uri: entry.uri,
-      name: entry.name,
-    })),
-  );
-
   const timelineEmptyText = $derived.by(() => {
     locale();
     return wb.i18n.t('timeline.empty');
@@ -252,395 +219,169 @@
     ],
   );
 
-  // Reactive $state props proxies for Svelte 5 mounted subtrees
-  const inspectorPanelProps = $state<{
-    node: NodeInspectorSummary | null;
-    activeSchemaUri: string | null;
-    schemaOptions: readonly { readonly uri: string; readonly name: string }[];
-    evaluatedSchema: ReturnType<typeof selectedSchemaType>;
-    missingRequiredKeys: readonly string[];
-    variants: ReturnType<typeof selectedNodeVariants>;
-    portal: typeof wb.ui.portal;
-    locale: string;
-    onCopyPath: (path: string) => void;
-    onCopyPointer: (pointer: string) => void;
-    onSwitchType: (target: NodeSwitchTargetType) => void;
-    onSelectSchema: (uri: string | null) => void;
-    onInsertMissingKey: (key: string) => void;
-    onSwitchVariant: (variant: ReturnType<typeof selectedNodeVariants>[number]) => void;
-    onLoadSchema: () => void;
-    onSetComment: (nodeId: number, slot: TriviaSlot, text: string) => void;
-  }>({
-    node: null,
-    activeSchemaUri: null,
-    schemaOptions: [],
-    evaluatedSchema: null,
-    missingRequiredKeys: [],
-    variants: [],
-    portal: wb.ui.portal,
-    locale: 'zh-CN',
-    onCopyPath: (path) => {
-      void navigator.clipboard?.writeText(path).catch(() => {});
-      wb.ui.notify(isEn ? `Copied ${path}` : `已复制 ${path}`, { hue: 'cyan' });
-    },
-    onCopyPointer: (pointer) => {
-      const value = pointer || '/';
-      void navigator.clipboard?.writeText(value).catch(() => {});
-      wb.ui.notify(isEn ? `Copied ${value}` : `已复制 ${value}`, { hue: 'cyan' });
-    },
-    onSwitchType: (target) => wb.switchSelectedNodeType(target),
-    onSelectSchema: (uri) => wb.setActiveSchemaUri(uri),
-    onInsertMissingKey: (key) => {
-      const stats = wb.selectedNodeStats.peek();
-      if (stats === null) return;
-      const reader = wb.store.peek().reader;
-      const nodeId = stats.nodeId;
-      const mappingId =
-        reader.exists(nodeId) && reader.kind(nodeId) === 3
-          ? nodeId
-          : reader.parent(nodeId);
-      wb.insertMissingRequiredKey(mappingId, key);
-    },
-    onSwitchVariant: (variant) => wb.switchSelectedVariant(variant.schema),
-    onLoadSchema: () => wb.openLoadSchemaModal(),
-    onSetComment: (nodeId, slot, text) => {
-      wb.setNodeComment(nodeId, slot, text);
-    },
-  });
-
-  const problemsPanelProps = $state<{
-    problems: readonly ProblemItemView[];
-    locale: string;
-    selectedNodeId: number | null;
-    onJump: (nodeId: number) => void;
-    onQuickFix: (item: ProblemItemView) => void;
-  }>({
-    problems: [],
-    locale: 'zh-CN',
-    selectedNodeId: null,
-    onJump: (nodeId) => wb.revealNode(nodeId),
-    onQuickFix: (item) => wb.applyDiagnosticQuickFix(item),
-  });
-
-  // Reactive $state props proxies for built-in Workbench views
-  const explorerEditorsProps = $state<{
-    tabs: readonly WorkbenchTabView[];
-    locale: string;
-    menuRegistry: typeof wb.ui.menuRegistry;
-    menuContext: () => Record<string, unknown>;
-    focusStack: typeof wb.focusStack;
-    onSelectTab: (tabId: string) => void;
-    onCloseTab: (tabId: string) => void;
-    onNewTab: () => void;
-    onCloseOtherTabs: (tabId: string) => void;
-    onCloseAllTabs: () => void;
-    onDuplicateTab: (tabId: string) => void;
-    onCopyTabPath: (tabId: string) => void;
-    onSaveTab: (tabId: string) => void;
-    onCloseTabsToRight: (tabId: string) => void;
-    onCloseSavedTabs: () => void;
-    onRevealInFolder?: (tabId: string) => void;
-  }>({
-    tabs: [],
-    locale: 'zh-CN',
-    menuRegistry: wb.ui.menuRegistry,
-    menuContext: getMenuContext,
-    focusStack: wb.focusStack,
-    onSelectTab: (tabId) => wb.selectTab(tabId),
-    onCloseTab: (tabId) => wb.requestCloseTab(tabId),
-    onNewTab: () => wb.newDocument(),
-    onCloseOtherTabs: (tabId) => wb.requestCloseOtherTabs(tabId),
-    onCloseAllTabs: () => wb.requestCloseAllTabs(),
-    onDuplicateTab: (tabId) => wb.duplicateTab(tabId),
-    onCopyTabPath: (tabId) => wb.copyTabPath(tabId),
-    onSaveTab: (tabId) => void wb.saveTab(tabId),
-    onCloseTabsToRight: (tabId) => wb.requestCloseTabsToRight(tabId),
-    onCloseSavedTabs: () => wb.requestCloseSavedTabs(),
-    onRevealInFolder: wb.isDesktop
-      ? (tabId) => void wb.revealTabInFolder(tabId)
-      : undefined,
-  });
-
-  const explorerOutlineProps = $state<{
-    items: ReturnType<typeof documentOutline>;
-    hasOpenDocument: boolean;
-    selectedNodeId: number | null;
-    selectedPath: string;
-    locale: string;
-    onRevealNode: (nodeId: number) => void;
-    onDrillInto: (nodeId: number, label: string) => void;
-  }>({
-    items: [],
-    hasOpenDocument: false,
-    selectedNodeId: null,
-    selectedPath: '',
-    locale: 'zh-CN',
-    onRevealNode: (nodeId) => wb.revealNode(nodeId),
-    onDrillInto: (nodeId, label) => wb.drillInto(nodeId, label),
-  });
-
-  const recentFilesViewProps = $state<{
-    entries: ReturnType<typeof recentFiles>;
-    locale: string;
-    onOpenRecent: (id: string) => void;
-    onRemoveRecent: (id: string) => void;
-    onClearRecent: () => void;
-  }>({
-    entries: [],
-    locale: 'zh-CN',
-    onOpenRecent: (id) => void wb.openRecentFile(id),
-    onRemoveRecent: (id) => wb.removeRecentFile(id),
-    onClearRecent: () => wb.clearRecentFiles(),
-  });
-
-  const startSurfaceProps = $state<{
-    recentFiles: ReturnType<typeof recentFiles>;
-    locale: string;
-    supportedExtensions: readonly string[];
-    isMac: boolean;
-    onNewDocument: () => void;
-    onOpenFile: () => void;
-    onNewFromClipboard: () => void;
-    onOpenRecentFile: (id: string) => void;
-    onRemoveRecentFile: (id: string) => void;
-    onClearRecentFiles: () => void;
-    onOpenExtensions: () => void;
-  }>({
-    recentFiles: [],
-    locale: 'zh-CN',
-    supportedExtensions: [],
-    isMac: isMacPlatform,
-    onNewDocument: () => wb.newDocument(),
-    onOpenFile: () => void wb.openFile(),
-    onNewFromClipboard: () => void wb.newFromClipboard(),
-    onOpenRecentFile: (id) => void wb.openRecentFile(id),
-    onRemoveRecentFile: (id) => wb.removeRecentFile(id),
-    onClearRecentFiles: () => wb.clearRecentFiles(),
-    onOpenExtensions: () => wb.openExtensionsSidebar('discover'),
-  });
-
-  const timelinePanelProps = $state<{
-    items: readonly TimelineItemView[];
-    emptyText: string;
-    locale: string;
-    baselineLabel: string;
-    onJumpBaseline: () => void;
-    onDiffEntry: (rev: number) => void;
-    onJump: (rev: number, isRedo: boolean, steps: number) => void;
-  }>({
-    items: [],
-    emptyText: '',
-    locale: 'zh-CN',
-    baselineLabel: '',
-    onJumpBaseline: () => wb.jumpTimelineBaseline(),
-    onDiffEntry: (rev) => wb.diffTimelineEntry(rev),
-    onJump: (rev, isRedo, steps) => wb.jumpHistory(rev, isRedo, steps),
-  });
-
-  const extensionsSidebarProps = $state<{
-    plugins: ReturnType<typeof installedPlugins>;
-    indexes: ReturnType<typeof pluginIndexes>;
-    loading: boolean;
-    safeMode: boolean;
-    isDesktop: boolean;
-    locale: string;
-    requestedTab?: 'installed' | 'discover' | 'sources';
-    requestedTabNonce: number;
-    highlightPluginId: string | null;
-    recommendedPlugin: ReturnType<typeof recommendedPlugin>;
-    onInstallIndexEntry: (indexUrl: string, pluginId: string) => Promise<void>;
-    onInstallSpec: (spec: string) => Promise<void>;
-    onEnable: (id: string) => Promise<void>;
-    onDisable: (id: string) => Promise<void>;
-    onReload: (id: string) => Promise<void>;
-    onUninstall: (id: string) => Promise<void>;
-    onToggleSafeMode: (enabled: boolean) => Promise<void>;
-    onAddIndex: (url: string) => Promise<void>;
-    onInstallRecommended: () => Promise<void>;
-    onDismissRecommended: () => void;
-  }>({
-    plugins: [],
-    indexes: [],
-    loading: false,
-    safeMode: false,
-    isDesktop: wb.isDesktop,
-    locale: 'zh-CN',
-    requestedTab: undefined,
-    requestedTabNonce: 0,
-    highlightPluginId: null,
-    recommendedPlugin: null,
-    onInstallIndexEntry: handleInstallIndexEntry,
-    onInstallSpec: handleInstallSpec,
-    onEnable: handleEnablePlugin,
-    onDisable: handleDisablePlugin,
-    onReload: handleReloadPlugin,
-    onUninstall: handleUninstallPlugin,
-    onToggleSafeMode: handleToggleSafeMode,
-    onAddIndex: handleAddIndex,
-    onInstallRecommended: async () => {
-      await wb.installRecommendedPlugin();
-    },
-    onDismissRecommended: () => wb.dismissRecommendedPlugin(),
-  });
-
-  const outputPanelProps = $state<{
-    entries: ReturnType<typeof outputLog>;
-    locale: string;
-    onClear: () => void;
-  }>({
-    entries: [],
-    locale: 'zh-CN',
-    onClear: () => wb.clearOutputLog(),
-  });
-
-  // Keep mounted component props synchronized with workbench signals
-  $effect(() => {
-    inspectorPanelProps.node = selectedNodeStats();
-    inspectorPanelProps.activeSchemaUri = activeSchemaUri();
-    inspectorPanelProps.schemaOptions = schemaOptions;
-    inspectorPanelProps.evaluatedSchema = selectedSchemaType();
-    inspectorPanelProps.missingRequiredKeys = missingRequiredKeys();
-    inspectorPanelProps.variants = selectedNodeVariants();
-    inspectorPanelProps.locale = locale();
-  });
-
-  $effect(() => {
-    problemsPanelProps.problems = diagnostics();
-    problemsPanelProps.locale = locale();
-    problemsPanelProps.selectedNodeId = selectedNodeStats()?.nodeId ?? null;
-  });
-
-  $effect(() => {
-    explorerEditorsProps.tabs = tabs();
-    explorerEditorsProps.locale = locale();
-  });
-
-  $effect(() => {
-    explorerOutlineProps.items = documentOutline();
-    explorerOutlineProps.hasOpenDocument = hasOpenDocument();
-    explorerOutlineProps.selectedNodeId = selectedNodeStats()?.nodeId ?? null;
-    explorerOutlineProps.selectedPath = hasOpenDocument() ? selectedPath() : '';
-    explorerOutlineProps.locale = locale();
-  });
-
-  $effect(() => {
-    recentFilesViewProps.entries = recentFiles();
-    recentFilesViewProps.locale = locale();
-  });
-
-  $effect(() => {
-    startSurfaceProps.recentFiles = recentFiles();
-    startSurfaceProps.locale = locale();
-    startSurfaceProps.supportedExtensions = supportedExtensions();
-  });
-
-  $effect(() => {
-    timelinePanelProps.items = timeline();
-    timelinePanelProps.emptyText = timelineEmptyText;
-    timelinePanelProps.locale = locale();
-    timelinePanelProps.baselineLabel = hasOpenDocument()
-      ? isEn
-        ? 'Initial baseline'
-        : '初始基线'
-      : '';
-  });
-
-  $effect(() => {
-    extensionsSidebarProps.plugins = installedPlugins();
-    extensionsSidebarProps.indexes = pluginIndexes();
-    extensionsSidebarProps.loading = pluginLoading();
-    extensionsSidebarProps.safeMode = pluginSafeMode();
-    extensionsSidebarProps.locale = locale();
-    extensionsSidebarProps.requestedTab = extensionsRequestedTab();
-    extensionsSidebarProps.requestedTabNonce = extensionsRequestedTabNonce();
-    extensionsSidebarProps.highlightPluginId = extensionsHighlightPluginId();
-    extensionsSidebarProps.recommendedPlugin = recommendedPlugin();
-  });
-
-  $effect(() => {
-    outputPanelProps.entries = outputLog();
-    outputPanelProps.locale = locale();
-  });
-
-  // Built-in view mounters (Svelte 5 mount with reactive $state props)
+  // Built-in view mounters read reactive props directly from workbench signals
+  // inside each mounted Svelte subtree (no top-level subscriptions or $state mirrors)
   function mountExplorerEditors(el: HTMLElement): Disposer {
-    const instance = mount(ExplorerEditorsView, {
-      target: el,
-      props: explorerEditorsProps,
-    });
-    return () => {
-      void unmount(instance);
-    };
+    return mountSvelteView(ExplorerEditorsView, (read) => ({
+      tabs: read(wb.tabs),
+      locale: read(wb.locale),
+      menuRegistry: wb.ui.menuRegistry,
+      menuContext: getMenuContext,
+      focusStack: wb.focusStack,
+      onSelectTab: (tabId) => wb.selectTab(tabId),
+      onCloseTab: (tabId) => wb.requestCloseTab(tabId),
+      onNewTab: () => wb.newDocument(),
+      onCloseOtherTabs: (tabId) => wb.requestCloseOtherTabs(tabId),
+      onCloseAllTabs: () => wb.requestCloseAllTabs(),
+      onDuplicateTab: (tabId) => wb.duplicateTab(tabId),
+      onCopyTabPath: (tabId) => wb.copyTabPath(tabId),
+      onSaveTab: (tabId) => void wb.saveTab(tabId),
+      onCloseTabsToRight: (tabId) => wb.requestCloseTabsToRight(tabId),
+      onCloseSavedTabs: () => wb.requestCloseSavedTabs(),
+      onRevealInFolder: wb.isDesktop
+        ? (tabId) => void wb.revealTabInFolder(tabId)
+        : undefined,
+    }))(el);
   }
 
   function mountOutlineView(el: HTMLElement): Disposer {
-    const instance = mount(OutlineView, {
-      target: el,
-      props: explorerOutlineProps,
-    });
-    return () => {
-      void unmount(instance);
-    };
+    return mountSvelteView(OutlineView, (read) => {
+      const hasOpen = read(wb.hasOpenDocument);
+      return {
+        items: read(wb.documentOutline),
+        hasOpenDocument: hasOpen,
+        selectedNodeId: read(wb.selectedNodeStats)?.nodeId ?? null,
+        selectedPath: hasOpen ? read(wb.selectedPath) : '',
+        locale: read(wb.locale),
+        onRevealNode: (nodeId) => wb.revealNode(nodeId),
+        onDrillInto: (nodeId, label) => wb.drillInto(nodeId, label),
+      };
+    })(el);
   }
 
   function mountRecentFilesView(el: HTMLElement): Disposer {
-    const instance = mount(RecentFilesView, {
-      target: el,
-      props: recentFilesViewProps,
-    });
-    return () => {
-      void unmount(instance);
-    };
+    return mountSvelteView(RecentFilesView, (read) => ({
+      entries: read(wb.recentFiles),
+      locale: read(wb.locale),
+      onOpenRecent: (id) => void wb.openRecentFile(id),
+      onRemoveRecent: (id) => wb.removeRecentFile(id),
+      onClearRecent: () => wb.clearRecentFiles(),
+    }))(el);
   }
 
   function mountTimelinePanel(el: HTMLElement): Disposer {
-    const instance = mount(TimelinePanel, {
-      target: el,
-      props: timelinePanelProps,
-    });
-    return () => {
-      void unmount(instance);
-    };
+    return mountSvelteView(TimelinePanel, (read) => {
+      const locale = read(wb.locale);
+      const hasOpen = read(wb.hasOpenDocument);
+      return {
+        items: read(wb.timeline),
+        emptyText: (() => {
+          read(wb.locale);
+          return wb.i18n.t('timeline.empty');
+        })(),
+        locale,
+        baselineLabel: hasOpen
+          ? locale.toLowerCase().startsWith('en')
+            ? 'Initial baseline'
+            : '初始基线'
+          : '',
+        onJumpBaseline: () => wb.jumpTimelineBaseline(),
+        onDiffEntry: (rev) => wb.diffTimelineEntry(rev),
+        onJump: (rev, isRedo, steps) => wb.jumpHistory(rev, isRedo, steps),
+      };
+    })(el);
   }
 
   function mountExtensionsSidebar(el: HTMLElement): Disposer {
-    const instance = mount(ExtensionsSidebarView, {
-      target: el,
-      props: extensionsSidebarProps,
-    });
-    return () => {
-      void unmount(instance);
-    };
+    return mountSvelteView(ExtensionsSidebarView, (read) => ({
+      plugins: read(wb.pluginManager.plugins),
+      indexes: read(wb.pluginManager.indexes),
+      loading: read(wb.pluginManager.loading),
+      safeMode: read(wb.pluginManager.safeMode),
+      isDesktop: wb.isDesktop,
+      locale: read(wb.locale),
+      requestedTab: read(wb.extensionsRequestedTab),
+      requestedTabNonce: read(wb.extensionsRequestedTabNonce),
+      highlightPluginId: read(wb.extensionsHighlightPluginId),
+      recommendedPlugin: read(wb.recommendedPlugin),
+      onInstallIndexEntry: handleInstallIndexEntry,
+      onInstallSpec: handleInstallSpec,
+      onEnable: handleEnablePlugin,
+      onDisable: handleDisablePlugin,
+      onReload: handleReloadPlugin,
+      onUninstall: handleUninstallPlugin,
+      onToggleSafeMode: handleToggleSafeMode,
+      onAddIndex: handleAddIndex,
+      onInstallRecommended: async () => {
+        await wb.installRecommendedPlugin();
+      },
+      onDismissRecommended: () => wb.dismissRecommendedPlugin(),
+    }))(el);
   }
 
   function mountInspectorNode(el: HTMLElement): Disposer {
-    const instance = mount(NodeInspectorPanel, {
-      target: el,
-      props: inspectorPanelProps,
-    });
-    return () => {
-      void unmount(instance);
-    };
+    return mountSvelteView(NodeInspectorPanel, (read) => ({
+      node: read(wb.selectedNodeStats),
+      activeSchemaUri: read(wb.activeSchemaUri),
+      schemaOptions: read(wb.schemaCatalog).map((entry) => ({
+        uri: entry.uri,
+        name: entry.name,
+      })),
+      evaluatedSchema: read(wb.selectedSchemaType),
+      missingRequiredKeys: read(wb.missingRequiredKeys),
+      variants: read(wb.selectedNodeVariants),
+      portal: wb.ui.portal,
+      locale: read(wb.locale),
+      onCopyPath: (path) => {
+        void navigator.clipboard?.writeText(path).catch(() => {});
+        const en = wb.locale.peek().toLowerCase().startsWith('en');
+        wb.ui.notify(en ? `Copied ${path}` : `已复制 ${path}`, { hue: 'cyan' });
+      },
+      onCopyPointer: (pointer) => {
+        const value = pointer || '/';
+        void navigator.clipboard?.writeText(value).catch(() => {});
+        const en = wb.locale.peek().toLowerCase().startsWith('en');
+        wb.ui.notify(en ? `Copied ${value}` : `已复制 ${value}`, {
+          hue: 'cyan',
+        });
+      },
+      onSwitchType: (target) => wb.switchSelectedNodeType(target),
+      onSelectSchema: (uri) => wb.setActiveSchemaUri(uri),
+      onInsertMissingKey: (key) => {
+        const stats = wb.selectedNodeStats.peek();
+        if (stats === null) return;
+        const reader = wb.store.peek().reader;
+        const nodeId = stats.nodeId;
+        const mappingId =
+          reader.exists(nodeId) && reader.kind(nodeId) === 3
+            ? nodeId
+            : reader.parent(nodeId);
+        wb.insertMissingRequiredKey(mappingId, key);
+      },
+      onSwitchVariant: (variant) => wb.switchSelectedVariant(variant.schema),
+      onLoadSchema: () => wb.openLoadSchemaModal(),
+      onSetComment: (nodeId, slot, text) => {
+        wb.setNodeComment(nodeId, slot, text);
+      },
+    }))(el);
   }
 
   function mountProblems(el: HTMLElement): Disposer {
-    const instance = mount(ProblemsPanel, {
-      target: el,
-      props: problemsPanelProps,
-    });
-    return () => {
-      void unmount(instance);
-    };
+    return mountSvelteView(ProblemsPanel, (read) => ({
+      problems: read(wb.diagnostics),
+      locale: read(wb.locale),
+      selectedNodeId: read(wb.selectedNodeStats)?.nodeId ?? null,
+      onJump: (nodeId) => wb.revealNode(nodeId),
+      onQuickFix: (item) => wb.applyDiagnosticQuickFix(item),
+    }))(el);
   }
 
   function mountOutput(el: HTMLElement): Disposer {
-    const instance = mount(OutputPanel, {
-      target: el,
-      props: outputPanelProps,
-    });
-    return () => {
-      void unmount(instance);
-    };
+    return mountSvelteView(OutputPanel, (read) => ({
+      entries: read(wb.outputLog),
+      locale: read(wb.locale),
+      onClear: () => wb.clearOutputLog(),
+    }))(el);
   }
 
   // Register built-in view bindings synchronously before <Workbench> renders
@@ -814,16 +555,25 @@
     const startHost = host.ownerDocument.createElement('div');
     startHost.className = 'tt-start-surface-host';
     host.appendChild(startHost);
-    const startInstance = mount(StartSurface, {
-      target: startHost,
-      props: startSurfaceProps,
-    });
+    const disposeStartSurface = mountSvelteView(StartSurface, (read) => ({
+      recentFiles: read(wb.recentFiles),
+      locale: read(wb.locale),
+      supportedExtensions: read(wb.supportedExtensions),
+      isMac: isMacPlatform,
+      onNewDocument: () => wb.newDocument(),
+      onOpenFile: () => void wb.openFile(),
+      onNewFromClipboard: () => void wb.newFromClipboard(),
+      onOpenRecentFile: (id: string) => void wb.openRecentFile(id),
+      onRemoveRecentFile: (id: string) => wb.removeRecentFile(id),
+      onClearRecentFiles: () => wb.clearRecentFiles(),
+      onOpenExtensions: () => wb.openExtensionsSidebar('discover'),
+    }))(startHost);
     const stopStartSurfaceVis = runCoreEffect(() => {
       startHost.style.display = wb.hasOpenDocument() ? 'none' : 'flex';
     });
     return () => {
       stopStartSurfaceVis();
-      void unmount(startInstance);
+      disposeStartSurface();
       startHost.remove();
       disposeViewport();
     };
@@ -1175,6 +925,10 @@
           sort={activeTableInfo()!.sort}
           columns={activeTableInfo()!.columns}
           showSummaryRow={activeTableInfo()!.showSummaryRow}
+          flattenNestedPaths={activeTableInfo()!.flattenNestedPaths ?? false}
+          onToggleFlattenNestedPaths={activeTableInfo()!.supportsFlatten
+            ? () => wb.toggleTableFlattenNestedPaths(activeTableInfo()!.tableId)
+            : undefined}
           portal={wb.ui.portal}
           menuRegistry={wb.ui.menuRegistry}
           menuContext={getMenuContext}

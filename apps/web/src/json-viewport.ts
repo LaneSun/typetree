@@ -40,12 +40,10 @@ import {
   type OverlayState,
   type Rect,
   type StickyFrameState,
-  type TableCellCommentSummary,
   type ThemePaletteSnapshot,
 } from '@typetree/layout-renderer';
 import {
   JSON_WIDGET_MULTILINE,
-  JSON_WIDGET_STYLE_CSS,
   buildClearTransaction,
   buildDeleteSelectionTransaction,
   buildDuplicateSelectionTransaction,
@@ -63,7 +61,6 @@ import {
   computeJsonPointer,
   createJsonAtomicWidgetSlots,
   createJsonNodeDescriber,
-  detectTabularKind,
   formatScalarForInlineEdit,
   isJsonArray,
   isJsonObject,
@@ -74,255 +71,59 @@ import {
   parseLooseScalar,
   parseScalarInput,
   projectSelectionForViewMode,
-  readJsonKey,
   resolveJsonCommentTargets,
   selectAllProgressive,
   selectWidgetForSchemaType,
   serializeClipboardPayload,
   TYPETREE_CLIPBOARD_MIME,
   validateKeyInput,
-  type JsonQuickInsertKind,
   type JsonViewStateStore,
 } from '@typetree/plugin-json';
 import {
   CodecFacet,
-  EditorLanguageFacet,
   SchemaFacet,
   WorkbenchServiceKey,
 } from '@typetree/plugin-sdk';
 import { computeRowHeightPx } from './workspace/settings.js';
-import {
-  registerAllElements,
-  renderIconSvg,
-  type PortalHandle,
-} from '@typetree/ui-shell';
+import { registerAllElements } from '@typetree/ui-shell';
 import {
   createMonacoSourcePane,
   normalizeSourceEditorLanguage,
-  type MonacoDiagnosticMarker,
+  type MonacoSourcePane,
+  type SourceEditorLanguage,
 } from './editor/index.js';
-import type {
-  JsonWorkbenchState,
-  UnifiedDiagnostic,
-} from './json-workbench-state.js';
+import type { JsonWorkbenchState } from './json-workbench-state.js';
+import {
+  createCanvasTextMeasurer,
+  createEffectiveViewportPalette,
+  ensureWidgetStyleSheet,
+  filterCompletionQuery,
+  findFirstTabularNodeForViewport,
+  formatCompletionValue,
+  isNonKeyBooleanScalar,
+  isTabTextEditableScalar,
+  paddedCellTextRect,
+  QUICK_INSERT_HOTKEYS,
+  resolveDrillLabel,
+} from './viewport/viewport-helpers.js';
+import {
+  collectPluginCustomPainters,
+  createViewportDescriber,
+  mergePluginDomSlots,
+} from './viewport/plugin-render-registry.js';
+import { createViewportPopoverController } from './viewport/popover-controller.js';
+import { createRawPaneController } from './viewport/raw-pane-controller.js';
+
+export { createEffectiveViewportPalette };
 
 if (typeof customElements !== 'undefined') {
   registerAllElements();
-}
-
-const WIDGET_STYLE_TAG_ID = 'tt-json-widgets-style';
-
-export function createEffectiveViewportPalette(
-  base: ThemePaletteSnapshot,
-  fontSizePx: number,
-  density?: 'compact' | 'comfortable',
-): ThemePaletteSnapshot {
-  const safeFont =
-    Number.isFinite(fontSizePx) && fontSizePx > 0
-      ? Math.round(fontSizePx)
-      : base.fontSizePx;
-  const lineHeightPx =
-    density === undefined
-      ? Math.round(safeFont * 1.5)
-      : computeRowHeightPx({
-          fontSizePx: safeFont as 11 | 12 | 13 | 14,
-          density,
-        });
-  if (base.fontSizePx === safeFont && base.lineHeightPx === lineHeightPx) {
-    return base;
-  }
-  return {
-    ...base,
-    fontSizePx: safeFont,
-    lineHeightPx,
-  };
 }
 
 interface TableCellContext {
   readonly tableId: NodeId;
   readonly rowId: NodeId;
   readonly colKey: string;
-}
-
-const CELL_PAD_X = 4;
-
-function paddedCellTextRect(r: Rect): Rect {
-  return {
-    x: r.x + CELL_PAD_X,
-    y: r.y,
-    width: Math.max(0, r.width - CELL_PAD_X * 2),
-    height: r.height,
-  };
-}
-
-function ensureWidgetStyleSheet(doc: Document): void {
-  if (doc.getElementById(WIDGET_STYLE_TAG_ID) !== null) return;
-  const style = doc.createElement('style');
-  style.id = WIDGET_STYLE_TAG_ID;
-  style.textContent = JSON_WIDGET_STYLE_CSS;
-  doc.head.appendChild(style);
-}
-
-function createCanvasTextMeasurer(
-  doc: Document,
-  fontSizePx: number,
-  lineHeightPx: number,
-  fontMono = "'JetBrains Mono', ui-monospace, monospace",
-  fontSans = 'system-ui, -apple-system, sans-serif',
-): {
-  readonly measurer: TextMeasurer;
-  readonly resetFontCache: () => void;
-} {
-  const measureCanvas = doc.createElement('canvas');
-  const ctx = measureCanvas.getContext('2d');
-  if (ctx === null) {
-    const measurer = new TextMeasurer({
-      fontSize: fontSizePx,
-      lineHeight: lineHeightPx,
-    });
-    return { measurer, resetFontCache: () => measurer.clearCache() };
-  }
-  let lastFont = '';
-  const measurer = new TextMeasurer({
-    fontSize: fontSizePx,
-    lineHeight: lineHeightPx,
-    measureFn: (text: string, mono: boolean, fontSize: number): number => {
-      const family = mono ? fontMono : fontSans;
-      const nextFont = `${fontSize}px ${family}`;
-      if (nextFont !== lastFont) {
-        ctx.font = nextFont;
-        lastFont = nextFont;
-      }
-      return Math.ceil(ctx.measureText(text).width + 0.5);
-    },
-  });
-  return {
-    measurer,
-    resetFontCache: () => {
-      lastFont = '';
-      ctx.font = `${fontSizePx}px ${fontSans}`;
-      measurer.clearCache();
-    },
-  };
-}
-
-function findFirstTabularNode(reader: DocReader, rootId: NodeId): NodeId | null {
-  if (rootId === NONE_ID || !reader.exists(rootId)) return null;
-  const stack: NodeId[] = [rootId];
-  const seen = new Set<NodeId>();
-  let visited = 0;
-  while (stack.length > 0 && visited < 5000) {
-    const id = stack.pop();
-    if (id === undefined || seen.has(id)) continue;
-    seen.add(id);
-    visited += 1;
-    if (detectTabularKind(reader, id) !== null) return id;
-    let child = reader.firstChild(id);
-    const children: NodeId[] = [];
-    while (child !== NONE_ID) {
-      children.push(child);
-      child = reader.nextSibling(child);
-    }
-    for (let i = children.length - 1; i >= 0; i--) {
-      const next = children[i];
-      if (next !== undefined) stack.push(next);
-    }
-  }
-  return null;
-}
-
-const QUICK_INSERT_HOTKEYS: Readonly<Record<string, JsonQuickInsertKind>> = {
-  c: 'null',
-  n: 'number',
-  x: 'string',
-  b: 'boolean',
-  '[': 'array',
-  v: 'varray',
-  '{': 'object',
-  h: 'hobject',
-};
-
-function isNonKeyBooleanScalar(reader: DocReader, nodeId: NodeId): boolean {
-  if (nodeId === NONE_ID || !reader.exists(nodeId)) return false;
-  if (reader.kind(nodeId) !== NodeKind.Scalar) return false;
-  if ((reader.flags(nodeId) & FLAG_IS_KEY) !== 0) return false;
-  const sub = reader.subKind(nodeId);
-  return sub === ScalarSubKind.BoolTrue || sub === ScalarSubKind.BoolFalse;
-}
-
-function isEditableScalar(reader: DocReader, nodeId: NodeId): boolean {
-  if (nodeId === NONE_ID || !reader.exists(nodeId)) return false;
-  if (reader.kind(nodeId) !== NodeKind.Scalar) return false;
-  return !isJsonError(reader, nodeId);
-}
-
-function isTabTextEditableScalar(reader: DocReader, nodeId: NodeId): boolean {
-  return isEditableScalar(reader, nodeId) && !isNonKeyBooleanScalar(reader, nodeId);
-}
-
-function resolveDrillLabel(reader: DocReader, nodeId: NodeId): string {
-  if (nodeId === NONE_ID || !reader.exists(nodeId)) return '$';
-  if (nodeId === reader.rootId) return '$';
-  const parentId = reader.parent(nodeId);
-  if (parentId !== NONE_ID && reader.exists(parentId)) {
-    if (reader.kind(parentId) === NodeKind.Mapping) {
-      let cur = reader.firstChild(parentId);
-      let prevKey: NodeId = NONE_ID;
-      while (cur !== NONE_ID && cur !== nodeId) {
-        if ((reader.flags(cur) & FLAG_IS_KEY) !== 0) prevKey = cur;
-        cur = reader.nextSibling(cur);
-      }
-      if (
-        cur === nodeId &&
-        prevKey !== NONE_ID &&
-        (reader.flags(prevKey) & FLAG_IS_KEY) !== 0
-      ) {
-        return readJsonKey(reader, prevKey);
-      }
-    }
-    if (reader.kind(parentId) === NodeKind.Sequence) {
-      let cur = reader.firstChild(parentId);
-      let idx = 0;
-      while (cur !== NONE_ID) {
-        if (cur === nodeId) return `[${idx}]`;
-        idx += 1;
-        cur = reader.nextSibling(cur);
-      }
-    }
-  }
-  return computeJsonPath(reader, nodeId);
-}
-
-function formatCompletionValue(value: unknown): string {
-  if (typeof value === 'string') return value;
-  if (value === null) return 'null';
-  if (typeof value === 'bigint') return value.toString();
-  if (typeof value === 'object') {
-    try {
-      const text = JSON.stringify(value);
-      return text === undefined ? String(value) : text;
-    } catch {
-      return String(value);
-    }
-  }
-  return String(value);
-}
-
-function normalizeCompletionQuery(query: string): string {
-  return query.trim().toLowerCase();
-}
-
-function filterCompletionQuery(
-  items: readonly InlineCompletionItem[],
-  query: string,
-): readonly InlineCompletionItem[] {
-  const needle = normalizeCompletionQuery(query);
-  if (needle.length === 0) return items;
-  return items.filter(
-    (item) =>
-      item.label.toLowerCase().includes(needle) ||
-      item.insertText.toLowerCase().includes(needle),
-  );
 }
 
 export function mountJsonWorkbenchViewport(
@@ -478,7 +279,8 @@ export function mountJsonWorkbenchViewport(
     }
     if (wb.viewMode.peek() === 'table') {
       const tbl =
-        wb.activeTableId.peek() ?? findFirstTabularNode(reader, reader.rootId);
+        wb.activeTableId.peek() ??
+        findFirstTabularNodeForViewport(reader, reader.rootId);
       if (tbl !== null && reader.exists(tbl)) return tbl;
     }
     return reader.rootId;
@@ -623,7 +425,7 @@ export function mountJsonWorkbenchViewport(
     return false;
   };
 
-  const domSlots = createJsonAtomicWidgetSlots({
+  const baseDomSlots = createJsonAtomicWidgetSlots({
     onCommitScalar: (nodeId, nextValue) => {
       wb.commitWidgetScalar(nodeId, nextValue);
     },
@@ -675,6 +477,9 @@ export function mountJsonWorkbenchViewport(
       };
     },
   });
+  let activeCustomPainters = collectPluginCustomPainters(wb.facets);
+  let activeDomSlots = mergePluginDomSlots(baseDomSlots, wb.facets);
+  const domSlots = baseDomSlots;
 
   const ensureLayout = (): void => {
     if (!layoutDirty) return;
@@ -817,7 +622,7 @@ export function mountJsonWorkbenchViewport(
       },
     };
 
-    const describer = createJsonNodeDescriber({
+    const baseDescriber = createJsonNodeDescriber({
       viewState,
       diagnosticsByNode: diagMap,
       widgetResolver: (r, nid) => {
@@ -839,19 +644,34 @@ export function mountJsonWorkbenchViewport(
       rootViewMode: wb.viewMode.peek() === 'table' ? 'table' : 'auto',
       isDuplicateKey: (nid) => wb.isDuplicateKey(nid),
     });
+    const describer = createViewportDescriber({
+      baseDescriber,
+      facets: wb.facets,
+      getStore: () => store,
+      viewState,
+      resolveSchemaType: (r, nid) => {
+        const resolved = wb.resolveSchemaForNode(r, nid);
+        if (resolved === null) return undefined;
+        const direct = (resolved as { readonly type?: unknown }).type;
+        if (typeof direct === 'string') return direct;
+        return resolved.types.length > 0 ? resolved.types.join(' | ') : undefined;
+      },
+    });
 
     arena.compute(reader, describer, {
       rootId,
       store,
       measurer,
-      domSlots,
+      domSlots: activeDomSlots,
+      customPainters: activeCustomPainters,
       padding: 10,
     });
   };
 
   let reportPainterError: (painterId: string, error: unknown) => void = () => {};
   const renderer = new HybridRenderer({
-    domSlots,
+    domSlots: activeDomSlots,
+    customPainters: activeCustomPainters,
     overlayHooks: {
       paintRange: paintOverlayRange,
       paintCursor: paintOverlayCursor,
@@ -861,6 +681,10 @@ export function mountJsonWorkbenchViewport(
       reportPainterError(painterId, err);
     },
   });
+  arena.setCustomPainters(activeCustomPainters);
+  arena.setDomSlots(activeDomSlots);
+  renderer.setCustomPainters(activeCustomPainters);
+  renderer.setDomSlots(activeDomSlots);
   renderer.attach(canvasHost);
 
   const inlineEditor = new FloatingInlineEditor({
@@ -885,13 +709,6 @@ export function mountJsonWorkbenchViewport(
   const initialPalette = getEffectivePalette();
   renderer.setPalette(initialPalette);
   inlineEditor.setPalette(initialPalette);
-
-  let extraPopoverHandle: PortalHandle | null = null;
-  let hoverCardHandle: PortalHandle | null = null;
-  let hoverCardTimer: ReturnType<typeof setTimeout> | null = null;
-  let hoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
-  let hoverPointerInPanel = false;
-  let canvasPointerInside = false;
 
   let clock!: ViewportLayoutController;
   clock = new ViewportLayoutController({
@@ -1130,6 +947,18 @@ export function mountJsonWorkbenchViewport(
   });
   clock.attach(canvasHost);
 
+  const stopFacetRenderEffect = runEffect(() => {
+    wb.facets.version();
+    activeCustomPainters = collectPluginCustomPainters(wb.facets);
+    activeDomSlots = mergePluginDomSlots(baseDomSlots, wb.facets);
+    arena.setCustomPainters(activeCustomPainters);
+    arena.setDomSlots(activeDomSlots);
+    renderer.setCustomPainters(activeCustomPainters);
+    renderer.setDomSlots(activeDomSlots);
+    layoutDirty = true;
+    clock.markDirty();
+  });
+
   const onCanvasFocusChange = (): void => {
     clock.markDirty();
   };
@@ -1196,7 +1025,7 @@ export function mountJsonWorkbenchViewport(
       const effective = getEffectivePalette();
       renderer.setPalette(effective);
       inlineEditor.setPalette(effective);
-      rawEditor.syncThemeAndTypography(
+      rawPaneController.syncThemeAndTypography(
         effective.mode,
         effective.fontSizePx,
         effective.lineHeightPx,
@@ -1806,673 +1635,6 @@ export function mountJsonWorkbenchViewport(
     clock.markDirty();
   }
 
-  function closeExtraPopover(): void {
-    const handle = extraPopoverHandle;
-    if (handle === null) return;
-    extraPopoverHandle = null;
-    handle.close('programmatic');
-  }
-
-  function openExtraPropertiesPopover(
-    tableId: NodeId,
-    rowId: NodeId,
-    clientX: number,
-    clientY: number,
-  ): void {
-    closeExtraPopover();
-    const entries = wb.getExtraRowProperties(tableId, rowId);
-    if (entries.length === 0) return;
-    const isEn = wb.locale.peek().toLowerCase().startsWith('en');
-    extraPopoverHandle = wb.ui.portal.open({
-      id: 'tt-extra-popover',
-      anchor: {
-        kind: 'rect',
-        rect: {
-          x: Math.round(clientX),
-          y: Math.round(clientY),
-          width: 0,
-          height: 0,
-        },
-      },
-      layer: 'popover',
-      preferredPlacement: 'bottom-start',
-      minWidth: 240,
-      maxWidth: 380,
-      maxHeight: 280,
-      scrollBehavior: 'dismiss',
-      outsideClick: 'swallow',
-      focusLayer: 'popover',
-      restoreFocusEl: canvasHost,
-      onClose: () => {
-        extraPopoverHandle = null;
-      },
-      render: (panelEl, close) => {
-        panelEl.classList.add('tt-extra-popover');
-        panelEl.setAttribute('role', 'dialog');
-        const titleText = isEn
-          ? `Extra properties (${entries.length})`
-          : `额外属性 (${entries.length})`;
-        panelEl.setAttribute('aria-label', titleText);
-        panelEl.tabIndex = -1;
-
-        const head = doc.createElement('div');
-        head.className = 'tt-extra-popover-head';
-
-        const title = doc.createElement('div');
-        title.className = 'tt-extra-popover-title';
-        title.textContent = titleText;
-
-        const closeBtn = doc.createElement('button');
-        closeBtn.type = 'button';
-        closeBtn.className = 'tt-extra-popover-close';
-        closeBtn.title = isEn ? 'Close' : '关闭';
-        closeBtn.setAttribute('aria-label', isEn ? 'Close' : '关闭');
-        closeBtn.innerHTML = renderIconSvg('x', 12);
-        closeBtn.addEventListener('click', () => {
-          close('programmatic');
-        });
-        head.append(title, closeBtn);
-
-        const grid = doc.createElement('div');
-        grid.className = 'tt-extra-popover-grid tt-scrollbar';
-
-        for (const entry of entries) {
-          const row = doc.createElement('div');
-          row.className = 'tt-extra-popover-row';
-
-          const cell = doc.createElement('button');
-          cell.type = 'button';
-          cell.className = 'tt-extra-popover-cell';
-          const keyEl = doc.createElement('span');
-          keyEl.className = 'tt-extra-popover-key';
-          keyEl.textContent = entry.key;
-          const valEl = doc.createElement('span');
-          valEl.className = 'tt-extra-popover-val';
-          valEl.textContent = entry.rawValue;
-          valEl.title = entry.rawValue;
-          cell.append(keyEl, valEl);
-          cell.addEventListener('click', () => {
-            close('programmatic');
-            wb.revealNode(entry.valueId);
-            try {
-              const clipboard =
-                typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
-              const result = clipboard?.writeText(entry.rawValue);
-              if (result !== undefined && typeof result.catch === 'function') {
-                void result.catch(() => {});
-              }
-            } catch {
-              // Ignore clipboard failures.
-            }
-            wb.ui.notify(
-              isEn ? `Copied ${entry.key}` : `已复制 ${entry.key}`,
-              { hue: 'cyan' },
-            );
-          });
-
-          const promoteBtn = doc.createElement('button');
-          promoteBtn.type = 'button';
-          promoteBtn.className = 'tt-extra-popover-promote';
-          promoteBtn.textContent = isEn ? '+ Col' : '+ 列';
-          promoteBtn.title = isEn
-            ? `Promote "${entry.key}" to column`
-            : `将 "${entry.key}" 提升为列`;
-          promoteBtn.addEventListener('click', () => {
-            close('programmatic');
-            wb.promoteExtraProperty(tableId, entry.key);
-            wb.ui.notify(
-              isEn
-                ? `Promoted column "${entry.key}"`
-                : `已提升列 "${entry.key}"`,
-              { hue: 'cyan' },
-            );
-          });
-
-          row.append(cell, promoteBtn);
-          grid.append(row);
-        }
-
-        panelEl.append(head, grid);
-
-        const dismiss = (): void => {
-          close('programmatic');
-        };
-        cameraListeners.add(dismiss);
-        const view = doc.defaultView;
-        view?.addEventListener('resize', dismiss);
-        return () => {
-          cameraListeners.delete(dismiss);
-          view?.removeEventListener('resize', dismiss);
-        };
-      },
-    });
-  }
-
-  function closeHoverCard(): void {
-    if (hoverCardTimer !== null) {
-      clearTimeout(hoverCardTimer);
-      hoverCardTimer = null;
-    }
-    if (hoverLeaveTimer !== null) {
-      clearTimeout(hoverLeaveTimer);
-      hoverLeaveTimer = null;
-    }
-    hoverPointerInPanel = false;
-    const handle = hoverCardHandle;
-    if (handle === null) return;
-    hoverCardHandle = null;
-    handle.close('programmatic');
-  }
-
-  const dismissHoverCard = (): void => {
-    closeHoverCard();
-  };
-
-  function openCanvasHoverCard(clientX: number, clientY: number): void {
-    if (
-      disposed ||
-      inlineEditor.isOpen ||
-      clock.isPanning() ||
-      !wb.hasOpenDocument.peek()
-    ) {
-      return;
-    }
-    const store = wb.store.peek();
-    const reader = store.reader;
-    const renderCam = clock.getRenderCamera();
-    const zoom = Math.max(0.25, renderCam.zoom > 0 ? renderCam.zoom : 1);
-    const hostRect = canvasHost.getBoundingClientRect();
-    const worldX = renderCam.x + (clientX - hostRect.left) / zoom;
-    const worldY = renderCam.y + (clientY - hostRect.top) / zoom;
-    const hit = arena.hitTest(worldX, worldY, renderCam);
-    let targetNodeId: NodeId | null = null;
-    let footerTooltip: string | null = null;
-    const hoverComments: Array<{
-      readonly ownerNodeId: NodeId;
-      readonly placement: TriviaSlot;
-      readonly label: string;
-      readonly text: string;
-    }> = [];
-    const seenHoverComments = new Set<string>();
-    const placementLabel = (placement: TriviaSlot): string =>
-      placement === 'leading'
-        ? 'LEADING'
-        : placement === 'trailing'
-          ? 'INLINE'
-          : 'DANGLING';
-    const addHoverComment = (
-      ownerNodeId: NodeId,
-      placement: TriviaSlot,
-      label: string,
-      text: string,
-    ): void => {
-      if (ownerNodeId === NONE_ID || text.length === 0) return;
-      const key = `${ownerNodeId}:${placement}`;
-      if (seenHoverComments.has(key)) return;
-      seenHoverComments.add(key);
-      hoverComments.push({ ownerNodeId, placement, label, text });
-    };
-    const collectSummaryComments = (
-      summary: TableCellCommentSummary | undefined,
-      rowLabel: boolean,
-    ): void => {
-      if (summary === undefined) return;
-      if (summary.leading !== undefined) {
-        const owner =
-          summary.leading.ownerNodeId ?? summary.leadingTargetNodeId;
-        if (owner !== undefined) {
-          addHoverComment(
-            owner,
-            'leading',
-            rowLabel ? 'ROW' : 'LEADING',
-            summary.leading.text,
-          );
-        }
-      }
-      if (summary.trailing !== undefined) {
-        const owner =
-          summary.trailing.ownerNodeId ?? summary.trailingTargetNodeId;
-        if (owner !== undefined) {
-          addHoverComment(
-            owner,
-            'trailing',
-            rowLabel ? 'ROW' : 'INLINE',
-            summary.trailing.text,
-          );
-        }
-      }
-    };
-    if (hit.kind === 'table-summary') {
-      const region = arena.getTableRegion(hit.tableId);
-      const meta = region?.meta ?? arena.getBox(hit.tableId)?.descriptor.tableMeta;
-      const metaWithSummary = meta as
-        | (typeof meta & {
-            readonly getSummaryCell?: (
-              colKey: string,
-            ) => { readonly tooltip?: string; readonly text?: string } | undefined;
-          })
-        | undefined;
-      const summaryCell =
-        metaWithSummary?.getSummaryCell?.(hit.colKey) ??
-        meta?.footerSummary?.[hit.colKey];
-      if (summaryCell !== undefined) {
-        if (
-          typeof summaryCell.tooltip === 'string' &&
-          summaryCell.tooltip.length > 0
-        ) {
-          footerTooltip = summaryCell.tooltip;
-        } else if (
-          typeof summaryCell.text === 'string' &&
-          summaryCell.text.length > 0
-        ) {
-          footerTooltip = summaryCell.text;
-        }
-      }
-    } else if (hit.kind === 'comment') {
-      const raw = reader.triviaOf(hit.ownerNodeId)?.[hit.placement];
-      if (raw !== undefined) {
-        addHoverComment(
-          hit.ownerNodeId,
-          hit.placement,
-          placementLabel(hit.placement),
-          jsonCommentSyntax.decode(raw),
-        );
-      }
-    } else if (hit.kind === 'node') {
-      targetNodeId = hit.nodeId;
-      const targets = resolveJsonCommentTargets(reader, hit.nodeId);
-      const addNodeSlot = (
-        targetId: NodeId | undefined,
-        slot: TriviaSlot,
-      ): void => {
-        if (
-          targetId === undefined ||
-          targetId === NONE_ID ||
-          !reader.exists(targetId)
-        ) {
-          return;
-        }
-        const raw = reader.triviaOf(targetId)?.[slot];
-        if (raw === undefined || raw.trim().length === 0) return;
-        const decoded = jsonCommentSyntax.decode(raw);
-        if (decoded.length === 0) return;
-        addHoverComment(targetId, slot, placementLabel(slot), decoded);
-      };
-      if (wb.settings.peek().showComments) {
-        addNodeSlot(targets.leadingTargetId, 'leading');
-        addNodeSlot(targets.trailingTargetId, 'trailing');
-        addNodeSlot(targets.danglingTargetId, 'dangling');
-      }
-    } else if (hit.kind === 'cell') {
-      if (hit.cellNodeId !== undefined && hit.cellNodeId !== NONE_ID) {
-        targetNodeId = hit.cellNodeId;
-      } else if (!hit.isGhost) {
-        const resolved =
-          arena
-            .getTableRegion(hit.tableId)
-            ?.meta.getCellNodeId?.(hit.rowId, hit.colKey) ?? null;
-        targetNodeId = resolved;
-      }
-      const cellMeta =
-        arena.getTableRegion(hit.tableId)?.meta ??
-        arena.getBox(hit.tableId)?.descriptor.tableMeta;
-      collectSummaryComments(cellMeta?.getRowComment?.(hit.rowId), true);
-      collectSummaryComments(
-        cellMeta?.getCellComment?.(hit.rowId, hit.colKey),
-        false,
-      );
-    }
-    let diagnostic: UnifiedDiagnostic | null = null;
-    if (targetNodeId !== null) {
-      const rank = (severity: string): number =>
-        severity === 'error' ? 0 : severity === 'warning' ? 1 : 2;
-      let bestRank = Number.POSITIVE_INFINITY;
-      for (const candidate of wb.diagnostics.peek()) {
-        if (candidate.nodeId !== targetNodeId) continue;
-        const nextRank = rank(candidate.severity);
-        if (nextRank < bestRank) {
-          bestRank = nextRank;
-          diagnostic = candidate;
-        }
-      }
-    }
-    const evaluated =
-      targetNodeId !== null
-        ? wb.resolveSchemaForNode(reader, targetNodeId)
-        : null;
-    const schemaTitle = evaluated?.title ?? null;
-    const schemaDescription = evaluated?.description ?? null;
-    const schemaTypes = evaluated?.types ?? [];
-    const hasSchemaInfo =
-      schemaTitle !== null ||
-      schemaDescription !== null ||
-      schemaTypes.length > 0;
-    if (
-      diagnostic === null &&
-      !hasSchemaInfo &&
-      footerTooltip === null &&
-      hoverComments.length === 0
-    ) {
-      closeHoverCard();
-      return;
-    }
-    closeHoverCard();
-    const isEn = wb.locale.peek().toLowerCase().startsWith('en');
-    const diag = diagnostic;
-    const canQuickFix =
-      diag !== null &&
-      (diag.source === 'syntax' ||
-        diag.source === 'duplicate' ||
-        diag.missingKey !== undefined ||
-        diag.additionalKey !== undefined ||
-        diag.allowedValues !== undefined ||
-        diag.expectedType !== undefined);
-    const handle = wb.ui.portal.open({
-      id: 'tt-canvas-hover-card',
-      anchor: {
-        kind: 'rect',
-        rect: {
-          x: Math.round(clientX),
-          y: Math.round(clientY + 14),
-          width: 0,
-          height: 0,
-        },
-      },
-      layer: 'popover',
-      preferredPlacement: 'bottom-start',
-      minWidth: 180,
-      maxWidth: 340,
-      maxHeight: 220,
-      scrollBehavior: 'dismiss',
-      outsideClick: 'passthrough',
-      focusLayer: 'none',
-      onClose: () => {
-        if (hoverCardHandle === handle) hoverCardHandle = null;
-      },
-      render: (panelEl) => {
-        panelEl.classList.add('tt-canvas-hover-card');
-        panelEl.style.borderRadius = '0px';
-        panelEl.style.background = 'var(--tt-bg-elevated)';
-        panelEl.style.border = '1px solid var(--tt-border-strong)';
-        panelEl.style.color = 'var(--tt-fg)';
-        panelEl.style.fontSize = '11px';
-        panelEl.style.lineHeight = '15px';
-        panelEl.style.padding = '6px 8px';
-        panelEl.style.display = 'flex';
-        panelEl.style.flexDirection = 'column';
-        panelEl.style.gap = '4px';
-        panelEl.style.overflow = 'auto';
-        panelEl.style.pointerEvents = 'auto';
-        const onPanelEnter = (): void => {
-          hoverPointerInPanel = true;
-          if (hoverCardTimer !== null) {
-            clearTimeout(hoverCardTimer);
-            hoverCardTimer = null;
-          }
-          if (hoverLeaveTimer !== null) {
-            clearTimeout(hoverLeaveTimer);
-            hoverLeaveTimer = null;
-          }
-        };
-        const onPanelLeave = (): void => {
-          hoverPointerInPanel = false;
-          if (canvasPointerInside) return;
-          if (hoverLeaveTimer !== null) clearTimeout(hoverLeaveTimer);
-          hoverLeaveTimer = setTimeout(() => {
-            hoverLeaveTimer = null;
-            if (!hoverPointerInPanel && !canvasPointerInside) {
-              closeHoverCard();
-            }
-          }, 140);
-        };
-        panelEl.addEventListener('pointerenter', onPanelEnter);
-        panelEl.addEventListener('pointerleave', onPanelLeave);
-        if (diag !== null) {
-          const head = doc.createElement('div');
-          head.className = 'tt-canvas-hover-head';
-          head.style.display = 'flex';
-          head.style.alignItems = 'center';
-          head.style.gap = '6px';
-          const badge = doc.createElement('span');
-          badge.className = 'tt-canvas-hover-badge';
-          badge.textContent =
-            diag.severity === 'error'
-              ? isEn
-                ? 'ERROR'
-                : '错误'
-              : diag.severity === 'warning'
-                ? isEn
-                  ? 'WARN'
-                  : '警告'
-                : isEn
-                  ? 'HINT'
-                  : '提示';
-          badge.style.color =
-            diag.severity === 'error'
-              ? 'var(--tt-hue-red-fg, oklch(0.68 0.19 25))'
-              : diag.severity === 'warning'
-                ? 'var(--tt-hue-amber-fg, oklch(0.84 0.12 75))'
-                : 'var(--tt-fg-muted)';
-          badge.style.fontWeight = '600';
-          const message = doc.createElement('span');
-          message.className = 'tt-canvas-hover-message';
-          message.textContent = diag.message;
-          message.style.whiteSpace = 'pre-wrap';
-          head.append(badge, message);
-          panelEl.append(head);
-          if (canQuickFix) {
-            const fixBtn = doc.createElement('button');
-            fixBtn.type = 'button';
-            fixBtn.className = 'tt-canvas-hover-fix';
-            fixBtn.textContent = isEn ? 'Quick Fix' : '快速修复';
-            fixBtn.style.alignSelf = 'flex-start';
-            fixBtn.style.height = '20px';
-            fixBtn.style.padding = '0 6px';
-            fixBtn.style.borderRadius = '0px';
-            fixBtn.style.cursor = 'pointer';
-            fixBtn.style.fontSize = '11px';
-            fixBtn.addEventListener('click', () => {
-              const applied = wb.applyDiagnosticQuickFix(diag);
-              if (!applied) {
-                wb.ui.notify(
-                  isEn
-                    ? 'No quick fix available'
-                    : '没有可用的快速修复',
-                  { hue: 'amber' },
-                );
-              }
-              closeHoverCard();
-            });
-            panelEl.append(fixBtn);
-          }
-        }
-        if (hoverComments.length > 0) {
-          const commentBlock = doc.createElement('div');
-          commentBlock.className = 'tt-hover-comment';
-          commentBlock.style.borderLeft =
-            '2px solid var(--tt-comment-bar)';
-          commentBlock.style.paddingLeft = '6px';
-          commentBlock.style.fontStyle = 'normal';
-          commentBlock.style.whiteSpace = 'pre-wrap';
-          commentBlock.style.borderRadius = '0px';
-          for (const entry of hoverComments) {
-            const item = doc.createElement('div');
-            item.className = 'tt-hover-comment-item';
-            if (hoverComments.length > 1) {
-              const labelEl = doc.createElement('span');
-              labelEl.className = 'tt-hover-comment-label';
-              labelEl.textContent = entry.label;
-              item.append(labelEl);
-            }
-            const textEl = doc.createElement('span');
-            textEl.className = 'tt-hover-comment-text';
-            textEl.textContent = entry.text;
-            textEl.style.fontStyle = 'normal';
-            item.append(textEl);
-            const actionsEl = doc.createElement('span');
-            actionsEl.className = 'tt-hover-comment-actions';
-            const editBtn = doc.createElement('button');
-            editBtn.type = 'button';
-            editBtn.className = 'tt-hover-comment-btn';
-            editBtn.textContent = isEn ? 'Edit' : '编辑';
-            editBtn.title = isEn ? 'Edit comment' : '编辑注释';
-            editBtn.setAttribute(
-              'aria-label',
-              isEn ? 'Edit comment' : '编辑注释',
-            );
-            editBtn.addEventListener('click', (ev) => {
-              ev.stopPropagation();
-              closeHoverCard();
-              openCommentEditor(entry.ownerNodeId, entry.placement);
-            });
-            const removeBtn = doc.createElement('button');
-            removeBtn.type = 'button';
-            removeBtn.className = 'tt-hover-comment-btn';
-            removeBtn.textContent = '×';
-            removeBtn.title = isEn ? 'Remove comment' : '删除注释';
-            removeBtn.setAttribute(
-              'aria-label',
-              isEn ? 'Remove comment' : '删除注释',
-            );
-            removeBtn.addEventListener('click', (ev) => {
-              ev.stopPropagation();
-              closeHoverCard();
-              wb.setNodeComment(entry.ownerNodeId, entry.placement, '', {
-                direct: true,
-              });
-              layoutDirty = true;
-              clock.markDirty();
-            });
-            actionsEl.append(editBtn, removeBtn);
-            item.append(actionsEl);
-            commentBlock.append(item);
-          }
-          panelEl.append(commentBlock);
-        }
-        if (hasSchemaInfo) {
-          const schemaEl = doc.createElement('div');
-          schemaEl.className = 'tt-canvas-hover-schema';
-          schemaEl.style.display = 'flex';
-          schemaEl.style.flexDirection = 'column';
-          schemaEl.style.gap = '2px';
-          if (schemaTitle !== null) {
-            const titleEl = doc.createElement('div');
-            titleEl.className = 'tt-canvas-hover-schema-title';
-            titleEl.textContent = schemaTitle;
-            titleEl.style.fontWeight = '600';
-            titleEl.style.color = 'var(--tt-fg-bright)';
-            schemaEl.append(titleEl);
-          }
-          if (schemaTypes.length > 0) {
-            const typesEl = doc.createElement('div');
-            typesEl.className = 'tt-canvas-hover-schema-types';
-            typesEl.textContent = schemaTypes.join(' | ');
-            typesEl.style.color = 'var(--tt-fg-muted)';
-            schemaEl.append(typesEl);
-          }
-          if (schemaDescription !== null) {
-            const descEl = doc.createElement('div');
-            descEl.className = 'tt-canvas-hover-schema-description';
-            descEl.textContent = schemaDescription;
-            descEl.style.whiteSpace = 'pre-wrap';
-            schemaEl.append(descEl);
-          }
-          panelEl.append(schemaEl);
-        }
-        if (footerTooltip !== null) {
-          const footerEl = doc.createElement('div');
-          footerEl.className = 'tt-canvas-hover-footer';
-          footerEl.textContent = footerTooltip;
-          footerEl.style.color = 'var(--tt-fg-muted)';
-          footerEl.style.whiteSpace = 'pre-wrap';
-          panelEl.append(footerEl);
-        }
-        return () => {
-          panelEl.removeEventListener('pointerenter', onPanelEnter);
-          panelEl.removeEventListener('pointerleave', onPanelLeave);
-          hoverPointerInPanel = false;
-        };
-      },
-    });
-    hoverCardHandle = handle;
-  }
-
-  const onCanvasPointerMove = (ev: PointerEvent): void => {
-    canvasPointerInside = true;
-    if (hoverLeaveTimer !== null) {
-      clearTimeout(hoverLeaveTimer);
-      hoverLeaveTimer = null;
-    }
-    if (pointer.mode !== 'idle') {
-      dismissHoverCard();
-      return;
-    }
-    if (
-      disposed ||
-      inlineEditor.isOpen ||
-      clock.isPanning()
-    ) {
-      closeHoverCard();
-      return;
-    }
-    const target = ev.target as
-      | ({ readonly closest?: (selector: string) => Element | null } | null)
-      | undefined;
-    if (target !== null && target !== undefined && typeof target.closest === 'function') {
-      try {
-        if (
-          target.closest(
-            '[data-tt-inline-editor], [data-tt-scrollbar], [data-tt-widget-control]',
-          ) !== null
-        ) {
-          closeHoverCard();
-          return;
-        }
-      } catch {
-        // Ignore selector failures in synthetic hosts.
-      }
-    }
-    if (hoverCardTimer !== null) clearTimeout(hoverCardTimer);
-    const px = ev.clientX;
-    const py = ev.clientY;
-    hoverCardTimer = setTimeout(() => {
-      hoverCardTimer = null;
-      if (pointer.mode !== 'idle') {
-        dismissHoverCard();
-        return;
-      }
-      if (!canvasPointerInside) return;
-      openCanvasHoverCard(px, py);
-    }, 240);
-  };
-  const onCanvasPointerLeave = (): void => {
-    canvasPointerInside = false;
-    if (hoverPointerInPanel) return;
-    if (hoverCardHandle === null) {
-      closeHoverCard();
-      return;
-    }
-    if (hoverLeaveTimer !== null) clearTimeout(hoverLeaveTimer);
-    hoverLeaveTimer = setTimeout(() => {
-      hoverLeaveTimer = null;
-      if (!hoverPointerInPanel && !canvasPointerInside) {
-        closeHoverCard();
-      }
-    }, 180);
-  };
-  const onCanvasHoverCancel = (): void => {
-    closeHoverCard();
-  };
-  const onHoverWindowBlur = (): void => {
-    closeHoverCard();
-  };
-  canvasHost.addEventListener('pointermove', onCanvasPointerMove);
-  canvasHost.addEventListener('pointerleave', onCanvasPointerLeave);
-  canvasHost.addEventListener('pointerdown', onCanvasHoverCancel);
-  canvasHost.addEventListener('wheel', onCanvasHoverCancel, { passive: true });
-  const hoverWindow = doc.defaultView;
-  hoverWindow?.addEventListener('blur', onHoverWindowBlur);
-
   function advanceInlineEdit(
     fromNodeId: NodeId,
     direction: 1 | -1,
@@ -2999,6 +2161,28 @@ export function mountJsonWorkbenchViewport(
     },
   });
 
+  const popover = createViewportPopoverController({
+    doc,
+    wb,
+    canvasHost,
+    arena,
+    clock,
+    inlineEditor,
+    cameraListeners,
+    openCommentEditor,
+    applyDiagnosticQuickFix: (diagnostic) =>
+      wb.applyDiagnosticQuickFix(diagnostic),
+    markLayoutDirty: () => {
+      layoutDirty = true;
+    },
+    getPointerMode: () => pointer.mode,
+    isDisposed: () => disposed,
+  });
+  const openCanvasHoverCard = popover.openCanvasHoverCard;
+  const closeExtraPopover = popover.closeExtraPopover;
+  const openExtraPropertiesPopover = popover.openExtraPropertiesPopover;
+  const closeHoverCard = popover.closeHoverCard;
+
   const onDocPaste = (ev: ClipboardEvent): void => {
     if (
       disposed ||
@@ -3256,11 +2440,11 @@ export function mountJsonWorkbenchViewport(
       // Priority Escape unwind stack
       if (key === 'Escape') {
         if (pointer.cancelActiveDrag()) return true;
-        if (extraPopoverHandle !== null) {
+        if (popover.extraPopoverHandle !== null) {
           closeExtraPopover();
           return true;
         }
-        if (hoverCardHandle !== null) {
+        if (popover.hoverCardHandle !== null) {
           closeHoverCard();
           return true;
         }
@@ -3834,345 +3018,65 @@ export function mountJsonWorkbenchViewport(
   // -------------------------------------------------------------------------
   // Split / Raw Source Pane powered by lazy-loaded Monaco Editor
   // -------------------------------------------------------------------------
-  const rawHeader = doc.createElement('div');
-  rawHeader.className = 'tt-json-raw-header';
-  rawHeader.style.height = '22px';
-  rawHeader.style.minHeight = '22px';
-  rawHeader.style.flex = '0 0 22px';
-  rawHeader.style.display = 'flex';
-  rawHeader.style.alignItems = 'center';
-  rawHeader.style.justifyContent = 'space-between';
-  rawHeader.style.padding = '0 6px';
-  rawHeader.style.gap = '6px';
-  rawHeader.style.borderBottom = '1px solid var(--tt-border)';
-  rawHeader.style.background = 'var(--tt-bg-elevated)';
-  rawHeader.style.fontSize = '11px';
-  rawHeader.style.color = 'var(--tt-fg-muted)';
-  rawHeader.style.boxSizing = 'border-box';
-
-  const rawInfoGroup = doc.createElement('div');
-  rawInfoGroup.className = 'tt-json-raw-info-group';
-  rawInfoGroup.style.display = 'flex';
-  rawInfoGroup.style.alignItems = 'center';
-  rawInfoGroup.style.gap = '6px';
-  rawInfoGroup.style.minWidth = '0';
-  rawInfoGroup.style.overflow = 'hidden';
-
-  const rawInfoSpan = doc.createElement('span');
-  rawInfoSpan.className = 'tt-json-raw-info';
-  rawInfoSpan.style.overflow = 'hidden';
-  rawInfoSpan.style.textOverflow = 'ellipsis';
-  rawInfoSpan.style.whiteSpace = 'nowrap';
-  rawInfoSpan.style.fontFamily = 'var(--tt-font-mono)';
-  rawInfoSpan.textContent = 'JSON · 0L · Ln 1, Col 1';
-
-  const rawUnsyncedBadge = doc.createElement('span');
-  rawUnsyncedBadge.className = 'tt-json-raw-unsynced';
-  rawUnsyncedBadge.style.display = 'none';
-  rawUnsyncedBadge.style.alignItems = 'center';
-  rawUnsyncedBadge.style.gap = '4px';
-  rawUnsyncedBadge.style.height = '16px';
-  rawUnsyncedBadge.style.padding = '0 5px';
-  rawUnsyncedBadge.style.borderRadius = '0px';
-  rawUnsyncedBadge.style.border =
-    '1px solid var(--tt-hue-amber-stroke, oklch(0.62 0.14 75))';
-  rawUnsyncedBadge.style.background =
-    'var(--tt-hue-amber-bg, oklch(0.26 0.05 75))';
-  rawUnsyncedBadge.style.color =
-    'var(--tt-hue-amber-fg, oklch(0.84 0.12 75))';
-  rawUnsyncedBadge.style.fontSize = '10px';
-  rawUnsyncedBadge.style.lineHeight = '14px';
-  rawUnsyncedBadge.style.fontFamily = 'var(--tt-font-mono)';
-  rawUnsyncedBadge.style.whiteSpace = 'nowrap';
-  rawUnsyncedBadge.style.flexShrink = '0';
-
-  const rawUnsyncedDot = doc.createElement('span');
-  rawUnsyncedDot.className = 'tt-json-raw-unsynced-dot';
-  rawUnsyncedDot.setAttribute('aria-hidden', 'true');
-  rawUnsyncedDot.style.display = 'block';
-  rawUnsyncedDot.style.width = '5px';
-  rawUnsyncedDot.style.height = '5px';
-  rawUnsyncedDot.style.borderRadius = 'var(--tt-radius-dot, 9999px)';
-  rawUnsyncedDot.style.background = 'currentColor';
-  rawUnsyncedDot.style.flexShrink = '0';
-
-  const rawUnsyncedText = doc.createElement('span');
-  rawUnsyncedBadge.append(rawUnsyncedDot, rawUnsyncedText);
-  rawInfoGroup.append(rawInfoSpan, rawUnsyncedBadge);
-
-  const rawActions = doc.createElement('div');
-  rawActions.style.display = 'flex';
-  rawActions.style.gap = '3px';
-  rawActions.style.flexShrink = '0';
-  rawActions.style.alignItems = 'center';
-
-  const makeMiniBtn = (
-    label: string,
-    onClick: () => void,
-    actionId?: string,
-  ): HTMLButtonElement => {
-    const btn = doc.createElement('button');
-    btn.type = 'button';
-    btn.textContent = label;
-    if (actionId !== undefined) {
-      btn.setAttribute('data-raw-action', actionId);
+  const resolveEditorLanguage = (): SourceEditorLanguage => {
+    const label = wb.formatLabel.peek().toUpperCase();
+    const codecs = wb.facets.queryGlobal(CodecFacet);
+    const activeCodecId = wb.kernelCtx
+      .getService(WorkbenchServiceKey)
+      ?.activeCodecId.peek();
+    const activeCodec =
+      (activeCodecId !== undefined
+        ? codecs.find((codec) => codec.id === activeCodecId)
+        : undefined) ??
+      codecs.find(
+        (codec) => (codec.badgeLabel ?? '').toUpperCase() === label,
+      ) ??
+      (label === 'JSON' || label === 'JSONC'
+        ? codecs.find((codec) => codec.editorLanguage === 'json')
+        : undefined) ??
+      codecs.find(
+        (codec) => (codec.editorLanguage ?? '').toUpperCase() === label,
+      );
+    const editorLanguage =
+      activeCodec?.resolveFileInfo?.(wb.fileName.peek())?.editorLanguage ??
+      activeCodec?.editorLanguage;
+    return normalizeSourceEditorLanguage(editorLanguage, label);
+  };
+  const applyEditorLanguage = (
+    rawEditor: MonacoSourcePane,
+    resolvedLanguage: SourceEditorLanguage,
+  ): void => {
+    if (resolvedLanguage === 'jsonc') {
+      rawEditor.language = 'jsonc';
+    } else if (resolvedLanguage === 'plain') {
+      rawEditor.language = 'plain';
+    } else {
+      rawEditor.language = resolvedLanguage;
     }
-    btn.style.height = '18px';
-    btn.style.minHeight = '18px';
-    btn.style.padding = '0 5px';
-    btn.style.whiteSpace = 'nowrap';
-    btn.style.borderRadius = '0px';
-    btn.style.border = '1px solid var(--tt-border-strong)';
-    btn.style.background = 'var(--tt-bg)';
-    btn.style.color = 'var(--tt-fg)';
-    btn.style.fontSize = '11px';
-    btn.style.lineHeight = '16px';
-    btn.style.fontFamily = 'var(--tt-font-mono)';
-    btn.style.cursor = 'pointer';
-    btn.style.boxSizing = 'border-box';
-    btn.addEventListener('click', onClick);
-    return btn;
   };
-
-  const makeMiniIconBtn = (
-    iconName: Parameters<typeof renderIconSvg>[0],
-    onClick: () => void,
-    actionId: string,
-  ): HTMLButtonElement => {
-    const btn = doc.createElement('button');
-    btn.type = 'button';
-    btn.setAttribute('data-raw-action', actionId);
-    btn.innerHTML = renderIconSvg(iconName, 12);
-    btn.style.display = 'inline-flex';
-    btn.style.alignItems = 'center';
-    btn.style.justifyContent = 'center';
-    btn.style.width = '20px';
-    btn.style.height = '18px';
-    btn.style.minHeight = '18px';
-    btn.style.padding = '0';
-    btn.style.borderRadius = '0px';
-    btn.style.border = '1px solid transparent';
-    btn.style.background = 'transparent';
-    btn.style.color = 'var(--tt-fg-muted)';
-    btn.style.cursor = 'pointer';
-    btn.style.boxSizing = 'border-box';
-    btn.addEventListener('click', onClick);
-    return btn;
-  };
-
-  const applyToggleBtnStyle = (btn: HTMLButtonElement, active: boolean): void => {
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-    btn.style.background = active ? 'var(--tt-selection-fill)' : 'transparent';
-    btn.style.borderColor = active ? 'var(--tt-selection)' : 'transparent';
-    btn.style.color = active ? 'var(--tt-fg-bright)' : 'var(--tt-fg-muted)';
-  };
-
-  const rawActionSep = doc.createElement('span');
-  rawActionSep.setAttribute('aria-hidden', 'true');
-  rawActionSep.style.display = 'inline-block';
-  rawActionSep.style.width = '1px';
-  rawActionSep.style.height = '12px';
-  rawActionSep.style.margin = '0 1px';
-  rawActionSep.style.background = 'var(--tt-border)';
-
-  let rawEditorDirty = false;
-
-  const rawEditor = createMonacoSourcePane({
+  const rawPaneController = createRawPaneController({
     doc,
-    initialThemeMode: initialEffectivePalette.mode,
-    initialFontSizePx: initialEffectivePalette.fontSizePx,
-    initialLineHeightPx: initialEffectivePalette.lineHeightPx,
-    initialFontMono: initialEffectivePalette.fontMono,
-    initialLanguage: 'jsonc',
-    onInput: (nextValue) => {
-      rawEditorDirty = true;
-      if (wb.hasOpenDocument.peek()) {
-        wb.setRawDraft(nextValue);
-      }
-      updateRawPaneInfo();
+    wb,
+    container,
+    rawPane,
+    splitSash,
+    initialPalette: initialEffectivePalette,
+    isDisposed: () => disposed,
+    createSourcePane: createMonacoSourcePane,
+    unsyncedDotClassName: 'tt-json-raw-unsynced-dot',
+    unsyncedDotRadius: 'var(--tt-radius-dot, 9999px)',
+    setRawDraft: (text) => {
+      wb.setRawDraft(text);
     },
-    onSubmit: () => {
-      applyRawEditorText();
-    },
-    onCursorChange: () => {
-      updateRawPaneInfo();
-    },
-    onFormatRequest: () => {
-      if (rawEditorDirty && !applyRawEditorText()) return;
-      wb.formatDocument();
+    getRawDraftText: () => wb.rawDraftText(),
+    getRawDraftDirty: () => wb.rawDraftDirty(),
+    resolveEditorLanguage,
+    applyEditorLanguage,
+    setSplitPaneRatio: (ratio) => {
+      wb.setSplitPaneRatio(ratio);
     },
   });
-
-  const rawWrapBtn = makeMiniIconBtn(
-    'list',
-    () => {
-      const next = !rawEditor.getWordWrap();
-      rawEditor.setWordWrap(next);
-      applyToggleBtnStyle(rawWrapBtn, next);
-    },
-    'wrap',
-  );
-  const rawMinimapBtn = makeMiniIconBtn(
-    'sidebar',
-    () => {
-      const next = !rawEditor.getMinimap();
-      rawEditor.setMinimap(next);
-      applyToggleBtnStyle(rawMinimapBtn, next);
-    },
-    'minimap',
-  );
-  const rawFindBtn = makeMiniIconBtn(
-    'search',
-    () => {
-      rawEditor.openFind(false);
-    },
-    'find',
-  );
-  const rawFormatBtn = makeMiniBtn(
-    'Format',
-    () => {
-      if (rawEditorDirty && !applyRawEditorText()) return;
-      wb.formatDocument();
-    },
-    'format',
-  );
-  const rawMinifyBtn = makeMiniBtn(
-    'Minify',
-    () => {
-      if (rawEditorDirty && !applyRawEditorText()) return;
-      wb.minifyDocument();
-    },
-    'minify',
-  );
-  const rawApplyBtn = makeMiniBtn(
-    'Apply',
-    () => {
-      applyRawEditorText();
-    },
-    'apply',
-  );
-  const rawDiffBtn = makeMiniBtn(
-    'Diff',
-    () => {
-      wb.openDiffModal();
-    },
-    'diff',
-  );
-  applyToggleBtnStyle(rawWrapBtn, rawEditor.getWordWrap());
-  applyToggleBtnStyle(rawMinimapBtn, rawEditor.getMinimap());
-  rawActions.append(
-    rawWrapBtn,
-    rawMinimapBtn,
-    rawFindBtn,
-    rawActionSep,
-    rawFormatBtn,
-    rawMinifyBtn,
-    rawApplyBtn,
-    rawDiffBtn,
-  );
-  rawHeader.append(rawInfoGroup, rawActions);
-  rawPane.append(rawHeader, rawEditor.element);
-
-  function updateRawPaneLabels(): void {
-    const isEn = wb.locale.peek().toLowerCase().startsWith('en');
-    rawWrapBtn.title = isEn ? 'Toggle word wrap' : '切换自动换行';
-    rawWrapBtn.setAttribute('aria-label', rawWrapBtn.title);
-    rawMinimapBtn.title = isEn ? 'Toggle minimap' : '切换代码缩略图';
-    rawMinimapBtn.setAttribute('aria-label', rawMinimapBtn.title);
-    rawFindBtn.title = isEn
-      ? 'Find in source (Ctrl+F)'
-      : '在源码中查找 (Ctrl+F)';
-    rawFindBtn.setAttribute('aria-label', rawFindBtn.title);
-    rawFormatBtn.textContent = isEn ? 'Format' : '格式化';
-    rawMinifyBtn.textContent = isEn ? 'Minify' : '压缩';
-    rawApplyBtn.textContent = isEn ? 'Apply' : '应用';
-    rawApplyBtn.title = isEn
-      ? 'Apply source edits to tree (Ctrl+Enter)'
-      : '应用源码更改到树视图 (Ctrl+Enter)';
-    rawDiffBtn.textContent = isEn ? 'Changes' : '更改';
-  }
-
-  function updateRawPaneInfo(): void {
-    const isEn = wb.locale.peek().toLowerCase().startsWith('en');
-    const text = rawEditor.value;
-    const lineCount = text.length === 0 ? 0 : text.split(/\r?\n/).length;
-    const pos = rawEditor.cursorPosition;
-    const formatLabel = wb.formatLabel.peek() || 'JSON';
-    rawInfoSpan.textContent = `${formatLabel} · ${lineCount}L · ${pos.line}:${pos.column}`;
-    rawUnsyncedText.textContent = isEn ? 'Unsynced' : '未同步';
-    rawUnsyncedBadge.style.display = rawEditorDirty ? 'inline-flex' : 'none';
-    rawApplyBtn.disabled = !rawEditorDirty;
-    rawApplyBtn.style.opacity = rawEditorDirty ? '1' : '0.45';
-    rawApplyBtn.style.cursor = rawEditorDirty ? 'pointer' : 'default';
-  }
-
-  function applyRawEditorText(): boolean {
-    const ok = wb.applyRawSourceText(rawEditor.value);
-    if (ok) {
-      wb.setRawDraft(null);
-      rawEditorDirty = false;
-    }
-    updateRawPaneInfo();
-    return ok;
-  }
-
-  updateRawPaneLabels();
-  updateRawPaneInfo();
-
-  let sashDragging = false;
-  const onSashPointerDown = (ev: PointerEvent): void => {
-    if (
-      !wb.hasOpenDocument.peek() ||
-      wb.viewMode.peek() !== 'split'
-    ) {
-      return;
-    }
-    ev.preventDefault();
-    sashDragging = true;
-    try {
-      splitSash.setPointerCapture?.(ev.pointerId);
-    } catch {
-      // ignore pointer capture failures
-    }
-  };
-  const onSashPointerMove = (ev: PointerEvent): void => {
-    if (!sashDragging) return;
-    if (!wb.hasOpenDocument.peek() || wb.viewMode.peek() !== 'split') return;
-    const containerRect = container.getBoundingClientRect();
-    if (containerRect.width <= 0) return;
-    const rawRatio =
-      (containerRect.right - ev.clientX) / containerRect.width;
-    const ratio = Math.max(0.2, Math.min(0.8, rawRatio));
-    wb.setSplitPaneRatio(ratio);
-    rawPane.style.flex = `0 0 ${(ratio * 100).toFixed(2)}%`;
-    rawEditor.layout();
-  };
-  const onSashPointerUp = (ev: PointerEvent): void => {
-    if (!sashDragging) return;
-    sashDragging = false;
-    try {
-      splitSash.releasePointerCapture?.(ev.pointerId);
-    } catch {
-      // ignore pointer capture failures
-    }
-  };
-  const onSashDoubleClick = (ev: MouseEvent): void => {
-    if (
-      !wb.hasOpenDocument.peek() ||
-      wb.viewMode.peek() !== 'split'
-    ) {
-      return;
-    }
-    ev.preventDefault();
-    wb.setSplitPaneRatio(0.42);
-    rawPane.style.flex = '0 0 42.00%';
-    rawEditor.layout();
-  };
-  splitSash.addEventListener('pointerdown', onSashPointerDown);
-  splitSash.addEventListener('dblclick', onSashDoubleClick);
-  doc.addEventListener('pointermove', onSashPointerMove);
-  doc.addEventListener('pointerup', onSashPointerUp);
-  doc.addEventListener('pointercancel', onSashPointerUp);
+  const rawEditor = rawPaneController.rawEditor;
 
   // -------------------------------------------------------------------------
   // P0 Decoupled Reactivity: 3 strictly separate effects
@@ -4328,7 +3232,7 @@ export function mountJsonWorkbenchViewport(
     );
     renderer.setPalette(effective);
     inlineEditor.setPalette(effective);
-    rawEditor.syncThemeAndTypography(
+    rawPaneController.syncThemeAndTypography(
       effective.mode,
       effective.fontSizePx,
       effective.lineHeightPx,
@@ -4350,149 +3254,13 @@ export function mountJsonWorkbenchViewport(
     }
   });
 
-  let lastSyncedTabId = '';
-  let lastSyncedStore: ReturnType<JsonWorkbenchState['store']> | null = null;
-  let lastSyncedRev = -1;
-  let lastSyncedMode: ReturnType<JsonWorkbenchState['viewMode']> | null = null;
-  let hadRawDraft = false;
-
-  const stopRawPaneEffect = runEffect(() => {
-    const hasOpen = wb.hasOpenDocument();
-    const mode = wb.viewMode();
-    const rev = wb.rev();
-    const store = wb.store();
-    const rawDraftText = wb.rawDraftText();
-    const rawDraftDirty = wb.rawDraftDirty();
-    const activeTabId = wb.activeTabId();
-    const activeSchema = wb.activeSchema();
-    const activeSchemaUri = wb.activeSchemaUri();
-    wb.locale();
-    wb.formatLabel();
-    wb.dirty();
-    if (!hasOpen) {
-      rawEditor.setVisible(false);
-      rawEditor.value = '';
-      rawEditorDirty = false;
-      hadRawDraft = false;
-      lastSyncedTabId = '';
-      lastSyncedStore = null;
-      lastSyncedRev = -1;
-      updateRawPaneLabels();
-      updateRawPaneInfo();
-      return;
-    }
-    if (mode !== 'split' && mode !== 'raw') {
-      rawEditor.setVisible(false);
-      lastSyncedMode = mode;
-      return;
-    }
-    rawEditor.setVisible(true);
-    const label = wb.formatLabel.peek().toUpperCase();
-    const codecs = wb.facets.queryGlobal(CodecFacet);
-    const activeCodecId = wb.kernelCtx
-      .getService(WorkbenchServiceKey)
-      ?.activeCodecId.peek();
-    const activeCodec =
-      (activeCodecId !== undefined
-        ? codecs.find((codec) => codec.id === activeCodecId)
-        : undefined) ??
-      codecs.find(
-        (codec) => (codec.badgeLabel ?? '').toUpperCase() === label,
-      ) ??
-      (label === 'JSON' || label === 'JSONC'
-        ? codecs.find((codec) => codec.editorLanguage === 'json')
-        : undefined) ??
-      codecs.find(
-        (codec) => (codec.editorLanguage ?? '').toUpperCase() === label,
-      );
-    const editorLanguage =
-      activeCodec?.resolveFileInfo?.(wb.fileName.peek())?.editorLanguage ??
-      activeCodec?.editorLanguage;
-    const resolvedLanguage = normalizeSourceEditorLanguage(editorLanguage, label);
-    if (resolvedLanguage === 'jsonc') {
-      rawEditor.language = 'jsonc';
-    } else if (resolvedLanguage === 'plain') {
-      rawEditor.language = 'plain';
-    } else {
-      rawEditor.language = resolvedLanguage;
-    }
-    if (activeTabId !== lastSyncedTabId) {
-      rawEditor.setActiveTab(activeTabId, undefined, resolvedLanguage);
-      lastSyncedTabId = activeTabId;
-    }
-    const docChanged =
-      store !== lastSyncedStore ||
-      rev !== lastSyncedRev ||
-      (lastSyncedMode !== 'split' && lastSyncedMode !== 'raw');
-    if (rawDraftText !== null) {
-      if (rawEditor.value !== rawDraftText) {
-        rawEditor.value = rawDraftText;
-      }
-      rawEditorDirty = rawDraftDirty;
-      lastSyncedStore = store;
-      lastSyncedRev = rev;
-      hadRawDraft = true;
-    } else if (docChanged || hadRawDraft) {
-      const nextText = wb.exportPatchedText();
-      if (rawEditor.value !== nextText) {
-        rawEditor.value = nextText;
-      }
-      rawEditorDirty = false;
-      lastSyncedStore = store;
-      lastSyncedRev = rev;
-      hadRawDraft = false;
-    } else {
-      rawEditorDirty = rawDraftDirty;
-    }
-    rawEditor.syncSchema(activeSchema, activeSchemaUri);
-    lastSyncedMode = mode;
-    updateRawPaneLabels();
-    updateRawPaneInfo();
-  });
-
-  const stopEditorLanguagesEffect = runEffect(() => {
-    wb.facets.version();
-    rawEditor.syncLanguages(wb.facets.queryGlobal(EditorLanguageFacet));
-  });
-
-  const stopRawDiagnosticsEffect = runEffect(() => {
-    const hasOpen = wb.hasOpenDocument();
-    const mode = wb.viewMode();
-    wb.activeTabId();
-    const diagnostics = wb.diagnostics();
-    if (!hasOpen || (mode !== 'raw' && mode !== 'split')) {
-      rawEditor.setDiagnosticsMarkers('typetree-schema', []);
-      return;
-    }
-    const markers: MonacoDiagnosticMarker[] = [];
-    for (const diagnostic of diagnostics) {
-      if (
-        diagnostic.source !== 'schema' &&
-        diagnostic.source !== 'duplicate'
-      ) {
-        continue;
-      }
-      if (typeof diagnostic.line !== 'number' || diagnostic.line < 1) continue;
-      markers.push({
-        severity: diagnostic.severity === 'hint' ? 'info' : diagnostic.severity,
-        message: diagnostic.message,
-        startLineNumber: diagnostic.line,
-        startColumn: Math.max(1, diagnostic.column ?? 1),
-        endLineNumber: diagnostic.line,
-        endColumn: Math.max(1, (diagnostic.column ?? 1) + 1),
-        ...(diagnostic.code !== undefined ? { code: diagnostic.code } : {}),
-      });
-    }
-    rawEditor.setDiagnosticsMarkers('typetree-schema', markers);
-  });
-
   // Font reload cache invalidation (keeps JetBrains Mono metrics pixel-exact)
   const refreshFonts = (): void => {
     if (disposed) return;
     resetFontCache();
     layoutDirty = true;
     clock.markDirty();
-    rawEditor.remeasureFonts();
+    rawPaneController.remeasureFonts();
   };
   const loadedFontSizePx = wb.settings.peek().fontSizePx;
   if (typeof doc.fonts?.load === 'function') {
@@ -4513,17 +3281,12 @@ export function mountJsonWorkbenchViewport(
     if (typeof doc.fonts?.removeEventListener === 'function') {
       doc.fonts.removeEventListener('loadingdone', refreshFonts);
     }
+    stopFacetRenderEffect();
     stopLayoutEffect();
     stopSplitRatioEffect();
     stopOverlayEffect();
     stopPaletteSyncEffect();
-    stopRawPaneEffect();
-    stopEditorLanguagesEffect();
-    stopRawDiagnosticsEffect();
-    closeHoverCard();
-    const pendingExtraPopover = extraPopoverHandle;
-    extraPopoverHandle = null;
-    pendingExtraPopover?.dispose();
+    popover.dispose();
     unsubMetrics();
     unregViewportActions();
     unregCommentEditorOpener();
@@ -4531,20 +3294,10 @@ export function mountJsonWorkbenchViewport(
     scrollbars.dispose();
     canvasHost.removeEventListener('focusin', onCanvasFocusChange);
     canvasHost.removeEventListener('focusout', onCanvasFocusChange);
-    canvasHost.removeEventListener('pointermove', onCanvasPointerMove);
-    canvasHost.removeEventListener('pointerleave', onCanvasPointerLeave);
-    canvasHost.removeEventListener('pointerdown', onCanvasHoverCancel);
-    canvasHost.removeEventListener('wheel', onCanvasHoverCancel);
-    hoverWindow?.removeEventListener('blur', onHoverWindowBlur);
-    splitSash.removeEventListener('pointerdown', onSashPointerDown);
-    splitSash.removeEventListener('dblclick', onSashDoubleClick);
-    doc.removeEventListener('pointermove', onSashPointerMove);
-    doc.removeEventListener('pointerup', onSashPointerUp);
-    doc.removeEventListener('pointercancel', onSashPointerUp);
     doc.removeEventListener('paste', onDocPaste);
     doc.removeEventListener('copy', onDocCopy);
     doc.removeEventListener('cut', onDocCut);
-    rawEditor.dispose();
+    rawPaneController.dispose();
     popCanvasFocus();
     inlineEditor.dispose();
     pointer.dispose();

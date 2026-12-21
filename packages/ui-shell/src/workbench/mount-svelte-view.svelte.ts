@@ -11,7 +11,8 @@ export type SignalReader = <T>(sig: ReadonlySignal<T>) => T;
  * is created inside the mounted Svelte component's effect tree and torn down
  * automatically when the view is hidden/collapsed/unmounted.
  */
-export type ReactiveSvelteViewProps<P extends Record<string, unknown>> = (
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type ReactiveSvelteViewProps<P extends Record<string, any>> = (
   read: SignalReader,
 ) => P;
 
@@ -24,7 +25,8 @@ export type ReactiveSvelteViewProps<P extends Record<string, unknown>> = (
  * effect tree and therefore unsubscribing every `fromSignal` reader that was
  * created while it was mounted.
  */
-export function mountSvelteView<P extends Record<string, unknown>>(
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function mountSvelteView<P extends Record<string, any>>(
   Component: Component<P>,
   readProps: ReactiveSvelteViewProps<P>,
 ): (target: HTMLElement) => Disposer {
