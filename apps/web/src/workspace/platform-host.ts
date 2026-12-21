@@ -1,4 +1,5 @@
 import type {
+  DesktopWalBridge,
   DialogFilter,
   HostPluginInstallOptions,
   HostWindowState,
@@ -33,6 +34,8 @@ export interface PlatformOpenDialogOptions extends OpenDialogOptions {
 export type PlatformSaveDialogOptions = SaveDialogOptions;
 
 export type PlatformWindowState = HostWindowState;
+
+export type PlatformHostWalBridge = DesktopWalBridge;
 
 export interface PlatformNativeHostCapabilities {
   readonly fs?: PluginHostFs;
@@ -111,6 +114,7 @@ export interface PlatformHost {
   };
   readonly plugins?: PlatformHostPluginsBridge;
   readonly host?: PlatformNativeHostCapabilities;
+  readonly wal?: DesktopWalBridge;
 }
 
 interface RawFingerprintLike {
@@ -185,6 +189,7 @@ interface RawHostBridge {
   };
   readonly host?: unknown;
   readonly platform?: unknown;
+  readonly wal?: unknown;
 }
 
 function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -210,6 +215,29 @@ function normalizeFingerprint(
     size,
     mtimeMs,
     exists: typeof candidate.exists === 'boolean' ? candidate.exists : true,
+  };
+}
+
+function normalizeWalBridge(value: unknown): DesktopWalBridge | undefined {
+  if (!isObjectRecord(value)) return undefined;
+  const append = value['append'];
+  const read = value['read'];
+  const truncate = value['truncate'];
+  if (
+    typeof append !== 'function' ||
+    typeof read !== 'function' ||
+    typeof truncate !== 'function'
+  ) {
+    return undefined;
+  }
+  const bridge = value;
+  return {
+    append: (docKey, record) =>
+      (append as DesktopWalBridge['append']).call(bridge, docKey, record),
+    read: (docKey) =>
+      (read as DesktopWalBridge['read']).call(bridge, docKey),
+    truncate: (docKey) =>
+      (truncate as DesktopWalBridge['truncate']).call(bridge, docKey),
   };
 }
 
@@ -377,6 +405,7 @@ export function createElectronPlatformHost(rawHost: unknown): PlatformHost {
     : undefined;
 
   const host = normalizeNativeHostCapabilities(raw.host);
+  const wal = normalizeWalBridge(raw.wal);
 
   const platform =
     typeof raw.platform === 'string' && raw.platform.length > 0
@@ -497,6 +526,7 @@ export function createElectronPlatformHost(rawHost: unknown): PlatformHost {
     },
     ...(plugins !== undefined ? { plugins } : {}),
     ...(host !== undefined ? { host } : {}),
+    ...(wal !== undefined ? { wal } : {}),
   };
 }
 

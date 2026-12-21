@@ -11,6 +11,10 @@ export default defineConfig({
     alias: {
       '@typetree/kernel': resolve(repoRoot, 'packages/kernel/src/index.ts'),
       '@typetree/core': resolve(repoRoot, 'packages/core/src/index.ts'),
+      '@typetree/worker-engine/worker': resolve(
+        repoRoot,
+        'packages/worker-engine/src/worker-main.ts',
+      ),
       '@typetree/worker-engine': resolve(
         repoRoot,
         'packages/worker-engine/src/index.ts',

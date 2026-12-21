@@ -246,3 +246,63 @@ export function filterCompletionQuery(
       item.insertText.toLowerCase().includes(needle),
   );
 }
+
+export interface ViewportLayoutCacheKeyInput {
+  readonly tabId: string;
+  readonly rootId: NodeId;
+  readonly viewMode: string;
+  readonly viewStateVersion: number;
+  readonly diagEpoch: number;
+  readonly facetsVersion: number;
+  readonly showComments: boolean;
+  readonly showTableSummaryRow: boolean;
+  readonly maxInlinePreviewRows: number;
+  readonly activeSchemaUri: string | null;
+  readonly schemaEpoch: number;
+  readonly hasWidgets: boolean;
+  readonly density: string;
+  readonly fontSizePx: number;
+  readonly themeMode: string;
+  readonly columnPreviews: ReadonlyMap<NodeId, number>;
+  readonly colWidthPreviews: ReadonlyMap<string, number>;
+}
+
+export function buildViewportLayoutCacheKey(
+  input: ViewportLayoutCacheKeyInput,
+): string {
+  const columnPreviews =
+    input.columnPreviews.size === 0
+      ? ''
+      : [...input.columnPreviews.entries()]
+          .sort((a, b) => a[0] - b[0] || a[1] - b[1])
+          .map(([id, count]) => `${id}:${count}`)
+          .join(',');
+  const colWidthPreviews =
+    input.colWidthPreviews.size === 0
+      ? ''
+      : [...input.colWidthPreviews.entries()]
+          .sort((a, b) =>
+            a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] - b[1],
+          )
+          .map(([key, width]) => `${key}=${width}`)
+          .join(',');
+  return JSON.stringify([
+    input.tabId,
+    input.rootId,
+    input.viewMode,
+    input.viewStateVersion,
+    input.diagEpoch,
+    input.facetsVersion,
+    input.showComments,
+    input.showTableSummaryRow,
+    input.maxInlinePreviewRows,
+    input.activeSchemaUri,
+    input.schemaEpoch,
+    input.hasWidgets,
+    input.density,
+    input.fontSizePx,
+    input.themeMode,
+    columnPreviews,
+    colWidthPreviews,
+  ]);
+}

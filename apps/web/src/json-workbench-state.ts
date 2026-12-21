@@ -179,6 +179,11 @@ import {
   type PluginIndexEntry,
 } from '@typetree/plugin-manager';
 import {
+  WorkerEngine,
+  createBackgroundCompactor,
+  type BackgroundCompactor,
+} from '@typetree/worker-engine';
+import {
   createUiShellService,
   ThemeServiceKey,
   UiShellServiceKey,
@@ -316,6 +321,11 @@ import {
 import { createSearchController } from './workbench/search-controller.js';
 import { createTableController } from './workbench/table-controller.js';
 import { createMenuController } from './workbench/context-menus.js';
+import {
+  createRemoteSchemaHydrator,
+  isExternalSchemaUri,
+  resolveSchemaUriWithBase,
+} from './workbench/remote-schema-hydrator.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -339,6 +349,8 @@ interface TabRuntime {
   rawDraftDirtySignal: WritableSignal<boolean>;
   duplicateKeyIndex: DuplicateKeyIndex;
   duplicateKeyUnsub: Disposer | null;
+  backgroundCompactor: BackgroundCompactor | null;
+  walDocKey: string | null;
 }
 
 interface CreateTabInit {
@@ -364,7 +376,16 @@ interface CreateTabInit {
 
 export function createJsonWorkbenchState(
   theme: ThemeService,
-  options?: { readonly platformHost?: PlatformHost },
+  options?: {
+    readonly platformHost?: PlatformHost;
+    readonly workerEngine?: WorkerEngine;
+    readonly remoteSchemaFetch?: (
+      uri: string,
+      signal?: AbortSignal,
+    ) => Promise<Record<string, unknown>>;
+    readonly compactionPatchThreshold?: number;
+    readonly compactionDebounceMs?: number;
+  },
 ): JsonWorkbenchState {
   const platformHost = options?.platformHost ?? resolvePlatformHost();
   const isDesktop = platformHost.isDesktop;
@@ -544,6 +565,72 @@ export function createJsonWorkbenchState(
   let tabCounter = 0;
   let activeTabRuntime: TabRuntime | null = null;
   let disposed = false;
+  let ownsWorkerEngine = false;
+  const createWorkbenchWorkerEngine = (): WorkerEngine => {
+    ownsWorkerEngine = true;
+    if (typeof Worker !== 'undefined' && typeof window !== 'undefined') {
+      try {
+        const worker = new Worker(
+          new URL('./workbench/doc-worker.ts', import.meta.url),
+          { type: 'module' },
+        );
+        return new WorkerEngine(worker);
+      } catch {
+        return new WorkerEngine();
+      }
+    }
+    return new WorkerEngine();
+  };
+  const workerEngine =
+    options?.workerEngine !== undefined
+      ? options.workerEngine
+      : createWorkbenchWorkerEngine();
+  const remoteSchemaDisposers: Disposer[] = [];
+  const remoteSchemaHydrator = createRemoteSchemaHydrator({
+    ...(options?.remoteSchemaFetch !== undefined
+      ? { fetchJson: options.remoteSchemaFetch }
+      : {}),
+    ...(platformHost.host?.net !== undefined
+      ? {
+          hostNetFetch: async (
+            url: string,
+            init?: {
+              readonly method?: string;
+              readonly headers?: Readonly<Record<string, string>>;
+            },
+          ) => {
+            const response = await platformHost.host!.net!.fetch(url, init);
+            return {
+              status: response.status,
+              ok: response.status >= 200 && response.status < 300,
+              bodyText: response.text(),
+            };
+          },
+        }
+      : {}),
+    ...(platformHost.host?.fs !== undefined
+      ? {
+          hostFsReadText: async (filePath: string) => {
+            const bytes = await platformHost.host!.fs!.readFile(filePath);
+            return decoder.decode(bytes);
+          },
+        }
+      : {}),
+    isInCatalog: (uri) => findCatalogSchemaByUri(uri) !== undefined,
+    onResolved: (uri, name, resolved) => {
+      if (disposed) return;
+      const release = registerRuntimeSchema({
+        uri,
+        name,
+        schema: resolved.schema,
+      });
+      remoteSchemaDisposers.push(release);
+    },
+    onWarning: (uri, message) => {
+      if (disposed) return;
+      appendOutputLog('schema', 'warn', `[${uri}] ${message}`);
+    },
+  });
   let restoreInProgress = false;
   let userInteracted = false;
   let validationTimer: ReturnType<typeof setTimeout> | null = null;
@@ -794,10 +881,18 @@ export function createJsonWorkbenchState(
   function resolveAutoSchemaUri(
     reader: DocReader,
     fileName: string,
+    filePath?: string,
   ): string | null {
     const docUri = detectDocumentSchemaUri(reader);
-    if (docUri !== undefined && findCatalogSchemaByUri(docUri) !== undefined) {
-      return docUri;
+    if (docUri !== undefined) {
+      if (findCatalogSchemaByUri(docUri) !== undefined) {
+        return docUri;
+      }
+      if (isExternalSchemaUri(docUri, Boolean(filePath && filePath.length > 0))) {
+        const canonicalUri = resolveSchemaUriWithBase(docUri, filePath);
+        void remoteSchemaHydrator.ensureSchemaUri(canonicalUri, filePath);
+        return canonicalUri;
+      }
     }
     const matched = matchCatalogSchemaByFilename(fileName);
     return matched?.uri ?? null;
@@ -924,7 +1019,32 @@ export function createJsonWorkbenchState(
     scheduleSessionSave();
   }
 
+  function resolveTabWalDocKey(tab: TabRuntime): string {
+    return tab.session.filePath ?? tab.session.id;
+  }
+
+  function attachTabWalSink(tab: TabRuntime): void {
+    if (platformHost.wal === undefined) {
+      tab.walDocKey = null;
+      tab.session.store.history.setWalSink(null);
+      return;
+    }
+    const wal = platformHost.wal;
+    const docKey = resolveTabWalDocKey(tab);
+    tab.walDocKey = docKey;
+    tab.session.store.history.setWalSink({
+      append(record) {
+        void wal.append(docKey, record).catch(() => undefined);
+      },
+    });
+  }
+
   function bindTabRuntime(tab: TabRuntime): void {
+    if (tab.backgroundCompactor !== null) {
+      const previous = tab.backgroundCompactor;
+      tab.backgroundCompactor = null;
+      previous.dispose();
+    }
     if (tab.storeViewLink !== null) {
       const previous = tab.storeViewLink;
       tab.storeViewLink = null;
@@ -979,9 +1099,36 @@ export function createJsonWorkbenchState(
         if (!restoreInProgress) userInteracted = true;
       },
     );
+    tab.backgroundCompactor = createBackgroundCompactor(
+      session.store,
+      workerEngine,
+      {
+        patchThreshold: options?.compactionPatchThreshold ?? 256,
+        debounceMs: options?.compactionDebounceMs ?? 120,
+        onError: (error) => {
+          appendOutputLog(
+            'document',
+            'warn',
+            `Background compaction skipped: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        },
+      },
+    );
+    attachTabWalSink(tab);
   }
 
   function disposeTabRuntime(tab: TabRuntime, notifyClose = false): void {
+    if (tab.backgroundCompactor !== null) {
+      const compactor = tab.backgroundCompactor;
+      tab.backgroundCompactor = null;
+      compactor.dispose();
+    }
+    tab.session.store.history.setWalSink(null);
+    if (notifyClose && platformHost.wal !== undefined) {
+      const walKey = tab.walDocKey ?? resolveTabWalDocKey(tab);
+      void platformHost.wal.truncate(walKey).catch(() => undefined);
+    }
+    tab.walDocKey = null;
     if (tab.timelineTracker !== null) {
       const tracker = tab.timelineTracker;
       tab.timelineTracker = null;
@@ -1084,6 +1231,8 @@ export function createJsonWorkbenchState(
       rawDraftDirtySignal: signal(false),
       duplicateKeyIndex: new DuplicateKeyIndex(),
       duplicateKeyUnsub: null,
+      backgroundCompactor: null,
+      walDocKey: null,
     };
     bindTabRuntime(tab);
     if (tab.session.filePath !== undefined && tab.session.filePath.length > 0) {
@@ -1678,6 +1827,7 @@ export function createJsonWorkbenchState(
     name: string,
     bytes: Uint8Array,
     codecId?: string,
+    filePath?: string,
   ): CreateTabInit | null {
     const codecs = facets.queryGlobal(CodecFacet);
     const matched = findMatchingCodec(codecs, name, bytes, codecId);
@@ -1735,7 +1885,7 @@ export function createJsonWorkbenchState(
       rawSourceText: rawText,
       formatStyle: parsed.meta.style,
       codecMeta: parsed.meta,
-      activeSchemaUri: resolveAutoSchemaUri(nextStore.reader, name),
+      activeSchemaUri: resolveAutoSchemaUri(nextStore.reader, name, filePath),
       viewMode: viewModeSignal.peek(),
       codecId: JSON_CODEC_ID,
     };
@@ -1753,7 +1903,12 @@ export function createJsonWorkbenchState(
       readonly diskFingerprint?: PlatformFileFingerprint | null;
     },
   ): TabRuntime | null {
-    const init = parseBytesToTabInit(name, bytes, codecId);
+    const init = parseBytesToTabInit(
+      name,
+      bytes,
+      codecId,
+      options?.filePath,
+    );
     if (init === null) return null;
     const active = activeTabRuntime;
     if (
@@ -2221,7 +2376,11 @@ export function createJsonWorkbenchState(
     tab.overrideText = null;
     session.viewState.clear();
     resetDrillForTab(tab);
-    const detected = resolveAutoSchemaUri(session.store.reader, session.fileName);
+    const detected = resolveAutoSchemaUri(
+      session.store.reader,
+      session.fileName,
+      session.filePath,
+    );
     session.activeSchemaUri =
       detected !== null ? detected : name === undefined ? previousSchema : null;
     bindTabRuntime(tab);
@@ -2389,6 +2548,7 @@ export function createJsonWorkbenchState(
       tab.session.fileName,
       bytes,
       tab.session.codecId,
+      filePath,
     );
     if (init === null) return false;
     const session = tab.session;
@@ -2483,6 +2643,7 @@ export function createJsonWorkbenchState(
       tab.session.fileName,
       encoder.encode(draft),
       tab.session.codecId,
+      tab.session.filePath,
     );
     if (init === null) return;
     tab.session.store = init.store;
@@ -2592,6 +2753,15 @@ export function createJsonWorkbenchState(
     const changedLines = countChangedLines(tab.session.baselineText, text);
     tab.session.baselineText = text;
     markTabSaved(tab);
+    if (platformHost.wal !== undefined) {
+      const prevWalKey = tab.walDocKey ?? previousPath ?? tab.session.id;
+      void platformHost.wal.truncate(prevWalKey).catch(() => undefined);
+      const nextWalKey = resolveTabWalDocKey(tab);
+      if (nextWalKey !== prevWalKey) {
+        void platformHost.wal.truncate(nextWalKey).catch(() => undefined);
+        attachTabWalSink(tab);
+      }
+    }
     tab.session.updatedAt = Date.now();
     if (activeTabRuntime === tab) {
       lastSavedTextSignal.set(text);
@@ -4547,6 +4717,7 @@ export function createJsonWorkbenchState(
       session.fileName,
       encoder.encode(baseline),
       session.codecId,
+      session.filePath,
     );
     if (init !== null) {
       session.store = init.store;
@@ -4732,6 +4903,13 @@ export function createJsonWorkbenchState(
     if (tab === null) return;
     tab.session.activeSchemaUri = uri;
     tab.session.updatedAt = Date.now();
+    if (
+      uri !== null &&
+      findCatalogSchemaByUri(uri) === undefined &&
+      isExternalSchemaUri(uri, Boolean(tab.session.filePath))
+    ) {
+      void remoteSchemaHydrator.ensureSchemaUri(uri, tab.session.filePath);
+    }
     activeSchemaUriSignal.set(uri);
     tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
     scheduleSessionSave();
@@ -5306,7 +5484,17 @@ export function createJsonWorkbenchState(
           },
           seenIds,
         );
-        restored.push(tab);
+        if (
+        rawTab.schemaUri !== null &&
+        findCatalogSchemaByUri(rawTab.schemaUri) === undefined &&
+        isExternalSchemaUri(rawTab.schemaUri, Boolean(rawTab.filePath))
+      ) {
+        void remoteSchemaHydrator.ensureSchemaUri(
+          rawTab.schemaUri,
+          rawTab.filePath,
+        );
+      }
+      restored.push(tab);
       }
       if (restored.length === 0) return;
       const oldTabs = tabRuntimes.slice();
@@ -8089,6 +8277,8 @@ export function createJsonWorkbenchState(
       }
       localPluginWatchers.clear();
       stopCatalogSync();
+      remoteSchemaHydrator.dispose();
+      for (const release of remoteSchemaDisposers.splice(0)) release();
       disposeOpenFilesListener();
       disposeMenuCommandListener();
       disposeRequestCloseListener();
@@ -8105,6 +8295,9 @@ export function createJsonWorkbenchState(
       builtinContainerBadges.clear();
       for (const tab of tabRuntimes.slice()) {
         disposeTabRuntime(tab);
+      }
+      if (ownsWorkerEngine) {
+        workerEngine.dispose();
       }
       tabRuntimes.length = 0;
       activeTabRuntime = null;

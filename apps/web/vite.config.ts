@@ -28,6 +28,7 @@ export default defineConfig({
     __TYPETREE_VERSION__: JSON.stringify(rootPackageVersion),
   },
   plugins: [svelte()],
+  worker: { format: 'es' },
   resolve: {
     alias: [
       {
@@ -57,6 +58,10 @@ export default defineConfig({
       {
         find: /^@typetree\/kernel$/,
         replacement: resolve(repoRoot, 'packages/kernel/src/index.ts'),
+      },
+      {
+        find: /^@typetree\/worker-engine\/worker$/,
+        replacement: resolve(repoRoot, 'packages/worker-engine/src/worker-main.ts'),
       },
       {
         find: /^@typetree\/worker-engine$/,

@@ -105,6 +105,7 @@ import {
   paddedCellTextRect,
   QUICK_INSERT_HOTKEYS,
   resolveDrillLabel,
+  buildViewportLayoutCacheKey,
 } from './viewport/viewport-helpers.js';
 import {
   collectPluginCustomPainters,
@@ -265,6 +266,10 @@ export function mountJsonWorkbenchViewport(
   let appliedShowComments = initialSettings.showComments;
   let layoutDirty = true;
   let lastStickyState: StickyFrameState = createEmptyStickyFrameState();
+  let lastDiagMapRef: ReadonlyMap<NodeId, 'error' | 'warning'> | null = null;
+  let diagMapEpoch = 0;
+  let lastSchemaRef: Record<string, unknown> | null = null;
+  let schemaEpoch = 0;
 
   const resolveActiveRootId = (reader: DocReader): NodeId => {
     if (
@@ -490,6 +495,15 @@ export function mountJsonWorkbenchViewport(
     const rootId = resolveActiveRootId(reader);
     if (rootId === NONE_ID || !reader.exists(rootId)) return;
     const diagMap = wb.diagnosticMap.peek();
+    if (diagMap !== lastDiagMapRef) {
+      lastDiagMapRef = diagMap;
+      diagMapEpoch++;
+    }
+    const activeSchemaObj = wb.activeSchema.peek();
+    if (activeSchemaObj !== lastSchemaRef) {
+      lastSchemaRef = activeSchemaObj;
+      schemaEpoch++;
+    }
     const settings = wb.settings.peek();
     const hasWidgets = wb.activeSchemaHasWidgets();
     const viewState: JsonViewStateStore = {
@@ -658,6 +672,26 @@ export function mountJsonWorkbenchViewport(
       },
     });
 
+    const layoutCacheKey = buildViewportLayoutCacheKey({
+      tabId: wb.activeTabId.peek(),
+      rootId,
+      viewMode: wb.viewMode.peek(),
+      viewStateVersion: wb.viewState.version,
+      diagEpoch: diagMapEpoch,
+      facetsVersion: wb.facets.version.peek(),
+      showComments: settings.showComments,
+      showTableSummaryRow: settings.showTableSummaryRow,
+      maxInlinePreviewRows: settings.maxInlinePreviewRows,
+      activeSchemaUri: wb.activeSchemaUri.peek(),
+      schemaEpoch,
+      hasWidgets,
+      density: settings.density,
+      fontSizePx: settings.fontSizePx,
+      themeMode: settings.themeMode,
+      columnPreviews,
+      colWidthPreviews,
+    });
+
     arena.compute(reader, describer, {
       rootId,
       store,
@@ -665,6 +699,7 @@ export function mountJsonWorkbenchViewport(
       domSlots: activeDomSlots,
       customPainters: activeCustomPainters,
       padding: 10,
+      layoutCacheKey,
     });
   };
 
