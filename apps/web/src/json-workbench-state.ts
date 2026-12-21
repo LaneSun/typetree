@@ -1320,6 +1320,7 @@ export interface JsonWorkbenchState {
   loadJsoncText(text: string, name?: string): void;
   resetDemo(): void;
   newDocument(): void;
+  newFromText(text: string, fileName?: string): boolean;
   newFromClipboard(): Promise<void>;
   exportPatchedText(): string;
   savePatchedDocument(): { readonly text: string; readonly changedLines: number };
@@ -4457,6 +4458,22 @@ export function createJsonWorkbenchState(
     });
   }
 
+  function newFromText(text: string, fileName = 'clipboard.jsonc'): boolean {
+    if (text.trim().length === 0) return false;
+    markInteracted();
+    loadBytesIntoWorkbench(
+      fileName,
+      encoder.encode(text),
+      undefined,
+      { forceNew: true },
+    );
+    ui.notify(
+      loc('Created new document from clipboard', '已从剪贴板新建文档')(),
+      { hue: 'cyan' },
+    );
+    return true;
+  }
+
   async function newFromClipboard(): Promise<void> {
     let clipboardText = '';
     try {
@@ -4470,19 +4487,7 @@ export function createJsonWorkbenchState(
       clipboardText = '';
     }
     if (disposed) return;
-    const trimmed = clipboardText.trim();
-    if (trimmed.length > 0) {
-      markInteracted();
-      loadBytesIntoWorkbench(
-        'clipboard.jsonc',
-        encoder.encode(clipboardText),
-        undefined,
-        { forceNew: true },
-      );
-      ui.notify(
-        loc('Created new document from clipboard', '已从剪贴板新建文档')(),
-        { hue: 'cyan' },
-      );
+    if (newFromText(clipboardText, 'clipboard.jsonc')) {
       return;
     }
     openPasteModal();
@@ -11618,6 +11623,7 @@ export function createJsonWorkbenchState(
     loadJsoncText,
     resetDemo: () => newTab(),
     newDocument: () => newTab(),
+    newFromText,
     newFromClipboard,
     exportPatchedText,
     savePatchedDocument,

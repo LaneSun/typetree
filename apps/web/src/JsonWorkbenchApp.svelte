@@ -42,7 +42,10 @@
     type SettingsModalValues,
     type TableExportFormat,
   } from './components/index.js';
-  import { attachWindowFileDrop } from './workspace/index.js';
+  import {
+    attachWindowFileDrop,
+    readDroppedFileList,
+  } from './workspace/index.js';
   import { appLogoUrl } from './assets/app-logo.js';
   import {
     createJsonWorkbenchState,
@@ -635,6 +638,39 @@
         dropOverlayActive = dragging;
       },
     );
+  });
+
+  // Allow direct Ctrl/Cmd+V paste of files or raw JSON/JSONC/CSV on Start Surface
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onWindowPaste = (ev: ClipboardEvent): void => {
+      if (wb.hasOpenDocument.peek()) return;
+      if (isEditableEventTarget(ev)) return;
+      if (
+        typeof document !== 'undefined' &&
+        document.querySelector('[role="dialog"], [aria-modal="true"]') !== null
+      ) {
+        return;
+      }
+      const clipboardData = ev.clipboardData;
+      if (clipboardData === null || clipboardData === undefined) return;
+      if (clipboardData.files.length > 0) {
+        ev.preventDefault();
+        void readDroppedFileList(clipboardData.files).then((files) => {
+          if (files.length > 0) {
+            wb.openDroppedFiles(files);
+          }
+        });
+        return;
+      }
+      const plain = clipboardData.getData('text/plain');
+      if (plain.trim().length > 0) {
+        ev.preventDefault();
+        wb.newFromText(plain, 'clipboard.jsonc');
+      }
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
   });
 
   // Global shortcuts delegated to the workbench keymap dispatcher

@@ -552,11 +552,26 @@ export function downloadTextFile(
 
 function dataTransferHasFiles(dataTransfer: DataTransfer | null): boolean {
   if (dataTransfer === null) return false;
-  const types: readonly string[] = dataTransfer.types;
-  for (const type of types) {
-    if (type === 'Files') return true;
+  const types: readonly string[] | undefined = dataTransfer.types;
+  if (types !== undefined && types !== null) {
+    for (let i = 0; i < types.length; i++) {
+      const type = types[i];
+      if (type === 'Files' || type === 'application/x-moz-file') {
+        return true;
+      }
+    }
   }
-  return false;
+  const files: FileList | null | undefined = dataTransfer.files;
+  return files !== null && files !== undefined && files.length > 0;
+}
+
+function isDroppedDirectoryItem(item: FileSystemItem): boolean {
+  if (typeof item.webkitGetAsEntry !== 'function') return false;
+  try {
+    return item.webkitGetAsEntry()?.isDirectory === true;
+  } catch {
+    return false;
+  }
 }
 
 async function resolveDroppedEntries(
@@ -569,6 +584,9 @@ async function resolveDroppedEntries(
     if (entry.handlePromise !== undefined) {
       try {
         const resolved = await entry.handlePromise;
+        if (resolved !== null && resolved.kind === 'directory') {
+          continue;
+        }
         if (isFileSystemFileHandle(resolved)) {
           handle = resolved;
         }
@@ -604,6 +622,22 @@ async function resolveDroppedEntries(
   return picked;
 }
 
+export async function readDroppedFileList(
+  files: FileList | readonly File[],
+  host?: PlatformHost,
+): Promise<readonly PickedFile[]> {
+  const effectiveHost = host ?? resolvePlatformHost();
+  const entries: DroppedEntry[] = [];
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
+    if (file !== undefined) {
+      entries.push({ file });
+    }
+  }
+  if (entries.length === 0) return [];
+  return resolveDroppedEntries(entries, effectiveHost);
+}
+
 export function attachWindowFileDrop(
   target: HTMLElement | Window,
   onDropFiles: (files: readonly PickedFile[]) => void,
@@ -626,6 +660,7 @@ export function attachWindowFileDrop(
     const dragEvent = event as DragEvent;
     if (!dataTransferHasFiles(dragEvent.dataTransfer)) return;
     event.preventDefault();
+    event.stopPropagation?.();
     dragDepth += 1;
     if (dragDepth === 1) {
       onDragStateChange?.(true);
@@ -636,21 +671,42 @@ export function attachWindowFileDrop(
     const dragEvent = event as DragEvent;
     if (!dataTransferHasFiles(dragEvent.dataTransfer)) return;
     event.preventDefault();
+    event.stopPropagation?.();
     if (dragEvent.dataTransfer !== null) {
       dragEvent.dataTransfer.dropEffect = 'copy';
     }
+    if (dragDepth === 0) {
+      dragDepth = 1;
+      onDragStateChange?.(true);
+    }
   };
 
-  const onDragLeave = (): void => {
+  const onDragLeave = (event: Event): void => {
     if (dragDepth <= 0) return;
+    const dragEvent = event as DragEvent;
+    if (dragEvent.relatedTarget === null) {
+      resetDragState();
+      return;
+    }
     dragDepth -= 1;
     if (dragDepth === 0) {
       onDragStateChange?.(false);
     }
   };
 
+  const onDragEnd = (): void => {
+    resetDragState();
+  };
+
   const onBlur = (): void => {
     resetDragState();
+  };
+
+  const onKeyDown = (event: Event): void => {
+    if (dragDepth <= 0) return;
+    if ((event as KeyboardEvent).key === 'Escape') {
+      resetDragState();
+    }
   };
 
   const onDrop = (event: Event): void => {
@@ -666,17 +722,23 @@ export function attachWindowFileDrop(
     }
 
     event.preventDefault();
+    event.stopPropagation?.();
     resetDragState();
 
     const entries: DroppedEntry[] = [];
+    let sawDirectoryItem = false;
     const items: DataTransferItemList | null | undefined = dataTransfer.items;
     if (items !== null && items !== undefined && items.length > 0) {
       for (let i = 0; i < items.length; i++) {
         const rawItem = items[i];
         if (rawItem === undefined || rawItem.kind !== 'file') continue;
+        const item = rawItem as FileSystemItem;
+        if (isDroppedDirectoryItem(item)) {
+          sawDirectoryItem = true;
+          continue;
+        }
         const file = rawItem.getAsFile();
         if (file === null) continue;
-        const item = rawItem as FileSystemItem;
         let handlePromise: Promise<FileSystemHandle | null> | undefined;
         if (typeof item.getAsFileSystemHandle === 'function') {
           try {
@@ -691,7 +753,7 @@ export function attachWindowFileDrop(
       }
     }
 
-    if (entries.length === 0) {
+    if (entries.length === 0 && !sawDirectoryItem) {
       const files: FileList | null | undefined = dataTransfer.files;
       if (files !== null && files !== undefined) {
         for (let i = 0; i < files.length; i++) {
@@ -709,18 +771,22 @@ export function attachWindowFileDrop(
     });
   };
 
-  target.addEventListener('dragenter', onDragEnter);
-  target.addEventListener('dragover', onDragOver);
-  target.addEventListener('dragleave', onDragLeave);
-  target.addEventListener('drop', onDrop);
+  target.addEventListener('dragenter', onDragEnter, true);
+  target.addEventListener('dragover', onDragOver, true);
+  target.addEventListener('dragleave', onDragLeave, true);
+  target.addEventListener('drop', onDrop, true);
+  target.addEventListener('dragend', onDragEnd, true);
   target.addEventListener('blur', onBlur);
+  target.addEventListener('keydown', onKeyDown, true);
 
   return () => {
-    target.removeEventListener('dragenter', onDragEnter);
-    target.removeEventListener('dragover', onDragOver);
-    target.removeEventListener('dragleave', onDragLeave);
-    target.removeEventListener('drop', onDrop);
+    target.removeEventListener('dragenter', onDragEnter, true);
+    target.removeEventListener('dragover', onDragOver, true);
+    target.removeEventListener('dragleave', onDragLeave, true);
+    target.removeEventListener('drop', onDrop, true);
+    target.removeEventListener('dragend', onDragEnd, true);
     target.removeEventListener('blur', onBlur);
+    target.removeEventListener('keydown', onKeyDown, true);
     resetDragState();
   };
 }

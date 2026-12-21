@@ -8,6 +8,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '../..');
 
 export default defineConfig({
+  base: process.env.VITE_BASE_PATH || './',
   plugins: [svelte(), tailwindcss()],
   resolve: {
     alias: [

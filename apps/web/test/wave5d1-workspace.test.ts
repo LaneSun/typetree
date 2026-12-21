@@ -565,6 +565,130 @@ describe('PlatformHost abstraction', () => {
       diskFingerprint: { size: 5, mtimeMs: 10, exists: true },
     });
   });
+
+  it('captures file drops across nested editors, ignores non-file drags, skips directories, and resets overlay state', async () => {
+    const webHost = createWebPlatformHost();
+    const listeners = new Map<
+      string,
+      { readonly handler: (event: unknown) => void; readonly capture: boolean }
+    >();
+    const target = {
+      addEventListener: (
+        name: string,
+        handler: (event: unknown) => void,
+        capture?: boolean,
+      ) => {
+        listeners.set(name, { handler, capture: capture === true });
+      },
+      removeEventListener: (name: string) => {
+        listeners.delete(name);
+      },
+    } as unknown as HTMLElement;
+
+    const dragStates: boolean[] = [];
+    const droppedBatches: (readonly { readonly name: string; readonly text: string }[])[] = [];
+    let resolveDrop!: () => void;
+    const dropDone = new Promise<void>((resolve) => {
+      resolveDrop = resolve;
+    });
+
+    const detach = attachWindowFileDrop(
+      target,
+      (files) => {
+        droppedBatches.push(files);
+        resolveDrop();
+      },
+      (dragging) => dragStates.push(dragging),
+      webHost,
+    );
+
+    expect(listeners.get('dragenter')?.capture).toBe(true);
+    expect(listeners.get('dragover')?.capture).toBe(true);
+    expect(listeners.get('dragleave')?.capture).toBe(true);
+    expect(listeners.get('drop')?.capture).toBe(true);
+
+    // Non-file drag (e.g. tab/text reorder) must pass through untouched.
+    const nonFilePrevent = vi.fn();
+    const nonFileStop = vi.fn();
+    listeners.get('dragover')?.handler({
+      preventDefault: nonFilePrevent,
+      stopPropagation: nonFileStop,
+      dataTransfer: { types: ['text/plain'], files: [] },
+    });
+    expect(nonFilePrevent).not.toHaveBeenCalled();
+    expect(nonFileStop).not.toHaveBeenCalled();
+    expect(dragStates).toEqual([]);
+
+    // File drag activates overlay and resets when pointer leaves viewport (relatedTarget === null).
+    const filePrevent = vi.fn();
+    const fileStop = vi.fn();
+    listeners.get('dragenter')?.handler({
+      preventDefault: filePrevent,
+      stopPropagation: fileStop,
+      dataTransfer: { types: ['Files'] },
+    });
+    expect(filePrevent).toHaveBeenCalledTimes(1);
+    expect(fileStop).toHaveBeenCalledTimes(1);
+    expect(dragStates).toEqual([true]);
+
+    listeners.get('dragleave')?.handler({ relatedTarget: null });
+    expect(dragStates).toEqual([true, false]);
+
+    // Escape key also clears an active drag overlay.
+    listeners.get('dragover')?.handler({
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+      dataTransfer: { types: ['Files'], dropEffect: 'none' },
+    });
+    expect(dragStates).toEqual([true, false, true]);
+    listeners.get('keydown')?.handler({ key: 'Escape' });
+    expect(dragStates).toEqual([true, false, true, false]);
+
+    // Dropping a directory alongside a valid JSON file skips the directory cleanly.
+    const validFile = {
+      name: 'sample.jsonc',
+      arrayBuffer: async () => bytesOf('// hi\n{"ok":true}').buffer,
+    } as unknown as File;
+    const dirFile = {
+      name: 'folder',
+      arrayBuffer: async () => new ArrayBuffer(0),
+    } as unknown as File;
+    const dropPrevent = vi.fn();
+    const dropStop = vi.fn();
+    listeners.get('drop')?.handler({
+      preventDefault: dropPrevent,
+      stopPropagation: dropStop,
+      dataTransfer: {
+        types: ['Files'],
+        items: [
+          {
+            kind: 'file',
+            webkitGetAsEntry: () => ({ isDirectory: true }),
+            getAsFile: () => dirFile,
+          },
+          {
+            kind: 'file',
+            webkitGetAsEntry: () => ({ isDirectory: false }),
+            getAsFile: () => validFile,
+          },
+        ],
+        files: [dirFile, validFile],
+      },
+    });
+    expect(dropPrevent).toHaveBeenCalledTimes(1);
+    expect(dropStop).toHaveBeenCalledTimes(1);
+
+    await dropDone;
+    expect(droppedBatches).toHaveLength(1);
+    expect(droppedBatches[0]).toHaveLength(1);
+    expect(droppedBatches[0]?.[0]).toMatchObject({
+      name: 'sample.jsonc',
+      text: '// hi\n{"ok":true}',
+    });
+
+    detach();
+    expect(listeners.size).toBe(0);
+  });
 });
 
 describe('Workspace persistence extensions', () => {

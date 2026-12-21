@@ -1,83 +1,210 @@
-# TypeTree v0.2.0 (Gson)
+<div align="center">
 
-[![Daily Build](https://github.com/LaneSun/typetree/actions/workflows/build.yml/badge.svg)](https://github.com/LaneSun/typetree/actions/workflows/build.yml)
+<img src="icon.svg" alt="TypeTree Logo" width="96" height="96" />
 
-用图形重新定义你的JSON数据
+# TypeTree
 
-Redefine your JSON data with graphics
+**高信息密度的结构化数据可视化工作台 · High-Density Structural Data Workbench**
 
-![](icon.png)
+[![CI](https://github.com/LaneSun/typetree/actions/workflows/ci.yml/badge.svg)](https://github.com/LaneSun/typetree/actions/workflows/ci.yml)
+[![Release](https://github.com/LaneSun/typetree/actions/workflows/release.yml/badge.svg)](https://github.com/LaneSun/typetree/actions/workflows/release.yml)
+[![Web Edition](https://github.com/LaneSun/typetree/actions/workflows/pages.yml/badge.svg)](https://lanesun.github.io/typetree/)
+[![Latest Release](https://img.shields.io/github/v/release/LaneSun/typetree?include_prereleases&label=release)](https://github.com/LaneSun/typetree/releases)
+[![License: Unlicense](https://img.shields.io/badge/license-Unlicense-blue.svg)](UNLICENSE)
 
-## 简介 Introduction
+[🌐 在线体验网页版 / Launch Web Edition](https://lanesun.github.io/typetree/) · [📦 下载桌面端 / Download Desktop](https://github.com/LaneSun/typetree/releases) · [🐛 反馈问题 / Issues](https://github.com/LaneSun/typetree/issues)
 
-TypeTree的目标是为结构化数据提供高级的可视化编辑界面，目前的v0.2.x版的主要功能是JSON文件的编辑，代号为 Gson
+</div>
 
-你可以在[这里](https://lanesun.github.io/typetree/src/app.html)试试网页版本的编辑器（但是不能保存和打开文件）
+---
 
-The goal of TypeTree is to provide an advanced visual editing interface for structured data. The current v0.2.x version focuses on editing JSON files, codenamed Gson.
+## 简介 · Introduction
 
-You can try the web version of the editor [here](https://lanesun.github.io/typetree/src/app.html) (saving and opening files are not supported).
+**TypeTree** 是一款面向 **JSON、JSONC、CSV / TSV** 等结构化数据的高信息密度可视化工作台。与传统缩进文本或松散卡片编辑器不同，TypeTree 采用克制锐利的平面空间排版（`0px` 直角几何、无冗余阴影与装饰、精心考量的间距与 OKLCH 语义配色），在有限屏幕空间内提供最大化的结构清晰度与交互效率。
 
-## 界面 Interface
+> **v2 架构重写（当前预览版 `v2.0.0-alpha.1`）**：基于扁平类型化数组 `BaseTape` 核心引擎、虚拟化 Canvas 2D 渲染器、Facet 驱动微内核与可扩展插件体系全面重构，同时提供**桌面端（Electron）**与**零安装网页版（GitHub Pages）**。
 
-![界面](screenshots/interface.png)
+**TypeTree** is a high-density visual workbench for structured data (**JSON**, **JSONC**, **CSV / TSV**). Designed around crisp flat geometry (`0px` corners, zero decorative drop-shadows, deliberate spacing, and perceptually uniform OKLCH palettes), TypeTree maximizes information density and structural clarity without visual clutter.
 
-## 快捷键 Shortcuts
+> **v2 Rewrite (current preview `v2.0.0-alpha.1`)**: Rebuilt from the ground up on a flat typed-array `BaseTape` document core, virtualized Canvas 2D spatial renderer, Facet-driven microkernel, and extensible plugin architecture—available both as a **Desktop App (Electron)** and as a **zero-install Web Edition (GitHub Pages)**.
 
-| 命令                   | 快捷键                                |
-| -------------------- | ---------------------------------- |
-| 移动光标                 | `↑/↓/←/→/W/S/A/D`                  |
-| 选择节点的边（变为插入）         | `Ctrl + ↑/↓/←/→`                   |
-| 移动选区（向某个方向扩大/缩小选择）   | `Shift + ↑/↓/←/→`                  |
-| 移动到最上/下/左/右侧的节点      | `PageUp/PageDown/Home/End`         |
-| 移动到最上/下/左/右边的边（变为插入） | `Ctrl + PageUp/PageDown/Home/End`  |
-| 选取到最上/下/左/右侧         | `Shift + PageUp/PageDown/Home/End` |
-| 全选                   | `Ctrl + A`                         |
-| 进入节点内部/确认/修改/插入新节点   | `Enter`                            |
-| 离开节点                 | `Esc`                              |
-| 在右边插入新节点             | `Insert`                           |
-| 在下边插入新节点             | `Shift + Insert/Enter`             |
-| 删除左/右侧的节点            | `Backspace/Delete`                 |
-| 删除上/下方的节点            | `Shift + Backspace/Delete`         |
-| 插入新节点/变更当前节点类型       | `Tab`                              |
-| 重组选区（包围）             | `(`                                |
-| 快速插入：数组              | `[/V`                              |
-| 快速插入：对象              | `{/H`                              |
-| 快速插入：字符串             | `C`                                |
-| 快速插入：数字              | `N/X`                              |
-| 快速插入：布尔值             | `B`                                |
-| 撤销                   | `Ctrl + Z`                         |
-| 重做                   | `Ctrl + Shift + Z`                 |
-| 新建文件                 | `Ctrl + N`                         |
-| 打开文件                 | `Ctrl + O`                         |
-| 保存                   | `Ctrl + S`                         |
-| 另存为                  | `Ctrl + Shift + S`                 |
+---
 
-| Command                                                    | Shortcut                           |
-| ---------------------------------------------------------- | ---------------------------------- |
-| Move cursor                                                | `↑/↓/←/→/W/S/A/D`                  |
-| Select node's edge (become insert)                         | `Ctrl + ↑/↓/←/→`                   |
-| Move selection (expand/shrink selection in a direction)    | `Shift + ↑/↓/←/→`                  |
-| Move to the top/bottom/left/rightmost node                 | `PageUp/PageDown/Home/End`         |
-| Move to the top/bottom/left/rightmost edge (become insert) | `Ctrl + PageUp/PageDown/Home/End`  |
-| Select to the top/bottom/left/rightmost                    | `Shift + PageUp/PageDown/Home/End` |
-| Select all                                                 | `Ctrl + A`                         |
-| Enter node/confirm/modify/insert new node                  | `Enter`                            |
-| Leave node                                                 | `Esc`                              |
-| Insert new node on the right                               | `Insert`                           |
-| Insert new node below                                      | `Shift + Insert/Enter`             |
-| Delete node on the left/right                              | `Backspace/Delete`                 |
-| Delete node above/below                                    | `Shift + Backspace/Delete`         |
-| Insert new node/change current node type                   | `Tab`                              |
-| Restruct selection (surrond)                               | `(`                                |
-| Quick insert: array                                        | `[/V`                              |
-| Quick insert: object                                       | `{/H`                              |
-| Quick insert: string                                       | `C`                                |
-| Quick insert: number                                       | `N/X`                              |
-| Quick insert: boolean                                      | `B`                                |
-| Undo                                                       | `Ctrl + Z`                         |
-| Redo                                                       | `Ctrl + Shift + Z`                 |
-| New file                                                   | `Ctrl + N`                         |
-| Open file                                                  | `Ctrl + O`                         |
-| Save                                                       | `Ctrl + S`                         |
-| Save as                                                    | `Ctrl + Shift + S`                 |
+## 界面预览 · Interface
+
+### 树形结构、二维矩阵、JSONC 注释与深浅双主题 · Tree, 2D Matrix, JSONC Comments & Light/Dark Themes
+
+![TypeTree v2 Interface](screenshots/interface.png)
+
+### 交互式数据表格与内嵌 Monaco 源码分屏 · Interactive DataTable & Embedded Monaco Split View
+
+![TypeTree v2 DataTable and Monaco Split View](screenshots/workbench.png)
+
+---
+
+## 在线网页版与桌面端 · Web Edition & Desktop App
+
+### 🌐 网页版 · Web Edition
+
+直接打开 **[https://lanesun.github.io/typetree/](https://lanesun.github.io/typetree/)** 即可在浏览器中使用，所有解析与编辑均在本地完成，**不会上传任何数据**：
+
+- **拖拽导入**：将 `.json`、`.jsonc`、`.csv`、`.tsv` 文件拖放到窗口任意位置即可直接打开（支持多文件批量拖入，即使处于分屏/Monaco 源码视图也同样生效）。
+- **本地读写与导出**：在支持的浏览器中通过 File System Access API 直接打开并原位保存本地文件；在其他浏览器中自动回退为文件选择器打开与下载保存。
+- **剪贴板直贴**：在起始页直接按 `Ctrl/⌘ + V`（或点击「从剪贴板新建」）即可从文本或文件立即创建文档。
+- **多标签与会话恢复**：支持多标签页工作区、最近文件列表与浏览器本地会话恢复。
+
+Open **[https://lanesun.github.io/typetree/](https://lanesun.github.io/typetree/)** directly in your browser—100% client-side with zero data uploaded:
+
+- **Drag & Drop Anywhere**: Drop single or multiple `.json`, `.jsonc`, `.csv`, or `.tsv` files anywhere onto the window (including over the Monaco pane).
+- **Open & Save**: Uses the browser File System Access API for native open and in-place save where supported, with automatic file-picker and download fallback everywhere else.
+- **Instant Paste**: Press `Ctrl/⌘ + V` on the Start Surface (or click *New from Clipboard*) to open pasted JSON/JSONC/CSV immediately.
+
+### 📦 桌面客户端 · Desktop Releases
+
+前往 **[GitHub Releases](https://github.com/LaneSun/typetree/releases)** 下载对应平台的预编译安装包：
+
+| 平台 · Platform | 安装包格式 · Packages | 说明 · Notes |
+| --- | --- | --- |
+| **Linux (x64)** | `.AppImage` / `.deb` / `.rpm` | 免安装便携镜像及 Debian/Ubuntu、Fedora/RHEL 原生包 |
+| **Windows (x64)** | `TypeTree-Setup-*-x64.exe` | NSIS 安装向导，支持自定义安装路径与文件关联 |
+
+桌面端额外提供：无边框锐利窗口体验、原子写盘防损坏、外部磁盘文件变更实时监听与差异对比、本地文件系统插件持久化，以及 `.json` / `.jsonc` / `.csv` / `.tsv` 系统文件关联。
+
+---
+
+## 核心特性 · Key Features
+
+- **高性能文档与渲染引擎 · High-Performance Core & Canvas Engine**
+  - 基于扁平 `Uint32Array` / `Float64Array` 结构的 `BaseTape` 文档引擎与事务历史栈（支持百万级节点遍历与毫秒级单点编辑）。
+  - 虚拟化 Canvas 2D 空间布局渲染器，支持滚动时**表格表头与父块头部 Sticky 吸顶**、亚像素对齐线条与自由缩放。
+- **多视图透镜 · Multi-Lens Visualization**
+  - **树形（Tree）**：结构化嵌套块、数组方括号与折叠摘要。
+  - **表格（DataTable）**：对象数组 / 键值对象映射自动表格化，支持列宽拖拽、列顺序拖拽重排、列显隐、按列过滤、排序提交、底部汇总行（计数 / 求和等）及 CSV/TSV 剪贴板互操作与导出。
+  - **二维矩阵（2D Matrix）**：数值二维数组以紧凑对齐网格呈现，支持快捷调整列数。
+  - **分屏与源码（Split / Raw）**：深度内嵌 **Monaco Editor**，与结构化画布双向同步，提供格式化、压缩、差异对比与 JSON Schema 源码校验。
+- **完整的 JSON / JSONC / CSV 支持 · First-Class Format Support**
+  - 原生保留并可视化展示 **JSONC 注释**（前导/行内/内部注释），支持直接在画布与检查器中新增、编辑和一键显隐注释。
+  - 容错解析（保留 BigInt 原文、尾逗号、语法错误恢复定位）与**重复键（`DUP`）高亮及一键修复**。
+  - 原生读写 **CSV / TSV** 并以 DataTable 形式编辑与导出。
+- **JSON Schema 智能校验与控件 · JSON Schema Validation & Inline Widgets**
+  - 实时校验文档并汇总至底部「问题」面板，支持一键快速修复与缺失必填键补全。
+  - 支持 `oneOf` / `anyOf` 变体切换与 `$ref` 解析。
+  - 针对 Schema 类型与 `format` 自动提供定制内联控件：颜色选择器、日期/时间选择器、枚举下拉框、数值滑块/拖拽微调器。
+- **插件化微内核架构 · Plugin-First Architecture**
+  - 所有格式编解码器、透镜、检查器扩展、命令与菜单均通过 Facet / Extension SDK 注册。
+  - 内置扩展管理器，支持通过插件索引（Index）、NPM 包或 GitHub 仓库安装与热启停；生产模式与测试夹具插件（`plugin-dev-fixtures`）清晰隔离。
+- **工作台效率工具 · Workbench Productivity**
+  - 全局命令面板（`Ctrl/⌘ + K`）、支持正则与 JSONPath 的查找替换、JS 表达式批量变换、大纲导航与历史时间线回溯。
+
+---
+
+## 快捷键 · Keyboard Shortcuts
+
+> macOS 下 `Ctrl` 自动映射为 `⌘`（可在应用内随时按 `?` 查看完整快捷键列表）。
+
+### 导航 · Navigation
+
+| 快捷键 · Shortcut | 中文说明 | English Description |
+| --- | --- | --- |
+| `↑ / ↓ / ← / →` | 移动选择、折叠或展开节点 | Move selection, collapse or expand nodes |
+| `Enter` / `F2` | 编辑选中值、激活控件或重命名键 | Edit selected value, activate widget, or rename key |
+| `Tab` / `Shift+Tab` | 提交并前进（编辑时）/ 插入类型选择器 | Commit and advance / Insert type selector |
+| `Space` | 切换布尔值或激活控件 | Toggle boolean value or activate widget |
+| `PageUp` / `PageDown` | 按页移动选择 | Move selection by page |
+| `Alt+↑` / `Alt+↓` | 上移或下移项 | Move item up or down |
+| `Ctrl/⌘ + A` | 全选同级 | Select all siblings |
+| `F8` / `Shift+F8` | 跳到下一个 / 上一个问题 | Jump to next / previous problem |
+| `Esc` | 关闭浮层、取消编辑或清除选择 | Close overlay, cancel edit, or clear selection |
+
+### 编辑 · Editing
+
+| 快捷键 · Shortcut | 中文说明 | English Description |
+| --- | --- | --- |
+| `Ctrl/⌘ + Z` / `Ctrl/⌘ + Shift + Z` | 撤销 / 重做 | Undo / Redo |
+| `Ctrl/⌘ + X` / `C` / `V` | 剪切 / 复制 / 粘贴 | Cut / Copy / Paste |
+| `Ctrl/⌘ + D` | 复制当前选中项 | Duplicate selection |
+| `Del` / `Backspace` | 删除选中项 | Delete selection |
+| `Ctrl/⌘ + /` | 添加或编辑注释 | Add / edit comment |
+| `Ctrl/⌘ + Shift + /` | 添加或编辑行内注释 | Add / edit inline comment |
+| `Ctrl/⌘ + Shift + T` | JS 表达式变换 | JS expression transform |
+| `Shift + Alt + F` | 格式化文档 | Format document |
+| `e` / `)` | 原地展开提取 | Extract in place |
+| `Ctrl/⌘ + Shift + C` / `Ctrl/⌘ + Alt + C` | 复制 JSONPath / JSON Pointer | Copy JSONPath / JSON Pointer |
+
+### 视图、查找与文件 · View, Search & Files
+
+| 快捷键 · Shortcut | 中文说明 | English Description |
+| --- | --- | --- |
+| `Ctrl/⌘ + K` / `Ctrl/⌘ + Shift + P` | 打开命令面板 | Open command palette |
+| `Ctrl/⌘ + F` / `Ctrl/⌘ + H` | 查找（键/值/JSONPath）/ 替换 | Find / Find and replace |
+| `F3` / `Shift + F3` | 下一个 / 上一个匹配项 | Find next / previous match |
+| `Ctrl/⌘ + Shift + D` | 查看文档更改差异 | Review changes diff |
+| `Ctrl/⌘ + B` / `I` / `J` | 切换侧边栏 / 检查器 / 底部面板 | Toggle sidebar / inspector / bottom panel |
+| `Ctrl/⌘ + +` / `-` / `0` | 放大 / 缩小 / 重置缩放 | Zoom in / out / reset |
+| `Alt + Click` | 递归折叠 / 展开子树 | Recursive fold / unfold subtree |
+| `Alt + ←` / `Alt + →` | 减少或增加矩阵列数 | Decrease or increase matrix columns |
+| `Ctrl/⌘ + Alt + N` / `Ctrl/⌘ + O` | 新建文档 / 打开文件 | New document / Open file |
+| `Ctrl/⌘ + Shift + V` | 从剪贴板新建文档 | New from clipboard |
+| `Ctrl/⌘ + S` / `Ctrl/⌘ + Shift + S` | 保存 / 另存为 | Save / Save As |
+| `Ctrl/⌘ + ,` / `Ctrl/⌘ + Shift + X` | 打开设置 / 扩展面板 | Open settings / Extensions |
+| `Ctrl/⌘ + W` / `Ctrl/⌘ + Tab` / `1..9` | 关闭或切换标签页 | Close / switch tabs |
+
+---
+
+## 仓库结构 · Monorepo Architecture
+
+```text
+typetree/
+├── apps/
+│   ├── web/                       # Svelte 5 + Vite + Monaco 主工作台（同时产出网页版与桌面端渲染层）
+│   └── desktop-electron/          # Electron 主进程、预加载桥接、无边框窗口与原生文件系统 IPC
+├── packages/
+│   ├── kernel/                    # 微内核上下文、DI 服务与生命周期管理
+│   ├── core/                      # 扁平 BaseTape 文档引擎、DocStore、事务历史、FacetRegistry、I18n
+│   ├── worker-engine/             # 后台压实（Compaction）与重计算工作线程
+│   ├── layout-renderer/           # 虚拟化 Canvas 2D 空间布局引擎、Sticky 分层、拖拽选区与 OKLCH 主题
+│   ├── ui-shell/                  # 跨插件复用的锐利 0px 工作台壳层与定制输入控件
+│   ├── plugin-sdk/                # 插件定义契约、Facet 令牌与快捷键/菜单协议
+│   ├── plugin-manager/            # 插件索引、NPM / GitHub 安装器与启停管理
+│   ├── plugin-json/               # JSON / JSONC 编解码、DataTable / Matrix 透镜、Schema 校验与内联控件
+│   ├── plugin-csv/                # CSV / TSV 编解码与表格支持
+│   ├── plugin-json-stats/         # 结构统计信息扩展
+│   ├── plugin-inspector-extras/   # 检查器增强解码器（Base64 / JWT / 时间戳等）
+│   ├── plugin-dev-fixtures/       # 可选开发/压测示例数据集插件（默认分离）
+│   └── node-host/                 # 桌面端原子写盘、文件指纹监听与本地插件存储
+└── .github/workflows/             # CI、跨平台桌面 Release 与 GitHub Pages 自动部署管线
+```
+
+---
+
+## 开发与构建 · Development & Build
+
+需要 **Node.js ≥ 22** 与 **pnpm 11**（仓库通过 `packageManager` 锁定版本）。
+
+```bash
+# 1. 安装依赖
+pnpm install
+
+# 2. 启动网页版开发服务器（默认 http://localhost:5173）
+pnpm --filter @typetree/web dev
+
+# 3. 构建全部工作区包与网页版产物（输出至 apps/web/dist）
+pnpm build
+
+# 4. 类型检查与全量单元测试
+pnpm typecheck
+pnpm test
+pnpm --filter @typetree/web test
+
+# 5. 打包桌面客户端（产物输出至 release/）
+pnpm package:linux   # 生成 AppImage / .deb / .rpm（需安装 rpm、squashfs-tools、desktop-file-utils）
+pnpm package:win     # 生成 Windows x64 NSIS .exe 安装包
+```
+
+---
+
+## 许可证 · License
+
+本项目依据 **[The Unlicense](UNLICENSE)** 发布至公共领域。
+
+This is free and unencumbered software released into the public domain under **[The Unlicense](UNLICENSE)**.

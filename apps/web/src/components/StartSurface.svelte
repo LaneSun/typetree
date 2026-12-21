@@ -105,16 +105,20 @@
       </button>
     </div>
 
-    <div class="tt-ss-drop-hint">
+    <button
+      type="button"
+      class="tt-ss-drop-hint"
+      onclick={onOpenFile}
+    >
       <span class="tt-ss-drop-icon" aria-hidden="true">
         {@html icon('upload', 12)}
       </span>
       <span>
         {isEn
-          ? 'Drop .json, .jsonc, .csv, or .tsv files anywhere to open'
-          : '拖拽 .json、.jsonc、.csv 或 .tsv 文件到此处打开'}
+          ? 'Drop .json, .jsonc, .csv, or .tsv files anywhere — or click to browse'
+          : '拖拽 .json、.jsonc、.csv 或 .tsv 文件到窗口任意位置，或点击选择文件'}
       </span>
-    </div>
+    </button>
 
     {#if recentFiles.length > 0}
       <section class="tt-ss-recent">
@@ -343,15 +347,36 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    width: 100%;
+    margin: 0;
     padding: 7px 10px;
     box-sizing: border-box;
     border: 1px dashed var(--tt-border-strong);
     border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
+    font-family: inherit;
     font-size: 10px;
     line-height: 14px;
+    text-align: left;
+    cursor: pointer;
+    outline: none;
     box-shadow: none;
+  }
+
+  .tt-ss-drop-hint:hover {
+    border-color: var(--tt-selection, var(--tt-cursor-accent));
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-ss-drop-hint:hover .tt-ss-drop-icon {
+    color: var(--tt-cursor-accent);
+  }
+
+  .tt-ss-drop-hint:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
   }
 
   .tt-ss-drop-icon {
