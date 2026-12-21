@@ -23,6 +23,7 @@
     "@typetree/plugin-sdk": "workspace:*",
     "@typetree/ui-shell": "workspace:*",
     "@typetree/worker-engine": "workspace:*",
+    "monaco-editor": "^0.58.0",
     "svelte": "^5.30.0"
   },
   "devDependencies": {

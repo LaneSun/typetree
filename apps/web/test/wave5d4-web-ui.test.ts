@@ -545,9 +545,17 @@ describe('Wave 5D-4 app.css sharp styling', () => {
         .map((match) => match[1]?.trim() ?? '')
         .filter((value) => value !== 'none');
       expect(shadows).toEqual([]);
+      const allowedRadii = new Set([
+        '0px',
+        '0',
+        'var(--tt-radius)',
+        'var(--tt-radius, 0px)',
+        'var(--tt-radius-dot)',
+        'var(--tt-radius-dot, 9999px)',
+      ]);
       const radii = [...text.matchAll(/border-radius\s*:\s*([^;]+);/g)]
         .map((match) => match[1]?.trim() ?? '')
-        .filter((value) => value !== '0px' && value !== '0');
+        .filter((value) => !allowedRadii.has(value));
       expect(radii).toEqual([]);
     }
   });

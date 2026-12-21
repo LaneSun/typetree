@@ -30,6 +30,7 @@
 
 :root {
   --tt-radius: 0px;
+  --tt-radius-dot: 9999px;
   --tt-gutter: 1px;
   --tt-window-border-size: 3px;
   --tt-header-h: 27px;

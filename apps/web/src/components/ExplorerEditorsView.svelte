@@ -370,9 +370,9 @@
 
   .tt-ed-dirty-dot {
     display: block;
-    width: 5px;
-    height: 5px;
-    border-radius: 0px;
+    width: 6px;
+    height: 6px;
+    border-radius: var(--tt-radius-dot, 9999px);
     background: var(--tt-hue-amber-fg);
   }
 

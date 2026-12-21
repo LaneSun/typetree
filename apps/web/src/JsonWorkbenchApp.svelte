@@ -642,6 +642,21 @@
     const onKeyDown = (ev: KeyboardEvent): void => {
       if (ev.isComposing || ev.defaultPrevented) return;
       const lowerKey = ev.key.toLowerCase();
+      const inMonaco =
+        typeof Element !== 'undefined' &&
+        ((ev.target instanceof Element &&
+          ev.target.closest('.tt-monaco-host') !== null) ||
+          (document.activeElement instanceof Element &&
+            document.activeElement.closest('.tt-monaco-host') !== null));
+      if (
+        inMonaco &&
+        (ev.ctrlKey || ev.metaKey) &&
+        !ev.altKey &&
+        !ev.shiftKey &&
+        (lowerKey === '=' || lowerKey === '+' || lowerKey === '-' || lowerKey === '0')
+      ) {
+        return;
+      }
       const isNativeClipboardChord =
         (ev.ctrlKey || ev.metaKey) &&
         !ev.altKey &&
@@ -649,7 +664,8 @@
         (lowerKey === 'c' || lowerKey === 'x' || lowerKey === 'v');
       if (
         isNativeClipboardChord &&
-        (isEditableEventTarget(ev) ||
+        (inMonaco ||
+          isEditableEventTarget(ev) ||
           (typeof Element !== 'undefined' &&
             document.activeElement instanceof Element &&
             document.activeElement.closest('.tt-hybrid-canvas-host') !== null))
@@ -1395,9 +1411,9 @@
     position: absolute;
     top: 2px;
     right: 2px;
-    width: 4px;
-    height: 4px;
-    border-radius: 0px;
+    width: 5px;
+    height: 5px;
+    border-radius: var(--tt-radius-dot, 9999px);
     background: var(--tt-comment-marker);
     pointer-events: none;
   }

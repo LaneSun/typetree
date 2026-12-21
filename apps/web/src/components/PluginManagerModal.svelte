@@ -1550,10 +1550,10 @@
   }
 
   .tt-pm-status-dot {
-    flex: 0 0 5px;
-    width: 5px;
-    height: 5px;
-    border-radius: 0px;
+    flex: 0 0 6px;
+    width: 6px;
+    height: 6px;
+    border-radius: var(--tt-radius-dot, 9999px);
     background: var(--tt-fg-disabled);
   }
 

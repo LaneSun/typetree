@@ -90,8 +90,11 @@ import {
   registerAllElements,
   renderIconSvg,
   type PortalHandle,
-  type TtCodeEditorElement,
 } from '@typetree/ui-shell';
+import {
+  createMonacoSourcePane,
+  normalizeSourceEditorLanguage,
+} from './editor/index.js';
 import type {
   JsonWorkbenchState,
   UnifiedDiagnostic,
@@ -1187,6 +1190,12 @@ export function mountJsonWorkbenchViewport(
       const effective = getEffectivePalette();
       renderer.setPalette(effective);
       inlineEditor.setPalette(effective);
+      rawEditor.syncThemeAndTypography(
+        effective.mode,
+        effective.fontSizePx,
+        effective.lineHeightPx,
+        effective.fontMono,
+      );
     },
     openNodeEditor: (nodeId, opts) => {
       ensureLayout();
@@ -3817,7 +3826,7 @@ export function mountJsonWorkbenchViewport(
   });
 
   // -------------------------------------------------------------------------
-  // Split / Raw JSONC Pane using persistent <tt-code-editor>
+  // Split / Raw Source Pane powered by lazy-loaded Monaco Editor
   // -------------------------------------------------------------------------
   const rawHeader = doc.createElement('div');
   rawHeader.className = 'tt-json-raw-header';
@@ -3849,12 +3858,13 @@ export function mountJsonWorkbenchViewport(
   rawInfoSpan.style.textOverflow = 'ellipsis';
   rawInfoSpan.style.whiteSpace = 'nowrap';
   rawInfoSpan.style.fontFamily = 'var(--tt-font-mono)';
-  rawInfoSpan.textContent = 'JSON · 0L';
+  rawInfoSpan.textContent = 'JSON · 0L · Ln 1, Col 1';
 
   const rawUnsyncedBadge = doc.createElement('span');
   rawUnsyncedBadge.className = 'tt-json-raw-unsynced';
   rawUnsyncedBadge.style.display = 'none';
   rawUnsyncedBadge.style.alignItems = 'center';
+  rawUnsyncedBadge.style.gap = '4px';
   rawUnsyncedBadge.style.height = '16px';
   rawUnsyncedBadge.style.padding = '0 5px';
   rawUnsyncedBadge.style.borderRadius = '0px';
@@ -3869,21 +3879,41 @@ export function mountJsonWorkbenchViewport(
   rawUnsyncedBadge.style.fontFamily = 'var(--tt-font-mono)';
   rawUnsyncedBadge.style.whiteSpace = 'nowrap';
   rawUnsyncedBadge.style.flexShrink = '0';
+
+  const rawUnsyncedDot = doc.createElement('span');
+  rawUnsyncedDot.className = 'tt-json-raw-unsynced-dot';
+  rawUnsyncedDot.setAttribute('aria-hidden', 'true');
+  rawUnsyncedDot.style.display = 'block';
+  rawUnsyncedDot.style.width = '5px';
+  rawUnsyncedDot.style.height = '5px';
+  rawUnsyncedDot.style.borderRadius = 'var(--tt-radius-dot, 9999px)';
+  rawUnsyncedDot.style.background = 'currentColor';
+  rawUnsyncedDot.style.flexShrink = '0';
+
+  const rawUnsyncedText = doc.createElement('span');
+  rawUnsyncedBadge.append(rawUnsyncedDot, rawUnsyncedText);
   rawInfoGroup.append(rawInfoSpan, rawUnsyncedBadge);
 
   const rawActions = doc.createElement('div');
   rawActions.style.display = 'flex';
-  rawActions.style.gap = '4px';
+  rawActions.style.gap = '3px';
   rawActions.style.flexShrink = '0';
   rawActions.style.alignItems = 'center';
 
-  const makeMiniBtn = (label: string, onClick: () => void): HTMLButtonElement => {
+  const makeMiniBtn = (
+    label: string,
+    onClick: () => void,
+    actionId?: string,
+  ): HTMLButtonElement => {
     const btn = doc.createElement('button');
     btn.type = 'button';
     btn.textContent = label;
+    if (actionId !== undefined) {
+      btn.setAttribute('data-raw-action', actionId);
+    }
     btn.style.height = '18px';
     btn.style.minHeight = '18px';
-    btn.style.padding = '0 6px';
+    btn.style.padding = '0 5px';
     btn.style.whiteSpace = 'nowrap';
     btn.style.borderRadius = '0px';
     btn.style.border = '1px solid var(--tt-border-strong)';
@@ -3898,80 +3928,187 @@ export function mountJsonWorkbenchViewport(
     return btn;
   };
 
-  const rawFormatBtn = makeMiniBtn('Format', () => {
-    wb.formatDocument();
-  });
-  const rawMinifyBtn = makeMiniBtn('Minify', () => {
-    wb.minifyDocument();
-  });
-  const rawApplyBtn = makeMiniBtn('Apply', () => {
-    applyRawEditorText();
-  });
-  const rawDiffBtn = makeMiniBtn('Diff', () => {
-    wb.openDiffModal();
-  });
-  rawActions.append(rawFormatBtn, rawMinifyBtn, rawApplyBtn, rawDiffBtn);
-  rawHeader.append(rawInfoGroup, rawActions);
+  const makeMiniIconBtn = (
+    iconName: Parameters<typeof renderIconSvg>[0],
+    onClick: () => void,
+    actionId: string,
+  ): HTMLButtonElement => {
+    const btn = doc.createElement('button');
+    btn.type = 'button';
+    btn.setAttribute('data-raw-action', actionId);
+    btn.innerHTML = renderIconSvg(iconName, 12);
+    btn.style.display = 'inline-flex';
+    btn.style.alignItems = 'center';
+    btn.style.justifyContent = 'center';
+    btn.style.width = '20px';
+    btn.style.height = '18px';
+    btn.style.minHeight = '18px';
+    btn.style.padding = '0';
+    btn.style.borderRadius = '0px';
+    btn.style.border = '1px solid transparent';
+    btn.style.background = 'transparent';
+    btn.style.color = 'var(--tt-fg-muted)';
+    btn.style.cursor = 'pointer';
+    btn.style.boxSizing = 'border-box';
+    btn.addEventListener('click', onClick);
+    return btn;
+  };
 
-  const rawEditor = doc.createElement('tt-code-editor') as TtCodeEditorElement;
-  rawEditor.language = 'jsonc';
-  rawEditor.style.display = 'grid';
-  rawEditor.style.gridTemplateRows = 'minmax(0, 1fr)';
-  rawEditor.style.flex = '1 1 0%';
-  rawEditor.style.minHeight = '0';
-  rawEditor.style.width = '100%';
-  rawPane.append(rawHeader, rawEditor);
+  const applyToggleBtnStyle = (btn: HTMLButtonElement, active: boolean): void => {
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.style.background = active ? 'var(--tt-selection-fill)' : 'transparent';
+    btn.style.borderColor = active ? 'var(--tt-selection)' : 'transparent';
+    btn.style.color = active ? 'var(--tt-fg-bright)' : 'var(--tt-fg-muted)';
+  };
+
+  const rawActionSep = doc.createElement('span');
+  rawActionSep.setAttribute('aria-hidden', 'true');
+  rawActionSep.style.display = 'inline-block';
+  rawActionSep.style.width = '1px';
+  rawActionSep.style.height = '12px';
+  rawActionSep.style.margin = '0 1px';
+  rawActionSep.style.background = 'var(--tt-border)';
 
   let rawEditorDirty = false;
 
+  const rawEditor = createMonacoSourcePane({
+    doc,
+    initialThemeMode: initialEffectivePalette.mode,
+    initialFontSizePx: initialEffectivePalette.fontSizePx,
+    initialLineHeightPx: initialEffectivePalette.lineHeightPx,
+    initialFontMono: initialEffectivePalette.fontMono,
+    initialLanguage: 'jsonc',
+    onInput: (nextValue) => {
+      rawEditorDirty = true;
+      if (wb.hasOpenDocument.peek()) {
+        wb.setRawDraft(nextValue);
+      }
+      updateRawPaneInfo();
+    },
+    onSubmit: () => {
+      applyRawEditorText();
+    },
+    onCursorChange: () => {
+      updateRawPaneInfo();
+    },
+    onFormatRequest: () => {
+      if (rawEditorDirty && !applyRawEditorText()) return;
+      wb.formatDocument();
+    },
+  });
+
+  const rawWrapBtn = makeMiniIconBtn(
+    'list',
+    () => {
+      const next = !rawEditor.getWordWrap();
+      rawEditor.setWordWrap(next);
+      applyToggleBtnStyle(rawWrapBtn, next);
+    },
+    'wrap',
+  );
+  const rawMinimapBtn = makeMiniIconBtn(
+    'sidebar',
+    () => {
+      const next = !rawEditor.getMinimap();
+      rawEditor.setMinimap(next);
+      applyToggleBtnStyle(rawMinimapBtn, next);
+    },
+    'minimap',
+  );
+  const rawFindBtn = makeMiniIconBtn(
+    'search',
+    () => {
+      rawEditor.openFind(false);
+    },
+    'find',
+  );
+  const rawFormatBtn = makeMiniBtn(
+    'Format',
+    () => {
+      if (rawEditorDirty && !applyRawEditorText()) return;
+      wb.formatDocument();
+    },
+    'format',
+  );
+  const rawMinifyBtn = makeMiniBtn(
+    'Minify',
+    () => {
+      if (rawEditorDirty && !applyRawEditorText()) return;
+      wb.minifyDocument();
+    },
+    'minify',
+  );
+  const rawApplyBtn = makeMiniBtn(
+    'Apply',
+    () => {
+      applyRawEditorText();
+    },
+    'apply',
+  );
+  const rawDiffBtn = makeMiniBtn(
+    'Diff',
+    () => {
+      wb.openDiffModal();
+    },
+    'diff',
+  );
+  applyToggleBtnStyle(rawWrapBtn, rawEditor.getWordWrap());
+  applyToggleBtnStyle(rawMinimapBtn, rawEditor.getMinimap());
+  rawActions.append(
+    rawWrapBtn,
+    rawMinimapBtn,
+    rawFindBtn,
+    rawActionSep,
+    rawFormatBtn,
+    rawMinifyBtn,
+    rawApplyBtn,
+    rawDiffBtn,
+  );
+  rawHeader.append(rawInfoGroup, rawActions);
+  rawPane.append(rawHeader, rawEditor.element);
+
   function updateRawPaneLabels(): void {
     const isEn = wb.locale.peek().toLowerCase().startsWith('en');
+    rawWrapBtn.title = isEn ? 'Toggle word wrap' : '切换自动换行';
+    rawWrapBtn.setAttribute('aria-label', rawWrapBtn.title);
+    rawMinimapBtn.title = isEn ? 'Toggle minimap' : '切换代码缩略图';
+    rawMinimapBtn.setAttribute('aria-label', rawMinimapBtn.title);
+    rawFindBtn.title = isEn
+      ? 'Find in source (Ctrl+F)'
+      : '在源码中查找 (Ctrl+F)';
+    rawFindBtn.setAttribute('aria-label', rawFindBtn.title);
     rawFormatBtn.textContent = isEn ? 'Format' : '格式化';
     rawMinifyBtn.textContent = isEn ? 'Minify' : '压缩';
     rawApplyBtn.textContent = isEn ? 'Apply' : '应用';
+    rawApplyBtn.title = isEn
+      ? 'Apply source edits to tree (Ctrl+Enter)'
+      : '应用源码更改到树视图 (Ctrl+Enter)';
     rawDiffBtn.textContent = isEn ? 'Changes' : '更改';
   }
 
   function updateRawPaneInfo(): void {
     const isEn = wb.locale.peek().toLowerCase().startsWith('en');
-    const lineCount =
-      rawEditor.value.length === 0
-        ? 0
-        : rawEditor.value.split(/\r?\n/).length;
+    const text = rawEditor.value;
+    const lineCount = text.length === 0 ? 0 : text.split(/\r?\n/).length;
+    const pos = rawEditor.cursorPosition;
     const formatLabel = wb.formatLabel.peek() || 'JSON';
-    rawInfoSpan.textContent = isEn
-      ? `${formatLabel} · ${lineCount}L`
-      : `${formatLabel} · ${lineCount} 行`;
-    rawUnsyncedBadge.textContent = isEn ? 'Unsynced' : '未同步';
+    rawInfoSpan.textContent = `${formatLabel} · ${lineCount}L · ${pos.line}:${pos.column}`;
+    rawUnsyncedText.textContent = isEn ? 'Unsynced' : '未同步';
     rawUnsyncedBadge.style.display = rawEditorDirty ? 'inline-flex' : 'none';
     rawApplyBtn.disabled = !rawEditorDirty;
     rawApplyBtn.style.opacity = rawEditorDirty ? '1' : '0.45';
     rawApplyBtn.style.cursor = rawEditorDirty ? 'pointer' : 'default';
   }
 
-  function applyRawEditorText(): void {
+  function applyRawEditorText(): boolean {
     const ok = wb.applyRawSourceText(rawEditor.value);
     if (ok) {
       wb.setRawDraft(null);
       rawEditorDirty = false;
     }
     updateRawPaneInfo();
+    return ok;
   }
-
-  const onRawEditorInput = (): void => {
-    rawEditorDirty = true;
-    if (wb.hasOpenDocument.peek()) {
-      wb.setRawDraft(rawEditor.value);
-    }
-    updateRawPaneInfo();
-  };
-
-  const onRawEditorSubmit = (): void => {
-    applyRawEditorText();
-  };
-
-  rawEditor.addEventListener('tt-input', onRawEditorInput);
-  rawEditor.addEventListener('tt-submit', onRawEditorSubmit);
 
   updateRawPaneLabels();
   updateRawPaneInfo();
@@ -4002,6 +4139,7 @@ export function mountJsonWorkbenchViewport(
     const ratio = Math.max(0.2, Math.min(0.8, rawRatio));
     wb.setSplitPaneRatio(ratio);
     rawPane.style.flex = `0 0 ${(ratio * 100).toFixed(2)}%`;
+    rawEditor.layout();
   };
   const onSashPointerUp = (ev: PointerEvent): void => {
     if (!sashDragging) return;
@@ -4022,6 +4160,7 @@ export function mountJsonWorkbenchViewport(
     ev.preventDefault();
     wb.setSplitPaneRatio(0.42);
     rawPane.style.flex = '0 0 42.00%';
+    rawEditor.layout();
   };
   splitSash.addEventListener('pointerdown', onSashPointerDown);
   splitSash.addEventListener('dblclick', onSashDoubleClick);
@@ -4039,6 +4178,7 @@ export function mountJsonWorkbenchViewport(
   let lastViewportTabId = wb.activeTabId.peek();
   const unsubTabClosed = wb.onTabClosed((tabId) => {
     cameraByTab.delete(tabId);
+    rawEditor.disposeTab(tabId);
   });
   let lastProjectedMode: ReturnType<JsonWorkbenchState['viewMode']> =
     wb.viewMode.peek();
@@ -4169,6 +4309,12 @@ export function mountJsonWorkbenchViewport(
     );
     renderer.setPalette(effective);
     inlineEditor.setPalette(effective);
+    rawEditor.syncThemeAndTypography(
+      effective.mode,
+      effective.fontSizePx,
+      effective.lineHeightPx,
+      effective.fontMono,
+    );
     if (
       nextFontSizePx !== appliedFontSizePx ||
       nextDensity !== appliedDensity
@@ -4185,6 +4331,7 @@ export function mountJsonWorkbenchViewport(
     }
   });
 
+  let lastSyncedTabId = '';
   let lastSyncedStore: ReturnType<JsonWorkbenchState['store']> | null = null;
   let lastSyncedRev = -1;
   let lastSyncedMode: ReturnType<JsonWorkbenchState['viewMode']> | null = null;
@@ -4197,14 +4344,18 @@ export function mountJsonWorkbenchViewport(
     const store = wb.store();
     const rawDraftText = wb.rawDraftText();
     const rawDraftDirty = wb.rawDraftDirty();
-    wb.activeTabId();
+    const activeTabId = wb.activeTabId();
+    const activeSchema = wb.activeSchema();
+    const activeSchemaUri = wb.activeSchemaUri();
     wb.locale();
     wb.formatLabel();
     wb.dirty();
     if (!hasOpen) {
+      rawEditor.setVisible(false);
       rawEditor.value = '';
       rawEditorDirty = false;
       hadRawDraft = false;
+      lastSyncedTabId = '';
       lastSyncedStore = null;
       lastSyncedRev = -1;
       updateRawPaneLabels();
@@ -4212,9 +4363,11 @@ export function mountJsonWorkbenchViewport(
       return;
     }
     if (mode !== 'split' && mode !== 'raw') {
+      rawEditor.setVisible(false);
       lastSyncedMode = mode;
       return;
     }
+    rawEditor.setVisible(true);
     const label = wb.formatLabel.peek().toUpperCase();
     const codecs = wb.facets.query(CodecFacet, NodeKind.Mapping);
     const activeCodecId = wb.kernelCtx
@@ -4234,14 +4387,17 @@ export function mountJsonWorkbenchViewport(
         (codec) => (codec.editorLanguage ?? '').toUpperCase() === label,
       );
     const editorLanguage = activeCodec?.editorLanguage;
-    if (editorLanguage === 'json') {
+    const resolvedLanguage = normalizeSourceEditorLanguage(editorLanguage, label);
+    if (resolvedLanguage === 'jsonc') {
       rawEditor.language = 'jsonc';
-    } else if (editorLanguage === 'plain' || editorLanguage === 'csv') {
-      rawEditor.language = 'plain';
-    } else if (label === 'CSV' || label === 'TSV') {
+    } else if (resolvedLanguage === 'plain') {
       rawEditor.language = 'plain';
     } else {
-      rawEditor.language = 'jsonc';
+      rawEditor.language = resolvedLanguage;
+    }
+    if (activeTabId !== lastSyncedTabId) {
+      rawEditor.setActiveTab(activeTabId, undefined, resolvedLanguage);
+      lastSyncedTabId = activeTabId;
     }
     const docChanged =
       store !== lastSyncedStore ||
@@ -4267,6 +4423,7 @@ export function mountJsonWorkbenchViewport(
     } else {
       rawEditorDirty = rawDraftDirty;
     }
+    rawEditor.syncSchema(activeSchema, activeSchemaUri);
     lastSyncedMode = mode;
     updateRawPaneLabels();
     updateRawPaneInfo();
@@ -4278,6 +4435,7 @@ export function mountJsonWorkbenchViewport(
     resetFontCache();
     layoutDirty = true;
     clock.markDirty();
+    rawEditor.remeasureFonts();
   };
   const loadedFontSizePx = wb.settings.peek().fontSizePx;
   if (typeof doc.fonts?.load === 'function') {
@@ -4326,8 +4484,7 @@ export function mountJsonWorkbenchViewport(
     doc.removeEventListener('paste', onDocPaste);
     doc.removeEventListener('copy', onDocCopy);
     doc.removeEventListener('cut', onDocCut);
-    rawEditor.removeEventListener('tt-input', onRawEditorInput);
-    rawEditor.removeEventListener('tt-submit', onRawEditorSubmit);
+    rawEditor.dispose();
     popCanvasFocus();
     inlineEditor.dispose();
     pointer.dispose();

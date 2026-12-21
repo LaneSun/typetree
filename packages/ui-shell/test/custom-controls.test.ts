@@ -4573,12 +4573,14 @@ describe('Wave A static visual constitution audit', () => {
         `${relativeFile} has non-none box-shadow declarations`,
       ).toEqual([]);
 
-      // ZERO non-zero border-radius declarations.
+      // ZERO non-zero border-radius declarations (except semantic circular indicator dots).
       const allowedRadiusValues = new Set([
         '0',
         '0px',
         'var(--tt-radius)',
         'var(--tt-radius, 0px)',
+        'var(--tt-radius-dot)',
+        'var(--tt-radius-dot, 9999px)',
       ]);
       const borderRadiusDeclarations = [
         ...source.matchAll(/border-radius\s*:\s*([^;}"'\n]+)/gi),
