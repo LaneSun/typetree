@@ -4,6 +4,7 @@ import {
   computeFontBaselineOffset,
   resolveContextDpr,
   snapFillPx,
+  snapGutterFrameEdges,
   snapRectEdges,
   snapStrokePx,
   strokeWidthForCssPx,
@@ -314,12 +315,14 @@ function paintFrame(
   const colors = palette.resolveHue(frame.hue);
   const radius = Math.max(0, palette.radius);
   const hasDiagnostic = frame.diagnosticSeverity !== undefined;
-  const { x: fx, y: fy, width: fw, height: fh } = snapRectEdges(
-    sx,
-    sy,
-    sw,
-    sh,
+  const { x: fx, y: fy, width: fw, height: fh } = snapGutterFrameEdges(
+    frame.rect,
+    camera,
+    zoom,
     safeDpr,
+    strokeW,
+    frame.gutterTop,
+    frame.gutterLeft,
   );
   const ix = fx + halfStroke;
   const iy = fy + halfStroke;
@@ -1228,12 +1231,14 @@ function paintDiagnosticBordersPass(
       ) {
         continue;
       }
-      const { x: fx, y: fy, width: fw, height: fh } = snapRectEdges(
-        sx,
-        sy,
-        sw,
-        sh,
+      const { x: fx, y: fy, width: fw, height: fh } = snapGutterFrameEdges(
+        frame.rect,
+        camera,
+        zoom,
         safeDpr,
+        strokeW,
+        frame.gutterTop,
+        frame.gutterLeft,
       );
       if (fw <= 0 || fh <= 0) continue;
       strokeSharpOrRoundedRect(
@@ -1973,6 +1978,7 @@ export function paintOverflowTextRuns(
 
   const zoom = normalizeZoom(camera);
   const safeDpr = resolveContextDpr(ctx, dpr);
+  const { lineWidth: strokeW } = strokeWidthForCssPx(1, safeDpr);
 
   ctx.save();
   ctx.shadowBlur = 0;
@@ -2000,12 +2006,14 @@ export function paintOverflowTextRuns(
         continue;
       }
 
-      const { x: fx, y: fy, width: fw, height: fh } = snapRectEdges(
-        sx,
-        sy,
-        sw,
-        sh,
+      const { x: fx, y: fy, width: fw, height: fh } = snapGutterFrameEdges(
+        run.rect,
+        camera,
+        zoom,
         safeDpr,
+        strokeW,
+        run.gutterTop,
+        run.gutterLeft,
       );
       const colors = palette.resolveHue(run.hue);
       if (run.isComment === true) {

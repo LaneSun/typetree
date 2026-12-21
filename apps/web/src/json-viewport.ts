@@ -888,6 +888,7 @@ export function mountJsonWorkbenchViewport(
   clock = new ViewportLayoutController({
     renderer,
     overscrollPad: 32,
+    getUnitRowStep: () => getEffectivePalette().lineHeightPx + 1,
     onComputeFrame: (camera: FrameCamera) => {
       ensureLayout();
       const maxScrollX =
@@ -4068,7 +4069,7 @@ export function mountJsonWorkbenchViewport(
       closeExtraPopover();
       closeHoverCard();
       if (lastViewportTabId.length > 0) {
-        const prevCam = clock.getRenderCamera();
+        const prevCam = clock.getCamera();
         cameraByTab.set(lastViewportTabId, {
           x: prevCam.x,
           y: prevCam.y,

@@ -15,7 +15,7 @@ import type {
   StickyOcclusionRect,
   ThemePaletteSnapshot,
 } from '../contracts.js';
-import { snapFillPx } from './pixel-snap.js';
+import { snapFillPx, strokeWidthForCssPx } from './pixel-snap.js';
 
 export const MAX_ACTIVE_DOM = 600;
 const MAX_IDLE_TEXT_LEAVES = 48;
@@ -764,6 +764,7 @@ export class FlatDomPool {
       this.applyTextLeaf(
         leaf,
         entry.run,
+        camera,
         palette,
         zoom,
         entry.sx,
@@ -1106,6 +1107,7 @@ export class FlatDomPool {
   private applyTextLeaf(
     leaf: TextLeafNode,
     run: SceneTextRun,
+    camera: FrameCamera,
     palette: ThemePaletteSnapshot,
     zoom: number,
     sx: number,
@@ -1115,8 +1117,17 @@ export class FlatDomPool {
     safeDpr: number,
     occlusions: readonly ScreenOcclusion[],
   ): void {
-    const x0 = snapFillPx(sx, safeDpr);
-    const y0 = snapFillPx(sy, safeDpr);
+    const strokeW = strokeWidthForCssPx(1, safeDpr).lineWidth;
+    const x0 =
+      run.gutterLeft !== undefined && run.gutterLeft > 0
+        ? snapFillPx((run.rect.x - run.gutterLeft - camera.x) * zoom, safeDpr) +
+          strokeW
+        : snapFillPx(sx, safeDpr);
+    const y0 =
+      run.gutterTop !== undefined && run.gutterTop > 0
+        ? snapFillPx((run.rect.y - run.gutterTop - camera.y) * zoom, safeDpr) +
+          strokeW
+        : snapFillPx(sy, safeDpr);
     const x1 = snapFillPx(sx + sw, safeDpr);
     const y1 = snapFillPx(sy + sh, safeDpr);
     const w = Math.max(0, x1 - x0);

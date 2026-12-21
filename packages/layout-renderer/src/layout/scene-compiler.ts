@@ -22,6 +22,7 @@ import {
 import {
   CELL_PAD_X,
   COMMENT_ROW_BAR_WIDTH,
+  MICRO_GUTTER,
 } from './measure.js';
 import { solveStickyLayout } from './sticky-solver.js';
 
@@ -109,7 +110,14 @@ export function compileSceneIR(
   const cullRight = cullRect.x + cullRect.width;
   const cullBottom = cullRect.y + cullRect.height;
 
-  function compileNode(nodeId: number): void {
+  interface NodeSeamContext {
+    readonly gutterTop?: number;
+    readonly gutterLeft?: number;
+  }
+
+  const commentGutterTop = new Set<string>();
+
+  function compileNode(nodeId: number, seam?: NodeSeamContext): void {
     const box = arena.getBox(nodeId);
     const extras = arena.getExtras(nodeId);
     if (!box || !rectsIntersect(box.rect, cullRect)) return;
@@ -201,6 +209,10 @@ export function compileSceneIR(
           ? { showArrow: true }
           : {}),
         ...(stickyY !== undefined ? { badgeAnchorY: stickyY } : {}),
+        ...(seam?.gutterTop !== undefined ? { gutterTop: seam.gutterTop } : {}),
+        ...(seam?.gutterLeft !== undefined
+          ? { gutterLeft: seam.gutterLeft }
+          : {}),
       });
     } else if (
       descriptor.surface !== 'none' ||
@@ -230,6 +242,10 @@ export function compileSceneIR(
           ? { showArrow: true }
           : {}),
         ...(stickyY !== undefined ? { badgeAnchorY: stickyY } : {}),
+        ...(seam?.gutterTop !== undefined ? { gutterTop: seam.gutterTop } : {}),
+        ...(seam?.gutterLeft !== undefined
+          ? { gutterLeft: seam.gutterLeft }
+          : {}),
       });
     }
 
@@ -415,6 +431,9 @@ export function compileSceneIR(
             ...(descriptor.badgeText !== undefined
               ? { badgeText: descriptor.badgeText }
               : {}),
+            ...(!isStickyActive && seam?.gutterTop !== undefined
+              ? { gutterTop: seam.gutterTop }
+              : {}),
           });
         }
       }
@@ -471,6 +490,9 @@ export function compileSceneIR(
               hue: descriptor.hue,
               isHeader: true,
               layer,
+              ...(c > 0 && table.gutterX > 0
+                ? { gutterLeft: table.gutterX }
+                : {}),
             });
             const sortSuffix =
               header.sortDir === 'asc'
@@ -680,6 +702,10 @@ export function compileSceneIR(
                 hue: 'neutral',
                 isGhost: true,
                 layer: cellLayer,
+                ...(table.gutterY > 0 ? { gutterTop: table.gutterY } : {}),
+                ...(c > 0 && table.gutterX > 0
+                  ? { gutterLeft: table.gutterX }
+                  : {}),
                 ...(cellDiag !== undefined
                   ? { diagnosticSeverity: cellDiag }
                   : {}),
@@ -697,6 +723,7 @@ export function compileSceneIR(
                   colKey: cell.colKey,
                   rowId: cell.rowId,
                   layer: cellLayer,
+                  ...(table.gutterY > 0 ? { gutterTop: table.gutterY } : {}),
                   ...(cellDiag === 'error' ? { isError: true } : {}),
                 });
               }
@@ -708,6 +735,10 @@ export function compileSceneIR(
                 surface: isFrozenCol ? 'bg' : 'inline',
                 hue: descriptor.hue,
                 layer: cellLayer,
+                ...(table.gutterY > 0 ? { gutterTop: table.gutterY } : {}),
+                ...(c > 0 && table.gutterX > 0
+                  ? { gutterLeft: table.gutterX }
+                  : {}),
                 ...(cellDiag !== undefined
                   ? { diagnosticSeverity: cellDiag }
                   : {}),
@@ -727,6 +758,7 @@ export function compileSceneIR(
                   colKey: cell.colKey,
                   rowId: cell.rowId,
                   layer: cellLayer,
+                  ...(table.gutterY > 0 ? { gutterTop: table.gutterY } : {}),
                   ...(cellDiag === 'error' ? { isError: true } : {}),
                   ...(isFrozenCol ? { isSticky: true } : {}),
                 });
@@ -812,6 +844,12 @@ export function compileSceneIR(
               hue: footerHue,
               isFooter: true,
               layer,
+              ...(!isFooterSticky && table.gutterY > 0
+                ? { gutterTop: table.gutterY }
+                : {}),
+              ...(c > 0 && table.gutterX > 0
+                ? { gutterLeft: table.gutterX }
+                : {}),
             });
             if (fcell.text.length > 0) {
               textRuns.push({
@@ -1083,17 +1121,46 @@ export function compileSceneIR(
           const keyBox = arena.getBox(keyId);
           if (keyBox === undefined) continue;
           if (keyBox.rect.y >= cullBottom) break;
-          if (rectsIntersect(keyBox.rect, cullRect)) compileNode(keyId);
           const valueId = children[r * 2 + 1];
+          const hasLeadingStrip =
+            arena.getCommentBox(keyId, 'leading') !== undefined ||
+            (valueId !== undefined &&
+              arena.getCommentBox(valueId, 'leading') !== undefined);
+          if (r > 0 && hasLeadingStrip) {
+            if (arena.getCommentBox(keyId, 'leading') !== undefined) {
+              commentGutterTop.add(`${keyId}:leading`);
+            } else if (
+              valueId !== undefined &&
+              arena.getCommentBox(valueId, 'leading') !== undefined
+            ) {
+              commentGutterTop.add(`${valueId}:leading`);
+            }
+          }
+          const rowGutterTop =
+            r > 0 && !hasLeadingStrip ? MICRO_GUTTER : undefined;
+          if (rectsIntersect(keyBox.rect, cullRect)) {
+            compileNode(
+              keyId,
+              rowGutterTop !== undefined ? { gutterTop: rowGutterTop } : undefined,
+            );
+          }
           if (valueId !== undefined) {
             const valueBox = arena.getBox(valueId);
             if (
               valueBox !== undefined &&
               rectsIntersect(valueBox.rect, cullRect)
             ) {
-              compileNode(valueId);
+              compileNode(valueId, {
+                ...(rowGutterTop !== undefined
+                  ? { gutterTop: rowGutterTop }
+                  : {}),
+                gutterLeft: MICRO_GUTTER,
+              });
             }
           }
+        }
+        if (pairCount > 0 && arena.getCommentBox(box.nodeId, 'dangling') !== undefined) {
+          commentGutterTop.add(`${box.nodeId}:dangling`);
         }
         break;
       }
@@ -1154,9 +1221,36 @@ export function compileSceneIR(
             if (id === undefined) continue;
             const cb = arena.getBox(id);
             if (cb !== undefined && rectsIntersect(cb.rect, cullRect)) {
-              compileNode(id);
+              const hasCellLead =
+                matrixMeta.cols === 1 &&
+                arena.getCommentBox(id, 'leading') !== undefined;
+              if (r > 0 && hasCellLead) {
+                commentGutterTop.add(`${id}:leading`);
+              }
+              const cellGutterTop =
+                r > 0 && !hasCellLead ? MICRO_GUTTER : undefined;
+              const cellGutterLeft = c > 0 ? MICRO_GUTTER : undefined;
+              compileNode(
+                id,
+                cellGutterTop !== undefined || cellGutterLeft !== undefined
+                  ? {
+                      ...(cellGutterTop !== undefined
+                        ? { gutterTop: cellGutterTop }
+                        : {}),
+                      ...(cellGutterLeft !== undefined
+                        ? { gutterLeft: cellGutterLeft }
+                        : {}),
+                    }
+                  : undefined,
+              );
             }
           }
+        }
+        if (
+          children.length > 0 &&
+          arena.getCommentBox(box.nodeId, 'dangling') !== undefined
+        ) {
+          commentGutterTop.add(`${box.nodeId}:dangling`);
         }
         break;
       }
@@ -1189,6 +1283,9 @@ export function compileSceneIR(
       hover.editingComment.ownerNodeId === cbox.ownerNodeId &&
       hover.editingComment.placement === cbox.placement;
     if (cbox.visualMode === 'strip' || isHoveredComment) {
+      const hasGutterTop = commentGutterTop.has(
+        `${cbox.ownerNodeId}:${cbox.placement}`,
+      );
       frames.push({
         nodeId: cbox.ownerNodeId,
         rect: cbox.rect,
@@ -1196,6 +1293,7 @@ export function compileSceneIR(
         hue: 'neutral',
         commentPlacement: cbox.placement,
         ...(isHoveredComment ? { isHovered: true } : {}),
+        ...(hasGutterTop ? { gutterTop: MICRO_GUTTER } : {}),
       });
     }
     if (cbox.visualMode === 'strip') {

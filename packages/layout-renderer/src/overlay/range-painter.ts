@@ -14,9 +14,11 @@ import type {
   Rect,
   ThemePaletteSnapshot,
 } from '../contracts.js';
+import { MICRO_GUTTER } from '../layout/measure.js';
 import {
   resolveContextDpr,
   snapFillPx,
+  snapGutterFrameEdges,
   snapRectEdges,
   strokeWidthForCssPx,
 } from '../render/pixel-snap.js';
@@ -277,6 +279,9 @@ export function computeRangeVisual(
   let nodeIds: NodeId[];
   let includeScalerRight: boolean;
   let suppressHorizontalEdges = false;
+  let contiguousFill = false;
+  let gutterTop: number | undefined;
+  let gutterLeft: number | undefined;
 
   if (selection.type === 'nodes') {
     const seen = new Set<NodeId>();
@@ -380,10 +385,13 @@ export function computeRangeVisual(
         focusColIndex >= 0
       ) {
         usedGridWalk = true;
+        contiguousFill = true;
         const rowStart = Math.min(anchorRowIndex, focusRowIndex);
         const rowEnd = Math.max(anchorRowIndex, focusRowIndex);
         const colStart = Math.min(anchorColIndex, focusColIndex);
         const colEnd = Math.max(anchorColIndex, focusColIndex);
+        gutterTop = MICRO_GUTTER;
+        gutterLeft = colStart > 0 ? MICRO_GUTTER : undefined;
 
         for (let r = rowStart; r <= rowEnd; r++) {
           const rowId = laidOutRows[r];
@@ -427,6 +435,9 @@ export function computeRangeVisual(
     nodeRects,
     nodeIds,
     showBoxes,
+    ...(contiguousFill ? { contiguousFill: true } : {}),
+    ...(gutterTop !== undefined ? { gutterTop } : {}),
+    ...(gutterLeft !== undefined ? { gutterLeft } : {}),
     handles,
     ...(scalerBadge !== undefined ? { scalerBadge } : {}),
     focused,
@@ -563,12 +574,14 @@ export function paintOverlayRange(
     const { lineWidth: stroke1W } = strokeWidthForCssPx(1, safeDpr);
     const { lineWidth: stroke2W } = strokeWidthForCssPx(2, safeDpr);
 
-    const boundsRect = snapRectEdges(
-      (range.bounds.x - camera.x) * zoom,
-      (range.bounds.y - camera.y) * zoom,
-      range.bounds.width * zoom,
-      range.bounds.height * zoom,
+    const boundsRect = snapGutterFrameEdges(
+      range.bounds,
+      camera,
+      zoom,
       safeDpr,
+      stroke1W,
+      range.gutterTop,
+      range.gutterLeft,
     );
     const left = boundsRect.x;
     const top = boundsRect.y;
@@ -590,29 +603,35 @@ export function paintOverlayRange(
     if (range.showBoxes) {
       ctx.globalAlpha = range.focused ? 0.32 : 0.18;
       ctx.fillStyle = palette.selection;
-      for (const nodeRect of range.nodeRects) {
-        const snapped = snapRectEdges(
-          (nodeRect.x - camera.x) * zoom,
-          (nodeRect.y - camera.y) * zoom,
-          nodeRect.width * zoom,
-          nodeRect.height * zoom,
-          safeDpr,
-        );
-        if (
-          hasViewport &&
-          (snapped.x + snapped.width < 0 ||
-            snapped.x > camera.viewportWidth ||
-            snapped.y + snapped.height < 0 ||
-            snapped.y > camera.viewportHeight)
-        ) {
-          continue;
+      if (range.contiguousFill === true) {
+        if (width > 0 && height > 0) {
+          ctx.fillRect(left, top, width, height);
         }
-        ctx.fillRect(
-          snapped.x,
-          snapped.y,
-          snapped.width,
-          snapped.height,
-        );
+      } else {
+        for (const nodeRect of range.nodeRects) {
+          const snapped = snapRectEdges(
+            (nodeRect.x - camera.x) * zoom,
+            (nodeRect.y - camera.y) * zoom,
+            nodeRect.width * zoom,
+            nodeRect.height * zoom,
+            safeDpr,
+          );
+          if (
+            hasViewport &&
+            (snapped.x + snapped.width < 0 ||
+              snapped.x > camera.viewportWidth ||
+              snapped.y + snapped.height < 0 ||
+              snapped.y > camera.viewportHeight)
+          ) {
+            continue;
+          }
+          ctx.fillRect(
+            snapped.x,
+            snapped.y,
+            snapped.width,
+            snapped.height,
+          );
+        }
       }
       ctx.globalAlpha = 1;
     }

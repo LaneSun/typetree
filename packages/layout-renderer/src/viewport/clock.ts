@@ -61,6 +61,7 @@ export interface ViewportClockOptions {
   readonly cancelFrame?: (handle: number) => void;
   readonly now?: () => number;
   readonly stickyInsetsProvider?: () => Partial<ViewportSafeInsets>;
+  readonly getUnitRowStep?: () => number;
 }
 
 function hasDomPoolActiveCount(
@@ -94,6 +95,7 @@ export class ViewportLayoutController {
   private readonly stickyInsetsProvider:
     | (() => Partial<ViewportSafeInsets>)
     | undefined;
+  private readonly getUnitRowStep: (() => number) | undefined;
 
   private readonly camera: Float64Array = new Float64Array(5);
 
@@ -138,6 +140,7 @@ export class ViewportLayoutController {
     this.scrollLinePx = options.scrollLinePx ?? 20;
     this.now = options.now ?? nowMs;
     this.stickyInsetsProvider = options.stickyInsetsProvider;
+    this.getUnitRowStep = options.getUnitRowStep;
 
     let fallbackNextId = 1;
     const fallbackTimers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -201,7 +204,11 @@ export class ViewportLayoutController {
   }
 
   getRenderCamera(): FrameCamera {
-    return snapCameraToDevicePixels(this.getCamera(), this.getDpr());
+    return snapCameraToDevicePixels(
+      this.getCamera(),
+      this.getDpr(),
+      this.getUnitRowStep?.(),
+    );
   }
 
   getContentSize(): Size {
@@ -376,10 +383,7 @@ export class ViewportLayoutController {
       // Phase 1 — Camera & Layout Pass
       this.dirty = false;
       let layoutStart = this.now();
-      let renderCamera = snapCameraToDevicePixels(
-        this.getCamera(),
-        this.getDpr(),
-      );
+      let renderCamera = this.getRenderCamera();
       let computed = this.onComputeFrame(renderCamera);
       layoutMs += this.now() - layoutStart;
 
@@ -393,7 +397,7 @@ export class ViewportLayoutController {
       if (this.clampCamera()) {
         this.notifyCameraChange();
         this.dirty = true;
-        renderCamera = snapCameraToDevicePixels(this.getCamera(), this.getDpr());
+        renderCamera = this.getRenderCamera();
       } else if (phase1SizeChanged) {
         this.notifyMetrics();
       }
@@ -412,10 +416,7 @@ export class ViewportLayoutController {
       while (this.dirty && recomputePasses < 2) {
         recomputePasses += 1;
         this.dirty = false;
-        renderCamera = snapCameraToDevicePixels(
-          this.getCamera(),
-          this.getDpr(),
-        );
+        renderCamera = this.getRenderCamera();
         layoutStart = this.now();
         computed = this.onComputeFrame(renderCamera);
         layoutMs += this.now() - layoutStart;
@@ -429,10 +430,7 @@ export class ViewportLayoutController {
         if (this.clampCamera()) {
           this.notifyCameraChange();
           this.dirty = true;
-          renderCamera = snapCameraToDevicePixels(
-            this.getCamera(),
-            this.getDpr(),
-          );
+          renderCamera = this.getRenderCamera();
         } else if (recomputeSizeChanged) {
           this.notifyMetrics();
         }
@@ -444,7 +442,7 @@ export class ViewportLayoutController {
       for (const fn of mutateBatch) fn();
 
       const paintStart = this.now();
-      renderCamera = snapCameraToDevicePixels(this.getCamera(), this.getDpr());
+      renderCamera = this.getRenderCamera();
       this.renderer.commitFrame(
         renderCamera,
         computed.packet,

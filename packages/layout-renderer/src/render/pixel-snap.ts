@@ -26,7 +26,7 @@ export function resolveContextDpr(
 
 export function snapFillPx(v: number, dpr = 1): number {
   const safeDpr = normalizeDpr(dpr);
-  return Math.round(v * safeDpr) / safeDpr;
+  return Math.floor(v * safeDpr + 0.5 + 1e-7) / safeDpr;
 }
 
 export function strokeWidthForCssPx(
@@ -70,18 +70,74 @@ export function snapRectEdges(
   };
 }
 
+export function snapGutterFrameEdges(
+  rect: Rect,
+  camera: FrameCamera,
+  zoom: number,
+  dpr: number,
+  strokeW: number,
+  gutterTop?: number,
+  gutterLeft?: number,
+): Rect {
+  const sx = (rect.x - camera.x) * zoom;
+  const sy = (rect.y - camera.y) * zoom;
+  const sw = rect.width * zoom;
+  const sh = rect.height * zoom;
+  const x0 =
+    gutterLeft !== undefined && gutterLeft > 0
+      ? snapFillPx((rect.x - gutterLeft - camera.x) * zoom, dpr) + strokeW
+      : snapFillPx(sx, dpr);
+  const y0 =
+    gutterTop !== undefined && gutterTop > 0
+      ? snapFillPx((rect.y - gutterTop - camera.y) * zoom, dpr) + strokeW
+      : snapFillPx(sy, dpr);
+  const x1 = snapFillPx(sx + sw, dpr);
+  const y1 = snapFillPx(sy + sh, dpr);
+  return {
+    x: x0,
+    y: y0,
+    width: Math.max(0, x1 - x0),
+    height: Math.max(0, y1 - y0),
+  };
+}
+
+export function quantizeZoomForDeviceGrid(
+  zoom: number,
+  dpr = 1,
+  unitRowStep = 19,
+): number {
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const safeDpr = normalizeDpr(dpr);
+  if (!Number.isFinite(unitRowStep) || unitRowStep <= 0) {
+    return safeZoom;
+  }
+  const rawDevStep = unitRowStep * safeZoom * safeDpr;
+  const snappedDevStep = Math.max(1, Math.floor(rawDevStep + 0.5));
+  if (Math.abs(rawDevStep - snappedDevStep) <= 1e-6) {
+    return safeZoom;
+  }
+  return snappedDevStep / (unitRowStep * safeDpr);
+}
+
 export function snapCameraToDevicePixels(
   camera: FrameCamera,
   dpr = 1,
+  unitRowStep?: number,
 ): FrameCamera {
   const safeDpr = normalizeDpr(dpr);
-  const zoom =
+  const baseZoom =
     camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+  const zoom =
+    unitRowStep !== undefined &&
+    Number.isFinite(unitRowStep) &&
+    unitRowStep > 0
+      ? quantizeZoomForDeviceGrid(baseZoom, safeDpr, unitRowStep)
+      : baseZoom;
   const scale = zoom * safeDpr;
   const x = Math.round(camera.x * scale) / scale;
   const y = Math.round(camera.y * scale) / scale;
-  if (x === camera.x && y === camera.y) return camera;
-  return { ...camera, x, y };
+  if (x === camera.x && y === camera.y && zoom === camera.zoom) return camera;
+  return { ...camera, x, y, zoom };
 }
 
 export function computeFontBaselineOffset(

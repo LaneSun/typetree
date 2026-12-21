@@ -151,6 +151,8 @@ export class HybridRenderer implements IRenderer {
   private physWidth = 0;
   private physHeight = 0;
   private dpr = 1;
+  private subOffsetX = 0;
+  private subOffsetY = 0;
   private lastOverflowCount = 0;
   private palette: ThemePaletteSnapshot | null = null;
   private lastPaletteFontSig = '';
@@ -250,6 +252,8 @@ export class HybridRenderer implements IRenderer {
     };
     this.physWidth = 0;
     this.physHeight = 0;
+    this.subOffsetX = 0;
+    this.subOffsetY = 0;
     this.lastPaletteFontSig = '';
 
     if (this.palette !== null) {
@@ -280,6 +284,7 @@ export class HybridRenderer implements IRenderer {
 
     const layers = this.layers;
     if (layers === null) return;
+    this.syncHostSubpixelOrigin(layers, safeDpr);
     if (
       physW === prevPhysW &&
       physH === prevPhysH &&
@@ -304,6 +309,45 @@ export class HybridRenderer implements IRenderer {
     }
   }
 
+  private syncHostSubpixelOrigin(
+    layers: HybridRendererLayers,
+    safeDpr: number,
+  ): void {
+    if (typeof layers.host.getBoundingClientRect !== 'function') return;
+    const rect = layers.host.getBoundingClientRect();
+    if (!Number.isFinite(rect.left) || !Number.isFinite(rect.top)) return;
+    const leftDev = rect.left * safeDpr;
+    const topDev = rect.top * safeDpr;
+    const nextX =
+      Math.abs(leftDev - Math.round(leftDev)) <= 1e-4
+        ? 0
+        : (Math.ceil(leftDev - 1e-6) - leftDev) / safeDpr;
+    const nextY =
+      Math.abs(topDev - Math.round(topDev)) <= 1e-4
+        ? 0
+        : (Math.ceil(topDev - 1e-6) - topDev) / safeDpr;
+    if (
+      Math.abs(nextX - this.subOffsetX) <= 1e-5 &&
+      Math.abs(nextY - this.subOffsetY) <= 1e-5
+    ) {
+      return;
+    }
+    this.subOffsetX = nextX;
+    this.subOffsetY = nextY;
+    const leftStr = nextX === 0 ? '0' : `${nextX.toFixed(4)}px`;
+    const topStr = nextY === 0 ? '0' : `${nextY.toFixed(4)}px`;
+    for (const el of [
+      layers.bgCanvas,
+      layers.domLayer,
+      layers.overlayCanvas,
+      layers.stickyCanvas,
+      layers.stickyDomLayer,
+    ]) {
+      el.style.left = leftStr;
+      el.style.top = topStr;
+    }
+  }
+
   commitFrame(
     camera: FrameCamera,
     packet: SceneIRPacket,
@@ -317,6 +361,7 @@ export class HybridRenderer implements IRenderer {
 
     this.palette = palette;
     this.syncPaletteFontVars(this.layers.host, palette);
+    this.syncHostSubpixelOrigin(this.layers, this.dpr);
 
     if (
       (Math.round(camera.viewportWidth * this.dpr) !== this.physWidth ||
@@ -756,6 +801,8 @@ export class HybridRenderer implements IRenderer {
     this.lastCommitted = null;
     this.physWidth = 0;
     this.physHeight = 0;
+    this.subOffsetX = 0;
+    this.subOffsetY = 0;
     this.lastPaletteFontSig = '';
 
     if (this.domPool !== null) {

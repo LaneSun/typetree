@@ -28,6 +28,13 @@ import {
 } from '../src/theme/palette.js';
 import { ViewportLayoutController, type ComputedFrame } from '../src/viewport/clock.js';
 import {
+  quantizeZoomForDeviceGrid,
+  snapCameraToDevicePixels,
+  snapFillPx,
+  snapGutterFrameEdges,
+  strokeWidthForCssPx,
+} from '../src/render/pixel-snap.js';
+import {
   CIRCUIT_BREAKER_THRESHOLD,
   isPainterCircuitBroken,
   paintBackgroundCanvas,
@@ -1539,6 +1546,90 @@ describe('paintBackgroundCanvas', () => {
     );
     expect(gridMove2!.args[1]).toBe(103.5);
     expect((warnCall2!.args[1] as number) + (warnCall2!.args[3] as number)).toBe(102.5);
+  });
+
+  it('maintains 100% uniform physical row heights and exact strokeDevPx horizontal/vertical gutters under fractional DPR and zoom', () => {
+    const dprs = [1.0, 1.0958904, 1.1, 1.25, 1.5, 1.75, 2.0];
+    const rowHeight = 18;
+    const unitRowStep = rowHeight + 1;
+    const colWidths = [64, 148, 111, 88, 82, 96, 79];
+
+    for (const dpr of dprs) {
+      const { lineWidth: strokeW, devPx: devStroke } = strokeWidthForCssPx(1, dpr);
+      const qz = quantizeZoomForDeviceGrid(1, dpr, unitRowStep);
+      const cam = snapCameraToDevicePixels(
+        { x: 0, y: 0, zoom: 1, viewportWidth: 1200, viewportHeight: 900 },
+        dpr,
+        unitRowStep,
+      );
+      expect(cam.zoom).toBe(qz);
+
+      const rowDevHeights = new Set<number>();
+      const rowGutterDevs = new Set<number>();
+      const originY = 21;
+      for (let r = 0; r < 60; r++) {
+        const y = originY + r * unitRowStep;
+        const rCur = snapGutterFrameEdges(
+          { x: 10, y, width: 100, height: rowHeight },
+          cam,
+          cam.zoom,
+          dpr,
+          strokeW,
+          1,
+          undefined,
+        );
+        const y0Dev = Math.round(rCur.y * dpr);
+        const y1Dev = Math.round((rCur.y + rCur.height) * dpr);
+        rowDevHeights.add(y1Dev - y0Dev);
+
+        const nextY = originY + (r + 1) * unitRowStep;
+        const rNext = snapGutterFrameEdges(
+          { x: 10, y: nextY, width: 100, height: rowHeight },
+          cam,
+          cam.zoom,
+          dpr,
+          strokeW,
+          1,
+          undefined,
+        );
+        const nextY0Dev = Math.round(rNext.y * dpr);
+        rowGutterDevs.add(nextY0Dev - y1Dev);
+        // Verify gridline covers [y1Dev, nextY0Dev) with zero black void!
+        const gridLineCenterDev = (snapFillPx((y + rowHeight - cam.y) * cam.zoom, dpr) + strokeW / 2) * dpr;
+        expect(Math.round(gridLineCenterDev - devStroke / 2)).toBe(y1Dev);
+        expect(Math.round(gridLineCenterDev + devStroke / 2)).toBe(nextY0Dev);
+      }
+      expect(rowDevHeights.size).toBe(1);
+      expect([...rowGutterDevs]).toEqual([devStroke]);
+
+      // Verify vertical column gutters have ZERO 2px black voids at any column width!
+      let cx = 10;
+      for (let c = 0; c < colWidths.length - 1; c++) {
+        const cw = colWidths[c]!;
+        const cCur = snapGutterFrameEdges(
+          { x: cx, y: originY, width: cw, height: rowHeight },
+          cam,
+          cam.zoom,
+          dpr,
+          strokeW,
+          1,
+          c > 0 ? 1 : undefined,
+        );
+        const cNext = snapGutterFrameEdges(
+          { x: cx + cw + 1, y: originY, width: colWidths[c + 1]!, height: rowHeight },
+          cam,
+          cam.zoom,
+          dpr,
+          strokeW,
+          1,
+          1,
+        );
+        const x1Dev = Math.round((cCur.x + cCur.width) * dpr);
+        const nextX0Dev = Math.round(cNext.x * dpr);
+        expect(nextX0Dev - x1Dev).toBe(devStroke);
+        cx += cw + 1;
+      }
+    }
   });
 });
 

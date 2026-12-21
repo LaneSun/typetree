@@ -325,6 +325,8 @@ export interface SceneFrameRect {
   readonly badgeAnchorY?: number;
   readonly hasWidget?: boolean;
   readonly commentPlacement?: CommentPlacement;
+  readonly gutterTop?: number;
+  readonly gutterLeft?: number;
 }
 
 export interface SceneDecor {
@@ -368,6 +370,8 @@ export interface SceneTextRun {
   readonly commentPrefix?: string;
   readonly commentSuffix?: string;
   readonly commentExpandHint?: string;
+  readonly gutterTop?: number;
+  readonly gutterLeft?: number;
 }
 
 export interface SceneWidgetSlot {
@@ -561,6 +565,9 @@ export interface OverlayRangeVisual {
   readonly nodeRects: readonly Rect[];
   readonly nodeIds: readonly NodeId[];
   readonly showBoxes: boolean;
+  readonly contiguousFill?: boolean;
+  readonly gutterTop?: number;
+  readonly gutterLeft?: number;
   readonly handles: readonly HandleGeometry[];
   readonly scalerBadge?: string; // e.g. '×6' while dragging
   readonly focused: boolean;
