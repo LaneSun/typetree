@@ -353,7 +353,8 @@ export function createHostBridge(ipcRenderer: ElectronIpcRenderer): TypeTreeHost
 }
 
 function loadElectronPreloadRuntime(): ElectronPreloadRuntime {
-  const electronRequire = createRequire(import.meta.url);
+  const electronRequire =
+    typeof require === 'function' ? require : createRequire(import.meta.url);
   const loaded: unknown = electronRequire(ELECTRON_MODULE);
   if (typeof loaded !== 'object' || loaded === null) {
     throw new Error('Failed to load the Electron preload runtime');

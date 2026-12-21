@@ -1,6 +1,7 @@
 build/
 dist/
 dist-controls/
+release/
 node_modules/
 .vite/
 *.tsbuildinfo

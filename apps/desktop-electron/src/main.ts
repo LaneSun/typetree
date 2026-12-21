@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   createLocalPluginStore,
@@ -20,6 +23,8 @@ import type {
 
 const ELECTRON_MODULE = 'electron';
 
+export const TYPETREE_APP_SCHEME = 'typetree-app' as const;
+export const TYPETREE_APP_ORIGIN = 'typetree-app://app' as const;
 export const TYPETREE_PLUGIN_SCHEME = 'typetree-plugin' as const;
 
 export const IPC_CHANNELS = {
@@ -57,6 +62,9 @@ export interface ElectronWebContents {
   send(channel: string, ...args: unknown[]): void;
   isDestroyed(): boolean;
   once(event: 'destroyed', listener: () => void): this;
+  setWindowOpenHandler?(
+    handler: (details: { readonly url: string }) => { readonly action: 'allow' | 'deny' },
+  ): void;
 }
 
 export interface ElectronIpcMainInvokeEvent {
@@ -77,7 +85,13 @@ export interface ElectronProtocolRequest {
   readonly url: string;
 }
 
+export interface ElectronPrivilegedScheme {
+  readonly scheme: string;
+  readonly privileges: Readonly<Record<string, boolean>>;
+}
+
 export interface ElectronProtocol {
+  registerSchemesAsPrivileged?(schemes: readonly ElectronPrivilegedScheme[]): void;
   handle(
     scheme: string,
     handler: (request: ElectronProtocolRequest) => Response | Promise<Response>,
@@ -137,10 +151,13 @@ export interface ElectronBrowserWindowOptions {
   readonly minWidth: number;
   readonly minHeight: number;
   readonly backgroundColor: string;
+  readonly icon?: string;
+  readonly autoHideMenuBar?: boolean;
   readonly webPreferences: ElectronWebPreferences;
 }
 
 export interface ElectronBrowserWindow {
+  readonly webContents?: ElectronWebContents;
   loadURL(url: string): Promise<void>;
   loadFile(filePath: string): Promise<void>;
   minimize(): void;
@@ -150,6 +167,7 @@ export interface ElectronBrowserWindow {
   close(): void;
   setTitle(title: string): void;
   setDocumentEdited(edited: boolean): void;
+  setMenuBarVisibility?(visible: boolean): void;
 }
 
 export interface ElectronBrowserWindowConstructor {
@@ -166,6 +184,7 @@ export interface ElectronApp {
   ): this;
   quit(): void;
   getPath?(name: string): string;
+  setName?(name: string): void;
 }
 
 export interface ElectronMainRuntime {
@@ -397,6 +416,92 @@ function protocolErrorResponse(status: number, message: string): Response {
       'cache-control': 'no-store',
     },
   });
+}
+
+function appAssetContentType(relativePath: string): string {
+  const lower = relativePath.toLowerCase();
+  if (lower.endsWith('.html')) return 'text/html; charset=utf-8';
+  if (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) {
+    return 'application/javascript; charset=utf-8';
+  }
+  if (lower.endsWith('.css')) return 'text/css; charset=utf-8';
+  if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
+  if (lower.endsWith('.woff2')) return 'font/woff2';
+  if (lower.endsWith('.woff')) return 'font/woff';
+  if (lower.endsWith('.ttf')) return 'font/ttf';
+  if (lower.endsWith('.svg')) return 'image/svg+xml';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.ico')) return 'image/x-icon';
+  if (lower.endsWith('.wasm')) return 'application/wasm';
+  return 'application/octet-stream';
+}
+
+export function resolveWebDistDirectory(): string {
+  const packagedWeb = join(MODULE_DIRECTORY, 'web');
+  if (existsSync(join(packagedWeb, 'index.html'))) {
+    return packagedWeb;
+  }
+  return join(MODULE_DIRECTORY, '../../web/dist');
+}
+
+export function resolvePreloadPath(): string {
+  const bundledCjs = join(MODULE_DIRECTORY, 'preload.cjs');
+  if (existsSync(bundledCjs)) {
+    return bundledCjs;
+  }
+  return join(MODULE_DIRECTORY, 'preload.js');
+}
+
+export function registerAppProtocol(
+  protocol: ElectronProtocol,
+  webDistDir: string,
+): Disposer {
+  const rootDir = resolve(webDistDir);
+  protocol.handle(TYPETREE_APP_SCHEME, async (request) => {
+    let pathname = '/index.html';
+    try {
+      const parsed = new URL(request.url);
+      pathname = decodeURIComponent(parsed.pathname || '/index.html');
+    } catch {
+      return protocolErrorResponse(400, 'Bad Request');
+    }
+    if (pathname === '/' || pathname.length === 0) {
+      pathname = '/index.html';
+    }
+    const relPath = pathname.replace(/^\/+/, '');
+    const targetPath = resolve(rootDir, relPath);
+    const relFromRoot = relative(rootDir, targetPath);
+    if (
+      relFromRoot.startsWith('..') ||
+      relFromRoot === '' ||
+      relFromRoot.includes('\0')
+    ) {
+      return protocolErrorResponse(403, 'Forbidden');
+    }
+    try {
+      const bytes = await readFile(targetPath);
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          'content-type': appAssetContentType(relPath),
+          'cache-control': 'no-cache',
+        },
+      });
+    } catch (error) {
+      const code = getProtocolErrorCode(error);
+      if (code === 'ENOENT' || code === 'EISDIR') {
+        return protocolErrorResponse(404, 'Not Found');
+      }
+      return protocolErrorResponse(500, 'Internal Server Error');
+    }
+  });
+
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    protocol.unhandle?.(TYPETREE_APP_SCHEME);
+  };
 }
 
 export function registerPluginProtocol(
@@ -674,20 +779,39 @@ export function registerHostIpcHandlers(
 export async function createMainWindow(
   electron: ElectronMainRuntime,
   devUrl?: string,
+  options?: { readonly useAppProtocol?: boolean },
 ): Promise<ElectronBrowserWindow> {
+  const iconPath = join(MODULE_DIRECTORY, 'icon.png');
   const window = new electron.BrowserWindow({
-    width: 1280,
-    height: 820,
+    width: 1360,
+    height: 860,
     minWidth: 720,
     minHeight: 480,
     backgroundColor: '#141519',
-    webPreferences: createElectronWebPreferences(join(MODULE_DIRECTORY, 'preload.js')),
+    autoHideMenuBar: true,
+    ...(existsSync(iconPath) ? { icon: iconPath } : {}),
+    webPreferences: createElectronWebPreferences(resolvePreloadPath()),
+  });
+
+  window.setMenuBarVisibility?.(false);
+  window.webContents?.setWindowOpenHandler?.(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        void electron.shell.openExternal(url);
+      }
+    } catch {
+      // Ignore malformed external URLs.
+    }
+    return { action: 'deny' };
   });
 
   if (devUrl !== undefined && devUrl.length > 0) {
     await window.loadURL(devUrl);
+  } else if (options?.useAppProtocol === true) {
+    await window.loadURL(`${TYPETREE_APP_ORIGIN}/index.html`);
   } else {
-    await window.loadFile(join(MODULE_DIRECTORY, '../../web/dist/index.html'));
+    await window.loadFile(join(resolveWebDistDirectory(), 'index.html'));
   }
 
   return window;
@@ -705,21 +829,61 @@ function resolveElectronRuntime(imported: unknown): ElectronMainRuntime {
 }
 
 async function loadElectronRuntime(): Promise<ElectronMainRuntime> {
-  const imported: unknown = await import(ELECTRON_MODULE);
-  return resolveElectronRuntime(imported);
+  try {
+    const req = createRequire(import.meta.url);
+    return resolveElectronRuntime(req(ELECTRON_MODULE));
+  } catch {
+    const imported: unknown = await import(ELECTRON_MODULE);
+    return resolveElectronRuntime(imported);
+  }
 }
 
 export async function bootDesktopApp(): Promise<void> {
-  const electron = await loadElectronRuntime();
+  let electron: ElectronMainRuntime;
+  try {
+    const req = createRequire(import.meta.url);
+    electron = resolveElectronRuntime(req(ELECTRON_MODULE));
+  } catch {
+    electron = await loadElectronRuntime();
+  }
+
+  electron.app.setName?.('TypeTree');
+  electron.protocol?.registerSchemesAsPrivileged?.([
+    {
+      scheme: TYPETREE_APP_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
+        stream: true,
+      },
+    },
+    {
+      scheme: TYPETREE_PLUGIN_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
+      },
+    },
+  ]);
+
   await electron.app.whenReady();
 
   const devUrl = process.env.TYPETREE_DEV_URL;
+  const disposeAppProtocol =
+    devUrl === undefined && electron.protocol !== undefined
+      ? registerAppProtocol(electron.protocol, resolveWebDistDirectory())
+      : undefined;
+  const useAppProtocol = disposeAppProtocol !== undefined;
   const disposeIpc = registerHostIpcHandlers(electron);
-  await createMainWindow(electron, devUrl);
+  await createMainWindow(electron, devUrl, { useAppProtocol });
 
   electron.app.on('activate', () => {
     if (electron.BrowserWindow.getAllWindows().length === 0) {
-      void createMainWindow(electron, devUrl);
+      void createMainWindow(electron, devUrl, { useAppProtocol });
     }
   });
 
@@ -731,6 +895,7 @@ export async function bootDesktopApp(): Promise<void> {
 
   electron.app.on('before-quit', () => {
     disposeIpc();
+    disposeAppProtocol?.();
   });
 }
 
