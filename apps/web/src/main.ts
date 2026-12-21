@@ -11,7 +11,7 @@ import { loadWorkbenchSettings } from './workspace/settings.js';
 import JsonWorkbenchApp from './JsonWorkbenchApp.svelte';
 
 installTypeTreeRuntimeBridge({
-  version: '2.0.0-alpha.0',
+  version: '2.0.0-alpha.1',
   kernel,
   core,
   pluginSdk,

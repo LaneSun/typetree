@@ -27,7 +27,7 @@ const desktopPkg = JSON.parse(
 
 const APP_NAME = 'TypeTree';
 const EXEC_NAME = 'typetree';
-const VERSION = String(desktopPkg.version || '2.0.0-alpha.0');
+const VERSION = String(desktopPkg.version || '2.0.0-alpha.1');
 const ARCH = 'x86_64';
 
 const releaseDir = join(repoRoot, 'release');

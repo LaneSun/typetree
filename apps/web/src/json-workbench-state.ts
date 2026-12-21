@@ -4664,7 +4664,7 @@ export function createJsonWorkbenchState(
         brand.append(logoImg, title);
 
         const version = doc.createElement('span');
-        version.textContent = 'v2.0';
+        version.textContent = 'v2.0.0-alpha.1';
         version.style.fontFamily = 'var(--tt-font-mono, monospace)';
         version.style.fontSize = '11px';
         version.style.color = 'var(--tt-fg-muted, #94a3b8)';

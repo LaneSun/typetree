@@ -1,6 +1,9 @@
 {
   "name": "typetree-monorepo",
-  "version": "2.0.0-alpha.0",
+  "version": "2.0.0-alpha.1",
+  "description": "High-density structural JSON, JSONC, and CSV data workbench",
+  "homepage": "https://anlbrain.com/",
+  "author": "Lane Sun <lanesun@anlbrain.com> (https://lanesun.neocities.org/)",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.9.0",
@@ -8,11 +11,16 @@
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
     "build": "pnpm -r run build",
-    "package:appimage": "node scripts/build-appimage.mjs"
+    "package:prepare": "node scripts/prepare-desktop-app.mjs",
+    "package:appimage": "node scripts/build-appimage.mjs",
+    "package:linux": "pnpm package:prepare && electron-builder --linux --config electron-builder.config.mjs --publish never",
+    "package:win": "pnpm package:prepare && electron-builder --win --config electron-builder.config.mjs --publish never"
   },
   "devDependencies": {
     "@types/node": "^22.13.0",
     "alien-signals": "^2.0.7",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
     "typescript": "~5.8.2",
     "vitest": "^3.0.8"
   }
