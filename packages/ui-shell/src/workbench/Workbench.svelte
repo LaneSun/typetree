@@ -764,6 +764,7 @@
 
   .tt-workbench--frameless {
     border: var(--tt-window-border-size, 3px) solid var(--tt-window-border);
+    overflow: visible;
   }
 
   .tt-workbench--frameless.tt-workbench--unfocused {

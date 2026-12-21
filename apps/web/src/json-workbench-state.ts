@@ -1,4 +1,5 @@
 import { Context, type Disposer } from '@typetree/kernel';
+import { appLogoUrl } from './assets/app-logo.js';
 import {
   DocStore,
   FLAG_HAS_ERROR,
@@ -4635,22 +4636,39 @@ export function createJsonWorkbenchState(
 
         const heading = doc.createElement('div');
         heading.style.display = 'flex';
-        heading.style.alignItems = 'baseline';
+        heading.style.alignItems = 'center';
         heading.style.justifyContent = 'space-between';
+        heading.style.gap = '10px';
         heading.style.paddingBottom = '8px';
         heading.style.borderBottom = '1px solid var(--tt-border-subtle, #272e3a)';
+
+        const brand = doc.createElement('div');
+        brand.style.display = 'flex';
+        brand.style.alignItems = 'center';
+        brand.style.gap = '8px';
+
+        const logoImg = doc.createElement('img');
+        logoImg.src = appLogoUrl;
+        logoImg.alt = 'TypeTree';
+        logoImg.draggable = false;
+        logoImg.style.width = '28px';
+        logoImg.style.height = '28px';
+        logoImg.style.objectFit = 'contain';
+        logoImg.style.display = 'block';
+        logoImg.style.flexShrink = '0';
 
         const title = doc.createElement('strong');
         title.textContent = 'TypeTree';
         title.style.fontSize = '15px';
         title.style.letterSpacing = '0.01em';
+        brand.append(logoImg, title);
 
         const version = doc.createElement('span');
         version.textContent = 'v2.0';
         version.style.fontFamily = 'var(--tt-font-mono, monospace)';
         version.style.fontSize = '11px';
         version.style.color = 'var(--tt-fg-muted, #94a3b8)';
-        heading.append(title, version);
+        heading.append(brand, version);
 
         const desc = doc.createElement('p');
         desc.style.margin = '0';

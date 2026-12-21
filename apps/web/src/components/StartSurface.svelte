@@ -2,6 +2,7 @@
   import type { IconName } from '@typetree/ui-shell';
   import { renderIconSvg } from '@typetree/ui-shell';
   import type { RecentFileEntry } from '../workspace/index.js';
+  import { appLogoUrl } from '../assets/app-logo.js';
 
   interface Props {
     recentFiles: readonly RecentFileEntry[];
@@ -52,9 +53,12 @@
 <div class="tt-ss-root tt-scrollbar">
   <div class="tt-ss-column">
     <header class="tt-ss-header">
-      <span class="tt-ss-glyph" aria-hidden="true">
-        {@html icon('blocks', 16)}
-      </span>
+      <img
+        class="tt-ss-logo"
+        src={appLogoUrl}
+        alt="TypeTree"
+        draggable="false"
+      />
       <div class="tt-ss-heading">
         <h1 class="tt-ss-title">TypeTree</h1>
         <p class="tt-ss-subtitle">
@@ -213,20 +217,14 @@
     min-width: 0;
   }
 
-  .tt-ss-glyph {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex: 0 0 auto;
-    width: 24px;
-    height: 24px;
-    color: var(--tt-cursor-accent);
-  }
-
-  .tt-ss-glyph :global(svg) {
+  .tt-ss-logo {
     display: block;
-    width: 16px;
-    height: 16px;
+    flex: 0 0 36px;
+    width: 36px;
+    height: 36px;
+    object-fit: contain;
+    user-select: none;
+    pointer-events: none;
   }
 
   .tt-ss-heading {

@@ -1435,7 +1435,13 @@ export async function createMainWindow(
     readonly windowState?: DesktopWindowState;
   },
 ): Promise<ElectronBrowserWindow> {
-  const iconPath = join(MODULE_DIRECTORY, 'icon.png');
+  const packagedIconPath = join(MODULE_DIRECTORY, 'icon.png');
+  const repoIconPath = join(MODULE_DIRECTORY, '../../../res/icons/512x512.png');
+  const iconPath = existsSync(packagedIconPath)
+    ? packagedIconPath
+    : existsSync(repoIconPath)
+      ? repoIconPath
+      : undefined;
   const windowState =
     options?.windowState ?? sanitizeWindowState(undefined, []);
   const position =
@@ -1451,7 +1457,7 @@ export async function createMainWindow(
     frame: false,
     autoHideMenuBar: true,
     ...position,
-    ...(existsSync(iconPath) ? { icon: iconPath } : {}),
+    ...(iconPath !== undefined ? { icon: iconPath } : {}),
     webPreferences: createElectronWebPreferences(resolvePreloadPath()),
   });
 

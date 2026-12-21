@@ -132,7 +132,7 @@
 </script>
 
 <header
-  class={`tt-header${framelessWindow ? ' tt-header--frameless' : ''}${framelessWindow && !windowFocused ? ' tt-header--unfocused' : ''}`}
+  class={`tt-header${framelessWindow ? ' tt-header--frameless' : ''}${framelessWindow && windowMaximized ? ' tt-header--maximized' : ''}${framelessWindow && !windowFocused ? ' tt-header--unfocused' : ''}`}
 >
   <div class="tt-hdr-left">
     {#if menubar}
@@ -456,9 +456,15 @@
   }
 
   .tt-header--frameless {
+    --tt-win-bleed: var(--tt-window-border-size, 3px);
     padding: 0 0 0 4px;
+    overflow: visible;
     user-select: none;
     -webkit-app-region: drag;
+  }
+
+  .tt-header--frameless.tt-header--maximized {
+    --tt-win-bleed: 0px;
   }
 
   .tt-header--frameless :global(button),
@@ -475,13 +481,15 @@
 
   .tt-win-controls {
     position: relative;
-    z-index: 1;
+    z-index: 2;
     display: flex;
     align-items: stretch;
     align-self: flex-start;
     flex: 0 0 auto;
-    height: calc(100% + 1px);
+    margin-top: calc(0px - var(--tt-win-bleed, 3px));
+    margin-right: calc(0px - var(--tt-win-bleed, 3px));
     margin-bottom: -1px;
+    height: calc(100% + var(--tt-win-bleed, 3px) + 1px);
     padding: 0;
     background: var(--tt-window-border);
     border-radius: var(--tt-radius, 0px);

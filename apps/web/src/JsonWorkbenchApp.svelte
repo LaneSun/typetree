@@ -43,6 +43,7 @@
     type TableExportFormat,
   } from './components/index.js';
   import { attachWindowFileDrop } from './workspace/index.js';
+  import { appLogoUrl } from './assets/app-logo.js';
   import {
     createJsonWorkbenchState,
     type WorkbenchViewMode,
@@ -901,9 +902,13 @@
   >
     {#snippet menubar()}
       <span class="tt-brand-mark" title="TypeTree">
-        <span class="tt-brand-glyph" aria-hidden="true">
-          {@html renderIconSvg('blocks', 12)}
-        </span>
+        <img
+          class="tt-brand-logo"
+          src={appLogoUrl}
+          alt=""
+          aria-hidden="true"
+          draggable="false"
+        />
         <span class="tt-brand-name">TypeTree</span>
       </span>
       <MenuBar
@@ -1235,7 +1240,7 @@
   .tt-brand-mark {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
+    gap: 5px;
     flex: 0 0 auto;
     height: 20px;
     padding: 0 4px;
@@ -1249,20 +1254,14 @@
     user-select: none;
   }
 
-  .tt-brand-glyph {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex: 0 0 12px;
-    width: 12px;
-    height: 12px;
-    color: var(--tt-cursor-accent);
-  }
-
-  .tt-brand-glyph :global(svg) {
+  .tt-brand-logo {
     display: block;
-    width: 12px;
-    height: 12px;
+    flex: 0 0 18px;
+    width: 18px;
+    height: 18px;
+    object-fit: contain;
+    user-select: none;
+    pointer-events: none;
   }
 
   .tt-brand-name {

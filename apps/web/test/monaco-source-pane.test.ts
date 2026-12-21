@@ -173,4 +173,23 @@ describe('Circular indicator dots & Monaco sharp-corner harmonization', () => {
     expect(viewport).toContain('tt-json-raw-unsynced-dot');
     expect(viewport).toContain('var(--tt-radius-dot, 9999px)');
   });
+
+  it('uses the real TypeTree logo asset across brand header, start surface, about modal, and favicon', () => {
+    const appSvelte = readFileSync(join(WEB_SRC, 'JsonWorkbenchApp.svelte'), 'utf8');
+    expect(appSvelte).toContain('appLogoUrl');
+    expect(appSvelte).toContain('tt-brand-logo');
+    expect(appSvelte).not.toContain('tt-brand-glyph');
+
+    const startSurface = readFileSync(
+      join(WEB_SRC, 'components/StartSurface.svelte'),
+      'utf8',
+    );
+    expect(startSurface).toContain('appLogoUrl');
+    expect(startSurface).toContain('tt-ss-logo');
+    expect(startSurface).not.toContain('tt-ss-glyph');
+
+    const indexHtml = readFileSync(join(WEB_SRC, '../index.html'), 'utf8');
+    expect(indexHtml).toContain('rel="icon"');
+    expect(indexHtml).toContain('/icon.svg');
+  });
 });

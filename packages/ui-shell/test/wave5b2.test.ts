@@ -507,9 +507,14 @@ describe('Wave 5B-2 Svelte surface regressions', () => {
     expect(workbenchSource).toContain('tt-workbench--frameless');
     expect(workbenchSource).toContain('tt-workbench--maximized');
     expect(workbenchSource).toContain('var(--tt-window-border-size, 3px) solid var(--tt-window-border)');
+    expect(workbenchSource).toContain('overflow: visible;');
 
     const headerSource = readComponent('workbench/Header.svelte');
     expect(headerSource).toContain('tt-header--frameless');
+    expect(headerSource).toContain('tt-header--maximized');
+    expect(headerSource).toContain('--tt-win-bleed');
+    expect(headerSource).toContain('margin-top: calc(0px - var(--tt-win-bleed, 3px))');
+    expect(headerSource).toContain('margin-right: calc(0px - var(--tt-win-bleed, 3px))');
     expect(headerSource).toContain('-webkit-app-region: drag');
     expect(headerSource).toContain('-webkit-app-region: no-drag');
     expect(headerSource).toContain('tt-win-controls');
