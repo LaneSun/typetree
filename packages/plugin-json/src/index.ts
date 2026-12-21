@@ -25,7 +25,6 @@ import {
   type JsonCommandDeps,
 } from './editing/index.js';
 import {
-  BUILTIN_SCHEMA_CATALOG,
   SchemaRegistryCache,
   createJsonSchemaProvider,
 } from './schema/index.js';
@@ -68,9 +67,7 @@ export function createJsonPluginExtension(
       }
 
       // 3. Schema Provider (Draft-07 / 2020-12)
-      const getSchema =
-        options.getActiveSchema ??
-        (() => BUILTIN_SCHEMA_CATALOG[0]?.schema ?? null);
+      const getSchema = options.getActiveSchema ?? (() => null);
       const schemaProvider = createJsonSchemaProvider(getSchema);
       api.registerSchema(schemaProvider);
       api.provideService(SchemaServiceKey, schemaProvider);

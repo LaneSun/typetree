@@ -11,10 +11,13 @@
   interface Props {
     request: ContextMenuRequest | null;
     focusStack: FocusStack;
+    locale?: string;
     onClose?: () => void;
   }
 
-  let { request, focusStack, onClose }: Props = $props();
+  let { request, focusStack, locale, onClose }: Props = $props();
+
+  const isZh = $derived(locale !== undefined && locale.toLowerCase().startsWith('zh'));
 
   let handledRequest: ContextMenuRequest | null = null;
 
@@ -64,8 +67,8 @@
     {entries}
     {anchor}
     {placement}
-    ariaLabel="Context menu"
-    context={request.context}
+    ariaLabel={isZh ? '上下文菜单' : 'Context menu'}
+    context={request?.context}
     {focusStack}
     depth={0}
     minWidth={168}

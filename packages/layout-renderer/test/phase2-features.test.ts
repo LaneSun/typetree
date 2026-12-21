@@ -270,6 +270,8 @@ interface RecCall {
   readonly lineWidth: number;
   readonly globalAlpha: number;
   readonly shadowBlur: number;
+  readonly lineCap: string;
+  readonly lineJoin: string;
   readonly text?: string;
   readonly path?: readonly RecPathCommand[];
 }
@@ -283,6 +285,8 @@ class RecordingContext {
   fillStyle: unknown = '';
   strokeStyle: unknown = '';
   lineWidth = 1;
+  lineCap = 'butt';
+  lineJoin = 'miter';
   globalAlpha = 1;
   font = '';
   textAlign: string = 'left';
@@ -308,6 +312,8 @@ class RecordingContext {
       lineWidth: this.lineWidth,
       globalAlpha: this.globalAlpha,
       shadowBlur: this.shadowBlur,
+      lineCap: this.lineCap,
+      lineJoin: this.lineJoin,
       ...(text !== undefined ? { text } : {}),
       ...(path !== undefined ? { path } : {}),
     });
@@ -374,6 +380,10 @@ class RecordingContext {
 
   fillRect(x: number, y: number, width: number, height: number): void {
     this.push('fillRect', [x, y, width, height]);
+  }
+
+  strokeRect(x: number, y: number, width: number, height: number): void {
+    this.push('strokeRect', [x, y, width, height]);
   }
 
   clearRect(x: number, y: number, width: number, height: number): void {
@@ -1340,10 +1350,12 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       y: 8,
       width: Math.max(
         28,
-        measurer.measure(expectedSummary, true).width + 20 + CELL_PAD_X,
+        measurer.measure(expectedSummary, true).width + 18 + CELL_PAD_X,
       ),
       height: 18,
     });
+    // 18 (DECOR_FOLD_GUTTER 14 + CELL_PAD_X 4) + 100.8 (summary) + 4 (CELL_PAD_X) = 122.8.
+    expect(summaryBox.rect.width).toBeCloseTo(122.8, 10);
     expect(summaryExtras.foldRect).toEqual({
       x: 8,
       y: 8,
@@ -1401,7 +1413,7 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       width: DECOR_FOLD_GUTTER,
       height: DEFAULT_LINE_HEIGHT,
     });
-    expect(DECOR_FOLD_GUTTER).toBe(16);
+    expect(DECOR_FOLD_GUTTER).toBe(14);
 
     const box0 = must(arena.getBox(c0), 'child0');
     const box1 = must(arena.getBox(c1), 'child1');
@@ -1756,7 +1768,9 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       expect(
         strokes.every((call) => Math.abs(call.globalAlpha - 0.85) < 1e-9),
       ).toBe(true);
-      expect(strokes.every((call) => call.lineWidth === 1.25)).toBe(true);
+      expect(strokes.every((call) => call.lineWidth === 1)).toBe(true);
+      expect(strokes.every((call) => call.lineCap === 'square')).toBe(true);
+      expect(strokes.every((call) => call.lineJoin === 'miter')).toBe(true);
       for (const stroke of strokes) {
         expect(stroke.path?.map((cmd) => cmd.op)).toEqual([
           'moveTo',
@@ -1804,34 +1818,51 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
         checkedReader,
       );
       expect(checked.calls.every((call) => call.shadowBlur === 0)).toBe(true);
-      // Vector checkmark stroke (no blunt inner fillRect).
+      // Borderless container fill (blue inline bg), no isTrue container stroke.
+      const checkedContainerFill = checked.calls.find(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === blueColors.bg &&
+          call.args[0] === 10 &&
+          call.args[1] === 10,
+      );
+      expect(checkedContainerFill?.args).toEqual([10, 10, 80, 20]);
       expect(
-        checked.calls.some(
-          (call) =>
-            call.op === 'fillRect' && call.fillStyle === blueColors.fg,
-        ),
+        checked.calls.some((call) => call.op === 'strokeRect'),
       ).toBe(false);
+      // True checkbox: solid 8x8 colors.fg fill at bx = sx + 4 = 14, by = 15.
+      const checkedBox = checked.calls.find(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === blueColors.fg &&
+          call.args[0] === 14 &&
+          call.args[1] === 15,
+      );
+      expect(checkedBox?.args).toEqual([14, 15, 8, 8]);
+      // Crisp 1px palette.bg checkmark with square caps/miter joins.
       const checkStroke = checked.calls.find(
         (call) =>
-          call.op === 'stroke' && call.strokeStyle === blueColors.fg,
+          call.op === 'stroke' && call.strokeStyle === darkPalette.bg,
       );
       expect(checkStroke).toBeDefined();
-      expect(checkStroke?.lineWidth).toBe(1.25);
+      expect(checkStroke?.lineWidth).toBe(1);
+      expect(checkStroke?.lineCap).toBe('square');
+      expect(checkStroke?.lineJoin).toBe('miter');
       expect(checkStroke?.path?.map((cmd) => cmd.op)).toEqual([
         'moveTo',
         'lineTo',
         'lineTo',
       ]);
       expect(checkStroke?.path?.map((cmd) => cmd.args)).toEqual([
-        [15, 20],
-        [17, 22],
-        [20, 18],
+        [16, 19],
+        [17, 21],
+        [20, 17],
       ]);
+      // Radius is 0: no curved path primitive fills remain.
+      expect(checked.calls.some((call) => call.op === 'fill')).toBe(false);
       expect(
-        checked.calls.some(
-          (call) => call.op === 'fill' && call.fillStyle === blueColors.fill,
-        ),
-      ).toBe(true);
+        checked.calls.some((call) => call.op === 'quadraticCurveTo'),
+      ).toBe(false);
 
       const uncheckedReader = {
         exists: () => true,
@@ -1846,23 +1877,41 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
         undefined,
         uncheckedReader,
       );
+      expect(unchecked.calls.every((call) => call.shadowBlur === 0)).toBe(true);
+      const uncheckedContainerFill = unchecked.calls.find(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === blueColors.bg &&
+          call.args[0] === 10 &&
+          call.args[1] === 10,
+      );
+      expect(uncheckedContainerFill?.args).toEqual([10, 10, 80, 20]);
+      // False checkbox: opaque palette.bg 8x8 fill + colors.stroke 1px frame.
+      const uncheckedBox = unchecked.calls.find(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === darkPalette.bg &&
+          call.args[0] === 14 &&
+          call.args[1] === 15,
+      );
+      expect(uncheckedBox?.args).toEqual([14, 15, 8, 8]);
+      const uncheckedStrokes = unchecked.calls.filter(
+        (call) =>
+          call.op === 'strokeRect' && call.strokeStyle === blueColors.stroke,
+      );
+      expect(uncheckedStrokes).toHaveLength(1);
+      expect(uncheckedStrokes[0]?.args).toEqual([14.5, 15.5, 7, 7]);
+      expect(uncheckedStrokes[0]?.lineWidth).toBe(1);
+      // No container outline and no fg checkmark fill/stroke for false.
+      expect(
+        unchecked.calls.some((call) => call.op === 'stroke'),
+      ).toBe(false);
       expect(
         unchecked.calls.some(
           (call) =>
             call.op === 'fillRect' && call.fillStyle === blueColors.fg,
         ),
       ).toBe(false);
-      expect(
-        unchecked.calls.some(
-          (call) =>
-            call.op === 'stroke' && call.strokeStyle === blueColors.fg,
-        ),
-      ).toBe(false);
-      expect(
-        unchecked.calls.some(
-          (call) => call.op === 'fill' && call.fillStyle === blueColors.fill,
-        ),
-      ).toBe(true);
 
       const empty = new RecordingContext();
       expect(() =>
@@ -1878,12 +1927,26 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       expect(empty.calls.every((call) => call.shadowBlur === 0)).toBe(true);
       expect(
         empty.calls.some(
-          (call) => call.op === 'fill' && call.fillStyle === blueColors.fill,
+          (call) =>
+            call.op === 'fillRect' && call.fillStyle === blueColors.bg,
+        ),
+      ).toBe(true);
+      expect(
+        empty.calls.some(
+          (call) =>
+            call.op === 'fillRect' && call.fillStyle === darkPalette.bg,
+        ),
+      ).toBe(true);
+      expect(
+        empty.calls.some(
+          (call) =>
+            call.op === 'strokeRect' &&
+            call.strokeStyle === blueColors.stroke,
         ),
       ).toBe(true);
     }
 
-    // Blue fill pill outline with half-pixel snapped rounded-rect strokes.
+    // Blue fill pill outline with sharp snapped strokeRect (radius = 0).
     {
       const rec = new RecordingContext();
       const packet = createPacket({
@@ -1899,27 +1962,30 @@ describe('Phase 2 Wave A — node folding & boolean pill', () => {
       paintBackgroundCanvas(asCanvasContext(rec), camera, packet, darkPalette);
       expect(rec.calls.every((call) => call.shadowBlur === 0)).toBe(true);
       const blueColors = darkPalette.resolveHue('blue');
-      const strokes = rec.calls.filter((call) => call.op === 'stroke');
+      const fill = rec.calls.find(
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === blueColors.bg &&
+          call.args[0] === 10 &&
+          call.args[1] === 10,
+      );
+      expect(fill?.args).toEqual([10, 10, 80, 20]);
+      const strokes = rec.calls.filter((call) => call.op === 'strokeRect');
       expect(strokes).toHaveLength(1);
       const stroke = must(strokes[0], 'blue fill pill stroke');
       expect(stroke.strokeStyle).toBe(blueColors.stroke);
       expect(stroke.lineWidth).toBe(1);
-      expect(stroke.path?.length ?? 0).toBeGreaterThan(0);
-      for (const cmd of stroke.path ?? []) {
-        if (
-          cmd.op === 'moveTo' ||
-          cmd.op === 'lineTo' ||
-          cmd.op === 'arcTo' ||
-          cmd.op === 'quadraticCurveTo' ||
-          cmd.op === 'rect'
-        ) {
-          const coords =
-            cmd.op === 'arcTo' ? cmd.args.slice(0, 4) : cmd.args;
-          for (const value of coords) {
-            expect(isHalfPixel(value)).toBe(true);
-          }
-        }
-      }
+      expect(stroke.args).toEqual([10.5, 10.5, 79, 19]);
+      expect(isHalfPixel(stroke.args[0] as number)).toBe(true);
+      expect(isHalfPixel(stroke.args[1] as number)).toBe(true);
+      expect(
+        rec.calls.some(
+          (call) =>
+            call.op === 'quadraticCurveTo' ||
+            call.op === 'arcTo' ||
+            call.op === 'stroke',
+        ),
+      ).toBe(false);
     }
   });
 });
@@ -2371,6 +2437,7 @@ describe('Phase 2 Wave A — table column resize & footer summary row', () => {
       hoveredHandle: null,
       activeHandle: null,
       colResizeGuide: expectedGuide120,
+      hoveredFoldNodeId: null,
     });
 
     harness.host.dispatch(
@@ -3007,16 +3074,18 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
     expect(overlay.lastVerticalMetrics.visible).toBe(false);
     expect(overlay.lastHorizontalMetrics.visible).toBe(false);
 
-    // Flat styling: 8px track, 4px thumb with 2px centered offset, zero box shadow.
+    // Flat styling: default 10px track, 5px thumb with 2px centered offset, zero box shadow.
     for (const el of [vTrack, hTrack, vThumb, hThumb]) {
       expect(el.style.boxShadow).toBe('none');
       expect(el.style.touchAction).toBe('none');
       expect(el.style.userSelect).toBe('none');
+      expect(el.style.borderRadius).toBeUndefined();
+      expect(el.getAttribute('data-tt-scrollbar')).toBe('true');
     }
-    expect(vTrack.style.width).toBe('8px');
-    expect(hTrack.style.height).toBe('8px');
-    expect(vThumb.style.width).toBe('4px');
-    expect(hThumb.style.height).toBe('4px');
+    expect(vTrack.style.width).toBe('10px');
+    expect(hTrack.style.height).toBe('10px');
+    expect(vThumb.style.width).toBe('5px');
+    expect(hThumb.style.height).toBe('5px');
     expect(vThumb.style.left).toBe('2px');
     expect(hThumb.style.top).toBe('2px');
     expect(vThumb.style.willChange).toBeUndefined();
@@ -3044,10 +3113,11 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
     expect(overlay.lastHorizontalMetrics.visible).toBe(true);
     expect(vTrack.style.display).toBe('block');
     expect(hTrack.style.display).toBe('block');
-    expect(vTrack.style.bottom).toBe('8px');
-    expect(hTrack.style.right).toBe('8px');
-    expect(vThumb.style.height).toBe('146px');
-    expect(hThumb.style.width).toBe('196px');
+    expect(vTrack.style.bottom).toBe('10px');
+    expect(hTrack.style.right).toBe('10px');
+    // trackLen = height - 10 = 290 -> thumbLen 145; width - 10 = 390 -> 195.
+    expect(vThumb.style.height).toBe('145px');
+    expect(hThumb.style.width).toBe('195px');
 
     // Thumb drag: stopPropagation + setPointerCapture + clock.scrollTo.
     const dragDown = makePointerEvent(0, 50, { pointerId: 7 });
@@ -3060,7 +3130,8 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
     const dragMove = makePointerEvent(0, 50 + 73, { pointerId: 7 });
     vThumb.dispatch('pointermove', dragMove);
     expect(dragMove.stopPropagation).toHaveBeenCalled();
-    expect(controller.getCamera().y).toBe(150);
+    // travel = 290 - 145 = 145.
+    expect(controller.getCamera().y).toBeCloseTo((73 / 145) * 300, 10);
     expect(vThumb.style.transform).toBe('translate3d(0, 73px, 0)');
 
     const dragUp = makePointerEvent(0, 50 + 73, { pointerId: 7 });
@@ -3078,7 +3149,8 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
     const hMove = makePointerEvent(50 + 98, 0, { pointerId: 9 });
     hThumb.dispatch('pointermove', hMove);
     expect(hMove.stopPropagation).toHaveBeenCalled();
-    expect(controller.getCamera().x).toBe(200);
+    // travel = 390 - 195 = 195.
+    expect(controller.getCamera().x).toBeCloseTo((98 / 195) * 400, 10);
     const hUp = makePointerEvent(50 + 98, 0, { pointerId: 9 });
     hThumb.dispatch('pointerup', hUp);
     expect(hUp.stopPropagation).toHaveBeenCalled();
@@ -3086,7 +3158,7 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
 
     // Track click below thumb pages by +0.85 * viewHeight; above pages back.
     controller.scrollTo(0, 0);
-    vTrack.rect = { x: 392, y: 0, width: 8, height: 292 };
+    vTrack.rect = { x: 390, y: 0, width: 10, height: 290 };
     const pageDown = makePointerEvent(0, 250, { target: vTrack });
     vTrack.dispatch('pointerdown', pageDown);
     expect(pageDown.stopPropagation).toHaveBeenCalled();
@@ -3100,7 +3172,7 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
 
     // Horizontal track click pages by +0.85 * viewWidth / back.
     controller.scrollTo(0, 0);
-    hTrack.rect = { x: 0, y: 292, width: 392, height: 8 };
+    hTrack.rect = { x: 0, y: 290, width: 390, height: 10 };
     const hPageDown = makePointerEvent(300, 0, { target: hTrack });
     hTrack.dispatch('pointerdown', hPageDown);
     expect(hPageDown.stopPropagation).toHaveBeenCalled();
@@ -3329,9 +3401,9 @@ describe('Phase 2 Wave A — TextMeasurer fast path, cache & binary-search wrap'
     }
   });
 
-  it('returns decor insets for collapsible nodes with DECOR_FOLD_GUTTER = 16 and no fold-chevron double count', () => {
+  it('returns decor insets for collapsible nodes with DECOR_FOLD_GUTTER = 14 and no fold-chevron double count', () => {
     const measurer = new TextMeasurer();
-    expect(DECOR_FOLD_GUTTER).toBe(16);
+    expect(DECOR_FOLD_GUTTER).toBe(14);
     expect(getDecorInsets('none')).toEqual({
       left: 0,
       right: 0,
@@ -3339,52 +3411,58 @@ describe('Phase 2 Wave A — TextMeasurer fast path, cache & binary-search wrap'
       bottom: 0,
     });
     expect(getDecorInsets('none', false, true)).toEqual({
-      left: 16,
+      left: 14,
       right: 0,
       top: 0,
       bottom: 0,
     });
     expect(getDecorInsets('none', true, true)).toEqual({
-      left: 16,
+      left: 14,
       right: 14,
       top: 0,
       bottom: 0,
     });
     expect(getDecorInsets('fold-chevron', false, false)).toEqual({
-      left: 16,
+      left: 14,
       right: 0,
       top: 0,
       bottom: 0,
     });
     // Never double-count fold gutter for fold-chevron.
     expect(getDecorInsets('fold-chevron', false, true)).toEqual({
-      left: 16,
+      left: 14,
       right: 0,
       top: 0,
       bottom: 0,
     });
     expect(getDecorInsets('fold-chevron', true, true)).toEqual({
-      left: 16,
+      left: 14,
       right: 14,
       top: 0,
       bottom: 0,
     });
-    expect(getDecorInsets('hint-bar', false, true).left).toBe(7 + 16);
+    expect(getDecorInsets('hint-bar', false, true).left).toBe(8 + 14);
     expect(getDecorInsets('sbracket', false, true)).toEqual({
-      left: 8 + 16,
-      right: 8,
+      left: 10 + 14,
+      right: 10,
       top: 0,
       bottom: 0,
     });
-    expect(getDecorInsets('sbracket', true, true).right).toBe(8 + 14);
+    expect(getDecorInsets('sbracket', true, true).right).toBe(10 + 14);
     expect(getDecorInsets('quotes', false, true)).toEqual({
-      left: 7 + 16,
-      right: 7,
+      left: 13 + 14,
+      right: 13,
+      top: 0,
+      bottom: 0,
+    });
+    expect(getDecorInsets('quotes')).toEqual({
+      left: 13,
+      right: 13,
       top: 0,
       bottom: 0,
     });
     expect(getDecorInsets('arrow', false, true)).toEqual({
-      left: 16,
+      left: 14,
       right: 14,
       top: 0,
       bottom: 0,
@@ -3392,7 +3470,7 @@ describe('Phase 2 Wave A — TextMeasurer fast path, cache & binary-search wrap'
     const tagLeft =
       Math.ceil(measurer.measureLineWidth('abc', true)) + CELL_PAD_X * 2 + 4;
     expect(getDecorInsets('tag-pill', false, 'abc', measurer, true)).toEqual({
-      left: tagLeft + 16,
+      left: tagLeft + 14,
       right: 0,
       top: 0,
       bottom: 0,
@@ -3531,7 +3609,12 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
   });
 
   it('mounts error/popup in portalRoot with fixed positioning, flips above bottom edge, and returns error to wrapper', () => {
-    const { doc, host, editor } = createEditorHarness();
+    const { doc, host, editor } = createEditorHarness({
+      x: 0,
+      y: 0,
+      width: 600,
+      height: 300,
+    });
     const portalRoot = doc.createElement('div');
     portalRoot.rect = { x: 0, y: 0, width: 400, height: 300 };
     const items: readonly InlineCompletionItem[] = [
@@ -3551,6 +3634,9 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
       }),
     );
     const wrapper = must(host.children[0], 'wrapper');
+    expect(wrapper.style.width).toBe('128px');
+    // rawTop = 290 - 1 = 289, clamped to viewportH(300) - 4 - wrapperH(22) = 274.
+    expect(wrapper.style.top).toBe('274px');
     const error = editor.errorElement as unknown as FakeElement;
     const popupEl = must(
       editor.completionElement as unknown as FakeElement | null,
@@ -3564,18 +3650,18 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
     expect(popupEl.style.position).toBe('fixed');
     expect(error.style.display).toBe('block');
     expect(error.textContent).toBe('Bad value');
-    // Anchor: 370..490; width 120; viewport width 400 -> clamped left 280.
-    expect(error.style.left).toBe('280px');
-    expect(error.style.minWidth).toBe('120px');
-    // Anchor top 290 + height 20 = 310; flips error above: 290 - 18 = 272.
-    expect(error.style.top).toBe('272px');
+    // Anchor: 370..490; wrapper width 128; viewport width 400 -> clamped left 272.
+    expect(error.style.left).toBe('272px');
+    expect(error.style.minWidth).toBe('128px');
+    // Anchor wrapperH 22 flips error above; viewport height 300 -> top 274.
+    expect(error.style.top).toBe('256px');
     expect(error.style.borderRadius).toBe(
-      'var(--tt-radius, 2px) var(--tt-radius, 2px) 0 0',
+      'var(--tt-radius, 0px) var(--tt-radius, 0px) 0 0',
     );
-    // Popup (2 rows, estimated 42px) flips above error: 272 - 42 = 230.
-    expect(popupEl.style.left).toBe('280px');
-    expect(popupEl.style.top).toBe('230px');
-    expect(popupEl.style.minWidth).toBe('120px');
+    // Popup (2 rows, estimated 42px) flips above error: 256 - 42 = 214.
+    expect(popupEl.style.left).toBe('272px');
+    expect(popupEl.style.top).toBe('214px');
+    expect(popupEl.style.minWidth).toBe('128px');
     expect(popupEl.style.display).toBe('block');
 
     editor.cancel();
@@ -3590,7 +3676,7 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
     expect(error.style.top).toBe('100%');
     expect(error.style.minWidth).toBe('100%');
     expect(error.style.borderRadius).toBe(
-      '0 0 var(--tt-radius, 2px) var(--tt-radius, 2px)',
+      '0 0 var(--tt-radius, 0px) var(--tt-radius, 0px)',
     );
     // Popup is disposed and detached from portal.
     expect(popupEl.parentNode).toBeNull();
@@ -3722,7 +3808,8 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
     expect(gutter.style.zIndex).toBe('2');
     expect(wrapper.children).toHaveLength(3);
     expect(wrapper.children.includes(gutter)).toBe(true);
-    expect(editor.element.style.padding).toBe('0 4px 0 12px');
+    expect(wrapper.style.padding).toBe('0px 3px 0px 12px');
+    expect(editor.element.style.padding).toBe('0');
 
     const down = makePointerEvent(100, 10, { pointerId: 7 });
     gutter.dispatch('pointerdown', down);
@@ -3751,7 +3838,7 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
     expect(editor.scrubElement).toBeNull();
     expect(gutter.parentNode).toBeNull();
     expect(wrapper.children).toHaveLength(2);
-    expect(editor.element.style.padding).toBe('0 4px');
+    expect(editor.element.style.padding).toBe('0');
     for (const type of [
       'pointerdown',
       'pointermove',
@@ -3773,7 +3860,8 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
     const wrapper2 = must(host.children[0], 'wrapper');
     expect(wrapper2.children).toHaveLength(2);
     expect(wrapper2.children.includes(gutter)).toBe(false);
-    expect(editor.element.style.padding).toBe('0 4px');
+    expect(wrapper2.style.padding).toBe('0px 3px 0px 3px');
+    expect(editor.element.style.padding).toBe('0');
     editor.cancel();
   });
 
@@ -4094,5 +4182,159 @@ describe('Phase 2 Wave A — FloatingInlineEditor upgraded features', () => {
       expect(onTabCommit).toHaveBeenLastCalledWith(1, 'good');
       expect(editor.isOpen).toBe(false);
     }
+  });
+});
+
+// ===========================================================================
+// 7. vNext hybrid hover repaint & scrollbar overlay interactions
+// ===========================================================================
+
+describe('Phase 2 Wave A — vNext HybridRenderer & CanvasScrollbarOverlay', () => {
+  it('HybridRenderer does not attach pointermove/pointerleave listeners on host but repaints hovered folds cleanly', () => {
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    host.rect = { x: 0, y: 0, width: 400, height: 300 };
+    host.clientWidth = 400;
+    host.clientHeight = 300;
+    const userMove = (): void => {};
+    const userLeave = (): void => {};
+    host.addEventListener('pointermove', userMove);
+    host.addEventListener('pointerleave', userLeave);
+    expect(host.listenerCount('pointermove')).toBe(1);
+    expect(host.listenerCount('pointerleave')).toBe(1);
+
+    const renderer = new HybridRenderer();
+    renderer.attach(asElement(host));
+    expect(host.listenerCount('pointermove')).toBe(1);
+    expect(host.listenerCount('pointerleave')).toBe(1);
+
+    const layers = must(renderer.getLayers(), 'hybrid layers');
+    const bgCanvas = layers.bgCanvas as unknown as FakeCanvasElement;
+    const camera = makeCamera({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    });
+    const packet = createPacket({
+      contentSize: { width: 400, height: 300 },
+      decors: [
+        {
+          nodeId: 7,
+          kind: 'fold-chevron',
+          rect: { x: 20, y: 20, width: 14, height: 18 },
+          hue: 'blue',
+          collapsed: false,
+        },
+      ],
+    });
+    renderer.commitFrame(camera, packet, createEmptyOverlay(), darkPalette);
+    expect(host.listenerCount('pointermove')).toBe(1);
+    expect(host.listenerCount('pointerleave')).toBe(1);
+    expect(renderer.getHoveredFoldNodeId()).toBeNull();
+
+    // Repaint with hovered fold: uses hovered fgBright stroke at alpha 1.
+    bgCanvas.recorder.calls.length = 0;
+    renderer.setHoveredFoldNodeId(7);
+    expect(renderer.getHoveredFoldNodeId()).toBe(7);
+    const hoverStroke = bgCanvas.recorder.calls.find(
+      (call) =>
+        call.op === 'stroke' && call.strokeStyle === darkPalette.fgBright,
+    );
+    expect(hoverStroke).toBeDefined();
+    expect(hoverStroke?.globalAlpha).toBeCloseTo(1, 10);
+    expect(host.listenerCount('pointermove')).toBe(1);
+    expect(host.listenerCount('pointerleave')).toBe(1);
+
+    // Clearing hover repaints with the normal hue fg stroke at alpha 0.85.
+    bgCanvas.recorder.calls.length = 0;
+    renderer.setHoveredFoldNodeId(null);
+    expect(renderer.getHoveredFoldNodeId()).toBeNull();
+    const normalStroke = bgCanvas.recorder.calls.find(
+      (call) =>
+        call.op === 'stroke' &&
+        call.strokeStyle === darkPalette.resolveHue('blue').fg,
+    );
+    expect(normalStroke).toBeDefined();
+    expect(normalStroke?.globalAlpha).toBeCloseTo(0.85, 10);
+    expect(host.listenerCount('pointermove')).toBe(1);
+    expect(host.listenerCount('pointerleave')).toBe(1);
+
+    renderer.detach();
+    // Only the caller-owned listeners remain: HybridRenderer added none.
+    expect(host.listenerCount('pointermove')).toBe(1);
+    expect(host.listenerCount('pointerleave')).toBe(1);
+  });
+
+  it('CanvasScrollbarOverlay expands thumb 5px->7px (offset 2->1) on hover, restores on leave, and firewalls pointer actions', () => {
+    const doc = new FakeDocument();
+    const host = doc.createElement('div');
+    host.rect = { x: 0, y: 0, width: 400, height: 300 };
+    host.clientWidth = 400;
+    host.clientHeight = 300;
+    const { renderer } = createClockRenderer();
+    const controller = new ViewportLayoutController({
+      renderer,
+      initialCamera: {
+        x: 0,
+        y: 0,
+        zoom: 1,
+        viewportWidth: 400,
+        viewportHeight: 300,
+      },
+      requestFrame: (): number => 0,
+      cancelFrame: (): void => {},
+      onComputeFrame: (): ComputedFrame => ({
+        packet: createPacket({ contentSize: { width: 800, height: 600 } }),
+        overlay: createEmptyOverlay(),
+        palette: darkPalette,
+      }),
+    });
+    controller.setContentSize({ width: 800, height: 600 });
+    const overlay = attachCanvasScrollbars(asElement(host), controller);
+    const vTrack = overlay.verticalTrack as unknown as FakeElement;
+    const vThumb = overlay.verticalThumb as unknown as FakeElement;
+    const hTrack = overlay.horizontalTrack as unknown as FakeElement;
+    const hThumb = overlay.horizontalThumb as unknown as FakeElement;
+    expect(vTrack.style.display).toBe('block');
+    expect(hTrack.style.display).toBe('block');
+
+    // Resting 5px thumbs centered at offset 2px inside the 10px track.
+    expect(vThumb.style.width).toBe('5px');
+    expect(vThumb.style.left).toBe('2px');
+    expect(hThumb.style.height).toBe('5px');
+    expect(hThumb.style.top).toBe('2px');
+
+    // Vertical hover expands 5px -> 7px and shifts offset 2px -> 1px.
+    vTrack.dispatch('pointerenter', {});
+    expect(vThumb.style.width).toBe('7px');
+    expect(vThumb.style.left).toBe('1px');
+    vTrack.dispatch('pointerleave', {});
+    expect(vThumb.style.width).toBe('5px');
+    expect(vThumb.style.left).toBe('2px');
+
+    // Horizontal hover expands/restores symmetrically.
+    hTrack.dispatch('pointerenter', {});
+    expect(hThumb.style.height).toBe('7px');
+    expect(hThumb.style.top).toBe('1px');
+    hTrack.dispatch('pointerleave', {});
+    expect(hThumb.style.height).toBe('5px');
+    expect(hThumb.style.top).toBe('2px');
+
+    // pointermove, dblclick and contextmenu on both tracks & thumbs are firewalled.
+    for (const target of [vTrack, vThumb, hTrack, hThumb]) {
+      const move = { stopPropagation: vi.fn(), preventDefault: vi.fn() };
+      target.dispatch('pointermove', move);
+      expect(move.stopPropagation).toHaveBeenCalled();
+
+      for (const type of ['dblclick', 'contextmenu']) {
+        const ev = { stopPropagation: vi.fn(), preventDefault: vi.fn() };
+        target.dispatch(type, ev);
+        expect(ev.stopPropagation).toHaveBeenCalled();
+        expect(ev.preventDefault).toHaveBeenCalled();
+      }
+    }
+    overlay.dispose();
   });
 });

@@ -91,16 +91,19 @@ export interface NumberScrubberOptions {
   readonly integer?: boolean;
   readonly unit?: string;
   readonly disabled?: boolean;
+  readonly armed?: boolean;
   readonly ariaLabel?: string;
   readonly onPreview?: (value: string) => void;
   readonly onCommit?: (value: string) => void;
   readonly onCancel?: () => void;
+  readonly onSelect?: () => void;
 }
 
 export interface NumberScrubberHandle {
   readonly el: HTMLElement;
   setValue(value: string): void;
   setDisabled(disabled: boolean): void;
+  setArmed(armed: boolean): void;
   focus(): void;
   dispose(): void;
 }
@@ -114,7 +117,7 @@ const SCRUBBER_CSS = `
   height: 18px;
   min-width: 40px;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: var(--tt-bg-sunken);
   font-family: var(--tt-font-mono);
   font-size: 11px;
@@ -166,10 +169,14 @@ const SCRUBBER_CSS = `
   flex: 1;
   min-width: 0;
   height: 100%;
-  padding: 0 4px 0 0;
+  padding: 0 4px;
   box-sizing: border-box;
   outline: none;
   cursor: text;
+}
+.tt-num.unarmed .tt-num-handle,
+.tt-num.unarmed .tt-num-readout {
+  cursor: pointer;
 }
 .tt-num-value {
   white-space: nowrap;
@@ -286,15 +293,17 @@ export function createNumberScrubberControl(
 ): NumberScrubberHandle {
   let value = opts.value ?? '';
   let disabled = opts.disabled === true;
+  let armed = opts.armed !== false;
   let editing = false;
   let editStartValue = value;
   let dragging = false;
   let scrubbing = false;
   let suppressClick = false;
+  let suppressClickTimer: ReturnType<typeof setTimeout> | null = null;
   let startX = 0;
   let startValue = value;
   let draft = value;
-  let fromReadout = false;
+  let readoutPress: { pointerId: number; startX: number } | null = null;
   let pointerId = 0;
   let captureTarget: Element | null = null;
 
@@ -394,6 +403,39 @@ export function createNumberScrubberControl(
     readout.tabIndex = disabled ? -1 : 0;
   }
 
+  function applyArmed(): void {
+    el.classList.toggle('unarmed', !armed);
+  }
+
+  function notifySelect(): void {
+    if (opts.onSelect !== undefined) {
+      opts.onSelect();
+    } else {
+      el.dispatchEvent(new CustomEvent('tt-select', { bubbles: true, composed: true }));
+    }
+  }
+
+  function clearSuppressClickTimer(): void {
+    if (suppressClickTimer !== null) {
+      clearTimeout(suppressClickTimer);
+      suppressClickTimer = null;
+    }
+  }
+
+  function resetSuppressClick(): void {
+    suppressClick = false;
+    clearSuppressClickTimer();
+  }
+
+  function armSuppressClick(): void {
+    suppressClick = true;
+    clearSuppressClickTimer();
+    suppressClickTimer = setTimeout(() => {
+      suppressClick = false;
+      suppressClickTimer = null;
+    }, 0);
+  }
+
   function enterEdit(): void {
     if (disabled || editing) return;
     editing = true;
@@ -407,6 +449,7 @@ export function createNumberScrubberControl(
   function exitEdit(refocus: boolean): void {
     const hadFocus = typeof document !== 'undefined' && document.activeElement === input;
     editing = false;
+    resetSuppressClick();
     el.classList.remove('editing');
     if (hadFocus) {
       input.blur();
@@ -446,16 +489,19 @@ export function createNumberScrubberControl(
     if (!editing) return;
     if (event.key === 'Enter') {
       event.preventDefault();
+      event.stopPropagation();
       commitEdited(true);
       return;
     }
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       cancelEdited();
       return;
     }
     if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
       event.preventDefault();
+      event.stopPropagation();
       const direction = event.key === 'ArrowUp' ? 1 : -1;
       const multiplier = event.shiftKey ? 10 : event.altKey ? 0.1 : 1;
       const trimmedInput = input.value.trim();
@@ -494,6 +540,18 @@ export function createNumberScrubberControl(
     window.removeEventListener('keydown', onDragKeyDown, true);
   }
 
+  function removeReadoutPressListeners(): void {
+    if (typeof window === 'undefined') return;
+    window.removeEventListener('pointerup', onReadoutPressUp);
+    window.removeEventListener('pointercancel', onReadoutPressCancel);
+  }
+
+  function clearReadoutPress(): void {
+    if (readoutPress === null) return;
+    readoutPress = null;
+    removeReadoutPressListeners();
+  }
+
   function releaseCapture(): void {
     if (captureTarget !== null) {
       try {
@@ -511,7 +569,6 @@ export function createNumberScrubberControl(
     dragging = false;
     scrubbing = false;
     pointerId = 0;
-    fromReadout = false;
   }
 
   function cancelDrag(): void {
@@ -520,7 +577,7 @@ export function createNumberScrubberControl(
     endDrag();
     value = startValue;
     updateDisplay();
-    suppressClick = true;
+    armSuppressClick();
     if (wasScrubbing) {
       opts.onPreview?.(startValue);
       opts.onCancel?.();
@@ -536,31 +593,68 @@ export function createNumberScrubberControl(
     }
   }
 
+  function onReadoutPressUp(event: PointerEvent): void {
+    if (readoutPress === null) return;
+    if ((event.pointerId ?? 0) !== readoutPress.pointerId) return;
+    const dx = Math.abs(event.clientX - readoutPress.startX);
+    clearReadoutPress();
+    if (dx <= 3) {
+      resetSuppressClick();
+      enterEdit();
+    } else {
+      armSuppressClick();
+    }
+  }
+
+  function onReadoutPressCancel(): void {
+    clearReadoutPress();
+  }
+
   function onPointerDown(event: PointerEvent): void {
     if (disabled || editing) return;
     if (event.button !== undefined && event.button !== 0) return;
     if (event.target === input) return;
-    suppressClick = false;
-    dragging = true;
-    scrubbing = false;
-    pointerId = event.pointerId ?? 0;
-    startX = event.clientX;
-    startValue = value;
-    draft = value;
     const target = event.target;
-    fromReadout = target instanceof Node ? readout.contains(target) : false;
-    captureTarget = target instanceof Element ? target : el;
-    try {
-      captureTarget.setPointerCapture?.(pointerId);
-    } catch {
-      // Ignore capture errors from synthetic events.
+    const fromHandle = target instanceof Node ? handleEl.contains(target) : false;
+    const fromReadoutTarget = target instanceof Node ? readout.contains(target) : false;
+    if (!armed) {
+      if (fromReadoutTarget) {
+        armSuppressClick();
+      }
+      notifySelect();
+      return;
     }
-    event.preventDefault();
-    if (typeof window !== 'undefined') {
-      window.addEventListener('pointermove', onPointerMove);
-      window.addEventListener('pointerup', onPointerUp);
-      window.addEventListener('pointercancel', onPointerCancel);
-      window.addEventListener('keydown', onDragKeyDown, true);
+    if (fromHandle) {
+      resetSuppressClick();
+      dragging = true;
+      scrubbing = false;
+      pointerId = event.pointerId ?? 0;
+      startX = event.clientX;
+      startValue = value;
+      draft = value;
+      captureTarget = target instanceof Element ? target : el;
+      try {
+        captureTarget.setPointerCapture?.(pointerId);
+      } catch {
+        // Ignore capture errors from synthetic events.
+      }
+      event.preventDefault();
+      if (typeof window !== 'undefined') {
+        window.addEventListener('pointermove', onPointerMove);
+        window.addEventListener('pointerup', onPointerUp);
+        window.addEventListener('pointercancel', onPointerCancel);
+        window.addEventListener('keydown', onDragKeyDown, true);
+      }
+      return;
+    }
+    if (fromReadoutTarget) {
+      resetSuppressClick();
+      clearReadoutPress();
+      readoutPress = { pointerId: event.pointerId ?? 0, startX: event.clientX };
+      if (typeof window !== 'undefined') {
+        window.addEventListener('pointerup', onReadoutPressUp);
+        window.addEventListener('pointercancel', onReadoutPressCancel);
+      }
     }
   }
 
@@ -591,24 +685,19 @@ export function createNumberScrubberControl(
   function onPointerUp(event: PointerEvent): void {
     if (!dragging) return;
     if ((event.pointerId ?? 0) !== pointerId) return;
-    const wasFromReadout = fromReadout;
     if (scrubbing) {
       const finalDraft = draft;
       const changed = finalDraft !== startValue;
       endDrag();
-      suppressClick = wasFromReadout;
+      resetSuppressClick();
       value = finalDraft;
       updateDisplay();
       if (changed) {
         opts.onCommit?.(finalDraft);
       }
     } else {
-      const shouldEdit = wasFromReadout;
       endDrag();
-      suppressClick = false;
-      if (shouldEdit) {
-        enterEdit();
-      }
+      resetSuppressClick();
     }
   }
 
@@ -619,10 +708,14 @@ export function createNumberScrubberControl(
 
   function onReadoutClick(): void {
     if (suppressClick) {
-      suppressClick = false;
+      resetSuppressClick();
       return;
     }
     if (editing || disabled) return;
+    if (!armed) {
+      notifySelect();
+      return;
+    }
     enterEdit();
   }
 
@@ -630,7 +723,12 @@ export function createNumberScrubberControl(
     if (editing || disabled) return;
     if (event.key === 'Enter' || event.key === 'F2') {
       event.preventDefault();
-      enterEdit();
+      event.stopPropagation();
+      if (!armed) {
+        notifySelect();
+      } else {
+        enterEdit();
+      }
     }
   }
 
@@ -656,12 +754,25 @@ export function createNumberScrubberControl(
     updateDisplay();
   }
 
+  function setArmed(next: boolean): void {
+    armed = next;
+    applyArmed();
+    resetSuppressClick();
+    if (!armed) {
+      clearReadoutPress();
+      if (dragging) cancelDrag();
+      if (editing) cancelEdited();
+    }
+  }
+
   function focus(): void {
     if (disabled) return;
     readout.focus();
   }
 
   function dispose(): void {
+    clearReadoutPress();
+    resetSuppressClick();
     endDrag();
     editing = false;
     el.classList.remove('editing');
@@ -682,10 +793,11 @@ export function createNumberScrubberControl(
   input.addEventListener('pointerdown', onInputPointerDown);
   input.addEventListener('click', onInputClick);
 
+  applyArmed();
   applyDisabled();
   updateDisplay();
 
-  return { el, setValue, setDisabled, focus, dispose };
+  return { el, setValue, setDisabled, setArmed, focus, dispose };
 }
 
 const NUMBER_INPUT_CSS = `
@@ -750,6 +862,7 @@ export class TtNumberInputElement extends BaseHTMLElement {
     'integer',
     'unit',
     'disabled',
+    'armed',
     'aria-label',
   ] as const;
 
@@ -878,6 +991,19 @@ export class TtNumberInputElement extends BaseHTMLElement {
     }
   }
 
+  get armed(): boolean {
+    return this.getAttribute('armed') !== 'false';
+  }
+
+  set armed(value: boolean) {
+    if (value) {
+      this.removeAttribute('armed');
+    } else {
+      this.setAttribute('armed', 'false');
+    }
+    this._handle?.setArmed(this.armed);
+  }
+
   attributeChangedCallback(
     name: string,
     _oldValue: string | null,
@@ -896,6 +1022,10 @@ export class TtNumberInputElement extends BaseHTMLElement {
       this._handle.setDisabled(this.disabled);
       return;
     }
+    if (name === 'armed') {
+      this._handle.setArmed(this.armed);
+      return;
+    }
     this.rebuildControl();
   }
 
@@ -903,15 +1033,18 @@ export class TtNumberInputElement extends BaseHTMLElement {
     if (!this._handle) {
       this._handle = this.createControl();
       this._root.appendChild(this._handle.el);
+      this._handle.setArmed(this.armed);
       return;
     }
     if (this._handle.el.parentNode !== this._root) {
       this._handle = this.createControl();
       this._root.appendChild(this._handle.el);
+      this._handle.setArmed(this.armed);
       return;
     }
     this._handle.setValue(this._value);
     this._handle.setDisabled(this.disabled);
+    this._handle.setArmed(this.armed);
   }
 
   disconnectedCallback(): void {
@@ -931,6 +1064,7 @@ export class TtNumberInputElement extends BaseHTMLElement {
       integer: this.integer,
       unit: this.unit,
       disabled: this.disabled,
+      armed: this.armed,
       ariaLabel: this.getAttribute('aria-label') ?? undefined,
       onPreview: (value: string): void => {
         this.dispatchEvent(
@@ -945,6 +1079,11 @@ export class TtNumberInputElement extends BaseHTMLElement {
         this.commitValue(value);
       },
       onCancel: (): void => {},
+      onSelect: (): void => {
+        this.dispatchEvent(
+          new CustomEvent('tt-select', { bubbles: true, composed: true }),
+        );
+      },
     }, false);
   }
 

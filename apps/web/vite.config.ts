@@ -67,6 +67,10 @@ export default defineConfig({
         find: /^@typetree\/plugin-json-stats$/,
         replacement: resolve(repoRoot, 'packages/plugin-json-stats/src/index.ts'),
       },
+      {
+        find: /^@typetree\/plugin-dev-fixtures$/,
+        replacement: resolve(repoRoot, 'packages/plugin-dev-fixtures/src/index.ts'),
+      },
     ],
   },
   server: {

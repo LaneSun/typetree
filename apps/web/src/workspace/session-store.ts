@@ -344,22 +344,29 @@ function parseSnapshot(raw: unknown): PersistedWorkspaceSnapshot | null {
   };
 }
 
+export const MAX_SESSION_SOURCE_CHARS = 2 * 1024 * 1024;
+
 function sanitizeTab(tab: PersistedTabSnapshot): PersistedTabSnapshot {
-  if (tab.presetId !== 'stress-5k' || tab.dirty === true) return tab;
-  if (tab.sourceText === undefined) return tab;
-  return {
-    id: tab.id,
-    title: tab.title,
-    formatLabel: tab.formatLabel,
-    ...(tab.presetId !== undefined ? { presetId: tab.presetId } : {}),
-    schemaUri: tab.schemaUri,
-    viewMode: tab.viewMode,
-    viewStateByPointer: tab.viewStateByPointer,
-    active: tab.active,
-    updatedAt: tab.updatedAt,
-    ...(tab.codecId !== undefined ? { codecId: tab.codecId } : {}),
-    ...(tab.dirty !== undefined ? { dirty: tab.dirty } : {}),
-  };
+  if (
+    tab.sourceText !== undefined &&
+    tab.dirty !== true &&
+    tab.sourceText.length > MAX_SESSION_SOURCE_CHARS
+  ) {
+    return {
+      id: tab.id,
+      title: tab.title,
+      formatLabel: tab.formatLabel,
+      ...(tab.presetId !== undefined ? { presetId: tab.presetId } : {}),
+      schemaUri: tab.schemaUri,
+      viewMode: tab.viewMode,
+      viewStateByPointer: tab.viewStateByPointer,
+      active: tab.active,
+      updatedAt: tab.updatedAt,
+      ...(tab.codecId !== undefined ? { codecId: tab.codecId } : {}),
+      ...(tab.dirty !== undefined ? { dirty: tab.dirty } : {}),
+    };
+  }
+  return tab;
 }
 
 function sanitizeSnapshot(

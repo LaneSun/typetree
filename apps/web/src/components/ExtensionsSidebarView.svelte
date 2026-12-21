@@ -13,6 +13,8 @@
     loading?: boolean;
     safeMode?: boolean;
     locale?: string;
+    requestedTab?: 'installed' | 'discover';
+    requestedTabNonce?: number;
     onInstallIndexEntry: (indexUrl: string, pluginId: string) => Promise<void>;
     onEnable: (id: string) => Promise<void>;
     onDisable: (id: string) => Promise<void>;
@@ -26,6 +28,8 @@
     loading = false,
     safeMode = false,
     locale,
+    requestedTab,
+    requestedTabNonce = 0,
     onInstallIndexEntry,
     onEnable,
     onDisable,
@@ -46,8 +50,14 @@
   const isEn = $derived((locale ?? 'zh-CN').toLowerCase().startsWith('en'));
 
   let activeTab = $state<TabId>(
-    untrack(() => (plugins.length > 0 ? 'installed' : 'discover')),
+    untrack(() => requestedTab ?? (plugins.length > 0 ? 'installed' : 'discover')),
   );
+
+  $effect(() => {
+    if (requestedTabNonce > 0 && requestedTab !== undefined) {
+      activeTab = requestedTab;
+    }
+  });
   let searchQuery = $state('');
   let busy = $state(false);
   let actionError = $state<string | null>(null);
@@ -330,7 +340,7 @@
             <div class="tt-ext-row-top">
               <span
                 class={`tt-ext-dot is-${plugin.status}`}
-                title={plugin.status}
+                title={pluginStatusBadge(plugin)}
                 aria-hidden="true"
               ></span>
               <span
@@ -490,7 +500,7 @@
         {@html renderIconSvg('plug', 12)}
       </span>
       <span class="tt-ext-footer-text">
-        {isEn ? 'Manage Sources & Dev Scripts…' : '管理插件源与开发脚本…'}
+        {isEn ? 'Manage Plugin Sources…' : '管理插件源…'}
       </span>
     </button>
   </div>
@@ -531,7 +541,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
   }
 
@@ -570,7 +580,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-bright);
     font-family: inherit;
@@ -591,7 +601,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     cursor: pointer;
     outline: none;
@@ -615,14 +625,14 @@
   }
 
   .tt-ext-tab {
+    position: relative;
     display: inline-flex;
     align-items: center;
     height: 20px;
     padding: 0 6px;
     box-sizing: border-box;
     border: 0;
-    border-bottom: 2px solid transparent;
-    border-radius: 0;
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: inherit;
@@ -639,9 +649,18 @@
   }
 
   .tt-ext-tab--active {
-    border-bottom-color: var(--tt-cursor-accent);
     background: var(--tt-selection-fill);
     color: var(--tt-fg-bright);
+  }
+
+  .tt-ext-tab--active::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--tt-cursor-accent);
   }
 
   .tt-ext-safe,
@@ -706,7 +725,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: inherit;
     cursor: pointer;
@@ -738,7 +757,7 @@
     padding: 5px 6px;
     box-sizing: border-box;
     border-bottom: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     min-width: 0;
   }
@@ -765,10 +784,10 @@
   }
 
   .tt-ext-dot {
-    flex: 0 0 6px;
-    width: 6px;
-    height: 6px;
-    border-radius: var(--tt-radius, 2px);
+    flex: 0 0 5px;
+    width: 5px;
+    height: 5px;
+    border-radius: 0px;
     background: var(--tt-fg-disabled);
   }
 
@@ -825,7 +844,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -891,7 +910,7 @@
     padding: 0 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg);
     color: var(--tt-fg);
     font-family: inherit;
@@ -972,7 +991,7 @@
     padding: 0 2px;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: inherit;

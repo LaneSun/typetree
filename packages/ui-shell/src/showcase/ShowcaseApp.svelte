@@ -1222,7 +1222,7 @@
     flex: 0 0 auto;
     padding: 1px;
     box-sizing: border-box;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-border);
   }
 
@@ -1235,7 +1235,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -1283,7 +1283,7 @@
     flex: 0 0 auto;
     padding: 1px;
     box-sizing: border-box;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-border);
   }
 
@@ -1297,7 +1297,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg);
     color: var(--tt-fg-muted);
     cursor: pointer;
@@ -1361,7 +1361,7 @@
     gap: 1px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-border);
     overflow: hidden;
   }
@@ -1413,7 +1413,7 @@
     gap: 1px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-border);
     overflow: hidden;
   }
@@ -1454,7 +1454,7 @@
     gap: 1px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-border);
     overflow: hidden;
   }
@@ -1488,7 +1488,7 @@
     table-layout: auto;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg);
     color: var(--tt-fg);
     font-family: var(--tt-font-mono);
@@ -1562,7 +1562,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-purple-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-hue-purple-bg);
     color: var(--tt-hue-purple-fg);
     font-family: var(--tt-font-mono);
@@ -1588,7 +1588,7 @@
     margin: 2px 0;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-border);
     overflow: hidden;
   }
@@ -1610,7 +1610,7 @@
     padding: 0 2px;
     box-sizing: border-box;
     border: 1px solid transparent;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     font-family: var(--tt-font-mono);
     line-height: var(--tt-line-height, 18px);
     white-space: pre-wrap;
@@ -1644,7 +1644,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -1656,7 +1656,7 @@
     padding: 1px 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -1671,7 +1671,7 @@
     padding: 2px 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-red-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-hue-red-bg);
     color: var(--tt-hue-red-fg);
     font-family: var(--tt-font-mono);
@@ -1682,7 +1682,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-red-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-hue-red-fill);
     color: var(--tt-hue-red-fg);
     font-size: 10px;
@@ -1742,7 +1742,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
@@ -1791,7 +1791,7 @@
     padding: 2px 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-selection);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg-bright);
     caret-color: var(--tt-cursor-accent);

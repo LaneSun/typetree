@@ -7,15 +7,7 @@
     PluginIndexDocument,
     PluginIndexEntry,
   } from '@typetree/plugin-manager';
-  import {
-    registerAllElements,
-    renderIconSvg,
-    type TtCodeEditorElement,
-  } from '@typetree/ui-shell';
-
-  if (typeof customElements !== 'undefined') {
-    registerAllElements();
-  }
+  import { renderIconSvg } from '@typetree/ui-shell';
 
   interface Props {
     open: boolean;
@@ -27,7 +19,6 @@
     locale?: string;
     onInstallSpec: (spec: string) => Promise<void>;
     onInstallIndexEntry: (indexUrl: string, pluginId: string) => Promise<void>;
-    onInstallInline: (id: string, name: string, code: string) => Promise<void>;
     onEnable: (id: string) => Promise<void>;
     onDisable: (id: string) => Promise<void>;
     onReload: (id: string) => Promise<void>;
@@ -47,7 +38,6 @@
     locale,
     onInstallSpec,
     onInstallIndexEntry,
-    onInstallInline,
     onEnable,
     onDisable,
     onReload,
@@ -57,7 +47,7 @@
     onClose,
   }: Props = $props();
 
-  type TabId = 'discover' | 'installed' | 'source';
+  type TabId = 'discover' | 'installed' | 'sources';
 
   interface CatalogEntry {
     readonly key: string;
@@ -73,40 +63,10 @@
     readonly title: string;
   }
 
-  interface CodeEditorInputDetail {
-    readonly value: string;
-    readonly error: string | null;
-  }
-
-  interface CodeEditorSubmitDetail {
-    readonly value: string;
-  }
-
   interface InstallPreset {
     readonly label: string;
     readonly value: string;
   }
-
-  const DEFAULT_INLINE_ID = '@local/hello-plugin';
-  const DEFAULT_INLINE_NAME = 'Hello TypeTree Plugin';
-  const DEFAULT_INLINE_CODE = `import { defineExtension } from '@typetree/plugin-sdk';
-
-export default defineExtension({
-  id: '@local/hello-plugin',
-  version: '1.0.0',
-  activate(api) {
-    api.registerStatusItem({
-      id: 'hello.status', align: 'right', order: 5,
-      text: 'Hello', icon: 'sparkles', hue: 'green',
-    });
-    api.registerCommand({
-      id: 'hello.greet', titleKey: 'hello.greet', category: 'Hello',
-      execute: () => api.notify('Hello from TypeTree plugin!'),
-    });
-    api.notify('Hello plugin activated!');
-  },
-});
-`;
 
   const INSTALL_PRESETS: readonly InstallPreset[] = [
     { label: 'npm:', value: 'npm:' },
@@ -121,13 +81,9 @@ export default defineExtension({
   let searchQuery = $state('');
   let indexUrlInput = $state('');
   let specInput = $state('');
-  let inlineId = $state(DEFAULT_INLINE_ID);
-  let inlineName = $state(DEFAULT_INLINE_NAME);
-  let inlineCode = $state(DEFAULT_INLINE_CODE);
   let actionError = $state<string | null>(null);
   let actionStatus = $state<string | null>(null);
   let busy = $state(false);
-  let codeEditorEl = $state<TtCodeEditorElement | undefined>();
   let specInputEl = $state<HTMLInputElement | undefined>();
 
   const activeCount = $derived(
@@ -184,21 +140,39 @@ export default defineExtension({
     });
   });
 
-  const hasInlineCode = $derived(inlineCode.trim().length > 0);
-  const inlineCodeError = $derived(
-    hasInlineCode
-      ? null
-      : isEn
-        ? 'Inline plugin code is required'
-        : '内联插件代码不能为空',
-  );
   const indexCanAdd = $derived(
     indexUrlInput.trim().length > 0 && !isBusy,
   );
   const specCanInstall = $derived(specInput.trim().length > 0 && !isBusy);
-  const inlineCanInstall = $derived(
-    inlineId.trim().length > 0 && hasInlineCode && !isBusy,
-  );
+
+  function statusLabel(status: InstalledPluginRecord['status']): string {
+    if (isEn) {
+      switch (status) {
+        case 'active':
+          return 'Active';
+        case 'loading':
+          return 'Loading';
+        case 'error':
+          return 'Error';
+        case 'disabled':
+          return 'Disabled';
+        case 'installed':
+          return 'Installed';
+      }
+    }
+    switch (status) {
+      case 'active':
+        return '活跃';
+      case 'loading':
+        return '加载中';
+      case 'error':
+        return '错误';
+      case 'disabled':
+        return '已禁用';
+      case 'installed':
+        return '已安装';
+    }
+  }
 
   function contributesBadges(
     contributes: PluginContributesSummary | undefined,
@@ -207,25 +181,27 @@ export default defineExtension({
     const specs: readonly {
       readonly key: string;
       readonly field: keyof PluginContributesSummary;
-      readonly label: string;
+      readonly labelEn: string;
+      readonly labelZh: string;
     }[] = [
-      { key: 'codecs', field: 'codecs', label: 'codec' },
-      { key: 'lenses', field: 'lenses', label: 'lens' },
-      { key: 'commands', field: 'commands', label: 'command' },
-      { key: 'transforms', field: 'transforms', label: 'transform' },
-      { key: 'panels', field: 'panels', label: 'panel' },
-      { key: 'statusItems', field: 'statusItems', label: 'status' },
-      { key: 'schemas', field: 'schemas', label: 'schema' },
+      { key: 'codecs', field: 'codecs', labelEn: 'codecs', labelZh: '编解码' },
+      { key: 'lenses', field: 'lenses', labelEn: 'lenses', labelZh: '视图' },
+      { key: 'commands', field: 'commands', labelEn: 'commands', labelZh: '命令' },
+      { key: 'transforms', field: 'transforms', labelEn: 'transforms', labelZh: '转换' },
+      { key: 'panels', field: 'panels', labelEn: 'panels', labelZh: '面板' },
+      { key: 'statusItems', field: 'statusItems', labelEn: 'status', labelZh: '状态' },
+      { key: 'schemas', field: 'schemas', labelEn: 'schemas', labelZh: '模式' },
     ];
     const badges: ContributeBadge[] = [];
     for (const spec of specs) {
       const values = contributes[spec.field];
       if (values === undefined || values.length === 0) continue;
+      const label = isEn ? spec.labelEn : spec.labelZh;
       badges.push({
         key: spec.key,
-        label: spec.label,
+        label,
         count: values.length,
-        title: `${spec.label}: ${values.join(', ')}`,
+        title: `${label}: ${values.join(', ')}`,
       });
     }
     return badges;
@@ -332,16 +308,6 @@ export default defineExtension({
     );
   }
 
-  function handleInstallInline(): void {
-    const id = inlineId.trim();
-    const name = inlineName.trim();
-    if (id.length === 0 || inlineCode.trim().length === 0 || isBusy) return;
-    void runAction(
-      isEn ? `Mounted ${id}` : `已挂载 ${id}`,
-      () => onInstallInline(id, name, inlineCode),
-    );
-  }
-
   function handleSpecKeydown(event: KeyboardEvent): void {
     if (event.key === 'Enter') {
       event.preventDefault();
@@ -396,52 +362,6 @@ export default defineExtension({
     window.addEventListener('keydown', handleWindowKey);
     return () => {
       window.removeEventListener('keydown', handleWindowKey);
-    };
-  });
-
-  $effect(() => {
-    const editor = codeEditorEl;
-    if (editor == null) return;
-    if (editor.value !== inlineCode) {
-      editor.value = inlineCode;
-    }
-    editor.error = inlineCodeError;
-    editor.placeholder = isEn
-      ? 'Write a TypeTree plugin using defineExtension…'
-      : '使用 defineExtension 编写 TypeTree 插件…';
-  });
-
-  $effect(() => {
-    const editor = codeEditorEl;
-    if (editor == null) return;
-    const handleInput = (event: Event): void => {
-      const detail = (event as CustomEvent<CodeEditorInputDetail | undefined>)
-        .detail;
-      if (detail !== undefined && typeof detail.value === 'string') {
-        inlineCode = detail.value;
-      } else if (editor.value !== inlineCode) {
-        inlineCode = editor.value;
-      }
-    };
-    const handleSubmit = (event: Event): void => {
-      event.preventDefault();
-      const detail = (
-        event as CustomEvent<CodeEditorSubmitDetail | undefined>
-      ).detail;
-      const value =
-        detail !== undefined && typeof detail.value === 'string'
-          ? detail.value
-          : editor.value;
-      if (inlineCode !== value) {
-        inlineCode = value;
-      }
-      handleInstallInline();
-    };
-    editor.addEventListener('tt-input', handleInput);
-    editor.addEventListener('tt-submit', handleSubmit);
-    return () => {
-      editor.removeEventListener('tt-input', handleInput);
-      editor.removeEventListener('tt-submit', handleSubmit);
     };
   });
 </script>
@@ -565,15 +485,13 @@ export default defineExtension({
         <button
           type="button"
           role="tab"
-          class={['tt-pm-tab', activeTab === 'source' && 'is-active']}
-          aria-selected={activeTab === 'source'}
+          class={['tt-pm-tab', activeTab === 'sources' && 'is-active']}
+          aria-selected={activeTab === 'sources'}
           onclick={() => {
-            activeTab = 'source';
+            activeTab = 'sources';
           }}
         >
-          <span>
-            {isEn ? 'Install Source & Dev Script' : '源安装与开发脚本'}
-          </span>
+          <span>{isEn ? 'Sources' : '安装源'}</span>
         </button>
       </div>
 
@@ -587,7 +505,7 @@ export default defineExtension({
                 </span>
                 <input
                   type="text"
-                  class="tt-pm-input tt-pm-search-input"
+                  class="tt-pm-search-input"
                   data-tt-text-input="true"
                   bind:value={searchQuery}
                   placeholder={isEn ? 'Search plugin catalog…' : '搜索插件目录…'}
@@ -721,8 +639,8 @@ export default defineExtension({
                     <div class="tt-pm-plugin-head">
                       <span
                         class={`tt-pm-status-dot is-${plugin.status}`}
-                        title={plugin.status}
-                        aria-label={plugin.status}
+                        title={statusLabel(plugin.status)}
+                        aria-label={statusLabel(plugin.status)}
                       ></span>
                       <span class="tt-pm-card-name">
                         {plugin.manifest.name}
@@ -797,20 +715,20 @@ export default defineExtension({
                     {#if plugin.capabilities !== undefined}
                       <div class="tt-pm-chip-row">
                         <span class="tt-pm-badge tt-pm-badge--cap">
-                          cmds {plugin.capabilities.commands}
+                          {isEn ? 'cmds' : '命令'} {plugin.capabilities.commands}
                         </span>
                         <span class="tt-pm-badge tt-pm-badge--cap">
-                          panels {plugin.capabilities.panels}
+                          {isEn ? 'panels' : '面板'} {plugin.capabilities.panels}
                         </span>
                         <span class="tt-pm-badge tt-pm-badge--cap">
-                          codecs {plugin.capabilities.codecs}
+                          {isEn ? 'codecs' : '编解码'} {plugin.capabilities.codecs}
                         </span>
                         <span class="tt-pm-badge tt-pm-badge--cap">
-                          status {plugin.capabilities.statusItems}
+                          {isEn ? 'status' : '状态'} {plugin.capabilities.statusItems}
                         </span>
                         {#if plugin.capabilities.lenses > 0}
                           <span class="tt-pm-badge tt-pm-badge--cap">
-                            lenses {plugin.capabilities.lenses}
+                            {isEn ? 'lenses' : '视图'} {plugin.capabilities.lenses}
                           </span>
                         {/if}
                       </div>
@@ -833,8 +751,8 @@ export default defineExtension({
             <section class="tt-pm-section">
               <div class="tt-pm-section-title">
                 {isEn
-                  ? 'From NPM / GitHub / Direct URL'
-                  : '从 NPM / GitHub / 直链安装'}
+                  ? 'Install from URL / GitHub / NPM'
+                  : '从 URL / GitHub / NPM 安装'}
               </div>
               <div class="tt-pm-presets">
                 {#each INSTALL_PRESETS as preset (preset.label)}
@@ -885,63 +803,65 @@ export default defineExtension({
                   {actionStatus}
                 {:else}
                   {isEn
-                    ? 'Spec supports npm, gh, https, index, or inline sources.'
-                    : '安装源支持 npm、gh、https、index 或 inline 格式。'}
+                    ? 'Supports npm:, gh:, https:, and index: specs.'
+                    : '支持 npm:、gh:、https:、index: 安装源。'}
                 {/if}
               </div>
             </section>
 
             <section class="tt-pm-section">
               <div class="tt-pm-section-title">
-                {isEn
-                  ? 'Live Inline Dev Script Playground'
-                  : '实时内联开发脚本'}
+                {isEn ? 'Index Sources' : '插件索引源'}
               </div>
-              <div class="tt-pm-inline-grid">
-                <label class="tt-pm-field">
-                  <span class="tt-pm-field-label">
-                    {isEn ? 'Plugin ID' : '插件 ID'}
-                  </span>
-                  <input
-                    type="text"
-                    class="tt-pm-input tt-pm-mono-input"
-                    data-tt-text-input="true"
-                    bind:value={inlineId}
-                    spellcheck="false"
-                    autocomplete="off"
-                  />
-                </label>
-                <label class="tt-pm-field">
-                  <span class="tt-pm-field-label">
-                    {isEn ? 'Display Name' : '显示名称'}
-                  </span>
-                  <input
-                    type="text"
-                    class="tt-pm-input"
-                    data-tt-text-input="true"
-                    bind:value={inlineName}
-                    spellcheck="false"
-                    autocomplete="off"
-                  />
-                </label>
-              </div>
-              <div class="tt-pm-editor-shell">
-                <tt-code-editor
-                  language="js"
-                  bind:this={codeEditorEl}
-                  aria-label={isEn ? 'Inline plugin source code' : '内联插件源码'}
-                ></tt-code-editor>
-              </div>
-              <div class="tt-pm-inline-actions">
-                <span class="tt-pm-hint-mono">Ctrl/⌘ + Enter</span>
-                <span class="tt-pm-spacer"></span>
+              {#if indexes.length === 0}
+                <div class="tt-pm-index-empty">
+                  {isEn
+                    ? 'No index sources configured yet.'
+                    : '尚未配置任何插件索引源。'}
+                </div>
+              {:else}
+                <div class="tt-pm-index-list">
+                  {#each indexes as index (index.url)}
+                    <div class="tt-pm-index-row">
+                      <span class="tt-pm-index-row-name">{index.name}</span>
+                      <code class="tt-pm-mono tt-pm-index-row-url" title={index.url}>
+                        {index.url}
+                      </code>
+                      <span class="tt-pm-badge tt-pm-badge--count">
+                        {isEn
+                          ? `${index.plugins.length} plugins`
+                          : `${index.plugins.length} 个插件`}
+                      </span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+              <div class="tt-pm-source-row">
+                <input
+                  type="text"
+                  class="tt-pm-input tt-pm-mono-input"
+                  data-tt-text-input="true"
+                  bind:value={indexUrlInput}
+                  placeholder={isEn
+                    ? 'https://example.com/index.json'
+                    : 'https://example.com/index.json'}
+                  aria-label={isEn ? 'Plugin index URL' : '插件索引 URL'}
+                  spellcheck="false"
+                  autocomplete="off"
+                  onkeydown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      handleAddIndex();
+                    }
+                  }}
+                />
                 <button
                   type="button"
                   class="tt-pm-btn tt-pm-btn--primary"
-                  disabled={!inlineCanInstall}
-                  onclick={handleInstallInline}
+                  disabled={!indexCanAdd}
+                  onclick={handleAddIndex}
                 >
-                  {isEn ? 'Run & Hot-Mount' : '运行并热挂载'}
+                  {isEn ? '+ Add Index' : '+ 添加索引源'}
                 </button>
               </div>
             </section>
@@ -956,13 +876,13 @@ export default defineExtension({
   .tt-pm-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 960;
+    z-index: var(--tt-z-modal, 960);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 12px;
     box-sizing: border-box;
-    background: oklch(0 0 0 / 0.36);
+    background: var(--tt-backdrop-dim);
   }
 
   .tt-pm-modal {
@@ -973,13 +893,12 @@ export default defineExtension({
     overflow: hidden;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
     font-size: 11px;
     line-height: 15px;
-    box-shadow: none;
   }
 
   .tt-pm-header {
@@ -1030,7 +949,7 @@ export default defineExtension({
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -1052,7 +971,7 @@ export default defineExtension({
     padding: 0 7px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -1060,7 +979,6 @@ export default defineExtension({
     line-height: 18px;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-pm-safe:hover:not(:disabled) {
@@ -1091,11 +1009,10 @@ export default defineExtension({
     height: 22px;
     padding: 0;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-pm-close:hover {
@@ -1169,11 +1086,10 @@ export default defineExtension({
     height: 16px;
     padding: 0;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: inherit;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-pm-feedback-close:hover {
@@ -1199,6 +1115,7 @@ export default defineExtension({
   }
 
   .tt-pm-tab {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 4px;
@@ -1206,8 +1123,7 @@ export default defineExtension({
     padding: 0 8px;
     box-sizing: border-box;
     border: 0;
-    border-bottom: 2px solid transparent;
-    border-radius: 0;
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans);
@@ -1215,7 +1131,6 @@ export default defineExtension({
     line-height: 14px;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-pm-tab:hover {
@@ -1224,9 +1139,18 @@ export default defineExtension({
   }
 
   .tt-pm-tab.is-active {
-    border-bottom-color: var(--tt-selection);
     background: var(--tt-selection-fill);
     color: var(--tt-fg-bright);
+  }
+
+  .tt-pm-tab.is-active::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--tt-selection);
   }
 
   .tt-pm-tab-count {
@@ -1238,7 +1162,7 @@ export default defineExtension({
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -1260,7 +1184,6 @@ export default defineExtension({
     flex-direction: column;
     gap: 5px;
     min-width: 0;
-    box-shadow: none;
   }
 
   .tt-pm-discover-toolbar {
@@ -1271,22 +1194,28 @@ export default defineExtension({
   }
 
   .tt-pm-search {
-    position: relative;
     display: flex;
     align-items: center;
+    gap: 4px;
     flex: 1 1 180px;
     min-width: 0;
+    height: 20px;
+    padding: 0 5px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: 0px;
+    background: var(--tt-bg-sunken);
+  }
+
+  .tt-pm-search:focus-within {
+    border-color: var(--tt-focus-ring, var(--tt-cursor-accent));
   }
 
   .tt-pm-search-icon {
-    position: absolute;
-    left: 6px;
-    top: 50%;
-    transform: translateY(-50%);
+    flex: 0 0 12px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    pointer-events: none;
     color: var(--tt-fg-muted);
   }
 
@@ -1297,8 +1226,21 @@ export default defineExtension({
   }
 
   .tt-pm-search-input {
-    width: 100%;
-    padding-left: 21px;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 18px;
+    color: var(--tt-fg-bright);
+    font-family: var(--tt-font-sans);
+    font-size: 11px;
+    line-height: 18px;
+    outline: none;
+  }
+
+  .tt-pm-search-input::placeholder {
+    color: var(--tt-fg-muted);
   }
 
   .tt-pm-index-input {
@@ -1311,14 +1253,13 @@ export default defineExtension({
     padding: 0 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-sans);
     font-size: 11px;
     line-height: 18px;
     outline: none;
-    box-shadow: none;
   }
 
   .tt-pm-input::placeholder {
@@ -1343,7 +1284,7 @@ export default defineExtension({
     padding: 0 7px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
@@ -1351,7 +1292,6 @@ export default defineExtension({
     line-height: 18px;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-pm-btn:hover:not(:disabled) {
@@ -1395,14 +1335,13 @@ export default defineExtension({
     padding: 12px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
     font-size: 11px;
     line-height: 16px;
     text-align: center;
-    box-shadow: none;
   }
 
   .tt-pm-catalog,
@@ -1421,10 +1360,9 @@ export default defineExtension({
     padding: 6px 7px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     min-width: 0;
-    box-shadow: none;
   }
 
   .tt-pm-card:hover,
@@ -1528,7 +1466,7 @@ export default defineExtension({
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -1544,7 +1482,7 @@ export default defineExtension({
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -1602,7 +1540,7 @@ export default defineExtension({
     padding: 0 7px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-green-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-green-bg);
     color: var(--tt-hue-green-fg);
     font-family: var(--tt-font-mono);
@@ -1612,10 +1550,10 @@ export default defineExtension({
   }
 
   .tt-pm-status-dot {
-    flex: 0 0 6px;
-    width: 6px;
-    height: 6px;
-    border-radius: var(--tt-radius, 2px);
+    flex: 0 0 5px;
+    width: 5px;
+    height: 5px;
+    border-radius: 0px;
     background: var(--tt-fg-disabled);
   }
 
@@ -1643,14 +1581,13 @@ export default defineExtension({
     padding: 3px 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-red-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-red-bg);
     color: var(--tt-hue-red-fg);
     font-family: var(--tt-font-mono);
     font-size: 10px;
     line-height: 14px;
     overflow-wrap: anywhere;
-    box-shadow: none;
   }
 
   .tt-pm-plugin-error .tt-pm-icon-btn {
@@ -1665,14 +1602,9 @@ export default defineExtension({
     padding: 7px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     min-width: 0;
-    box-shadow: none;
-  }
-
-  .tt-pm-section + .tt-pm-section {
-    margin-top: 6px;
   }
 
   .tt-pm-section-title {
@@ -1696,7 +1628,7 @@ export default defineExtension({
     padding: 0 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -1704,7 +1636,6 @@ export default defineExtension({
     line-height: 16px;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-pm-preset:hover {
@@ -1742,53 +1673,56 @@ export default defineExtension({
     color: var(--tt-hue-green-fg);
   }
 
-  .tt-pm-inline-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .tt-pm-field {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .tt-pm-field-label {
-    color: var(--tt-fg-muted);
-    font-size: 10px;
-    line-height: 14px;
-  }
-
-  .tt-pm-field .tt-pm-input {
-    width: 100%;
-  }
-
-  .tt-pm-editor-shell {
-    min-width: 0;
-    min-height: 182px;
-  }
-
-  .tt-pm-editor-shell tt-code-editor {
-    display: block;
-    width: 100%;
-  }
-
-  .tt-pm-inline-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .tt-pm-hint-mono {
+  .tt-pm-index-empty {
+    padding: 4px 0;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
     font-size: 10px;
     line-height: 14px;
+  }
+
+  .tt-pm-index-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .tt-pm-index-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    height: 22px;
+    padding: 0 6px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: 0px;
+    background: var(--tt-bg-sunken);
+  }
+
+  .tt-pm-index-row-name {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
+    color: var(--tt-fg-bright);
+    font-size: 11px;
+    line-height: 14px;
+  }
+
+  .tt-pm-index-row-url {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--tt-fg-muted);
+  }
+
+  .tt-pm-index-row .tt-pm-badge {
+    flex: 0 0 auto;
   }
 
   .tt-pm-safe:focus-visible,

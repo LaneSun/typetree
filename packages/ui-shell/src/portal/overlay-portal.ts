@@ -190,7 +190,7 @@ export function createOverlayPortalManager(
     panelEl.setAttribute('data-portal-id', id);
     panelEl.setAttribute('data-portal-layer', layer);
     panelEl.style.cssText =
-      `position: fixed; left: 0px; top: 0px; pointer-events: auto; box-sizing: border-box; box-shadow: none; border-radius: var(--tt-radius, 2px); z-index: ${zIndex};`;
+      `position: fixed; left: 0px; top: 0px; pointer-events: auto; box-sizing: border-box; box-shadow: none; border-radius: var(--tt-radius, 0px); z-index: ${zIndex};`;
 
     let backdropEl: HTMLElement | null = null;
     if (outsideClick === 'swallow') {

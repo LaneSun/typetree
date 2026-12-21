@@ -24,6 +24,10 @@
     onToggleInspector?: () => void;
     bottomPanelOpen?: boolean;
     onToggleBottomPanel?: () => void;
+    hideZoom?: boolean;
+    showFrameBudget?: boolean;
+    showSelectedPath?: boolean;
+    showLayoutToggles?: boolean;
   }
 
   let {
@@ -48,21 +52,34 @@
     onToggleInspector,
     bottomPanelOpen,
     onToggleBottomPanel,
+    hideZoom = false,
+    showFrameBudget = false,
+    showSelectedPath = false,
+    showLayoutToggles = false,
   }: Props = $props();
 
   const leftItems = $derived(items.filter((item) => item.align === 'left'));
   const rightItems = $derived(items.filter((item) => item.align === 'right'));
   const isDark = $derived(resolvedTheme === 'dark');
-  const localeLabel = $derived(
-    locale !== undefined && locale.toLowerCase().startsWith('zh') ? 'ZH' : 'EN',
+  const isZh = $derived(
+    locale !== undefined && locale.toLowerCase().startsWith('zh'),
   );
+  const localeLabel = $derived(isZh ? 'ZH' : 'EN');
   const frameSlow = $derived(frameMs > 16.6);
   const hasDiagnostics = $derived(diagnosticCount > 0);
+  const diagText = $derived(
+    isZh
+      ? `${diagnosticCount} 个错误`
+      : diagnosticCount === 1
+        ? '1 error'
+        : `${diagnosticCount} errors`,
+  );
   const showZoomPill = $derived(
-    onZoomIn !== undefined ||
-      onZoomOut !== undefined ||
-      onZoomReset !== undefined ||
-      onZoomFit !== undefined,
+    !hideZoom &&
+      (onZoomIn !== undefined ||
+        onZoomOut !== undefined ||
+        onZoomReset !== undefined ||
+        onZoomFit !== undefined),
   );
   const displayZoom = $derived(
     Math.round(Number.isFinite(zoomPercent) ? zoomPercent : 100),
@@ -106,100 +123,112 @@
   {/if}
 {/snippet}
 
-<footer class="tt-statusbar" aria-label="Status bar">
+<footer class="tt-statusbar" aria-label={isZh ? '状态栏' : 'Status bar'}>
   <div class="tt-status-left">
-    <span class="tt-status-format">{formatLabel}</span>
-    {#if selectedPath}
+    {#if formatLabel}
+      <span class="tt-status-format">{formatLabel}</span>
+    {/if}
+    {#if showSelectedPath && selectedPath}
       <span class="tt-status-path" title={selectedPath}>{selectedPath}</span>
     {/if}
     {#if selectionSummary}
       <span class="tt-status-summary" title={selectionSummary}>{selectionSummary}</span>
     {/if}
     {#each leftItems as item (item.id)}
-      {@render statusEntry(item)}
+      {#if item.text.length > 0 || item.icon}
+        {@render statusEntry(item)}
+      {/if}
     {/each}
   </div>
 
   <div class="tt-status-right">
     {#each rightItems as item (item.id)}
-      {@render statusEntry(item)}
+      {#if item.text.length > 0 || item.icon}
+        {@render statusEntry(item)}
+      {/if}
     {/each}
 
     {#if showZoomPill}
-      <div class="tt-zoom-pill" role="group" aria-label="Zoom controls">
+      <div
+        class="tt-zoom-pill"
+        role="group"
+        aria-label={isZh ? '缩放控制' : 'Zoom controls'}
+      >
         <button
           type="button"
           class="tt-zoom-seg"
-          aria-label="Zoom out"
-          title="Zoom out"
+          aria-label={isZh ? '缩小' : 'Zoom out'}
+          title={isZh ? '缩小' : 'Zoom out'}
           disabled={!onZoomOut}
           onclick={() => onZoomOut?.()}
         >−</button>
         <button
           type="button"
           class="tt-zoom-seg tt-zoom-seg--value"
-          aria-label="Reset zoom"
-          title="Reset zoom"
+          aria-label={isZh ? '重置缩放' : 'Reset zoom'}
+          title={isZh ? '重置缩放' : 'Reset zoom'}
           disabled={!onZoomReset}
           onclick={() => onZoomReset?.()}
         >{displayZoom}%</button>
         <button
           type="button"
           class="tt-zoom-seg"
-          aria-label="Zoom in"
-          title="Zoom in"
+          aria-label={isZh ? '放大' : 'Zoom in'}
+          title={isZh ? '放大' : 'Zoom in'}
           disabled={!onZoomIn}
           onclick={() => onZoomIn?.()}
         >+</button>
         <button
           type="button"
-          class="tt-zoom-seg"
-          aria-label="Fit to view"
-          title="Fit to view"
+          class="tt-zoom-seg tt-zoom-seg--fit"
+          aria-label={isZh ? '适配视图' : 'Fit to view'}
+          title={isZh ? '适配视图' : 'Fit to view'}
           disabled={!onZoomFit}
           onclick={() => onZoomFit?.()}
-        >Fit</button>
+        >{isZh ? '适配' : 'Fit'}</button>
       </div>
     {/if}
 
     <button
       type="button"
       class={`tt-status-item tt-status-item--button tt-status-diag${hasDiagnostics ? ' tt-status-diag--error' : ' tt-status-diag--ok'}`}
-      aria-label="Diagnostics"
-      title={hasDiagnostics ? `${diagnosticCount} diagnostics` : 'No diagnostics'}
+      aria-label={isZh ? '诊断问题' : 'Diagnostics'}
+      title={diagText}
       onclick={() => onDiagnosticClick?.()}
     >
       <span class="tt-status-icon" aria-hidden="true">
         {@html renderIconSvg(hasDiagnostics ? 'alert' : 'check', 12)}
       </span>
-      {#if hasDiagnostics}
-        <span class="tt-status-count">{diagnosticCount}</span>
-      {/if}
+      <span class="tt-status-count tt-status-diag-label">{diagText}</span>
     </button>
 
-    <span
-      class={`tt-status-frame${frameSlow ? ' tt-status-frame--slow' : ''}`}
-      title="Frame budget"
-    >{frameMs.toFixed(1)}ms</span>
-
-    {#if slowPlugin !== null}
+    {#if showFrameBudget}
       <span
-        class="tt-status-slow"
-        role="status"
-        title={`Slow plugin: ${slowPlugin.id}`}
-      >
-        <span class="tt-status-icon" aria-hidden="true">
-          {@html renderIconSvg('alert', 12)}
+        class={`tt-status-frame${frameSlow ? ' tt-status-frame--slow' : ''}`}
+        title={isZh ? '帧耗时' : 'Frame budget'}
+      >{frameMs.toFixed(1)}ms</span>
+
+      {#if slowPlugin !== null}
+        <span
+          class="tt-status-slow"
+          role="status"
+          title={isZh
+            ? `慢插件：${slowPlugin.id}`
+            : `Slow plugin: ${slowPlugin.id}`}
+        >
+          <span class="tt-status-icon" aria-hidden="true">
+            {@html renderIconSvg('alert', 12)}
+          </span>
+          <span>{slowPlugin.id} {slowPlugin.ms.toFixed(1)}ms</span>
         </span>
-        <span>{slowPlugin.id} {slowPlugin.ms.toFixed(1)}ms</span>
-      </span>
+      {/if}
     {/if}
 
     <button
       type="button"
       class="tt-status-item tt-status-item--button tt-status-locale"
-      aria-label="Toggle locale"
-      title="Toggle locale"
+      aria-label={isZh ? '切换语言' : 'Toggle locale'}
+      title={isZh ? '切换语言 (中/英)' : 'Switch language (EN/ZH)'}
       onclick={() => onToggleLocale?.()}
     >
       {localeLabel}
@@ -208,24 +237,24 @@
     <button
       type="button"
       class="tt-status-item tt-status-item--button tt-status-theme"
-      aria-label="Toggle theme"
-      title="Toggle theme"
+      aria-label={isZh ? '切换主题' : 'Toggle theme'}
+      title={isZh ? '切换浅色/深色主题' : 'Toggle light/dark theme'}
       onclick={() => onToggleTheme?.()}
     >
       <span class="tt-status-icon" aria-hidden="true">
         {@html renderIconSvg(isDark ? 'sun' : 'moon', 12)}
       </span>
-      <span class="tt-status-text">{isDark ? 'Dark' : 'Light'}</span>
+      <span class="tt-status-text tt-status-theme-label">{isDark ? (isZh ? '深色' : 'Dark') : (isZh ? '浅色' : 'Light')}</span>
     </button>
 
-    {#if onToggleBottomPanel !== undefined}
+    {#if showLayoutToggles === true && onToggleBottomPanel !== undefined}
       <button
         type="button"
         class={'tt-status-item tt-status-item--button tt-status-panel' +
           (bottomPanelOpen === true ? ' tt-status-panel--active' : '')}
-        aria-label="Toggle bottom panel"
+        aria-label={isZh ? '切换底部面板 (Ctrl+J)' : 'Toggle panel (Ctrl+J)'}
         aria-pressed={bottomPanelOpen === true}
-        title="Toggle Panel (Ctrl+J)"
+        title={isZh ? '切换底部面板 (Ctrl+J)' : 'Toggle panel (Ctrl+J)'}
         onclick={() => onToggleBottomPanel?.()}
       >
         <span class="tt-status-icon" aria-hidden="true">
@@ -234,13 +263,13 @@
       </button>
     {/if}
 
-    {#if onToggleInspector !== undefined}
+    {#if showLayoutToggles === true && onToggleInspector !== undefined}
       <button
         type="button"
         class={`tt-status-item tt-status-item--button tt-status-inspector${inspectorOpen === true ? ' tt-status-inspector--active' : ''}`}
-        aria-label="Toggle inspector"
+        aria-label={isZh ? '切换检查器 (Ctrl+I)' : 'Toggle inspector (Ctrl+I)'}
         aria-pressed={inspectorOpen === true}
-        title="Toggle inspector"
+        title={isZh ? '切换检查器 (Ctrl+I)' : 'Toggle inspector (Ctrl+I)'}
         onclick={() => onToggleInspector?.()}
       >
         <span class="tt-status-icon" aria-hidden="true">
@@ -262,8 +291,9 @@
     min-height: var(--tt-status-h, 23px);
     padding: 0 6px;
     box-sizing: border-box;
+    container-type: inline-size;
     border-top: 1px solid var(--tt-border);
-    background: var(--tt-bg-elevated);
+    background: var(--tt-bg-chrome, var(--tt-bg-elevated));
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: var(--tt-font-size-xs, 11px);
@@ -281,13 +311,13 @@
   }
 
   .tt-status-left {
-    flex: 1 1 auto;
+    flex: 1 1 0;
+    min-width: 0;
+    overflow: hidden;
   }
 
   .tt-status-right {
-    flex: 0 1 auto;
-    min-width: 0;
-    overflow: hidden;
+    flex: 0 0 auto;
   }
 
   .tt-status-format {
@@ -299,7 +329,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 10px;
@@ -336,7 +366,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -421,7 +451,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-hue-amber-bg);
     color: var(--tt-hue-amber-fg);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -446,7 +476,7 @@
     height: 18px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-sunken);
     overflow: hidden;
     box-shadow: none;
@@ -516,5 +546,33 @@
   .tt-status-inspector--active {
     background: var(--tt-selection-fill);
     color: var(--tt-fg-bright);
+  }
+
+  @container (max-width: 640px) {
+    .tt-status-left,
+    .tt-status-right {
+      gap: 3px;
+    }
+
+    .tt-status-theme-label,
+    .tt-status-summary {
+      display: none;
+    }
+  }
+
+  @container (max-width: 480px) {
+    .tt-status-left,
+    .tt-status-right {
+      gap: 2px;
+    }
+
+    .tt-zoom-seg--fit {
+      padding: 0 2px;
+      font-size: 9px;
+    }
+
+    .tt-status-diag-label {
+      display: none;
+    }
   }
 </style>

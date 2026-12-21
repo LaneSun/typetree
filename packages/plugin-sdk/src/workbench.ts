@@ -24,9 +24,23 @@ export interface ExtensionHostElement {
   replaceChildren(...nodes: string[]): void;
 }
 
+export type LocalizedText = string | (() => string);
+
+export function resolveLocalizedText(value: string | (() => string)): string {
+  if (typeof value === 'function') {
+    try {
+      const resolved = value();
+      return typeof resolved === 'string' ? resolved : '';
+    } catch {
+      return '';
+    }
+  }
+  return typeof value === 'string' ? value : '';
+}
+
 export interface ExtensionSidebarPanel {
   readonly id: string;
-  readonly title: string;
+  readonly title: string | (() => string);
   readonly icon?: string;
   readonly grow?: boolean;
   readonly order?: number;
@@ -77,7 +91,7 @@ export interface ViewBadgeState {
 
 export interface ViewContainerDescriptor {
   readonly id: string;
-  readonly title: string;
+  readonly title: string | (() => string);
   readonly icon: string;
   readonly location: ViewLocation;
   readonly order?: number;
@@ -87,7 +101,7 @@ export interface ViewContainerDescriptor {
 export interface ExtensionViewDescriptor {
   readonly id: string;
   readonly containerId: string;
-  readonly title: string;
+  readonly title: string | (() => string);
   readonly icon?: string;
   readonly order?: number;
   readonly collapsible?: boolean;

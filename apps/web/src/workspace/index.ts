@@ -4,3 +4,4 @@ export * from './session-store.js';
 export * from './settings.js';
 export * from './layout-store.js';
 export * from './shortcuts-catalog.js';
+export * from './recent-files.js';

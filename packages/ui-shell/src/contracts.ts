@@ -114,7 +114,7 @@ export interface ModalRequest {
 
 export interface SidebarPanel {
   readonly id: string;
-  readonly title: string;
+  readonly title: string | (() => string);
   readonly icon?: string;
   readonly grow?: boolean;
   readonly order?: number;
@@ -123,7 +123,7 @@ export interface SidebarPanel {
 
 export interface InspectorTabDescriptor {
   readonly id: string;
-  readonly title: string;
+  readonly title: string | (() => string);
   readonly icon?: string;
   readonly badge?: string | number;
   readonly badgeHue?: BuiltinHueName;

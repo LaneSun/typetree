@@ -1,11 +1,9 @@
 <script lang="ts">
   import { mount, unmount, untrack } from 'svelte';
-  import { FocusLayer } from '@typetree/core';
+  import { FocusLayer, effect as runCoreEffect } from '@typetree/core';
   import type { Disposer } from '@typetree/kernel';
-  import { BUILTIN_SCHEMA_CATALOG } from '@typetree/plugin-json';
   import {
     MenuBar,
-    MenuSurface,
     TimelinePanel,
     Workbench,
     createThemeService,
@@ -13,31 +11,28 @@
     isEditableEventTarget,
     renderIconSvg,
     type ActivityBarUtilityAction,
-    type AnchorRect,
-    type FileMenuAction,
     type MenuBarEntry,
-    type ResolvedMenuEntry,
     type ThemeService,
     type TimelineItemView,
-    type WorkbenchTabPreset,
     type WorkbenchTabView,
   } from '@typetree/ui-shell';
   import {
+    CloseConfirmModal,
     ExplorerEditorsView,
-    ExplorerSamplesView,
     ExtensionsSidebarView,
     FindReplaceBar,
     JsTransformModal,
     NodeInspectorPanel,
+    OutlineView,
     OutputPanel,
     PluginManagerModal,
     ProblemsPanel,
+    RecentFilesView,
     RenameColumnModal,
     SettingsModal,
+    StartSurface,
     TableToolbar,
     type ColumnRenameConflictStrategy,
-    type FindReplaceMode,
-    type FindReplaceScope,
     type NodeInspectorSummary,
     type NodeSwitchTargetType,
     type ProblemItemView,
@@ -72,18 +67,19 @@
   const diagnostics = fromSignal(wb.diagnostics);
   const selectedPath = fromSignal(wb.selectedPath);
   const selectionSummary = fromSignal(wb.selectionSummary);
-  const rev = fromSignal(wb.rev);
-  const store = fromSignal(wb.store);
+  const hasOpenDocument = fromSignal(wb.hasOpenDocument);
+  const recentFiles = fromSignal(wb.recentFiles);
+  const pendingCloseConfirm = fromSignal(wb.pendingCloseConfirm);
+  const documentOutline = fromSignal(wb.documentOutline);
+  const schemaCatalog = fromSignal(wb.schemaCatalog);
 
   // Multi-tab, Breadcrumbs, Table & Zoom signals
   const tabs = fromSignal(wb.tabs);
-  const tabPresets = fromSignal(wb.tabPresets);
   const breadcrumbs = fromSignal(wb.breadcrumbs);
   const drillLabel = fromSignal(wb.drillLabel);
   const activeContainerId = fromSignal(wb.activeContainerId);
   const availableContainerLenses = fromSignal(wb.availableContainerLenses);
   const activeContainerLensMode = fromSignal(wb.activeContainerLensMode);
-  const bottomPanelOpen = fromSignal(wb.ui.bottomPanelOpen);
   const activeTableInfo = fromSignal(wb.activeTableInfo);
   const zoomPercent = fromSignal(wb.zoomPercent);
   const settings = fromSignal(wb.settings);
@@ -126,47 +122,18 @@
   const pluginLoading = fromSignal(wb.pluginManager.loading);
 
   let dropOverlayActive = $state(false);
-  let headerOverflowOpen = $state(false);
-  let headerOverflowAnchor = $state<AnchorRect | null>(null);
-  let headerOverflowBtnEl: HTMLButtonElement | undefined = $state();
 
   const isEn = $derived(locale().toLowerCase().startsWith('en'));
-  const activePluginCount = $derived(
-    installedPlugins().filter((p) => p.status === 'active').length,
+  const schemaOptions = $derived(
+    schemaCatalog().map((entry) => ({
+      uri: entry.uri,
+      name: entry.name,
+    })),
   );
-  const schemaOptions = BUILTIN_SCHEMA_CATALOG.map((entry) => ({
-    uri: entry.uri,
-    name: entry.name,
-  }));
 
-  const undoTitle = $derived.by(() => {
-    locale();
-    return wb.i18n.t('toolbar.undo');
-  });
-  const redoTitle = $derived.by(() => {
-    locale();
-    return wb.i18n.t('toolbar.redo');
-  });
   const timelineEmptyText = $derived.by(() => {
     locale();
     return wb.i18n.t('timeline.empty');
-  });
-
-  const canUndo = $derived.by(() => {
-    rev();
-    store();
-    return wb.store.peek().history.undoCount > 0;
-  });
-
-  const canRedo = $derived.by(() => {
-    rev();
-    store();
-    return wb.store.peek().history.redoCount > 0;
-  });
-
-  const fileActions = $derived.by(() => {
-    locale();
-    return wb.getFileMenuActions();
   });
 
   const viewTabs = $derived.by(
@@ -174,15 +141,12 @@
       readonly id: WorkbenchViewMode;
       readonly label: string;
       readonly icon: 'blocks' | 'table' | 'code';
-    }[] => {
-      locale();
-      return [
-        { id: 'tree', label: wb.i18n.t('view.tree'), icon: 'blocks' },
-        { id: 'table', label: wb.i18n.t('view.table'), icon: 'table' },
-        { id: 'split', label: wb.i18n.t('view.split'), icon: 'code' },
-        { id: 'raw', label: wb.i18n.t('view.raw'), icon: 'code' },
-      ];
-    },
+    }[] => [
+      { id: 'tree', label: isEn ? 'Tree' : '树形', icon: 'blocks' },
+      { id: 'table', label: isEn ? 'Table' : '表格', icon: 'table' },
+      { id: 'split', label: isEn ? 'Split' : '分屏', icon: 'code' },
+      { id: 'raw', label: isEn ? 'Raw' : '源码', icon: 'code' },
+    ],
   );
 
   const menuBarEntries = $derived.by(
@@ -208,8 +172,8 @@
           mnemonic: 'v',
         },
         {
-          id: 'transform',
-          label: isEn ? 'Transform' : '变换',
+          id: 'tools',
+          label: isEn ? 'Tools' : '工具',
           location: 'menubar/transform',
           mnemonic: 't',
         },
@@ -224,109 +188,18 @@
   );
 
   const activityBarBottomActions = $derived.by(
-    (): readonly ActivityBarUtilityAction[] => {
-      const diags = diagnostics();
-      const diagCount = diags.length;
-      const hasErr = diags.some((d) => d.severity === 'error');
-      return [
-        {
-          id: 'toggle-bottom-panel',
-          title: isEn
-            ? 'Toggle bottom panel (Ctrl+J)'
-            : '切换底部面板 (Ctrl+J)',
-          icon: 'panel-bottom',
-          active: bottomPanelOpen(),
-          ...(diagCount > 0
-            ? {
-                badge: {
-                  count: diagCount,
-                  tone: hasErr ? 'error' : 'warning',
-                },
-              }
-            : {}),
-          onClick: () => wb.ui.toggleBottomPanel(),
-        },
-        {
-          id: 'open-settings',
-          title: isEn ? 'Settings (Ctrl+,)' : '设置 (Ctrl+,)',
-          icon: 'settings',
-          active: settingsModalOpen(),
-          onClick: () => wb.openSettingsModal(),
-        },
-      ];
-    },
-  );
-
-  const headerOverflowEntries = $derived.by(
-    (): readonly ResolvedMenuEntry[] => [
+    (): readonly ActivityBarUtilityAction[] => [
       {
-        kind: 'item',
-        id: 'overflow.jsTransform',
-        group: '1_transform',
-        order: 10,
-        label: isEn ? 'JS Transform' : 'JS 变换',
-        shortcut: 'Ctrl+Shift+T',
-        icon: 'sparkles',
-        disabled: false,
-        danger: false,
-        run: () => wb.openJsTransformModal(),
-      },
-      {
-        kind: 'item',
-        id: 'overflow.diff',
-        group: '1_transform',
-        order: 20,
-        label: isEn ? 'Dirty-Span Diff' : '最小差异对比',
-        shortcut: 'Ctrl+Shift+D',
-        icon: 'diff',
-        disabled: false,
-        danger: false,
-        run: () => wb.openDiffModal(),
-      },
-      { kind: 'separator', id: 'overflow.sep.tools' },
-      {
-        kind: 'item',
-        id: 'overflow.plugins',
-        group: '2_tools',
-        order: 10,
-        label: isEn ? 'Plugins' : '插件',
-        shortcut: 'Ctrl+Shift+X',
-        icon: 'plug',
-        ...(activePluginCount > 0
-          ? { detail: String(activePluginCount) }
-          : {}),
-        disabled: false,
-        danger: false,
-        run: () => wb.openPluginManagerModal(),
-      },
-      {
-        kind: 'item',
-        id: 'overflow.settings',
-        group: '2_tools',
-        order: 20,
-        label: isEn ? 'Settings' : '设置',
-        shortcut: 'Ctrl+,',
+        id: 'open-settings',
+        title: isEn ? 'Settings (Ctrl+,)' : '设置 (Ctrl+,)',
         icon: 'settings',
-        disabled: false,
-        danger: false,
-        run: () => wb.openSettingsModal(),
-      },
-      {
-        kind: 'item',
-        id: 'overflow.shortcuts',
-        group: '2_tools',
-        order: 30,
-        label: isEn ? 'Keyboard Shortcuts' : '键盘快捷键',
-        shortcut: '?',
-        icon: 'keyboard',
-        disabled: false,
-        danger: false,
-        run: () => wb.openShortcutsModal(),
+        active: settingsModalOpen(),
+        onClick: () => wb.openSettingsModal(),
       },
     ],
   );
 
-  // Reactive $state props proxies for Svelte 5 mounted subtrees (InspectorDock & Viewport FindReplaceBar)
+  // Reactive $state props proxies for Svelte 5 mounted subtrees
   const inspectorPanelProps = $state<{
     node: NodeInspectorSummary | null;
     activeSchemaUri: string | null;
@@ -342,10 +215,11 @@
     onSelectSchema: (uri: string | null) => void;
     onInsertMissingKey: (key: string) => void;
     onSwitchVariant: (variant: ReturnType<typeof selectedNodeVariants>[number]) => void;
+    onLoadSchema: () => void;
   }>({
     node: null,
     activeSchemaUri: null,
-    schemaOptions,
+    schemaOptions: [],
     evaluatedSchema: null,
     missingRequiredKeys: [],
     variants: [],
@@ -374,6 +248,7 @@
       wb.insertMissingRequiredKey(mappingId, key);
     },
     onSwitchVariant: (variant) => wb.switchSelectedVariant(variant.schema),
+    onLoadSchema: () => wb.openLoadSchemaModal(),
   });
 
   const problemsPanelProps = $state<{
@@ -388,90 +263,90 @@
     onQuickFix: (item) => wb.applyDiagnosticQuickFix(item),
   });
 
-  const findBarProps = $state<{
-    open: boolean;
-    replaceOpen: boolean;
-    query: string;
-    replacement: string;
-    mode: FindReplaceMode;
-    scope: FindReplaceScope;
-    caseSensitive: boolean;
-    preserveType: boolean;
-    matchCount: number;
-    activeIndex: number;
-    error: string | null;
-    focusStack: typeof wb.focusStack;
-    locale: string;
-    onQueryChange: (q: string) => void;
-    onReplacementChange: (r: string) => void;
-    onModeChange: (m: FindReplaceMode) => void;
-    onScopeChange: (s: FindReplaceScope) => void;
-    onCaseSensitiveChange: (v: boolean) => void;
-    onPreserveTypeChange: (v: boolean) => void;
-    onToggleReplace: () => void;
-    onStep: (delta: 1 | -1) => void;
-    onReplaceOne: () => void;
-    onReplaceAll: () => void;
-    onClose: () => void;
-  }>({
-    open: false,
-    replaceOpen: false,
-    query: '',
-    replacement: '',
-    mode: 'text',
-    scope: 'all',
-    caseSensitive: false,
-    preserveType: true,
-    matchCount: 0,
-    activeIndex: 0,
-    error: null,
-    focusStack: wb.focusStack,
-    locale: 'zh-CN',
-    onQueryChange: (q) => {
-      wb.setSearchQuery(q);
-      if (q.startsWith('$') && wb.searchMode.peek() !== 'jsonpath') {
-        wb.setSearchMode('jsonpath');
-      } else if (!q.startsWith('$') && wb.searchMode.peek() === 'jsonpath') {
-        wb.setSearchMode('text');
-      }
-    },
-    onReplacementChange: (r) => wb.setReplaceText(r),
-    onModeChange: (m) => wb.setSearchMode(m),
-    onScopeChange: (s) => wb.setSearchScope(s),
-    onCaseSensitiveChange: (v) => wb.setSearchCaseSensitive(v),
-    onPreserveTypeChange: (v) => wb.setReplacePreserveType(v),
-    onToggleReplace: () => wb.toggleReplaceOpen(),
-    onStep: (delta) => wb.stepSearchMatch(delta),
-    onReplaceOne: () => wb.replaceCurrentMatch(),
-    onReplaceAll: () => wb.replaceAllMatches(),
-    onClose: () => wb.closeSearch(),
-  });
-
   // Reactive $state props proxies for built-in Workbench views
   const explorerEditorsProps = $state<{
     tabs: readonly WorkbenchTabView[];
     locale: string;
+    menuRegistry: typeof wb.ui.menuRegistry;
+    menuContext: () => Record<string, unknown>;
+    focusStack: typeof wb.focusStack;
     onSelectTab: (tabId: string) => void;
     onCloseTab: (tabId: string) => void;
     onNewTab: () => void;
+    onCloseOtherTabs: (tabId: string) => void;
+    onCloseAllTabs: () => void;
+    onDuplicateTab: (tabId: string) => void;
+    onCopyTabPath: (tabId: string) => void;
   }>({
     tabs: [],
     locale: 'zh-CN',
+    menuRegistry: wb.ui.menuRegistry,
+    menuContext: getMenuContext,
+    focusStack: wb.focusStack,
     onSelectTab: (tabId) => wb.selectTab(tabId),
-    onCloseTab: (tabId) => wb.closeTab(tabId),
-    onNewTab: () => wb.newTab(),
+    onCloseTab: (tabId) => wb.requestCloseTab(tabId),
+    onNewTab: () => wb.newDocument(),
+    onCloseOtherTabs: (tabId) => wb.requestCloseOtherTabs(tabId),
+    onCloseAllTabs: () => wb.requestCloseAllTabs(),
+    onDuplicateTab: (tabId) => wb.duplicateTab(tabId),
+    onCopyTabPath: (tabId) => wb.copyTabPath(tabId),
   });
 
-  const explorerSamplesProps = $state<{
-    presets: readonly WorkbenchTabPreset[];
-    fileActions: readonly FileMenuAction[];
+  const explorerOutlineProps = $state<{
+    items: ReturnType<typeof documentOutline>;
+    hasOpenDocument: boolean;
+    selectedNodeId: number | null;
     locale: string;
-    onSelectPreset: (presetId: string) => void;
+    onRevealNode: (nodeId: number) => void;
+    onDrillInto: (nodeId: number, label: string) => void;
   }>({
-    presets: [],
-    fileActions: [],
+    items: [],
+    hasOpenDocument: false,
+    selectedNodeId: null,
     locale: 'zh-CN',
-    onSelectPreset: (presetId) => wb.openPresetInTab(presetId),
+    onRevealNode: (nodeId) => wb.revealNode(nodeId),
+    onDrillInto: (nodeId, label) => wb.drillInto(nodeId, label),
+  });
+
+  const recentFilesViewProps = $state<{
+    entries: ReturnType<typeof recentFiles>;
+    locale: string;
+    onOpenRecent: (id: string) => void;
+    onRemoveRecent: (id: string) => void;
+    onClearRecent: () => void;
+  }>({
+    entries: [],
+    locale: 'zh-CN',
+    onOpenRecent: (id) => void wb.openRecentFile(id),
+    onRemoveRecent: (id) => wb.removeRecentFile(id),
+    onClearRecent: () => wb.clearRecentFiles(),
+  });
+
+  const startSurfaceProps = $state<{
+    recentFiles: ReturnType<typeof recentFiles>;
+    locale: string;
+    onNewDocument: () => void;
+    onOpenFile: () => void;
+    onNewFromClipboard: () => void;
+    onOpenRecentFile: (id: string) => void;
+    onRemoveRecentFile: (id: string) => void;
+    onClearRecentFiles: () => void;
+    onOpenExtensions: () => void;
+  }>({
+    recentFiles: [],
+    locale: 'zh-CN',
+    onNewDocument: () => wb.newDocument(),
+    onOpenFile: () => void wb.openFile(),
+    onNewFromClipboard: () => void wb.newFromClipboard(),
+    onOpenRecentFile: (id) => void wb.openRecentFile(id),
+    onRemoveRecentFile: (id) => wb.removeRecentFile(id),
+    onClearRecentFiles: () => wb.clearRecentFiles(),
+    onOpenExtensions: () => {
+      extensionsSidebarProps.requestedTab = 'discover';
+      extensionsSidebarProps.requestedTabNonce += 1;
+      wb.ui.setActiveActivityId('extensions');
+      wb.ui.setSidebarOpen(true);
+    },
   });
 
   const timelinePanelProps = $state<{
@@ -490,6 +365,8 @@
     loading: boolean;
     safeMode: boolean;
     locale: string;
+    requestedTab?: 'installed' | 'discover';
+    requestedTabNonce: number;
     onInstallIndexEntry: (indexUrl: string, pluginId: string) => Promise<void>;
     onEnable: (id: string) => Promise<void>;
     onDisable: (id: string) => Promise<void>;
@@ -501,6 +378,8 @@
     loading: false,
     safeMode: false,
     locale: 'zh-CN',
+    requestedTab: undefined,
+    requestedTabNonce: 0,
     onInstallIndexEntry: handleInstallIndexEntry,
     onEnable: handleEnablePlugin,
     onDisable: handleDisablePlugin,
@@ -522,6 +401,7 @@
   $effect(() => {
     inspectorPanelProps.node = selectedNodeStats();
     inspectorPanelProps.activeSchemaUri = activeSchemaUri();
+    inspectorPanelProps.schemaOptions = schemaOptions;
     inspectorPanelProps.evaluatedSchema = selectedSchemaType();
     inspectorPanelProps.missingRequiredKeys = missingRequiredKeys();
     inspectorPanelProps.variants = selectedNodeVariants();
@@ -534,29 +414,25 @@
   });
 
   $effect(() => {
-    findBarProps.open = searchOpen();
-    findBarProps.replaceOpen = replaceOpen();
-    findBarProps.query = searchQuery();
-    findBarProps.replacement = replaceText();
-    findBarProps.mode = searchMode();
-    findBarProps.scope = searchScope();
-    findBarProps.caseSensitive = searchCaseSensitive();
-    findBarProps.preserveType = replacePreserveType();
-    findBarProps.matchCount = searchMatches().length;
-    findBarProps.activeIndex = searchActiveIndex();
-    findBarProps.error = searchError();
-    findBarProps.locale = locale();
-  });
-
-  $effect(() => {
     explorerEditorsProps.tabs = tabs();
     explorerEditorsProps.locale = locale();
   });
 
   $effect(() => {
-    explorerSamplesProps.presets = tabPresets();
-    explorerSamplesProps.fileActions = fileActions;
-    explorerSamplesProps.locale = locale();
+    explorerOutlineProps.items = documentOutline();
+    explorerOutlineProps.hasOpenDocument = hasOpenDocument();
+    explorerOutlineProps.selectedNodeId = selectedNodeStats()?.nodeId ?? null;
+    explorerOutlineProps.locale = locale();
+  });
+
+  $effect(() => {
+    recentFilesViewProps.entries = recentFiles();
+    recentFilesViewProps.locale = locale();
+  });
+
+  $effect(() => {
+    startSurfaceProps.recentFiles = recentFiles();
+    startSurfaceProps.locale = locale();
   });
 
   $effect(() => {
@@ -588,10 +464,20 @@
     };
   }
 
-  function mountExplorerSamples(el: HTMLElement): Disposer {
-    const instance = mount(ExplorerSamplesView, {
+  function mountOutlineView(el: HTMLElement): Disposer {
+    const instance = mount(OutlineView, {
       target: el,
-      props: explorerSamplesProps,
+      props: explorerOutlineProps,
+    });
+    return () => {
+      void unmount(instance);
+    };
+  }
+
+  function mountRecentFilesView(el: HTMLElement): Disposer {
+    const instance = mount(RecentFilesView, {
+      target: el,
+      props: recentFilesViewProps,
     });
     return () => {
       void unmount(instance);
@@ -652,10 +538,13 @@
   wb.setBuiltinViewBinding('explorer.editors', {
     mount: mountExplorerEditors,
   });
-  wb.setBuiltinViewBinding('explorer.samples', {
-    mount: mountExplorerSamples,
+  wb.setBuiltinViewBinding('explorer.outline', {
+    mount: mountOutlineView,
   });
-  wb.setBuiltinViewBinding('history.timeline', {
+  wb.setBuiltinViewBinding('explorer.recent', {
+    mount: mountRecentFilesView,
+  });
+  wb.setBuiltinViewBinding('explorer.history', {
     mount: mountTimelinePanel,
   });
   wb.setBuiltinViewBinding('extensions.list', {
@@ -664,7 +553,7 @@
   wb.setBuiltinViewBinding('inspector.node', {
     mount: mountInspectorNode,
   });
-  wb.setBuiltinViewBinding('problems', {
+  wb.setBuiltinViewBinding('bottom.problems', {
     mount: mountProblems,
     badge: () => {
       const list = diagnostics();
@@ -673,15 +562,13 @@
       return { count: list.length, tone: hasErr ? 'error' : 'warning' };
     },
   });
-  wb.setBuiltinViewBinding('output', {
+  wb.setBuiltinViewBinding('bottom.output', {
     mount: mountOutput,
     badge: () => {
       const list = outputLog();
+      if (list.length === 0) return undefined;
       const errCount = list.filter((e) => e.level === 'error').length;
-      if (errCount > 0) return { count: errCount, tone: 'error' };
-      return list.length > 0
-        ? { count: list.length, tone: 'neutral' }
-        : undefined;
+      return { count: list.length, tone: errCount > 0 ? 'error' : 'neutral' };
     },
   });
   wb.setBuiltinContainerBadge('extensions', () => {
@@ -708,9 +595,16 @@
   $effect(() => {
     if (typeof window === 'undefined') return;
     const onKeyDown = (ev: KeyboardEvent): void => {
-      if (ev.isComposing) return;
+      if (ev.isComposing || ev.defaultPrevented) return;
       const mod = ev.ctrlKey || ev.metaKey;
       const key = ev.key.toLowerCase();
+
+      if (mod && ev.shiftKey && !ev.altKey && key === 'v') {
+        if (isEditableEventTarget(ev)) return;
+        ev.preventDefault();
+        void wb.newFromClipboard();
+        return;
+      }
 
       if (mod && key === ',') {
         ev.preventDefault();
@@ -734,6 +628,7 @@
       }
 
       if (mod && ev.shiftKey && key === 'd') {
+        if (!wb.hasOpenDocument.peek() && !wb.diffModalOpen.peek()) return;
         ev.preventDefault();
         if (wb.diffModalOpen.peek()) wb.closeDiffModal();
         else wb.openDiffModal();
@@ -749,11 +644,12 @@
 
       if (mod && ev.altKey && key === 'n') {
         ev.preventDefault();
-        wb.newTab();
+        wb.newDocument();
         return;
       }
 
       if (mod && !ev.shiftKey && key === 'h') {
+        if (!wb.hasOpenDocument.peek()) return;
         ev.preventDefault();
         wb.openReplace();
         return;
@@ -775,17 +671,31 @@
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
+  // Guard against closing the window with unsaved changes
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onBeforeUnload = (ev: BeforeUnloadEvent): void => {
+      if (wb.tabs.peek().some((tab) => tab.dirty)) {
+        ev.preventDefault();
+        ev.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  });
+
   // Dispose workbench and clear built-in view bindings on unmount
   $effect(() => {
     return () => {
       for (const viewId of [
         'explorer.editors',
-        'explorer.samples',
-        'history.timeline',
+        'explorer.outline',
+        'explorer.recent',
+        'explorer.history',
         'extensions.list',
         'inspector.node',
-        'problems',
-        'output',
+        'bottom.problems',
+        'bottom.output',
       ]) {
         wb.setBuiltinViewBinding(viewId, null);
       }
@@ -796,16 +706,20 @@
 
   function mountViewport(host: HTMLElement): Disposer {
     const disposeViewport = mountJsonWorkbenchViewport(host, wb);
-    const findHost = host.ownerDocument.createElement('div');
-    findHost.className = 'tt-find-overlay-host';
-    host.appendChild(findHost);
-    const findInstance = mount(FindReplaceBar, {
-      target: findHost,
-      props: findBarProps,
+    const startHost = host.ownerDocument.createElement('div');
+    startHost.className = 'tt-start-surface-host';
+    host.appendChild(startHost);
+    const startInstance = mount(StartSurface, {
+      target: startHost,
+      props: startSurfaceProps,
+    });
+    const stopStartSurfaceVis = runCoreEffect(() => {
+      startHost.style.display = wb.hasOpenDocument() ? 'none' : 'flex';
     });
     return () => {
-      void unmount(findInstance);
-      findHost.remove();
+      stopStartSurfaceVis();
+      void unmount(startInstance);
+      startHost.remove();
       disposeViewport();
     };
   }
@@ -829,37 +743,16 @@
     };
   }
 
-  function toggleHeaderOverflow(): void {
-    if (headerOverflowOpen) {
-      headerOverflowOpen = false;
-      return;
-    }
-    const btn = headerOverflowBtnEl;
-    if (btn === undefined) return;
-    const rect = btn.getBoundingClientRect();
-    headerOverflowAnchor = {
-      x: rect.left,
-      y: rect.top,
-      width: rect.width,
-      height: rect.height,
-    };
-    headerOverflowOpen = true;
-  }
-
-  function closeHeaderOverflow(): void {
-    headerOverflowOpen = false;
-  }
-
   function handleDiagnosticStatusClick(): void {
     if (
       wb.ui.bottomPanelOpen.peek() &&
-      wb.ui.activeBottomViewId.peek() === 'problems' &&
+      wb.ui.activeBottomViewId.peek() === 'bottom.problems' &&
       wb.diagnostics.peek().length === 0
     ) {
       wb.ui.setBottomPanelOpen(false);
       return;
     }
-    wb.ui.revealView('problems');
+    wb.ui.revealView('bottom.problems');
     if (wb.diagnostics.peek().length > 0) {
       wb.jumpToFirstDiagnostic();
     }
@@ -893,14 +786,6 @@
       indexUrl,
       pluginId,
     });
-  }
-
-  async function handleInstallInline(
-    id: string,
-    name: string,
-    code: string,
-  ): Promise<void> {
-    await wb.pluginManager.installInline(id, code, { name });
   }
 
   async function handleEnablePlugin(id: string): Promise<void> {
@@ -938,28 +823,27 @@
 <div class="tt-json-app">
   <Workbench
     service={wb.ui}
-    fileName={fileName()}
-    dirty={dirty()}
-    formatLabel={formatLabel()}
-    selectedPath={selectedPath()}
-    selectionSummary={selectionSummary()}
+    fileName={hasOpenDocument() ? fileName() : ''}
+    dirty={hasOpenDocument() && dirty()}
+    formatLabel={hasOpenDocument() ? formatLabel() : ''}
+    selectedPath={hasOpenDocument() ? selectedPath() : ''}
+    selectionSummary={hasOpenDocument() ? selectionSummary() : ''}
     diagnosticCount={diagnostics().length}
     frameMs={frameMs()}
     slowPlugin={slowPlugin()}
     locale={locale()}
     timeline={timeline()}
     {timelineEmptyText}
-    {fileActions}
     shortcuts={shortcuts()}
     tabs={tabs()}
-    tabPresets={tabPresets()}
+    tabPresets={[]}
     onSelectTab={(id) => wb.selectTab(id)}
-    onCloseTab={(id) => wb.closeTab(id)}
-    onNewTab={() => wb.newTab()}
-    onSelectPreset={(presetId) => wb.openPresetInTab(presetId)}
+    onCloseTab={(id) => wb.requestCloseTab(id)}
+    onNewTab={() => wb.newDocument()}
+    onOpenFile={() => void wb.openFile()}
     onClickTabDirty={() => wb.openDiffModal()}
-    breadcrumbs={breadcrumbs()}
-    drillLabel={drillLabel()}
+    breadcrumbs={hasOpenDocument() ? breadcrumbs() : []}
+    drillLabel={hasOpenDocument() ? drillLabel() : null}
     onSelectBreadcrumb={(id) => wb.selectBreadcrumb(id)}
     onExitDrill={() => wb.exitDrill()}
     onCopyBreadcrumbPath={handleCopyBreadcrumbPath}
@@ -976,10 +860,16 @@
     pluginContext={wb.kernelCtx}
     menuContext={getMenuContext}
     {activityBarBottomActions}
-    onCloseOtherTabs={(id) => wb.closeOtherTabs(id)}
-    onCloseAllTabs={() => wb.closeAllTabs()}
+    onCloseOtherTabs={(id) => wb.requestCloseOtherTabs(id)}
+    onCloseAllTabs={() => wb.requestCloseAllTabs()}
     onDuplicateTab={(id) => wb.duplicateTab(id)}
     onCopyTabPath={(id) => wb.copyTabPath(id)}
+    hideBreadcrumbTreeControls={viewMode() === 'raw' || viewMode() === 'table'}
+    showHeaderPanelToggles={true}
+    hideStatusZoom={!hasOpenDocument() || viewMode() === 'raw'}
+    showFrameBudget={false}
+    showStatusSelectedPath={false}
+    showStatusLayoutToggles={false}
   >
     {#snippet menubar()}
       <span class="tt-brand-mark" title="TypeTree">
@@ -993,6 +883,7 @@
         registry={wb.ui.menuRegistry}
         context={getMenuContext}
         focusStack={wb.focusStack}
+        locale={locale()}
       />
     {/snippet}
 
@@ -1005,15 +896,16 @@
         {#each viewTabs as tab (tab.id)}
           <button
             type="button"
-            class={`tt-wb-seg-btn${viewMode() === tab.id ? ' is-active' : ''}`}
-            aria-pressed={viewMode() === tab.id}
+            class={`tt-wb-seg-btn${hasOpenDocument() && viewMode() === tab.id ? ' is-active' : ''}`}
+            aria-pressed={hasOpenDocument() && viewMode() === tab.id}
             title={tab.label}
+            disabled={!hasOpenDocument()}
             onclick={() => wb.setViewMode(tab.id)}
           >
             <span class="tt-wb-btn-icon" aria-hidden="true">
               {@html renderIconSvg(tab.icon, 12)}
             </span>
-            <span>{tab.label}</span>
+            <span class="tt-wb-seg-label">{tab.label}</span>
           </button>
         {/each}
       </div>
@@ -1022,32 +914,11 @@
 
       <button
         type="button"
-        class="tt-wb-btn tt-wb-btn--icon"
-        title={undoTitle}
-        aria-label={undoTitle}
-        disabled={!canUndo}
-        onclick={() => wb.jumpHistory(rev(), false, 1)}
-      >
-        {@html renderIconSvg('arrow-back', 12)}
-      </button>
-      <button
-        type="button"
-        class="tt-wb-btn tt-wb-btn--icon"
-        title={redoTitle}
-        aria-label={redoTitle}
-        disabled={!canRedo}
-        onclick={() => wb.jumpHistory(rev(), true, 1)}
-      >
-        {@html renderIconSvg('arrow-forward', 12)}
-      </button>
-      <button
-        type="button"
         class={`tt-wb-btn tt-wb-btn--icon${searchOpen() ? ' is-active' : ''}`}
-        title={isEn
-          ? 'Find & Replace (Ctrl+F / Ctrl+H)'
-          : '查找替换 (Ctrl+F / Ctrl+H)'}
-        aria-label={isEn ? 'Find' : '搜索'}
+        title={isEn ? 'Find (Ctrl+F)' : '查找 (Ctrl+F)'}
+        aria-label={isEn ? 'Find' : '查找'}
         aria-pressed={searchOpen()}
+        disabled={!hasOpenDocument()}
         onclick={() => (searchOpen() ? wb.closeSearch() : wb.openSearch())}
       >
         <span class="tt-wb-btn-icon" aria-hidden="true">
@@ -1056,33 +927,20 @@
       </button>
       <button
         type="button"
-        class={`tt-wb-btn tt-wb-btn--icon${dirty() ? ' is-dirty' : ''}`}
+        class={`tt-wb-btn tt-wb-btn--icon${hasOpenDocument() && dirty() ? ' is-dirty' : ''}`}
         title={isEn ? 'Save (Ctrl+S)' : '保存 (Ctrl+S)'}
         aria-label={isEn ? 'Save' : '保存'}
+        disabled={!hasOpenDocument()}
         onclick={() => void wb.saveFile(false)}
       >
         <span class="tt-wb-btn-icon" aria-hidden="true">
           {@html renderIconSvg('save', 12)}
         </span>
       </button>
-      <button
-        type="button"
-        class={`tt-wb-btn tt-wb-btn--icon${headerOverflowOpen ? ' is-active' : ''}`}
-        title={isEn ? 'More actions' : '更多操作'}
-        aria-label={isEn ? 'More actions' : '更多操作'}
-        aria-haspopup="menu"
-        aria-expanded={headerOverflowOpen}
-        bind:this={headerOverflowBtnEl}
-        onclick={toggleHeaderOverflow}
-      >
-        <span class="tt-wb-btn-icon" aria-hidden="true">
-          {@html renderIconSvg('ellipsis', 12)}
-        </span>
-      </button>
     {/snippet}
 
     {#snippet breadcrumbRightActions()}
-      {#if activeContainerId() !== null}
+      {#if activeContainerId() !== null && availableContainerLenses().length > 2}
         <div
           class="tt-bc-lens-group"
           role="group"
@@ -1123,7 +981,7 @@
     {/snippet}
 
     {#snippet tableToolbar()}
-      {#if activeTableInfo() !== null && viewMode() !== 'raw'}
+      {#if hasOpenDocument() && activeTableInfo() !== null && viewMode() !== 'raw'}
         <TableToolbar
           tableId={activeTableInfo()!.tableId}
           tableLabel={activeTableInfo()!.tableLabel}
@@ -1153,21 +1011,44 @@
           onExport={handleTableExport}
         />
       {/if}
+      {#if hasOpenDocument() && searchOpen()}
+        <FindReplaceBar
+          open={searchOpen()}
+          replaceOpen={replaceOpen()}
+          query={searchQuery()}
+          replacement={replaceText()}
+          mode={searchMode()}
+          scope={searchScope()}
+          caseSensitive={searchCaseSensitive()}
+          preserveType={replacePreserveType()}
+          matchCount={searchMatches().length}
+          activeIndex={searchActiveIndex()}
+          error={searchError()}
+          focusStack={wb.focusStack}
+          locale={locale()}
+          onQueryChange={(q) => wb.setSearchQuery(q)}
+          onReplacementChange={(r) => wb.setReplaceText(r)}
+          onModeChange={(m) => wb.setSearchMode(m)}
+          onScopeChange={(s) => wb.setSearchScope(s)}
+          onCaseSensitiveChange={(v) => wb.setSearchCaseSensitive(v)}
+          onPreserveTypeChange={(v) => wb.setReplacePreserveType(v)}
+          onToggleReplace={() => wb.toggleReplaceOpen()}
+          onStep={(delta) => wb.stepSearchMatch(delta)}
+          onReplaceOne={() => wb.replaceCurrentMatch()}
+          onReplaceAll={() => wb.replaceAllMatches()}
+          onClose={() => wb.closeSearch()}
+        />
+      {/if}
     {/snippet}
   </Workbench>
 
-  <MenuSurface
-    open={headerOverflowOpen}
-    entries={headerOverflowEntries}
-    anchor={headerOverflowAnchor}
-    placement="bottom-end"
-    minWidth={200}
-    context={headerOverflowOpen ? getMenuContext() : undefined}
+  <CloseConfirmModal
+    pending={pendingCloseConfirm()}
     focusStack={wb.focusStack}
-    ignoreElements={[headerOverflowBtnEl]}
-    ariaLabel={isEn ? 'More actions' : '更多操作'}
-    onClose={closeHeaderOverflow}
-    onCloseAll={closeHeaderOverflow}
+    locale={locale()}
+    onSave={() => wb.confirmCloseSave()}
+    onDiscard={() => wb.confirmCloseDiscard()}
+    onCancel={() => wb.cancelCloseConfirm()}
   />
 
   <SettingsModal
@@ -1190,7 +1071,6 @@
     locale={locale()}
     onInstallSpec={handleInstallSpec}
     onInstallIndexEntry={handleInstallIndexEntry}
-    onInstallInline={handleInstallInline}
     onEnable={handleEnablePlugin}
     onDisable={handleDisablePlugin}
     onReload={handleReloadPlugin}
@@ -1246,10 +1126,6 @@
     overflow: hidden;
   }
 
-  .tt-json-app :global(.tt-hdr-theme) {
-    display: none;
-  }
-
   .tt-brand-mark {
     display: inline-flex;
     align-items: center;
@@ -1296,7 +1172,7 @@
     box-sizing: border-box;
     background: var(--tt-border);
     padding: 1px;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
   }
 
   .tt-wb-seg-btn {
@@ -1308,7 +1184,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -1316,10 +1192,9 @@
     line-height: 18px;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
-  .tt-wb-seg-btn:hover {
+  .tt-wb-seg-btn:hover:not(:disabled) {
     background: var(--tt-bg-hover);
     color: var(--tt-fg-bright);
   }
@@ -1327,6 +1202,11 @@
   .tt-wb-seg-btn.is-active {
     background: var(--tt-selection-fill);
     color: var(--tt-fg-bright);
+  }
+
+  .tt-wb-seg-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
   }
 
   .tt-wb-sep {
@@ -1348,14 +1228,13 @@
     margin: 0;
     box-sizing: border-box;
     border: 1px solid transparent;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: 11px;
     line-height: 1;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-wb-btn:hover:not(:disabled) {
@@ -1415,7 +1294,7 @@
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
     background: var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     overflow: hidden;
   }
 
@@ -1435,7 +1314,6 @@
     line-height: 16px;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-bc-lens-btn:hover {
@@ -1473,11 +1351,10 @@
     margin: 0;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-bc-action-btn:hover {
@@ -1501,11 +1378,11 @@
   .tt-drop-overlay {
     position: fixed;
     inset: 0;
-    z-index: 800;
+    z-index: var(--tt-z-drop-overlay, 800);
     display: flex;
     align-items: center;
     justify-content: center;
-    background: oklch(0.14 0 0 / 0.78);
+    background: var(--tt-backdrop-dim);
     border: 2px dashed var(--tt-selection);
     pointer-events: none;
   }
@@ -1517,26 +1394,35 @@
     gap: 8px;
     padding: 16px 24px;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-mono);
     font-size: 12px;
-    box-shadow: none;
   }
 
   .tt-drop-icon {
     color: var(--tt-hue-cyan-fg);
   }
 
-  :global(.tt-find-overlay-host) {
+  :global(.tt-start-surface-host) {
     position: absolute;
     inset: 0;
-    pointer-events: none;
-    z-index: 420;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
 
-  :global(.tt-find-overlay-host > *) {
-    pointer-events: auto;
+  @media (max-width: 1080px) {
+    .tt-wb-seg-label {
+      display: none;
+    }
+  }
+
+  @media (max-width: 860px) {
+    .tt-brand-name {
+      display: none;
+    }
   }
 </style>

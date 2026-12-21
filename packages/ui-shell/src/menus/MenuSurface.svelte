@@ -447,9 +447,11 @@
       openSubmenuForIndex(index, true);
       return;
     }
+    const currentContext = context;
+    const selectHandler = onSelect;
     closeAll();
-    entry.run?.(context);
-    onSelect?.(entry);
+    entry.run?.(currentContext);
+    selectHandler?.(entry);
   }
 
   function handleKey(ev: FocusKeyEvent): boolean {
@@ -839,7 +841,7 @@
     overflow-y: auto;
     padding: 3px;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     box-shadow: none;
@@ -862,7 +864,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);

@@ -19,6 +19,7 @@ import {
   WorkbenchServiceKey,
   ensureWorkbenchExtensionHost,
   extensionSdkHelpers,
+  resolveLocalizedText,
   signal,
   type CommandDefinition,
   type CellSelection,
@@ -1878,7 +1879,8 @@ describe('Extension registration and commands', () => {
     expect(harness.mounted.capabilities.panels).toBe(1);
     expect(view.id).toBe('inspector-extras.tools');
     expect(view.containerId).toBe('inspector');
-    expect(view.title).toBe('Inspector Extras');
+    expect(typeof view.title).toBe('function');
+    expect(resolveLocalizedText(view.title)).toBe('Inspector Extras');
     expect(view.icon).toBe('sparkles');
     expect(view.order).toBe(20);
     expect(view.collapsible).toBe(true);
@@ -1956,6 +1958,7 @@ describe('Extension registration and commands', () => {
     );
     harness.i18n.setLocale('zh-CN');
     expect(harness.i18n.t('inspectorExtras.panel.title')).toBe('检查器扩展');
+    expect(resolveLocalizedText(view.title)).toBe('检查器扩展');
     expect(harness.i18n.t('inspectorExtras.transform.base64Decode')).toBe(
       '解码 Base64',
     );
@@ -2019,7 +2022,10 @@ describe('Extension registration and commands', () => {
     createInspectorExtrasExtension().activate(api, extensionSdkHelpers);
     expect(panels).toHaveLength(1);
     expect(panels[0]!.id).toBe('inspector-extras.tools');
-    expect(panels[0]!.title).toBe('Inspector Extras');
+    expect(typeof panels[0]!.title).toBe('function');
+    expect(resolveLocalizedText(panels[0]!.title)).toBe('Inspector Extras');
+    i18n.setLocale('zh-CN');
+    expect(resolveLocalizedText(panels[0]!.title)).toBe('检查器扩展');
     expect(panels[0]!.icon).toBe('sparkles');
     expect(panels[0]!.order).toBe(20);
     expect(typeof panels[0]!.mount).toBe('function');
@@ -2970,8 +2976,10 @@ describe('Sidebar panel DOM rendering and interaction', () => {
     const styleEl = findOne(host, (el) => el.tagName === 'STYLE');
     expect(styleEl).not.toBeNull();
     const css = styleEl!.textContent;
-    expect(css).toContain('--tt-radius: 2px');
-    expect(css).toContain('var(--tt-radius, 2px)');
+    expect(css).not.toContain('--tt-radius: 2px');
+    expect(css).not.toContain('var(--tt-radius, 2px)');
+    expect(css).toContain('border-radius: 0');
+    expect(css).not.toMatch(/border-radius[^;]*2px/);
     expect(css).toContain('var(--tt-bg-surface');
     expect(css).toContain('var(--tt-bg-hover)');
     expect(css).toContain('var(--tt-accent');
@@ -3098,8 +3106,151 @@ describe('Sidebar panel DOM rendering and interaction', () => {
     expect(stub.innerHTML).toContain('值解码器');
     expect(stub.innerHTML).toContain('没有解码器匹配此字符串值。');
     expect(stub.innerHTML).toContain('编码为 Base64');
+    expect(stub.innerHTML).toContain('data-format="JWT"');
+    expect(stub.innerHTML).toContain('data-format="Timestamp"');
+    expect(stub.innerHTML).toContain('>时间戳</span>');
+    expect(stub.innerHTML).toContain('>颜色</span>');
     (disposeFallback as () => void)();
     expect(stub.innerHTML).toBe('');
+
+    const colorStore = makeScalarStore('"#ffffff"');
+    colorStore.store.setSelection(nodeSelection(colorStore.nodeId));
+    const colorFallbackHarness = setupExtension(colorStore.store);
+    colorFallbackHarness.i18n.setLocale('zh-CN');
+    const colorStub = {
+      textContent: '',
+      innerHTML: '',
+      className: '',
+      attrs: new Map<string, string>(),
+      getAttribute(name: string): string | null {
+        return this.attrs.get(name) ?? null;
+      },
+      setAttribute(name: string, value: string): void {
+        this.attrs.set(name, value);
+      },
+      removeAttribute(name: string): void {
+        this.attrs.delete(name);
+      },
+      replaceChildren(...nodes: string[]): void {
+        this.textContent = nodes.join('');
+        this.innerHTML = '';
+      },
+    };
+    const disposeColorFallback = colorFallbackHarness.view.mount(
+      colorStub as unknown as ExtensionHostElement,
+    );
+    expect(colorStub.innerHTML).toContain('十六进制');
+    expect(colorStub.innerHTML).toContain('data-rating="AAA"');
+    expect(colorStub.innerHTML).toContain('data-rating="FAIL"');
+    expect(colorStub.innerHTML).toContain('未通过');
+    (disposeColorFallback as () => void)();
+  });
+
+  it('localizes decoder chips, JWT status, timestamp format, color format, WCAG rating, and toasts on live locale switches', () => {
+    const now = Date.now();
+    const exp = Math.floor(now / 1000) + 2 * 60 * 60;
+    const token = makeJwt(
+      { alg: 'HS256', typ: 'JWT' },
+      { sub: 'alice', exp },
+    );
+    const jwtStore = makeScalarStore(JSON.stringify(token));
+    jwtStore.store.setSelection(nodeSelection(jwtStore.nodeId));
+    const jwtHarness = setupExtension(jwtStore.store);
+    const jwtMounted = mountPanel(jwtHarness);
+    let root = panelRoot(jwtMounted.host);
+    const statusPill = (panelRootEl: MockElement): MockElement | null =>
+      findOne(panelRootEl, (el) => el.getAttribute('data-status') !== null);
+    expect(statusPill(root)?.textContent).toBe('VALID');
+    expect(statusPill(root)?.getAttribute('data-status')).toBe('VALID');
+    jwtHarness.i18n.setLocale('zh-CN');
+    root = panelRoot(jwtMounted.host);
+    expect(statusPill(root)?.textContent).toBe('有效');
+    expect(statusPill(root)?.getAttribute('data-status')).toBe('VALID');
+    jwtMounted.dispose();
+
+    const tsStore = makeScalarStore('1700000000', ScalarSubKind.Number);
+    tsStore.store.setSelection(nodeSelection(tsStore.nodeId));
+    const tsHarness = setupExtension(tsStore.store);
+    const tsMounted = mountPanel(tsHarness);
+    root = panelRoot(tsMounted.host);
+    expect(fieldText(root, 'source-format')).toBe('unix-s');
+    tsHarness.i18n.setLocale('zh-CN');
+    root = panelRoot(tsMounted.host);
+    expect(fieldText(root, 'source-format')).toBe('Unix 秒');
+    const convert = findAction(root, 'toggle-timestamp');
+    expect(convert).not.toBeNull();
+    convert!.click();
+    expect(tsHarness.notifications[0]).toBe('已转换时间戳值');
+    tsMounted.dispose();
+
+    const colorStore = makeScalarStore('"#ffffff"');
+    colorStore.store.setSelection(nodeSelection(colorStore.nodeId));
+    const colorHarness = setupExtension(colorStore.store);
+    const colorMounted = mountPanel(colorHarness);
+    root = panelRoot(colorMounted.host);
+    expect(fieldText(root, 'format')).toBe('hex');
+    colorHarness.i18n.setLocale('zh-CN');
+    root = panelRoot(colorMounted.host);
+    expect(fieldText(root, 'format')).toBe('十六进制');
+    const darkRow = findField(root, 'contrast-dark');
+    const darkRating = findOne(
+      darkRow!,
+      (el) => el.getAttribute('data-rating-dark') === 'AAA',
+    );
+    expect(darkRating?.textContent).toBe('AAA');
+    expect(darkRating?.getAttribute('data-rating')).toBe('AAA');
+    const lightRow = findField(root, 'contrast-light');
+    const lightRating = findOne(
+      lightRow!,
+      (el) => el.getAttribute('data-rating-light') === 'FAIL',
+    );
+    expect(lightRating?.textContent).toBe('未通过');
+    expect(lightRating?.getAttribute('data-rating')).toBe('FAIL');
+    colorMounted.dispose();
+
+    const plain = makeScalarStore('"plain"');
+    plain.store.setSelection(nodeSelection(plain.nodeId));
+    const emptyHarness = setupExtension(plain.store);
+    const emptyMounted = mountPanel(emptyHarness);
+    root = panelRoot(emptyMounted.host);
+    const formatChips = (
+      panelRootEl: MockElement,
+    ): { format: string | null; text: string }[] =>
+      findAllElements(
+        panelRootEl,
+        (el) => el.getAttribute('data-format') !== null,
+      ).map((el) => ({
+        format: el.getAttribute('data-format'),
+        text: el.textContent,
+      }));
+    expect(formatChips(root).map((chip) => chip.text)).toEqual([
+      'JWT',
+      'Base64',
+      'Timestamp',
+      'Color',
+      'URL',
+    ]);
+    emptyHarness.i18n.setLocale('zh-CN');
+    root = panelRoot(emptyMounted.host);
+    expect(formatChips(root).map((chip) => chip.text)).toEqual([
+      'JWT',
+      'Base64',
+      '时间戳',
+      '颜色',
+      'URL',
+    ]);
+    expect(formatChips(root).map((chip) => chip.format)).toEqual([
+      'JWT',
+      'Base64',
+      'Timestamp',
+      'Color',
+      'URL',
+    ]);
+    const encode = findAction(root, 'encode-base64');
+    expect(encode).not.toBeNull();
+    encode!.click();
+    expect(emptyHarness.notifications[0]).toBe('已将字符串值编码为 Base64');
+    emptyMounted.dispose();
   });
 });
 

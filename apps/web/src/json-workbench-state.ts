@@ -50,9 +50,11 @@ import {
   type ViewContainerDescriptor,
   type WorkbenchExtensionHost,
   type WorkbenchService,
+  type DynamicSchemaRegistration,
+  type FrameMetricSample,
+  type OpenDocumentOptions,
 } from '@typetree/plugin-sdk';
 import {
-  BUILTIN_SCHEMA_CATALOG,
   JSON_I18N_EN,
   JSON_I18N_ZH,
   TYPE_SELECTOR_ITEMS,
@@ -76,7 +78,7 @@ import {
   buildPasteTsvTransaction,
   buildQuickInsertTransaction,
   buildRenameColumnTransaction,
-  buildRepairErrorNodeTransaction,
+  buildRepairErrorNodeTransaction as buildRepairSyntaxErrorTransaction,
   buildReplaceMatchesTransaction,
   buildRestructRowsTransaction,
   buildRestructTransaction,
@@ -101,9 +103,11 @@ import {
   exportTableToJson,
   exportTableToMarkdown,
   exportTableToTsv,
+  findCatalogSchemaByUri,
   formatJsonDocument,
   getExtraRowEntries,
   getMissingRequiredKeys,
+  getSchemaCatalog,
   hideTableColumn,
   inferTableColumnsFromSchema,
   isJsonArray,
@@ -112,11 +116,13 @@ import {
   mappingPairsOf,
   matchCatalogSchemaByFilename,
   minifyJsonDocument,
+  onSchemaCatalogChange,
   parseJsoncWithMeta,
   patchJsonDocument,
   promoteExtraColumn,
   queryJsonPath,
   readJsonKey,
+  registerRuntimeSchema,
   reorderTableColumns,
   resolveSchemaAtNode,
   schemaHasWidgets,
@@ -143,6 +149,7 @@ import {
   type TableAggMode,
 } from '@typetree/plugin-json';
 import {
+  BUILTIN_OFFICIAL_INDEX_URL,
   PluginManager,
   PluginManagerKey,
   createWebPluginHostAdapter,
@@ -165,16 +172,18 @@ import {
 } from '@typetree/ui-shell';
 import {
   DEFAULT_WORKBENCH_SETTINGS,
-  WORKBENCH_PRESETS,
+  MAX_SESSION_SOURCE_CHARS,
   applySettingsToDocument,
+  createRecentFilesStore,
   createWorkspaceSessionStore,
   downloadTextFile,
-  getWorkbenchPresetById,
   getWorkbenchShortcuts,
   indentStringFromSetting,
+  isBinaryFile,
   loadWorkbenchLayout,
   loadWorkbenchSettings,
-  openFileWithPicker,
+  openFilesWithPicker,
+  readPickedFileFromHandle,
   saveFileWithPicker,
   saveWorkbenchLayout,
   saveWorkbenchSettings,
@@ -182,10 +191,10 @@ import {
   type PersistedWorkbenchLayout,
   type PersistedWorkspaceSnapshot,
   type PickedFile,
+  type RecentFileEntry,
   type ShortcutEntry,
   type WorkbenchSettings,
 } from './workspace/index.js';
-import { DEMO_JSONC_SOURCE } from './demo-jsonc.js';
 
 export type WorkbenchViewMode = 'tree' | 'table' | 'split' | 'raw';
 export type SearchMode = 'text' | 'regex' | 'jsonpath';
@@ -356,6 +365,20 @@ export interface RenameColumnModalState {
   readonly oldKey: string;
 }
 
+export interface PendingCloseConfirm {
+  readonly tabIds: readonly string[];
+  readonly titles: readonly string[];
+}
+
+export interface DocumentOutlineItem {
+  readonly nodeId: NodeId;
+  readonly path: string;
+  readonly label: string;
+  readonly kind: 'object' | 'array' | 'scalar' | 'error';
+  readonly depth: number;
+  readonly childCount?: number;
+}
+
 const APP_ZH_DICT: Readonly<Record<string, string>> = {
   ...JSON_I18N_ZH,
   'view.tree': '树视图',
@@ -367,15 +390,14 @@ const APP_ZH_DICT: Readonly<Record<string, string>> = {
   'toolbar.search': '搜索 / JSONPath',
   'toolbar.transform': 'JS 变换',
   'toolbar.format': '格式化',
-  'toolbar.save': '保存 (Dirty-Span)',
+  'toolbar.save': '保存',
   'toolbar.command': '命令面板',
   'file.new': '新建',
   'file.open': '打开',
   'file.paste': '粘贴 JSONC',
-  'file.save': '保存 (最小 Diff)',
+  'file.save': '保存',
   'file.format': '格式化 JSON',
   'file.minify': '压缩 JSON',
-  'file.demo': '示例 JSONC',
   'timeline.empty': '暂无历史记录',
   'selection.none': '未选择',
 };
@@ -391,15 +413,14 @@ const APP_EN_DICT: Readonly<Record<string, string>> = {
   'toolbar.search': 'Search / JSONPath',
   'toolbar.transform': 'JS Transform',
   'toolbar.format': 'Format',
-  'toolbar.save': 'Save (Dirty-Span)',
+  'toolbar.save': 'Save',
   'toolbar.command': 'Command Palette',
   'file.new': 'New',
   'file.open': 'Open',
   'file.paste': 'Paste JSONC',
-  'file.save': 'Save (Minimal Diff)',
+  'file.save': 'Save',
   'file.format': 'Format JSON',
   'file.minify': 'Minify JSON',
-  'file.demo': 'Sample JSONC',
   'timeline.empty': 'No history yet',
   'selection.none': 'No selection',
 };
@@ -437,55 +458,102 @@ const SUPERSEDED_PLUGIN_COMMAND_IDS: ReadonlySet<string> = new Set([
   'json.matrix.decreaseCols',
 ]);
 
+type CommanderCategoryKey =
+  | 'file'
+  | 'edit'
+  | 'view'
+  | 'tools'
+  | 'table'
+  | 'navigation'
+  | 'extensions';
+
+const COMMANDER_CATEGORY_EN: Readonly<Record<CommanderCategoryKey, string>> = {
+  file: 'File',
+  edit: 'Edit',
+  view: 'View',
+  tools: 'Tools',
+  table: 'Table',
+  navigation: 'Navigation',
+  extensions: 'Extensions',
+};
+
+const COMMANDER_CATEGORY_ZH: Readonly<Record<CommanderCategoryKey, string>> = {
+  file: '文件',
+  edit: '编辑',
+  view: '视图',
+  tools: '工具',
+  table: '表格',
+  navigation: '导航',
+  extensions: '扩展',
+};
+
 function normalizeCommanderCategory(
   category: string | undefined,
   commandId: string,
+  isEn: boolean,
 ): string {
   const trimmed = (category ?? '').trim();
   const lower = trimmed.toLowerCase();
-  if (trimmed.length === 0) return 'Plugins';
+  const localized = (key: CommanderCategoryKey): string =>
+    isEn ? COMMANDER_CATEGORY_EN[key] : COMMANDER_CATEGORY_ZH[key];
+  if (trimmed.length === 0) return localized('extensions');
   if (lower === 'json') {
-    if (commandId.startsWith('json.nav.')) return 'Navigation';
+    if (commandId.startsWith('json.nav.')) return localized('navigation');
     if (
       commandId.startsWith('json.matrix.') ||
       commandId === 'json.edit.restructRows'
     ) {
-      return 'Table';
+      return localized('table');
     }
-    if (commandId === 'json.ui.jsTransform') return 'Transform';
+    if (commandId === 'json.ui.jsTransform') return localized('tools');
     if (
       commandId.startsWith('json.edit.') ||
       commandId.startsWith('json.insert.') ||
       commandId.startsWith('json.clipboard.') ||
       commandId.startsWith('json.history.')
     ) {
-      return 'Edit';
+      return localized('edit');
     }
-    return 'JSON';
+    return localized('edit');
   }
   switch (lower) {
     case 'search':
-      return 'Navigation';
+      return localized('navigation');
     case 'workspace':
-      return 'View';
+    case 'view':
     case 'schema':
-      return 'View';
+      return localized('view');
     case 'presets':
     case '预设':
-      return 'File';
+    case 'file':
+      return localized('file');
     case 'matrix':
-      return 'Table';
+    case 'table':
+      return localized('table');
+    case 'transform':
+    case 'tools':
+      return localized('tools');
+    case 'edit':
+      return localized('edit');
+    case 'navigation':
+    case 'nav':
+      return localized('navigation');
     case 'plugin':
     case 'plugins':
-      return 'Plugins';
+    case 'extensions':
+      return localized('extensions');
+    case 'csv':
+      return localized('table');
+    case 'stats':
+    case 'inspector':
+      return localized('view');
+    case 'dev fixtures':
+      return localized('extensions');
     /* c8 ignore next 2 */
     default:
       break;
   }
-  if (/^[a-z]/.test(trimmed)) {
-    return `${trimmed.charAt(0).toUpperCase()}${trimmed.slice(1)}`;
-  }
-  return trimmed;
+  return localized('extensions');
 }
 
 class TimelineTracker {
@@ -712,6 +780,82 @@ function isNodeAncestorOf(
     current = parent;
   }
   return false;
+}
+
+function findFirstTabularNode(
+  reader: DocReader,
+  rootId: NodeId,
+): NodeId | null {
+  if (rootId === NONE_ID || !reader.exists(rootId)) return null;
+  const stack: NodeId[] = [rootId];
+  const seen = new Set<NodeId>();
+  let visited = 0;
+  while (stack.length > 0 && visited < 5000) {
+    const id = stack.pop();
+    if (id === undefined || seen.has(id)) continue;
+    seen.add(id);
+    visited += 1;
+    if (detectTabularKind(reader, id) !== null) return id;
+    let child = reader.firstChild(id);
+    const children: NodeId[] = [];
+    while (child !== NONE_ID) {
+      children.push(child);
+      child = reader.nextSibling(child);
+    }
+    for (let i = children.length - 1; i >= 0; i--) {
+      const next = children[i];
+      if (next !== undefined) stack.push(next);
+    }
+  }
+  return null;
+}
+
+function isWorkbenchViewMode(value: string): value is WorkbenchViewMode {
+  return (
+    value === 'tree' ||
+    value === 'table' ||
+    value === 'split' ||
+    value === 'raw'
+  );
+}
+
+const BUILTIN_VIEW_BINDING_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['problems', 'bottom.problems'],
+  ['output', 'bottom.output'],
+  ['history.timeline', 'explorer.history'],
+]);
+
+function canonicalBuiltinViewId(viewId: string): string {
+  return BUILTIN_VIEW_BINDING_ALIASES.get(viewId) ?? viewId;
+}
+
+function localizeSchemaDiagnostic(
+  diagnostic: UnifiedDiagnostic,
+  isEn: boolean,
+): UnifiedDiagnostic {
+  let message: string;
+  if (diagnostic.missingKey !== undefined) {
+    message = isEn
+      ? `Missing required property "${diagnostic.missingKey}"`
+      : `缺少必填属性 "${diagnostic.missingKey}"`;
+  } else if (diagnostic.additionalKey !== undefined) {
+    message = isEn
+      ? `Unexpected additional property "${diagnostic.additionalKey}"`
+      : `不允许的额外属性 "${diagnostic.additionalKey}"`;
+  } else if (diagnostic.expectedType !== undefined) {
+    message = isEn
+      ? `Expected type ${diagnostic.expectedType}`
+      : `类型不匹配：期望 ${diagnostic.expectedType}`;
+  } else if (diagnostic.allowedValues !== undefined) {
+    message = isEn
+      ? 'Value must be one of the allowed values'
+      : '值必须是允许的枚举项之一';
+  } else {
+    message = diagnostic.message;
+  }
+  return message === diagnostic.message
+    ? diagnostic
+    : { ...diagnostic, message };
 }
 
 function cloneReaderSubtree(
@@ -949,6 +1093,7 @@ export interface JsonWorkbenchState {
   readonly selection: ReadonlySignal<SemanticSelection | null>;
   readonly fileName: ReadonlySignal<string>;
   readonly dirty: ReadonlySignal<boolean>;
+  readonly hasOpenDocument: ReadonlySignal<boolean>;
   readonly viewMode: ReadonlySignal<WorkbenchViewMode>;
   readonly frameMs: ReadonlySignal<number>;
   readonly locale: ReadonlySignal<string>;
@@ -956,6 +1101,10 @@ export interface JsonWorkbenchState {
   readonly codecMeta: ReadonlySignal<JsonCodecMetadata>;
   readonly activeSchemaUri: ReadonlySignal<string | null>;
   readonly activeSchema: ReadonlySignal<Record<string, unknown> | null>;
+  readonly schemaCatalog: ReadonlySignal<readonly JsonSchemaBinding[]>;
+  readonly recentFiles: ReadonlySignal<readonly RecentFileEntry[]>;
+  readonly pendingCloseConfirm: ReadonlySignal<PendingCloseConfirm | null>;
+  readonly documentOutline: ReadonlySignal<readonly DocumentOutlineItem[]>;
   readonly diagnostics: ReadonlySignal<readonly UnifiedDiagnostic[]>;
   readonly fastDiagnostics: ReadonlySignal<readonly UnifiedDiagnostic[]>;
   readonly schemaDiagnostics: ReadonlySignal<readonly UnifiedDiagnostic[]>;
@@ -1017,7 +1166,7 @@ export interface JsonWorkbenchState {
   readonly shortcuts: ReadonlySignal<readonly ShortcutEntry[]>;
   readonly zoomPercent: ReadonlySignal<number>;
 
-  // Last Dirty-Span save output (inspectable)
+  // Last saved output (inspectable)
   readonly lastSavedText: ReadonlySignal<string>;
   readonly lastDiffLines: ReadonlySignal<number>;
 
@@ -1025,12 +1174,14 @@ export interface JsonWorkbenchState {
   setViewMode(mode: WorkbenchViewMode): void;
   setActiveSchemaUri(uri: string | null): void;
   toggleLocale(): void;
+  toggleTheme(): void;
   setFrameMs(ms: number): void;
   selectNode(nodeId: NodeId | null): void;
   setSelection(sel: SemanticSelection | null): void;
   loadJsoncText(text: string, name?: string): void;
   resetDemo(): void;
   newDocument(): void;
+  newFromClipboard(): Promise<void>;
   exportPatchedText(): string;
   savePatchedDocument(): { readonly text: string; readonly changedLines: number };
   saveFile(saveAs?: boolean): Promise<boolean>;
@@ -1042,6 +1193,7 @@ export interface JsonWorkbenchState {
   jumpHistory(rev: number, isRedo: boolean, steps: number): void;
   jumpToNode(nodeId: NodeId): void;
   jumpToFirstDiagnostic(): void;
+  jumpToNextProblem(): void;
   revealNode(nodeId: NodeId): void;
   drillInto(nodeId: NodeId, label: string): void;
   jumpDrill(index: number): void;
@@ -1056,6 +1208,12 @@ export interface JsonWorkbenchState {
   closeTab(tabId: string): void;
   closeOtherTabs(tabId: string): void;
   closeAllTabs(): void;
+  requestCloseTab(id: string): void;
+  requestCloseOtherTabs(keepId: string): void;
+  requestCloseAllTabs(): void;
+  confirmCloseSave(): Promise<void>;
+  confirmCloseDiscard(): void;
+  cancelCloseConfirm(): void;
   duplicateTab(tabId: string): void;
   copyTabPath(tabId: string): void;
   newTab(): void;
@@ -1064,6 +1222,9 @@ export interface JsonWorkbenchState {
   loadDocumentBytes(bytes: Uint8Array, name?: string, codecId?: string): void;
   openFile(): Promise<void>;
   openDroppedFiles(files: readonly PickedFile[]): void;
+  openRecentFile(id: string): Promise<boolean>;
+  removeRecentFile(id: string): void;
+  clearRecentFiles(): void;
 
   // Search / JSONPath / Replace
   openSearch(mode?: SearchMode): void;
@@ -1123,10 +1284,15 @@ export interface JsonWorkbenchState {
   editScalar(nodeId: NodeId, nextText: string): string | null;
   commitWidgetScalar(nodeId: NodeId, nextValue: unknown): void;
   repairErrorNode(nodeId: NodeId, replacementJson: string): boolean;
+  repairSyntaxError(nodeId: NodeId, replacementJson: string): boolean;
   openRepairErrorModal(nodeId: NodeId): void;
   insertMissingRequiredKey(mappingId: NodeId, key: string): void;
   openTypeSelector(anchor?: AnchorRect | null): void;
   openPasteModal(): void;
+  openLoadSchemaModal(): void;
+  openSchemaPicker(): void;
+  loadSchemaFromText(name: string, text: string): boolean;
+  openAboutModal(): void;
   openJsTransformModal(): void;
   closeJsTransformModal(): void;
   setJsTransformExpression(expr: string): void;
@@ -1218,7 +1384,9 @@ export interface JsonWorkbenchState {
 
   // Clipboard helpers
   copySelection(): boolean;
+  cutSelection(): boolean;
   pasteFromText(text: string): boolean;
+  pasteFromClipboard(): Promise<boolean>;
   copyTableTsv(tableId: NodeId): boolean;
   pasteTableTsv(
     tableId: NodeId,
@@ -1254,22 +1422,28 @@ export function createJsonWorkbenchState(
     cloneCollapsedPanes(persistedLayout.collapsedPanes),
   );
 
-  const initialBytes = encoder.encode(DEMO_JSONC_SOURCE);
-  const initialParsed = parseJsoncWithMeta(initialBytes);
-  const initialStore = DocStore.fromTape(
-    initialParsed.tape,
-    initialParsed.rootId,
-    initialParsed.sourceBytes,
-    initialParsed.keys,
-  );
-  const initialSchemaUri =
-    detectDocumentSchemaUri(initialStore.reader) ??
-    BUILTIN_SCHEMA_CATALOG[0]?.uri ??
-    null;
+  const emptyParsed = parseJsonText('{}');
+  const emptyDocStore = emptyParsed.store;
+  const emptyDrillStack = new TableDrillStack(NONE_ID, '$');
 
-  const storeSignal = signal<DocStore>(initialStore);
-  const codecMetaSignal = signal<JsonCodecMetadata>(initialParsed.meta);
-  const fileNameSignal = signal<string>('services-workbench.jsonc');
+  const schemaCatalogVersionSignal = signal<number>(0);
+  const stopCatalogSync = onSchemaCatalogChange(() => {
+    schemaCatalogVersionSignal.set(schemaCatalogVersionSignal.peek() + 1);
+  });
+  const schemaCatalogSignal = computed<readonly JsonSchemaBinding[]>(() => {
+    schemaCatalogVersionSignal();
+    return getSchemaCatalog();
+  });
+
+  const recentFilesStore = createRecentFilesStore();
+  const recentFilesSignal = signal<readonly RecentFileEntry[]>(
+    recentFilesStore.load(),
+  );
+  const pendingCloseConfirmSignal = signal<PendingCloseConfirm | null>(null);
+
+  const storeSignal = signal<DocStore>(emptyDocStore);
+  const codecMetaSignal = signal<JsonCodecMetadata>(emptyParsed.meta);
+  const fileNameSignal = signal<string>('');
   const viewModeSignal = signal<WorkbenchViewMode>('tree');
   const frameMsSignal = signal<number>(0);
   const timelineSignal = signal<readonly TimelineItemView[]>([]);
@@ -1277,7 +1451,7 @@ export function createJsonWorkbenchState(
   const drillVersionSignal = signal<number>(0);
   const tabStateVersionSignal = signal<number>(0);
   const activeTabIdSignal = signal<string>('');
-  const activeSchemaUriSignal = signal<string | null>(initialSchemaUri);
+  const activeSchemaUriSignal = signal<string | null>(null);
   const drillBreadcrumbsSignal = signal<
     readonly { readonly nodeId: NodeId; readonly label: string }[]
   >([]);
@@ -1291,7 +1465,7 @@ export function createJsonWorkbenchState(
   const replacePreserveTypeSignal = signal<boolean>(true);
   const searchScopeSignal = signal<SearchScope>('all');
   const searchCaseSensitiveSignal = signal<boolean>(false);
-  const lastSavedTextSignal = signal<string>(DEMO_JSONC_SOURCE);
+  const lastSavedTextSignal = signal<string>('');
   const lastDiffLinesSignal = signal<number>(0);
 
   const outputLogSignal = signal<readonly WorkbenchOutputEntry[]>([]);
@@ -1299,8 +1473,8 @@ export function createJsonWorkbenchState(
   const diffModalOpenSignal = computed<boolean>(
     () => ui.internal.modal()?.id === 'dirty-span-diff',
   );
-  const diffBaselineTextSignal = signal<string>(DEMO_JSONC_SOURCE);
-  const diffCurrentTextSignal = signal<string>(DEMO_JSONC_SOURCE);
+  const diffBaselineTextSignal = signal<string>('');
+  const diffCurrentTextSignal = signal<string>('');
   const settingsModalOpenSignal = signal<boolean>(false);
   const pluginManagerModalOpenSignal = signal<boolean>(false);
   const jsTransformModalOpenSignal = signal<boolean>(false);
@@ -1313,12 +1487,10 @@ export function createJsonWorkbenchState(
   const zoomPercentSignal = signal<number>(100);
 
   const activeSchemaSignal = computed<Record<string, unknown> | null>(() => {
+    schemaCatalogVersionSignal();
     const uri = activeSchemaUriSignal();
     if (uri === null) return null;
-    const found: JsonSchemaBinding | undefined = BUILTIN_SCHEMA_CATALOG.find(
-      (entry) => entry.uri === uri,
-    );
-    return found?.schema ?? null;
+    return findCatalogSchemaByUri(uri)?.schema ?? null;
   });
 
   const activeSchemaCacheSignal = computed(() => {
@@ -1346,6 +1518,17 @@ export function createJsonWorkbenchState(
   let viewportActions: ViewportActions | null = null;
   let viewportActionsToken = 0;
   let internalClipboardText = '';
+  let pendingCloseTargetTabIds: readonly string[] = [];
+  let lastProblemIndex = -1;
+  const frameMetricListeners = new Set<(sample: FrameMetricSample) => void>();
+
+  const hasOpenDocumentSignal = computed<boolean>(() => {
+    tabStateVersionSignal();
+    activeTabIdSignal();
+    return activeTabRuntime !== null;
+  });
+  const loc = (en: string, zh: string): (() => string) => () =>
+    i18n.locale().toLowerCase().startsWith('en') ? en : zh;
 
   let schemaColumnsCacheSchema: Record<string, unknown> | null = null;
   let schemaColumnsCacheReader: DocReader | null = null;
@@ -1429,13 +1612,6 @@ export function createJsonWorkbenchState(
     },
   };
 
-  function getActiveTab(): TabRuntime {
-    if (activeTabRuntime === null) {
-      throw new Error('JsonWorkbenchState has no active tab');
-    }
-    return activeTabRuntime;
-  }
-
   function appendOutputLog(
     source: string,
     level: 'info' | 'warn' | 'error',
@@ -1500,10 +1676,7 @@ export function createJsonWorkbenchState(
     fileName: string,
   ): string | null {
     const docUri = detectDocumentSchemaUri(reader);
-    if (
-      docUri !== undefined &&
-      BUILTIN_SCHEMA_CATALOG.some((entry) => entry.uri === docUri)
-    ) {
+    if (docUri !== undefined && findCatalogSchemaByUri(docUri) !== undefined) {
       return docUri;
     }
     const matched = matchCatalogSchemaByFilename(fileName);
@@ -1848,27 +2021,82 @@ export function createJsonWorkbenchState(
     activateTabRuntime(tab);
   }
 
-  function closeTab(tabId: string): void {
-    const index = tabRuntimes.findIndex((entry) => entry.session.id === tabId);
-    if (index < 0) return;
+  function clearActiveTabToEmpty(): void {
+    activeTabRuntime = null;
+    activeTabIdSignal.set('');
+    storeSignal.set(emptyDocStore);
+    codecMetaSignal.set(emptyParsed.meta);
+    fileNameSignal.set('');
+    activeSchemaUriSignal.set(null);
+    viewModeSignal.set('tree');
+    timelineSignal.set([]);
+    drillBreadcrumbsSignal.set([]);
+    viewStateVersionSignal.set(0);
+    drillVersionSignal.set(drillVersionSignal.peek() + 1);
+    searchOpenSignal.set(false);
+    closeDiffModal();
+    switchDocStoreService(emptyDocStore);
+    tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+    notifyFacadeListeners();
+    flushSessionSave();
+  }
+
+  function closeTabsByIds(targetIds: readonly string[]): void {
+    const targetSet = new Set(targetIds);
+    if (targetSet.size === 0) return;
+    const original = tabRuntimes.slice();
+    const closing = original.filter((entry) => targetSet.has(entry.session.id));
+    if (closing.length === 0) return;
     markInteracted();
-    const tab = tabRuntimes[index]!;
-    const wasActive = activeTabRuntime === tab;
-    disposeTabRuntime(tab);
-    tabRuntimes.splice(index, 1);
+    const active = activeTabRuntime;
+    const activeWasClosed =
+      active !== null && targetSet.has(active.session.id);
+    const activeIndex = active !== null ? original.indexOf(active) : -1;
+    for (const entry of closing) {
+      disposeTabRuntime(entry);
+    }
+    for (let i = tabRuntimes.length - 1; i >= 0; i--) {
+      const entry = tabRuntimes[i];
+      if (entry !== undefined && targetSet.has(entry.session.id)) {
+        tabRuntimes.splice(i, 1);
+      }
+    }
     if (tabRuntimes.length === 0) {
-      const fresh = createFreshUntitledTab();
-      tabRuntimes.push(fresh);
-      activateTabRuntime(fresh);
+      clearActiveTabToEmpty();
       return;
     }
-    if (wasActive) {
-      const next = tabRuntimes[Math.min(index, tabRuntimes.length - 1)]!;
-      activateTabRuntime(next);
+    if (activeWasClosed) {
+      let next: TabRuntime | undefined;
+      for (let i = activeIndex + 1; i < original.length; i++) {
+        const candidate = original[i];
+        if (candidate !== undefined && !targetSet.has(candidate.session.id)) {
+          next = candidate;
+          break;
+        }
+      }
+      if (next === undefined) {
+        for (let i = activeIndex - 1; i >= 0; i--) {
+          const candidate = original[i];
+          if (candidate !== undefined && !targetSet.has(candidate.session.id)) {
+            next = candidate;
+            break;
+          }
+        }
+      }
+      const fallback = next ?? tabRuntimes[0];
+      if (fallback !== undefined) {
+        activateTabRuntime(fallback);
+        return;
+      }
+      clearActiveTabToEmpty();
       return;
     }
     tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
-    scheduleSessionSave();
+    flushSessionSave();
+  }
+
+  function closeTab(tabId: string): void {
+    closeTabsByIds([tabId]);
   }
 
   function closeOtherTabs(tabId: string): void {
@@ -1886,14 +2114,73 @@ export function createJsonWorkbenchState(
   }
 
   function closeAllTabs(): void {
-    markInteracted();
-    for (const entry of tabRuntimes.slice()) {
-      disposeTabRuntime(entry);
+    closeTabsByIds(tabRuntimes.map((entry) => entry.session.id));
+  }
+
+  function requestCloseTabsInternal(targetIds: readonly string[]): void {
+    const idSet = new Set(targetIds);
+    const targets = tabRuntimes.filter((entry) =>
+      idSet.has(entry.session.id),
+    );
+    if (targets.length === 0) return;
+    const dirtyTabs = targets.filter((entry) => isTabDirty(entry));
+    if (dirtyTabs.length === 0) {
+      closeTabsByIds(targets.map((entry) => entry.session.id));
+      return;
     }
-    tabRuntimes.length = 0;
-    const fresh = createFreshUntitledTab();
-    tabRuntimes.push(fresh);
-    activateTabRuntime(fresh);
+    pendingCloseTargetTabIds = targets.map((entry) => entry.session.id);
+    pendingCloseConfirmSignal.set({
+      tabIds: dirtyTabs.map((entry) => entry.session.id),
+      titles: dirtyTabs.map((entry) => entry.session.fileName),
+    });
+  }
+
+  function requestCloseTab(id: string): void {
+    requestCloseTabsInternal([id]);
+  }
+
+  function requestCloseOtherTabs(keepId: string): void {
+    requestCloseTabsInternal(
+      tabRuntimes
+        .filter((entry) => entry.session.id !== keepId)
+        .map((entry) => entry.session.id),
+    );
+  }
+
+  function requestCloseAllTabs(): void {
+    requestCloseTabsInternal(tabRuntimes.map((entry) => entry.session.id));
+  }
+
+  async function confirmCloseSave(): Promise<void> {
+    const pending = pendingCloseConfirmSignal.peek();
+    const targets = pendingCloseTargetTabIds;
+    if (pending === null) return;
+    for (const tabId of pending.tabIds) {
+      const tab = tabRuntimes.find((entry) => entry.session.id === tabId);
+      if (tab === undefined) continue;
+      if (!isTabDirty(tab)) continue;
+      const saved = await saveTabRuntime(tab, false);
+      if (!saved) {
+        pendingCloseConfirmSignal.set(null);
+        pendingCloseTargetTabIds = [];
+        return;
+      }
+    }
+    pendingCloseConfirmSignal.set(null);
+    pendingCloseTargetTabIds = [];
+    closeTabsByIds(targets);
+  }
+
+  function confirmCloseDiscard(): void {
+    const targets = pendingCloseTargetTabIds;
+    pendingCloseConfirmSignal.set(null);
+    pendingCloseTargetTabIds = [];
+    closeTabsByIds(targets);
+  }
+
+  function cancelCloseConfirm(): void {
+    pendingCloseConfirmSignal.set(null);
+    pendingCloseTargetTabIds = [];
   }
 
   function makeDuplicateFileName(fileName: string): string {
@@ -1989,37 +2276,7 @@ export function createJsonWorkbenchState(
     });
   }
 
-  function openPresetInTab(presetId: string): void {
-    const preset = getWorkbenchPresetById(presetId);
-    if (preset === undefined) return;
-    markInteracted();
-    const existing = tabRuntimes.find(
-      (entry) =>
-        entry.session.presetId === presetId && !isTabDirty(entry),
-    );
-    if (existing !== undefined) {
-      selectTab(existing.session.id);
-      return;
-    }
-    const source = preset.getSource();
-    const tab = createJsonTabFromText(source, {
-      fileName: preset.fileName,
-      formatLabel: preset.formatLabel,
-      schemaUri: preset.schemaUri,
-      viewMode: preset.isStressTest === true ? 'table' : 'tree',
-      presetId: preset.id,
-      codecId: JSON_CODEC_ID,
-    });
-    tabRuntimes.push(tab);
-    activateTabRuntime(tab);
-    appendOutputLog(
-      'document',
-      'info',
-      `Loaded ${preset.fileName}${
-        preset.isStressTest === true ? ' (stress test)' : ''
-      }`,
-    );
-  }
+  function openPresetInTab(_presetId: string): void {}
 
   function isReusableEmptyTab(tab: TabRuntime): boolean {
     return (
@@ -2041,15 +2298,11 @@ export function createJsonWorkbenchState(
     );
   }
 
-  function loadBytesIntoWorkbench(
+  function parseBytesToTabInit(
     name: string,
     bytes: Uint8Array,
     codecId?: string,
-    options?: {
-      readonly handle?: FileSystemFileHandle;
-      readonly fromRestore?: boolean;
-    },
-  ): TabRuntime | null {
+  ): CreateTabInit | null {
     const codecs = facets.query(CodecFacet, NodeKind.Mapping);
     let matched: CodecPlugin | undefined;
     if (codecId !== undefined) {
@@ -2066,9 +2319,8 @@ export function createJsonWorkbenchState(
     }
 
     const lower = name.toLowerCase();
-    let init: CreateTabInit;
     if (matched !== undefined && matched.id !== JSON_CODEC_ID) {
-      let parsed;
+      let parsed: ReturnType<CodecPlugin['parse']>;
       try {
         parsed = matched.parse(bytes);
       } catch {
@@ -2089,7 +2341,7 @@ export function createJsonWorkbenchState(
         errorNodeIds: [],
       };
       const firstExt = matched.extensions[0]?.replace(/^\./, '').toUpperCase();
-      init = {
+      return {
         fileName: name,
         formatLabel:
           lower.endsWith('.tsv') ? 'TSV' : firstExt || 'DATA',
@@ -2103,36 +2355,56 @@ export function createJsonWorkbenchState(
           lower.endsWith('.csv') || lower.endsWith('.tsv') ? 'table' : 'tree',
         codecId: matched.id,
       };
-    } else {
-      const parsed = parseJsoncWithMeta(bytes);
-      const nextStore = DocStore.fromTape(
-        parsed.tape,
-        parsed.rootId,
-        parsed.sourceBytes,
-        parsed.keys,
-      );
-      const rawText = decoder.decode(bytes);
-      const formatLabel =
-        lower.endsWith('.jsonc') || parsed.meta.style.hasComments
-          ? 'JSONC'
-          : 'JSON';
-      init = {
-        fileName: name,
-        formatLabel,
-        store: nextStore,
-        baselineText: rawText,
-        rawSourceText: rawText,
-        formatStyle: parsed.meta.style,
-        codecMeta: parsed.meta,
-        activeSchemaUri: resolveAutoSchemaUri(nextStore.reader, name),
-        viewMode: viewModeSignal.peek(),
-        codecId: JSON_CODEC_ID,
-      };
     }
 
+    const parsed = parseJsoncWithMeta(bytes);
+    const nextStore = DocStore.fromTape(
+      parsed.tape,
+      parsed.rootId,
+      parsed.sourceBytes,
+      parsed.keys,
+    );
+    const rawText = decoder.decode(bytes);
+    const formatLabel =
+      lower.endsWith('.jsonc') || parsed.meta.style.hasComments
+        ? 'JSONC'
+        : 'JSON';
+    return {
+      fileName: name,
+      formatLabel,
+      store: nextStore,
+      baselineText: rawText,
+      rawSourceText: rawText,
+      formatStyle: parsed.meta.style,
+      codecMeta: parsed.meta,
+      activeSchemaUri: resolveAutoSchemaUri(nextStore.reader, name),
+      viewMode: viewModeSignal.peek(),
+      codecId: JSON_CODEC_ID,
+    };
+  }
+
+  function loadBytesIntoWorkbench(
+    name: string,
+    bytes: Uint8Array,
+    codecId?: string,
+    options?: {
+      readonly handle?: FileSystemFileHandle;
+      readonly fromRestore?: boolean;
+      readonly forceNew?: boolean;
+    },
+  ): TabRuntime | null {
+    const init = parseBytesToTabInit(name, bytes, codecId);
+    if (init === null) return null;
     const active = activeTabRuntime;
-    if (active !== null && isReusableEmptyTab(active)) {
+    if (
+      options?.forceNew !== true &&
+      active !== null &&
+      isReusableEmptyTab(active)
+    ) {
       const index = tabRuntimes.indexOf(active);
+      disposeTabRuntime(active);
+      if (index >= 0) tabRuntimes.splice(index, 1);
+      if (activeTabRuntime === active) activeTabRuntime = null;
       const replacement = createTabRuntime({
         ...init,
         id: active.session.id,
@@ -2140,9 +2412,8 @@ export function createJsonWorkbenchState(
           ? { fileHandle: options.handle }
           : {}),
       });
-      disposeTabRuntime(active);
       if (index >= 0) {
-        tabRuntimes[index] = replacement;
+        tabRuntimes.splice(index, 0, replacement);
       } else {
         tabRuntimes.push(replacement);
       }
@@ -2171,6 +2442,38 @@ export function createJsonWorkbenchState(
       `Loaded ${created.session.fileName} (${created.session.formatLabel})`,
     );
     return created;
+  }
+
+  function recordRecentTab(tab: TabRuntime, text?: string): void {
+    const content = text ?? exportTabText(tab);
+    const next = recentFilesStore.record({
+      fileName: tab.session.fileName,
+      formatLabel: tab.session.formatLabel,
+      byteSize: encoder.encode(content).byteLength,
+      codecId: tab.session.codecId,
+      schemaUri: tab.session.activeSchemaUri,
+      ...(tab.session.fileHandle !== undefined
+        ? { handle: tab.session.fileHandle }
+        : {}),
+      text: content,
+    });
+    recentFilesSignal.set(next);
+  }
+
+  function bytesForPicked(file: PickedFile): Uint8Array {
+    return file.bytes.byteLength > 0 || file.text.length === 0
+      ? file.bytes
+      : encoder.encode(file.text);
+  }
+
+  function notifyBinaryFileRejected(fileName: string): void {
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    ui.notify(
+      isEn
+        ? `Cannot open binary file "${fileName}"`
+        : `无法打开二进制文件 "${fileName}"`,
+      { hue: 'red' },
+    );
   }
 
   function loadDocumentBytes(
@@ -2207,47 +2510,129 @@ export function createJsonWorkbenchState(
 
   async function openFile(): Promise<void> {
     markInteracted();
-    const picked = await openFileWithPicker();
-    if (picked === null || disposed) return;
-    const bytes =
-      picked.bytes.byteLength > 0 || picked.text.length === 0
-        ? picked.bytes
-        : encoder.encode(picked.text);
-    loadBytesIntoWorkbench(
-      picked.name,
-      bytes,
-      undefined,
-      picked.handle !== undefined ? { handle: picked.handle } : undefined,
-    );
+    const pickedFiles = await openFilesWithPicker();
+    if (disposed || pickedFiles.length === 0) return;
+    let last: TabRuntime | null = null;
+    for (const picked of pickedFiles) {
+      const bytes = bytesForPicked(picked);
+      if (isBinaryFile(picked.name, bytes)) {
+        notifyBinaryFileRejected(picked.name);
+        continue;
+      }
+      const opened = loadBytesIntoWorkbench(
+        picked.name,
+        bytes,
+        undefined,
+        picked.handle !== undefined ? { handle: picked.handle } : undefined,
+      );
+      if (opened !== null) {
+        recordRecentTab(opened, picked.text);
+        last = opened;
+      }
+    }
+    if (last !== null && activeTabRuntime !== last) {
+      activateTabRuntime(last);
+    }
   }
 
   function openDroppedFiles(files: readonly PickedFile[]): void {
     if (files.length === 0) return;
     markInteracted();
     let last: TabRuntime | null = null;
+    let openedCount = 0;
     for (const file of files) {
-      const bytes =
-        file.bytes.byteLength > 0 || file.text.length === 0
-          ? file.bytes
-          : encoder.encode(file.text);
+      const bytes = bytesForPicked(file);
+      if (isBinaryFile(file.name, bytes)) {
+        notifyBinaryFileRejected(file.name);
+        continue;
+      }
       const opened = loadBytesIntoWorkbench(
         file.name,
         bytes,
         undefined,
         file.handle !== undefined ? { handle: file.handle } : undefined,
       );
-      if (opened !== null) last = opened;
+      if (opened !== null) {
+        openedCount++;
+        recordRecentTab(opened, file.text);
+        last = opened;
+      }
     }
     if (last !== null && activeTabRuntime !== last) {
       activateTabRuntime(last);
     }
-    const count = files.length;
+    if (openedCount > 0) {
+      const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+      ui.notify(
+        isEn
+          ? `Opened ${openedCount} file${openedCount === 1 ? '' : 's'}`
+          : `已打开 ${openedCount} 个文件`,
+        { hue: 'cyan' },
+      );
+    }
+  }
+
+  async function openRecentFile(id: string): Promise<boolean> {
+    const entry = recentFilesSignal.peek().find((item) => item.id === id);
+    if (entry === undefined) return false;
+    if (entry.hasHandle) {
+      try {
+        const handle = await recentFilesStore.getHandle(id);
+        if (disposed) return false;
+        if (handle !== null) {
+          const picked = await readPickedFileFromHandle(handle);
+          if (disposed) return false;
+          if (picked !== null) {
+            const bytes = bytesForPicked(picked);
+            if (isBinaryFile(picked.name, bytes)) {
+              notifyBinaryFileRejected(picked.name);
+              return false;
+            }
+            const opened = loadBytesIntoWorkbench(
+              picked.name,
+              bytes,
+              entry.codecId,
+              { handle: picked.handle ?? handle },
+            );
+            if (opened !== null) {
+              recordRecentTab(opened, picked.text);
+              return true;
+            }
+          }
+        }
+      } catch {
+        // Fall through to the cached text fallback.
+      }
+    }
+    const cached = recentFilesStore.getCachedText(id);
+    if (cached !== null) {
+      if (disposed) return false;
+      const opened = loadBytesIntoWorkbench(
+        entry.fileName,
+        encoder.encode(cached),
+        entry.codecId,
+      );
+      if (opened !== null) {
+        recordRecentTab(opened, cached);
+        return true;
+      }
+    }
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
     ui.notify(
-      i18n.locale.peek().toLowerCase().startsWith('en')
-        ? `Opened ${count} file${count === 1 ? '' : 's'}`
-        : `已打开 ${count} 个文件`,
-      { hue: 'cyan' },
+      isEn
+        ? `Unable to reopen "${entry.fileName}". Please open it from disk.`
+        : `无法重新打开 "${entry.fileName}"，请从磁盘重新选择文件。`,
+      { hue: 'amber' },
     );
+    return false;
+  }
+
+  function removeRecentFile(id: string): void {
+    recentFilesSignal.set(recentFilesStore.remove(id));
+  }
+
+  function clearRecentFiles(): void {
+    recentFilesSignal.set(recentFilesStore.clear());
   }
 
   function resetDrillForTab(tab: TabRuntime): void {
@@ -2262,7 +2647,35 @@ export function createJsonWorkbenchState(
 
   function loadJsoncText(text: string, name?: string): void {
     markInteracted();
-    const tab = getActiveTab();
+    if (activeTabRuntime === null) {
+      const fileName = name ?? 'untitled.json';
+      const parsed = parseJsonText(text);
+      const schemaUri = resolveAutoSchemaUri(
+        parsed.store.reader,
+        fileName,
+      );
+      const tab = createTabRuntime({
+        fileName,
+        formatLabel: formatLabelForJsonText(fileName, parsed.meta),
+        store: parsed.store,
+        baselineText: text,
+        rawSourceText: text,
+        formatStyle: parsed.style,
+        codecMeta: parsed.meta,
+        activeSchemaUri: schemaUri,
+        viewMode: 'tree',
+        codecId: JSON_CODEC_ID,
+      });
+      tabRuntimes.push(tab);
+      activateTabRuntime(tab);
+      appendOutputLog(
+        'document',
+        'info',
+        `Loaded ${tab.session.fileName} (${tab.session.formatLabel})`,
+      );
+      return;
+    }
+    const tab = activeTabRuntime;
     const session = tab.session;
     const parsed = parseJsonText(text);
     const previousSchema = session.activeSchemaUri;
@@ -2321,15 +2734,16 @@ export function createJsonWorkbenchState(
   }
 
   function exportPatchedText(): string {
-    return exportTabText(getActiveTab());
+    return activeTabRuntime !== null ? exportTabText(activeTabRuntime) : '';
   }
 
   function savePatchedDocument(): {
     readonly text: string;
     readonly changedLines: number;
   } {
+    const tab = activeTabRuntime;
+    if (tab === null) return { text: '', changedLines: 0 };
     markInteracted();
-    const tab = getActiveTab();
     const text = exportTabText(tab);
     const before = tab.session.baselineText;
     const changedLines = countChangedLines(before, text);
@@ -2339,10 +2753,11 @@ export function createJsonWorkbenchState(
     lastSavedTextSignal.set(text);
     lastDiffLinesSignal.set(changedLines);
     tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
     ui.notify(
-      i18n.locale.peek().toLowerCase().startsWith('en')
-        ? `Saved ${tab.session.fileName} · Dirty-Span diff: ${changedLines} line(s)`
-        : `已保存 ${tab.session.fileName} · Dirty-Span 最小改动: ${changedLines} 行`,
+      isEn
+        ? `Saved ${tab.session.fileName} (${changedLines} ${changedLines === 1 ? 'line' : 'lines'} changed)`
+        : `已保存 ${tab.session.fileName}（改动 ${changedLines} 行）`,
       { hue: 'green' },
     );
     appendOutputLog(
@@ -2354,16 +2769,17 @@ export function createJsonWorkbenchState(
     return { text, changedLines };
   }
 
-  async function saveFile(saveAs?: boolean): Promise<boolean> {
-    markInteracted();
-    const tab = getActiveTab();
+  async function saveTabRuntime(
+    tab: TabRuntime,
+    saveAs: boolean,
+  ): Promise<boolean> {
     const text = exportTabText(tab);
     const result = await saveFileWithPicker(text, {
       suggestedName: tab.session.fileName,
       ...(tab.session.fileHandle !== undefined
         ? { existingHandle: tab.session.fileHandle }
         : {}),
-      forcePicker: saveAs === true,
+      forcePicker: saveAs,
     });
     if (!result.saved) return false;
     const handle = result.handle ?? tab.session.fileHandle;
@@ -2374,13 +2790,16 @@ export function createJsonWorkbenchState(
     tab.session.baselineText = text;
     markTabSaved(tab);
     tab.session.updatedAt = Date.now();
-    lastSavedTextSignal.set(text);
-    lastDiffLinesSignal.set(changedLines);
+    if (activeTabRuntime === tab) {
+      lastSavedTextSignal.set(text);
+      lastDiffLinesSignal.set(changedLines);
+    }
     tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
     ui.notify(
-      i18n.locale.peek().toLowerCase().startsWith('en')
-        ? `Saved ${result.name} · Dirty-Span diff: ${changedLines} line(s)`
-        : `已保存 ${result.name} · Dirty-Span 最小改动: ${changedLines} 行`,
+      isEn
+        ? `Saved ${result.name} (${changedLines} ${changedLines === 1 ? 'line' : 'lines'} changed)`
+        : `已保存 ${result.name}（改动 ${changedLines} 行）`,
       { hue: 'green' },
     );
     appendOutputLog(
@@ -2388,15 +2807,24 @@ export function createJsonWorkbenchState(
       'info',
       `Saved ${result.name} (${changedLines} line(s) changed)`,
     );
+    recordRecentTab(tab, text);
     scheduleSessionSave();
     return true;
+  }
+
+  async function saveFile(saveAs?: boolean): Promise<boolean> {
+    const tab = activeTabRuntime;
+    if (tab === null) return false;
+    markInteracted();
+    return saveTabRuntime(tab, saveAs === true);
   }
 
   function applyRawSourceTextInternal(
     nextText: string,
     label: string,
   ): boolean {
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return false;
     if (nextText === exportTabText(tab)) return true;
     markInteracted();
     const session = tab.session;
@@ -2530,7 +2958,8 @@ export function createJsonWorkbenchState(
   }
 
   function formatDocument(): void {
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     const indent = indentStringFromSetting(settingsSignal.peek().defaultIndent);
     const formatted = decoder.decode(
       formatJsonDocument(tab.session.store.reader, { indent }),
@@ -2545,7 +2974,8 @@ export function createJsonWorkbenchState(
   }
 
   function minifyDocument(): void {
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     const minified = decoder.decode(
       minifyJsonDocument(tab.session.store.reader),
     );
@@ -2590,10 +3020,11 @@ export function createJsonWorkbenchState(
   }
 
   function revealNode(nodeId: NodeId): void {
-    const store = getActiveTab().session.store;
+    const tab = activeTabRuntime;
+    if (tab === null) return;
+    const store = tab.session.store;
     const reader = store.reader;
     if (nodeId === NONE_ID || !reader.exists(nodeId)) return;
-    const tab = getActiveTab();
     let unfolded = false;
     let current = reader.parent(nodeId);
     let guard = 0;
@@ -2650,11 +3081,28 @@ export function createJsonWorkbenchState(
     });
   }
 
+  function jumpToNextProblem(): void {
+    const list = diagnosticsSignal.peek();
+    if (list.length === 0) {
+      lastProblemIndex = -1;
+      ui.notify(loc('No problems found', '未发现问题')(), { hue: 'green' });
+      return;
+    }
+    lastProblemIndex = (lastProblemIndex + 1) % list.length;
+    const next = list[lastProblemIndex]!;
+    revealNode(next.nodeId);
+    ui.notify(`${next.path} — ${next.message}`, {
+      hue: next.severity === 'error' ? 'red' : 'amber',
+    });
+  }
+
   function toggleFold(nodeId: NodeId, recursive?: boolean): void {
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     const store = storeSignal.peek();
     const reader = store.reader;
     if (nodeId === NONE_ID || !reader.exists(nodeId)) return;
-    const viewState = getActiveTab().session.viewState;
+    const viewState = tab.session.viewState;
     if (recursive !== true) {
       viewState.toggleCollapsed(nodeId);
       return;
@@ -2682,24 +3130,30 @@ export function createJsonWorkbenchState(
   }
 
   function foldAll(minDepth?: number): void {
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     const store = storeSignal.peek();
     const reader = store.reader;
-    getActiveTab().session.viewState.foldAll(reader, minDepth);
+    tab.session.viewState.foldAll(reader, minDepth);
   }
 
   function unfoldAll(): void {
-    getActiveTab().session.viewState.unfoldAll();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
+    tab.session.viewState.unfoldAll();
   }
 
   function drillInto(nodeId: NodeId, label: string): void {
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     tab.session.drillStack.push(nodeId, label);
     drillVersionSignal.set(drillVersionSignal.peek() + 1);
     syncDrillBreadcrumbs(tab);
   }
 
   function jumpDrill(index: number): void {
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     if (index < 0) tab.session.drillStack.jumpTo(0);
     else tab.session.drillStack.jumpTo(index + 1);
     drillVersionSignal.set(drillVersionSignal.peek() + 1);
@@ -2707,7 +3161,8 @@ export function createJsonWorkbenchState(
   }
 
   function exitDrill(): void {
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     tab.session.drillStack.pop();
     drillVersionSignal.set(drillVersionSignal.peek() + 1);
     syncDrillBreadcrumbs(tab);
@@ -2716,7 +3171,8 @@ export function createJsonWorkbenchState(
   function selectBreadcrumb(segmentId: string): void {
     const nodeId = Number(segmentId);
     if (!Number.isInteger(nodeId) || nodeId < 0) return;
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     const reader = tab.session.store.reader;
     if (!reader.exists(nodeId)) return;
     const entries = tab.session.drillStack.breadcrumbs;
@@ -2750,9 +3206,13 @@ export function createJsonWorkbenchState(
     if (res.tx !== null) store.dispatch(res.tx);
   }
 
-  function repairErrorNode(nodeId: NodeId, replacementJson: string): boolean {
+  function repairSyntaxError(nodeId: NodeId, replacementJson: string): boolean {
     const store = storeSignal.peek();
-    const tx = buildRepairErrorNodeTransaction(store, nodeId, replacementJson);
+    const tx = buildRepairSyntaxErrorTransaction(
+      store,
+      nodeId,
+      replacementJson,
+    );
     if (tx === null) {
       ui.notify(
         i18n.locale.peek().toLowerCase().startsWith('en')
@@ -2765,8 +3225,8 @@ export function createJsonWorkbenchState(
     store.dispatch(tx);
     ui.notify(
       i18n.locale.peek().toLowerCase().startsWith('en')
-        ? 'Repaired syntax error node'
-        : '已修复语法错误节点',
+        ? 'Repaired syntax error'
+        : '已修复语法错误',
       { hue: 'green' },
     );
     return true;
@@ -2780,16 +3240,16 @@ export function createJsonWorkbenchState(
     ui.openModal({
       id: `repair-error:${nodeId}`,
       kind: 'paste',
-      title: isEn ? 'Repair ErrorNode Inline' : '行内修复错误节点',
+      title: isEn ? 'Repair Syntax Error' : '修复语法错误',
       message: isEn
         ? `Enter valid JSON to replace "${raw.slice(0, 48)}":`
-        : `输入合法 JSON 以替换错误片段 "${raw.slice(0, 48)}"：`,
-      initialText: '3',
+        : `输入合法 JSON 以替换 "${raw.slice(0, 48)}"：`,
+      initialText: raw,
       confirmLabel: isEn ? 'Repair' : '修复',
       cancelLabel: isEn ? 'Cancel' : '取消',
       onConfirm: (value) => {
         if (value !== undefined && value.trim().length > 0) {
-          repairErrorNode(nodeId, value.trim());
+          repairSyntaxError(nodeId, value.trim());
         }
       },
     });
@@ -2876,17 +3336,233 @@ export function createJsonWorkbenchState(
       title: isEn ? 'Paste JSON / JSONC' : '粘贴 JSON / JSONC',
       message: isEn
         ? 'Comments, trailing commas, BigInt, duplicate keys, and partial syntax errors are supported.'
-        : '支持注释、尾逗号、BigInt 原文保留、重复键与容错 ErrorNode 解析。',
-      initialText: exportPatchedText(),
+        : '支持注释、尾逗号、BigInt 原文保留、重复键与容错解析。',
+      initialText: '',
+      placeholder: isEn ? 'Paste JSON or JSONC…' : '粘贴 JSON 或 JSONC…',
       confirmLabel: isEn ? 'Load' : '载入',
       cancelLabel: isEn ? 'Cancel' : '取消',
       onConfirm: (value) => {
         if (value !== undefined && value.trim().length > 0) {
-          loadJsoncText(value, 'pasted.jsonc');
+          markInteracted();
+          loadBytesIntoWorkbench('pasted.jsonc', encoder.encode(value), undefined, {
+            forceNew: true,
+          });
           ui.notify(isEn ? 'Loaded pasted JSONC' : '已载入 JSONC', {
             hue: 'cyan',
           });
         }
+      },
+    });
+  }
+
+  async function newFromClipboard(): Promise<void> {
+    let clipboardText = '';
+    try {
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard?.readText !== undefined
+      ) {
+        clipboardText = await navigator.clipboard.readText();
+      }
+    } catch {
+      clipboardText = '';
+    }
+    if (disposed) return;
+    const trimmed = clipboardText.trim();
+    if (trimmed.length > 0) {
+      markInteracted();
+      loadBytesIntoWorkbench(
+        'clipboard.jsonc',
+        encoder.encode(clipboardText),
+        undefined,
+        { forceNew: true },
+      );
+      ui.notify(
+        loc('Created new document from clipboard', '已从剪贴板新建文档')(),
+        { hue: 'cyan' },
+      );
+      return;
+    }
+    openPasteModal();
+  }
+
+  function slugifySchemaName(name: string): string {
+    const slug = name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return slug.length > 0 ? slug : 'schema';
+  }
+
+  function loadSchemaFromText(name: string, text: string): boolean {
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      ui.notify(
+        isEn
+          ? `Invalid JSON Schema "${name}": invalid JSON`
+          : `无效的 JSON Schema "${name}"：JSON 格式错误`,
+        { hue: 'red' },
+      );
+      return false;
+    }
+    if (!isPlainRecord(parsed)) {
+      ui.notify(
+        isEn
+          ? `Invalid JSON Schema "${name}": expected a JSON object`
+          : `无效的 JSON Schema "${name}"：需要一个 JSON 对象`,
+        { hue: 'red' },
+      );
+      return false;
+    }
+    const schema = parsed;
+    const rawId = schema['$id'];
+    const uri =
+      typeof rawId === 'string' && rawId.trim().length > 0
+        ? rawId.trim()
+        : `typetree://custom-schemas/${slugifySchemaName(name)}`;
+    registerRuntimeSchema({ uri, name, schema });
+    schemaCatalogVersionSignal.set(schemaCatalogVersionSignal.peek() + 1);
+    if (activeTabRuntime !== null) {
+      const tab = activeTabRuntime;
+      tab.session.activeSchemaUri = uri;
+      tab.session.updatedAt = Date.now();
+      activeSchemaUriSignal.set(uri);
+      tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+      scheduleSessionSave();
+    }
+    ui.notify(
+      isEn
+        ? `Loaded JSON Schema "${name}"`
+        : `已加载 JSON Schema "${name}"`,
+      { hue: 'green' },
+    );
+    return true;
+  }
+
+  function openLoadSchemaModal(): void {
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    ui.openModal({
+      id: 'load-json-schema',
+      kind: 'paste',
+      title: isEn ? 'Load Custom JSON Schema' : '加载自定义 JSON Schema',
+      message: isEn
+        ? 'Paste a JSON Schema object (Draft-07 / 2020-12).'
+        : '粘贴一个 JSON Schema 对象（Draft-07 / 2020-12）。',
+      initialText: '',
+      placeholder: isEn ? 'Paste JSON Schema…' : '粘贴 JSON Schema…',
+      confirmLabel: isEn ? 'Load' : '加载',
+      cancelLabel: isEn ? 'Cancel' : '取消',
+      onConfirm: (value) => {
+        if (value !== undefined && value.trim().length > 0) {
+          loadSchemaFromText('custom.schema.json', value);
+        }
+      },
+    });
+  }
+
+  function openSchemaPicker(): void {
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    const category = isEn ? 'Schema' : 'Schema';
+    const items: CommanderItem[] = [
+      {
+        id: 'schema:none',
+        label: isEn ? 'None (No Schema)' : '无 Schema',
+        category,
+        icon: 'x',
+        keywords: ['none', 'schema'],
+      },
+    ];
+    for (const entry of getSchemaCatalog()) {
+      items.push({
+        id: `schema:${entry.uri}`,
+        label: entry.name.length > 0 ? entry.name : entry.uri,
+        category,
+        icon: 'sliders',
+        keywords: [entry.uri, entry.name],
+      });
+    }
+    items.push({
+      id: 'schema:custom',
+      label: isEn
+        ? 'Load Custom JSON Schema…'
+        : '加载自定义 JSON Schema…',
+      category,
+      icon: 'file-plus',
+      keywords: ['custom', 'load', 'schema'],
+    });
+    void ui
+      .openCommander(items, {
+        placeholder: isEn ? 'Select JSON Schema…' : '选择 JSON Schema…',
+      })
+      .then((chosen) => {
+        if (chosen === null) return;
+        if (chosen.id === 'schema:none') {
+          setActiveSchemaUri(null);
+          return;
+        }
+        if (chosen.id === 'schema:custom') {
+          openLoadSchemaModal();
+          return;
+        }
+        if (chosen.id.startsWith('schema:')) {
+          setActiveSchemaUri(chosen.id.slice('schema:'.length));
+        }
+      });
+  }
+
+  function openAboutModal(): void {
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    ui.openModal({
+      id: 'about-typetree',
+      kind: 'custom',
+      title: isEn ? 'About TypeTree' : '关于 TypeTree',
+      width: 440,
+      cancelLabel: isEn ? 'Close' : '关闭',
+      mountContent: (host) => {
+        const doc = host.ownerDocument;
+        const wrap = doc.createElement('div');
+        wrap.style.display = 'flex';
+        wrap.style.flexDirection = 'column';
+        wrap.style.gap = '10px';
+        wrap.style.fontSize = '12px';
+        wrap.style.lineHeight = '1.5';
+        wrap.style.color = 'var(--tt-fg-base, #e2e8f0)';
+
+        const heading = doc.createElement('div');
+        heading.style.display = 'flex';
+        heading.style.alignItems = 'baseline';
+        heading.style.justifyContent = 'space-between';
+        heading.style.paddingBottom = '8px';
+        heading.style.borderBottom = '1px solid var(--tt-border-subtle, #272e3a)';
+
+        const title = doc.createElement('strong');
+        title.textContent = 'TypeTree';
+        title.style.fontSize = '15px';
+        title.style.letterSpacing = '0.01em';
+
+        const version = doc.createElement('span');
+        version.textContent = 'v2.0';
+        version.style.fontFamily = 'var(--tt-font-mono, monospace)';
+        version.style.fontSize = '11px';
+        version.style.color = 'var(--tt-fg-muted, #94a3b8)';
+        heading.append(title, version);
+
+        const desc = doc.createElement('p');
+        desc.style.margin = '0';
+        desc.style.color = 'var(--tt-fg-muted, #94a3b8)';
+        desc.textContent = isEn
+          ? 'Structured JSON / JSONC workbench with virtualized Tree & DataTable views, JSON Schema validation, JSONPath search, and extensible format codecs.'
+          : '面向结构化数据的 JSON / JSONC 工作台，提供虚拟化树视图与数据表格、JSON Schema 校验、JSONPath 查询及可扩展格式编解码器。';
+
+        wrap.append(heading, desc);
+        host.appendChild(wrap);
+        return () => {
+          wrap.remove();
+        };
       },
     });
   }
@@ -2986,7 +3662,10 @@ export function createJsonWorkbenchState(
     );
     if (tx === null) return false;
     store.dispatch(tx);
-    promoteExtraColumn(getActiveTab().session.viewState, state.tableId, trimmed);
+    const activeTab = activeTabRuntime;
+    if (activeTab !== null) {
+      promoteExtraColumn(activeTab.session.viewState, state.tableId, trimmed);
+    }
     renameColumnModalStateSignal.set(null);
     renameColumnConflictCountSignal.set(0);
     ui.notify(
@@ -3004,6 +3683,13 @@ export function createJsonWorkbenchState(
   }
 
   function openRenameColumnModal(tableId: NodeId, oldKey: string): void {
+    if (
+      tableId === NONE_ID ||
+      oldKey.length === 0 ||
+      !hasOpenDocumentSignal.peek()
+    ) {
+      return;
+    }
     renameColumnModalStateSignal.set({ tableId, oldKey });
     renameColumnConflictCountSignal.set(0);
   }
@@ -3097,7 +3783,18 @@ export function createJsonWorkbenchState(
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(payload.jsonText).catch(() => {});
     }
-    ui.notify('Copied selection', { hue: 'cyan' });
+    ui.notify(loc('Copied selection', '已复制选区')(), { hue: 'cyan' });
+    return true;
+  }
+
+  function cutSelection(): boolean {
+    const tab = activeTabRuntime;
+    if (tab === null) return false;
+    if (!copySelection()) return false;
+    const store = storeSignal.peek();
+    const tx = buildDeleteSelectionTransaction(store, store.selection.peek());
+    if (tx !== null) store.dispatch(tx);
+    ui.notify(loc('Cut selection', '已剪切选区')(), { hue: 'cyan' });
     return true;
   }
 
@@ -3109,7 +3806,26 @@ export function createJsonWorkbenchState(
     const tx = buildPasteTransaction(store, store.selection.peek(), source);
     if (tx === null) return false;
     store.dispatch(tx);
+    ui.notify(loc('Pasted from clipboard', '已从剪贴板粘贴')(), {
+      hue: 'green',
+    });
     return true;
+  }
+
+  async function pasteFromClipboard(): Promise<boolean> {
+    let text = '';
+    try {
+      if (
+        typeof navigator !== 'undefined' &&
+        navigator.clipboard?.readText !== undefined
+      ) {
+        text = await navigator.clipboard.readText();
+      }
+    } catch {
+      text = '';
+    }
+    if (disposed) return false;
+    return pasteFromText(text);
   }
 
   function copyTableTsv(tableId: NodeId): boolean {
@@ -3128,7 +3844,7 @@ export function createJsonWorkbenchState(
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(tsv).catch(() => {});
     }
-    ui.notify('Copied TSV', { hue: 'cyan' });
+    ui.notify(loc('Copied TSV', '已复制 TSV')(), { hue: 'cyan' });
     return true;
   }
 
@@ -3153,7 +3869,9 @@ export function createJsonWorkbenchState(
     );
     if (tx === null) return false;
     store.dispatch(tx);
-    ui.notify('Pasted TSV grid', { hue: 'green' });
+    ui.notify(loc('Pasted TSV grid', '已粘贴 TSV 表格')(), {
+      hue: 'green',
+    });
     return true;
   }
 
@@ -3310,32 +4028,23 @@ export function createJsonWorkbenchState(
       { id: 'fold:all', label: isEn ? 'Fold All' : '全部折叠', category: 'View', keywords: ['fold', 'collapse'] },
       { id: 'unfold:all', label: isEn ? 'Unfold All' : '全部展开', category: 'View', keywords: ['unfold', 'expand'] },
       { id: 'file:open', label: i18n.t('file.open'), category: 'File', shortcut: 'Ctrl+O', keywords: ['open', 'file'] },
-      { id: 'file:new-tab', label: isEn ? 'New Tab' : '新建标签页', category: 'File', shortcut: 'Ctrl+Alt+N', keywords: ['new', 'tab'] },
+      { id: 'file:new-tab', label: isEn ? 'New Document' : '新建文档', category: 'File', shortcut: 'Ctrl+Alt+N', keywords: ['new', 'tab'] },
       { id: 'file:save', label: i18n.t('file.save'), category: 'File', shortcut: 'Ctrl+S', keywords: ['save', 'diff', 'patch'] },
       { id: 'file:save-as', label: isEn ? 'Save As…' : '另存为…', category: 'File', shortcut: 'Ctrl+Shift+S', keywords: ['save', 'as'] },
-      { id: 'file:diff', label: isEn ? 'Dirty-Span Diff' : 'Dirty-Span 差异对比', category: 'File', shortcut: 'Ctrl+Shift+D', keywords: ['diff', 'dirty'] },
+      { id: 'file:diff', label: isEn ? 'Review Changes…' : '查看更改…', category: 'File', shortcut: 'Ctrl+Shift+D', keywords: ['diff', 'review', 'changes'] },
       { id: 'file:format', label: i18n.t('file.format'), category: 'File', keywords: ['format', 'pretty'] },
       { id: 'file:minify', label: i18n.t('file.minify'), category: 'File', keywords: ['minify', 'compact'] },
       { id: 'file:paste', label: i18n.t('file.paste'), category: 'File', shortcut: 'Ctrl+Shift+V', keywords: ['paste', 'import'] },
-      { id: 'file:demo', label: i18n.t('file.demo'), category: 'File', keywords: ['demo', 'reset'] },
       { id: 'settings:open', label: isEn ? 'Settings' : '设置', category: 'Workspace', shortcut: 'Ctrl+,', keywords: ['settings', 'preferences'] },
-      { id: 'plugins:open', label: isEn ? 'Plugins' : '插件管理', category: 'Workspace', shortcut: 'Ctrl+Shift+X', keywords: ['plugins', 'extensions'] },
+      { id: 'plugins:open', label: isEn ? 'Extensions' : '扩展', category: 'Workspace', shortcut: 'Ctrl+Shift+X', keywords: ['plugins', 'extensions'] },
       { id: 'shortcuts:open', label: isEn ? 'Keyboard Shortcuts' : '键盘快捷键', category: 'Workspace', shortcut: '?', keywords: ['shortcuts', 'keys'] },
-      { id: 'theme:toggle', label: isEn ? 'Toggle Theme (Dark / Light)' : '切换主题（深色 / 浅色）', category: 'View', shortcut: 'T', keywords: ['theme', 'dark', 'light', '切换'] },
+      { id: 'theme:toggle', label: isEn ? 'Toggle Theme (Dark / Light)' : '切换主题（深色 / 浅色）', category: 'View', keywords: ['theme', 'dark', 'light', '切换'] },
       { id: 'locale:toggle', label: isEn ? 'Toggle Language (ZH / EN)' : '切换语言（中 / 英）', category: 'View', keywords: ['locale', 'lang', '切换'] },
-      { id: 'diag:jump', label: isEn ? 'Jump to First Diagnostic' : '跳转到首个错误/警告', category: 'Schema', keywords: ['error', 'diagnostic', 'schema'] },
+      { id: 'diag:jump', label: isEn ? 'Jump to Next Problem' : '跳转到下一个问题', category: 'Schema', shortcut: 'F8', keywords: ['error', 'diagnostic', 'schema'] },
     ];
-    for (const preset of WORKBENCH_PRESETS) {
-      rawItems.push({
-        id: `preset:${preset.id}`,
-        label: isEn ? preset.label : preset.labelZh,
-        category: isEn ? 'Presets' : '预设',
-        keywords: [preset.id, preset.fileName, preset.formatLabel],
-      });
-    }
     const items: CommanderItem[] = rawItems.map((item) => ({
       ...item,
-      category: normalizeCommanderCategory(item.category, item.id),
+      category: normalizeCommanderCategory(item.category, item.id, isEn),
       ...(item.shortcut !== undefined
         ? { shortcut: normalizeShortcut(item.shortcut) }
         : {}),
@@ -3369,7 +4078,7 @@ export function createJsonWorkbenchState(
       items.push({
         id,
         label,
-        category: normalizeCommanderCategory(command.category, command.id),
+        category: normalizeCommanderCategory(command.category, command.id, isEn),
         ...(shortcut !== undefined
           ? { shortcut: normalizeShortcut(shortcut) }
           : {}),
@@ -3508,9 +4217,6 @@ export function createJsonWorkbenchState(
           case 'file:paste':
             openPasteModal();
             break;
-          case 'file:demo':
-            loadJsoncText(DEMO_JSONC_SOURCE, 'services-workbench.jsonc');
-            break;
           case 'settings:open':
             openSettingsModal();
             break;
@@ -3521,18 +4227,15 @@ export function createJsonWorkbenchState(
             openShortcutsModal();
             break;
           case 'theme:toggle':
-            theme.toggleMode();
+            toggleTheme();
             break;
           case 'locale:toggle':
             toggleLocale();
             break;
           case 'diag:jump':
-            jumpToFirstDiagnostic();
+            jumpToNextProblem();
             break;
           default:
-            if (item.id.startsWith('preset:')) {
-              openPresetInTab(item.id.slice('preset:'.length));
-            }
             break;
         }
       });
@@ -3584,8 +4287,8 @@ export function createJsonWorkbenchState(
       },
       {
         id: 'diff',
-        label: isEn ? 'Dirty-Span Diff' : 'Dirty-Span 差异对比',
-        icon: 'code',
+        label: isEn ? 'Review Changes…' : '查看更改…',
+        icon: 'diff',
         shortcut: 'Ctrl+Shift+D',
         onSelect: () => openDiffModal(),
       },
@@ -3600,13 +4303,6 @@ export function createJsonWorkbenchState(
         label: i18n.t('file.minify'),
         icon: 'code',
         onSelect: () => minifyDocument(),
-      },
-      {
-        id: 'demo',
-        label: i18n.t('file.demo'),
-        icon: 'blocks',
-        onSelect: () =>
-          loadJsoncText(DEMO_JSONC_SOURCE, 'services-workbench.jsonc'),
       },
     ];
   }
@@ -3813,8 +4509,27 @@ export function createJsonWorkbenchState(
     readonly context: EditorContextMenuContext;
   } {
     const context = buildEditorContextMenuContext(nodeId, tableCtx);
-    const entries = ui.menuRegistry.resolve('editor/context', context);
-    return { entries, context };
+    const rawEntries = ui.menuRegistry.resolve('editor/context', context);
+    const wrapEntries = (
+      entries: readonly ResolvedMenuEntry[],
+    ): readonly ResolvedMenuEntry[] =>
+      entries.map((entry) => {
+        if (entry.kind === 'separator') return entry;
+        const originalRun = entry.run;
+        const wrapped: ResolvedMenuEntry = {
+          ...entry,
+          ...(originalRun !== undefined
+            ? {
+                run: (raw?: unknown) => originalRun(raw ?? context),
+              }
+            : {}),
+          ...(entry.submenu !== undefined
+            ? { submenu: wrapEntries(entry.submenu) }
+            : {}),
+        };
+        return wrapped;
+      });
+    return { entries: wrapEntries(rawEntries), context };
   }
 
   function resolvedEntriesToContextItems(
@@ -3896,7 +4611,7 @@ export function createJsonWorkbenchState(
         order: 10,
         icon: 'alert',
         shortcut: 'Enter',
-        label: both('Repair ErrorNode…', '修复错误节点…'),
+        label: both('Repair Syntax Error…', '修复语法错误…'),
         when: (raw) => readEditorContext(raw)?.isError === true,
         run: (raw) => {
           const ctx = readEditorContext(raw);
@@ -3999,12 +4714,44 @@ export function createJsonWorkbenchState(
           const ctx = readEditorContext(raw);
           if (ctx === null) return;
           const store = storeSignal.peek();
-          const tx = buildToggleBooleanTransaction(store, {
-            type: 'nodes',
-            anchorId: ctx.nodeId,
-            focusId: ctx.nodeId,
-            nodeIds: [ctx.nodeId],
-          });
+          let selection: SemanticSelection;
+          const currentSelection = store.selection.peek();
+          if (
+            ctx.isTableCell &&
+            ctx.tableId !== null &&
+            ctx.rowId !== null &&
+            ctx.colKey !== null
+          ) {
+            if (
+              currentSelection !== null &&
+              currentSelection.type === 'cells' &&
+              currentSelection.containerId === ctx.tableId
+            ) {
+              selection = currentSelection;
+            } else {
+              const coord = {
+                rowId: ctx.rowId,
+                colKey: ctx.colKey,
+                ...(ctx.nodeId !== NONE_ID
+                  ? { cellNodeId: ctx.nodeId }
+                  : {}),
+              };
+              selection = {
+                type: 'cells',
+                containerId: ctx.tableId,
+                anchor: coord,
+                focus: coord,
+              };
+            }
+          } else {
+            selection = {
+              type: 'nodes',
+              anchorId: ctx.nodeId,
+              focusId: ctx.nodeId,
+              nodeIds: [ctx.nodeId],
+            };
+          }
+          const tx = buildToggleBooleanTransaction(store, selection);
           if (tx !== null) store.dispatch(tx);
         },
       },
@@ -4593,7 +5340,7 @@ export function createJsonWorkbenchState(
           writeClipboardBestEffort(
             payload?.jsonText ?? ctx.store.reader.rawText(ctx.nodeId),
           );
-          notifyCopied('value');
+          ui.notify(loc('Copied value', '已复制值')(), { hue: 'cyan' });
         },
       },
       {
@@ -4678,8 +5425,9 @@ export function createJsonWorkbenchState(
   }
 
   function registerBuiltinMenubarMenus(): readonly Disposer[] {
-    const both = (en: string, zh: string): (() => string) => () =>
-      i18n.locale.peek().toLowerCase().startsWith('en') ? en : zh;
+    const noDocument = (): boolean => !hasOpenDocumentSignal();
+    const noSelection = (): boolean =>
+      !hasOpenDocumentSignal() || selectionSignal.peek() === null;
     const typeTargets: readonly {
       readonly target:
         | 'string'
@@ -4699,51 +5447,160 @@ export function createJsonWorkbenchState(
       { target: 'object', en: 'Object', zh: '对象', icon: 'blocks' },
       { target: 'array', en: 'Array', zh: '数组', icon: 'brackets' },
     ];
+    const runWrapSelection = (kind: 'array' | 'object'): void => {
+      if (activeTabRuntime === null) return;
+      const store = storeSignal.peek();
+      const tx = buildRestructTransaction(
+        store,
+        store.selection.peek(),
+        kind,
+      );
+      if (tx !== null) store.dispatch(tx);
+    };
+    const runExtractSelection = (): void => {
+      if (activeTabRuntime === null) return;
+      const store = storeSignal.peek();
+      const tx = buildExtractTransaction(store, store.selection.peek());
+      if (tx !== null) store.dispatch(tx);
+    };
+    const recentSubmenu = (): readonly ExtensionMenuItemDescriptor[] => {
+      const entries = recentFilesSignal.peek();
+      if (entries.length === 0) {
+        return [
+          {
+            id: 'menu.file.recent.empty',
+            location: 'menubar/file',
+            group: '1_empty',
+            order: 10,
+            icon: 'clock',
+            label: loc('No Recent Files', '暂无最近文件'),
+            disabled: () => true,
+          },
+        ];
+      }
+      const items: ExtensionMenuItemDescriptor[] = entries.map(
+        (entry, index) => ({
+          id: `menu.file.recent.${entry.id}`,
+          location: 'menubar/file',
+          group: '1_entries',
+          order: (index + 1) * 10,
+          icon: 'file',
+          label: entry.fileName,
+          detail: entry.formatLabel,
+          run: () => {
+            void openRecentFile(entry.id);
+          },
+        }),
+      );
+      items.push({
+        id: 'menu.file.recent.clear',
+        location: 'menubar/file',
+        group: '9_clear',
+        order: 10,
+        icon: 'trash',
+        label: loc('Clear Recent Files', '清除最近文件'),
+        run: () => clearRecentFiles(),
+      });
+      return items;
+    };
+    const themeSubmenu: readonly ExtensionMenuItemDescriptor[] = [
+      {
+        id: 'menu.view.theme.dark',
+        location: 'menubar/view',
+        group: '1_theme',
+        order: 10,
+        icon: 'moon',
+        label: loc('Dark', '深色'),
+        checked: () => settingsSignal.peek().themeMode === 'dark',
+        run: () => updateSettings({ themeMode: 'dark' }),
+      },
+      {
+        id: 'menu.view.theme.light',
+        location: 'menubar/view',
+        group: '1_theme',
+        order: 20,
+        icon: 'sun',
+        label: loc('Light', '浅色'),
+        checked: () => settingsSignal.peek().themeMode === 'light',
+        run: () => updateSettings({ themeMode: 'light' }),
+      },
+      {
+        id: 'menu.view.theme.system',
+        location: 'menubar/view',
+        group: '1_theme',
+        order: 30,
+        icon: 'sliders',
+        label: loc('System', '跟随系统'),
+        checked: () => settingsSignal.peek().themeMode === 'system',
+        run: () => updateSettings({ themeMode: 'system' }),
+      },
+    ];
+    const languageSubmenu: readonly ExtensionMenuItemDescriptor[] = [
+      {
+        id: 'menu.view.language.zh',
+        location: 'menubar/view',
+        group: '1_language',
+        order: 10,
+        icon: 'sliders',
+        label: '中文',
+        checked: () => settingsSignal.peek().locale === 'zh-CN',
+        run: () => updateSettings({ locale: 'zh-CN' }),
+      },
+      {
+        id: 'menu.view.language.en',
+        location: 'menubar/view',
+        group: '1_language',
+        order: 20,
+        icon: 'sliders',
+        label: 'English',
+        checked: () => settingsSignal.peek().locale === 'en-US',
+        run: () => updateSettings({ locale: 'en-US' }),
+      },
+    ];
     const descriptors: ExtensionMenuItemDescriptor[] = [
       // File
       {
-        id: 'menu.file.new-tab',
+        id: 'menu.file.new',
         location: 'menubar/file',
-        group: '1_file',
+        group: '1_new_open',
         order: 10,
         icon: 'file-plus',
         shortcut: normalizeShortcut('Ctrl+Alt+N'),
-        label: both('New Tab', '新建标签页'),
+        label: loc('New Document', '新建文档'),
         run: () => newTab(),
       },
       {
         id: 'menu.file.open',
         location: 'menubar/file',
-        group: '1_file',
+        group: '1_new_open',
         order: 20,
-        icon: 'file',
+        icon: 'folder-open',
         shortcut: normalizeShortcut('Ctrl+O'),
-        label: both('Open…', '打开…'),
+        label: loc('Open File…', '打开文件…'),
         run: () => {
           void openFile();
         },
       },
       {
-        id: 'menu.file.open-sample',
+        id: 'menu.file.new-clipboard',
         location: 'menubar/file',
-        group: '1_file',
+        group: '1_new_open',
         order: 30,
-        icon: 'blocks',
-        label: both('Open Sample', '打开示例'),
-        submenu: WORKBENCH_PRESETS.map(
-          (preset, index): ExtensionMenuItemDescriptor => ({
-            id: `menu.file.sample.${preset.id}`,
-            location: 'menubar/file',
-            group: '1_samples',
-            order: (index + 1) * 10,
-            icon: preset.isStressTest === true ? 'table' : 'blocks',
-            label: () =>
-              i18n.locale.peek().toLowerCase().startsWith('en')
-                ? preset.label
-                : preset.labelZh,
-            run: () => openPresetInTab(preset.id),
-          }),
-        ),
+        icon: 'clipboard-paste',
+        shortcut: normalizeShortcut('Ctrl+Shift+V'),
+        label: loc('New from Clipboard', '从剪贴板新建'),
+        run: () => {
+          void newFromClipboard();
+        },
+      },
+      {
+        id: 'menu.file.recent',
+        location: 'menubar/file',
+        group: '1_new_open',
+        order: 40,
+        icon: 'clock',
+        label: loc('Recent Files', '最近文件'),
+        submenu: recentSubmenu,
       },
       {
         id: 'menu.file.save',
@@ -4752,7 +5609,8 @@ export function createJsonWorkbenchState(
         order: 10,
         icon: 'save',
         shortcut: normalizeShortcut('Ctrl+S'),
-        label: both('Save', '保存'),
+        label: loc('Save', '保存'),
+        disabled: noDocument,
         run: () => {
           void saveFile(false);
         },
@@ -4764,48 +5622,72 @@ export function createJsonWorkbenchState(
         order: 20,
         icon: 'save',
         shortcut: normalizeShortcut('Ctrl+Shift+S'),
-        label: both('Save As…', '另存为…'),
+        label: loc('Save As…', '另存为…'),
+        disabled: noDocument,
         run: () => {
           void saveFile(true);
         },
       },
       {
-        id: 'menu.file.diff',
+        id: 'menu.file.review-changes',
         location: 'menubar/file',
         group: '2_save',
         order: 30,
         icon: 'diff',
         shortcut: normalizeShortcut('Ctrl+Shift+D'),
-        label: both('Dirty-Span Diff', 'Dirty-Span 差异对比'),
+        label: loc('Review Changes…', '查看更改…'),
+        disabled: noDocument,
         run: () => openDiffModal(),
       },
       {
-        id: 'menu.file.paste',
+        id: 'menu.file.revert',
         location: 'menubar/file',
-        group: '4_edit',
+        group: '2_save',
+        order: 40,
+        icon: 'refresh',
+        label: loc('Revert to Saved', '还原至上次保存'),
+        disabled: () => !hasOpenDocumentSignal() || !dirtySignal.peek(),
+        run: () => revertToBaseline(),
+      },
+      {
+        id: 'menu.file.close-tab',
+        location: 'menubar/file',
+        group: '4_close',
         order: 10,
-        icon: 'copy',
-        shortcut: normalizeShortcut('Ctrl+Shift+V'),
-        label: both('Paste JSONC', '粘贴 JSONC'),
-        run: () => openPasteModal(),
+        icon: 'x',
+        label: loc('Close Tab', '关闭标签页'),
+        disabled: noDocument,
+        run: () => requestCloseTab(activeTabIdSignal.peek()),
       },
       {
-        id: 'menu.file.format',
+        id: 'menu.file.close-others',
         location: 'menubar/file',
-        group: '4_edit',
+        group: '4_close',
         order: 20,
-        icon: 'code',
-        label: both('Format JSON', '格式化 JSON'),
-        run: () => formatDocument(),
+        icon: 'x',
+        label: loc('Close Other Tabs', '关闭其他标签页'),
+        disabled: () => tabRuntimes.length <= 1,
+        run: () => requestCloseOtherTabs(activeTabIdSignal.peek()),
       },
       {
-        id: 'menu.file.minify',
+        id: 'menu.file.close-all',
         location: 'menubar/file',
-        group: '4_edit',
+        group: '4_close',
         order: 30,
-        icon: 'code',
-        label: both('Minify JSON', '压缩 JSON'),
-        run: () => minifyDocument(),
+        icon: 'x',
+        label: loc('Close All Tabs', '关闭全部标签页'),
+        disabled: noDocument,
+        run: () => requestCloseAllTabs(),
+      },
+      {
+        id: 'menu.file.settings',
+        location: 'menubar/file',
+        group: '5_settings',
+        order: 10,
+        icon: 'settings',
+        shortcut: normalizeShortcut('Ctrl+,'),
+        label: loc('Settings…', '设置…'),
+        run: () => openSettingsModal(),
       },
 
       // Edit
@@ -4816,8 +5698,10 @@ export function createJsonWorkbenchState(
         order: 10,
         icon: 'arrow-back',
         shortcut: normalizeShortcut('Ctrl+Z'),
-        label: both('Undo', '撤销'),
-        disabled: () => storeSignal.peek().history.canUndo.peek() === false,
+        label: loc('Undo', '撤销'),
+        disabled: () =>
+          !hasOpenDocumentSignal() ||
+          !storeSignal.peek().history.canUndo.peek(),
         run: () => {
           storeSignal.peek().history.undo();
         },
@@ -4829,55 +5713,58 @@ export function createJsonWorkbenchState(
         order: 20,
         icon: 'arrow-forward',
         shortcut: normalizeShortcut('Ctrl+Shift+Z'),
-        label: both('Redo', '重做'),
-        disabled: () => storeSignal.peek().history.canRedo.peek() === false,
+        label: loc('Redo', '重做'),
+        disabled: () =>
+          !hasOpenDocumentSignal() ||
+          !storeSignal.peek().history.canRedo.peek(),
         run: () => {
           storeSignal.peek().history.redo();
         },
       },
       {
-        id: 'menu.edit.search',
+        id: 'menu.edit.cut',
         location: 'menubar/edit',
-        group: '2_find',
+        group: '2_clipboard',
         order: 10,
-        icon: 'search',
-        shortcut: normalizeShortcut('Ctrl+F'),
-        label: both('Find', '查找'),
-        run: () => openSearch('text'),
+        icon: 'edit',
+        shortcut: normalizeShortcut('Ctrl+X'),
+        label: loc('Cut', '剪切'),
+        disabled: noSelection,
+        run: () => cutSelection(),
       },
       {
-        id: 'menu.edit.replace',
+        id: 'menu.edit.copy',
         location: 'menubar/edit',
-        group: '2_find',
+        group: '2_clipboard',
         order: 20,
-        icon: 'replace',
-        shortcut: normalizeShortcut('Ctrl+H'),
-        label: both('Find & Replace', '查找并替换'),
-        run: () => openReplace(),
+        icon: 'copy',
+        shortcut: normalizeShortcut('Ctrl+C'),
+        label: loc('Copy', '复制'),
+        disabled: noSelection,
+        run: () => copySelection(),
       },
       {
-        id: 'menu.edit.jsonpath',
+        id: 'menu.edit.paste',
         location: 'menubar/edit',
-        group: '2_find',
+        group: '2_clipboard',
         order: 30,
-        icon: 'filter',
-        label: both('JSONPath Filter…', 'JSONPath 筛选…'),
+        icon: 'clipboard',
+        shortcut: normalizeShortcut('Ctrl+V'),
+        label: loc('Paste', '粘贴'),
+        disabled: noDocument,
         run: () => {
-          if (searchModeSignal.peek() !== 'jsonpath') {
-            searchQuerySignal.set('');
-            searchActiveIndexSignal.set(0);
-          }
-          openSearch('jsonpath');
+          void pasteFromClipboard();
         },
       },
       {
         id: 'menu.edit.duplicate',
         location: 'menubar/edit',
-        group: '3_edit',
-        order: 10,
+        group: '2_clipboard',
+        order: 40,
         icon: 'copy',
         shortcut: normalizeShortcut('Ctrl+D'),
-        label: both('Duplicate', '创建副本'),
+        label: loc('Duplicate', '创建副本'),
+        disabled: noSelection,
         run: () => {
           const store = storeSignal.peek();
           const tx = buildDuplicateSelectionTransaction(
@@ -4890,12 +5777,13 @@ export function createJsonWorkbenchState(
       {
         id: 'menu.edit.delete',
         location: 'menubar/edit',
-        group: '3_edit',
-        order: 20,
+        group: '2_clipboard',
+        order: 50,
         icon: 'trash',
         shortcut: normalizeShortcut('Del'),
         danger: true,
-        label: both('Delete', '删除'),
+        label: loc('Delete', '删除'),
+        disabled: noSelection,
         run: () => {
           const store = storeSignal.peek();
           const tx = buildDeleteSelectionTransaction(
@@ -4905,6 +5793,65 @@ export function createJsonWorkbenchState(
           if (tx !== null) store.dispatch(tx);
         },
       },
+      {
+        id: 'menu.edit.search',
+        location: 'menubar/edit',
+        group: '3_find',
+        order: 10,
+        icon: 'search',
+        shortcut: normalizeShortcut('Ctrl+F'),
+        label: loc('Find…', '查找…'),
+        disabled: noDocument,
+        run: () => openSearch('text'),
+      },
+      {
+        id: 'menu.edit.replace',
+        location: 'menubar/edit',
+        group: '3_find',
+        order: 20,
+        icon: 'replace',
+        shortcut: normalizeShortcut('Ctrl+H'),
+        label: loc('Find & Replace…', '查找并替换…'),
+        disabled: noDocument,
+        run: () => openReplace(),
+      },
+      {
+        id: 'menu.edit.jsonpath',
+        location: 'menubar/edit',
+        group: '3_find',
+        order: 30,
+        icon: 'filter',
+        label: loc('Query JSONPath…', 'JSONPath 查询…'),
+        disabled: noDocument,
+        run: () => {
+          if (searchModeSignal.peek() !== 'jsonpath') {
+            searchQuerySignal.set('');
+            searchActiveIndexSignal.set(0);
+          }
+          openSearch('jsonpath');
+        },
+      },
+      {
+        id: 'menu.edit.format',
+        location: 'menubar/edit',
+        group: '4_format',
+        order: 10,
+        icon: 'code',
+        shortcut: normalizeShortcut('Shift+Alt+F'),
+        label: loc('Format Document', '格式化文档'),
+        disabled: noDocument,
+        run: () => formatDocument(),
+      },
+      {
+        id: 'menu.edit.minify',
+        location: 'menubar/edit',
+        group: '4_format',
+        order: 20,
+        icon: 'code',
+        label: loc('Minify Document', '压缩文档'),
+        disabled: noDocument,
+        run: () => minifyDocument(),
+      },
 
       // View
       {
@@ -4913,8 +5860,9 @@ export function createJsonWorkbenchState(
         group: '1_view_mode',
         order: 10,
         icon: 'blocks',
-        label: both('Tree', '树视图'),
+        label: loc('Tree', '树视图'),
         checked: () => viewModeSignal.peek() === 'tree',
+        disabled: noDocument,
         run: () => setViewMode('tree'),
       },
       {
@@ -4923,8 +5871,9 @@ export function createJsonWorkbenchState(
         group: '1_view_mode',
         order: 20,
         icon: 'table',
-        label: both('Table', '表格视图'),
+        label: loc('Table', '表格视图'),
         checked: () => viewModeSignal.peek() === 'table',
+        disabled: noDocument,
         run: () => setViewMode('table'),
       },
       {
@@ -4933,8 +5882,9 @@ export function createJsonWorkbenchState(
         group: '1_view_mode',
         order: 30,
         icon: 'code',
-        label: both('Split Raw', '分屏源码'),
+        label: loc('Split', '分屏源码'),
         checked: () => viewModeSignal.peek() === 'split',
+        disabled: noDocument,
         run: () => setViewMode('split'),
       },
       {
@@ -4943,8 +5893,9 @@ export function createJsonWorkbenchState(
         group: '1_view_mode',
         order: 40,
         icon: 'code',
-        label: both('Raw', '源码视图'),
+        label: loc('Raw', '源码视图'),
         checked: () => viewModeSignal.peek() === 'raw',
+        disabled: noDocument,
         run: () => setViewMode('raw'),
       },
       {
@@ -4954,7 +5905,7 @@ export function createJsonWorkbenchState(
         order: 10,
         icon: 'panel-left',
         shortcut: normalizeShortcut('Ctrl+B'),
-        label: both('Toggle Sidebar', '切换侧边栏'),
+        label: loc('Sidebar', '侧边栏'),
         checked: () => ui.sidebarOpen.peek(),
         run: () => ui.toggleSidebar(),
       },
@@ -4965,7 +5916,7 @@ export function createJsonWorkbenchState(
         order: 20,
         icon: 'panel-right',
         shortcut: normalizeShortcut('Ctrl+I'),
-        label: both('Toggle Inspector', '切换检查器'),
+        label: loc('Inspector', '检查器'),
         checked: () => ui.inspectorOpen.peek(),
         run: () => ui.toggleInspector(),
       },
@@ -4976,69 +5927,89 @@ export function createJsonWorkbenchState(
         order: 30,
         icon: 'panel-bottom',
         shortcut: normalizeShortcut('Ctrl+J'),
-        label: both('Toggle Bottom Panel', '切换底部面板'),
+        label: loc('Bottom Panel', '底部面板'),
         checked: () => ui.bottomPanelOpen.peek(),
         run: () => ui.toggleBottomPanel(),
       },
       {
         id: 'menu.view.fold-all',
         location: 'menubar/view',
-        group: '3_fold',
+        group: '4_fold',
         order: 10,
         icon: 'folder-minus',
-        label: both('Fold All', '全部折叠'),
+        label: loc('Fold All', '全部折叠'),
+        disabled: noDocument,
         run: () => foldAll(),
       },
       {
         id: 'menu.view.unfold-all',
         location: 'menubar/view',
-        group: '3_fold',
+        group: '4_fold',
         order: 20,
         icon: 'folder-plus',
-        label: both('Unfold All', '全部展开'),
+        label: loc('Unfold All', '全部展开'),
+        disabled: noDocument,
         run: () => unfoldAll(),
+      },
+      {
+        id: 'menu.view.zoom-in',
+        location: 'menubar/view',
+        group: '5_zoom',
+        order: 10,
+        icon: 'plus',
+        shortcut: normalizeShortcut('Ctrl++'),
+        label: loc('Zoom In', '放大'),
+        run: () => zoomIn(),
+      },
+      {
+        id: 'menu.view.zoom-out',
+        location: 'menubar/view',
+        group: '5_zoom',
+        order: 20,
+        icon: 'minimize',
+        shortcut: normalizeShortcut('Ctrl+-'),
+        label: loc('Zoom Out', '缩小'),
+        run: () => zoomOut(),
+      },
+      {
+        id: 'menu.view.zoom-reset',
+        location: 'menubar/view',
+        group: '5_zoom',
+        order: 30,
+        icon: 'refresh',
+        shortcut: normalizeShortcut('Ctrl+0'),
+        label: loc('Reset Zoom', '重置缩放'),
+        run: () => zoomReset(),
+      },
+      {
+        id: 'menu.view.zoom-fit',
+        location: 'menubar/view',
+        group: '5_zoom',
+        order: 40,
+        icon: 'maximize',
+        label: loc('Fit to Screen', '适应窗口'),
+        run: () => zoomFit(),
       },
       {
         id: 'menu.view.theme',
         location: 'menubar/view',
-        group: '4_workspace',
-        order: 5,
-        icon: 'sun',
-        label: () => {
-          const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
-          const dark = theme.resolvedMode.peek() === 'dark';
-          return isEn
-            ? dark
-              ? 'Switch to Light Theme'
-              : 'Switch to Dark Theme'
-            : dark
-              ? '切换浅色主题'
-              : '切换深色主题';
-        },
-        run: () => theme.toggleMode(),
-      },
-      {
-        id: 'menu.view.plugins',
-        location: 'menubar/view',
-        group: '4_workspace',
+        group: '6_appearance',
         order: 10,
-        icon: 'plug',
-        shortcut: normalizeShortcut('Ctrl+Shift+X'),
-        label: both('Plugins', '插件管理'),
-        run: () => openPluginManagerModal(),
+        icon: 'sun',
+        label: loc('Theme', '主题'),
+        submenu: themeSubmenu,
       },
       {
-        id: 'menu.view.settings',
+        id: 'menu.view.language',
         location: 'menubar/view',
-        group: '4_workspace',
+        group: '6_appearance',
         order: 20,
-        icon: 'settings',
-        shortcut: normalizeShortcut('Ctrl+,'),
-        label: both('Settings', '设置'),
-        run: () => openSettingsModal(),
+        icon: 'sliders',
+        label: loc('Language', '语言'),
+        submenu: languageSubmenu,
       },
 
-      // Transform
+      // Tools
       {
         id: 'menu.transform.js',
         location: 'menubar/transform',
@@ -5046,16 +6017,18 @@ export function createJsonWorkbenchState(
         order: 10,
         icon: 'sparkles',
         shortcut: normalizeShortcut('Ctrl+Shift+T'),
-        label: both('JS Transform', 'JS 变换'),
+        label: loc('JS Expression Transform…', 'JS 表达式变换…'),
+        disabled: noDocument,
         run: () => openJsTransformModal(),
       },
       {
         id: 'menu.transform.convert-type',
         location: 'menubar/transform',
-        group: '2_types',
-        order: 10,
+        group: '1_transform',
+        order: 20,
         icon: 'switch',
-        label: both('Convert Type', '转换类型'),
+        label: loc('Convert Node Type', '转换节点类型'),
+        disabled: noDocument,
         submenu: typeTargets.map(
           (entry, index): ExtensionMenuItemDescriptor => ({
             id: `menu.transform.convert-type.${entry.target}`,
@@ -5063,39 +6036,113 @@ export function createJsonWorkbenchState(
             group: '1_types',
             order: (index + 1) * 10,
             icon: entry.icon,
-            label: both(entry.en, entry.zh),
+            label: loc(entry.en, entry.zh),
+            disabled: noDocument,
             run: () => switchSelectedNodeType(entry.target),
           }),
         ),
       },
+      {
+        id: 'menu.transform.wrap-array',
+        location: 'menubar/transform',
+        group: '1_transform',
+        order: 30,
+        icon: 'brackets',
+        shortcut: normalizeShortcut('('),
+        label: loc('Wrap in Array', '包裹为数组'),
+        disabled: noDocument,
+        run: () => runWrapSelection('array'),
+      },
+      {
+        id: 'menu.transform.wrap-object',
+        location: 'menubar/transform',
+        group: '1_transform',
+        order: 40,
+        icon: 'blocks',
+        label: loc('Wrap in Object', '包裹为对象'),
+        disabled: noDocument,
+        run: () => runWrapSelection('object'),
+      },
+      {
+        id: 'menu.transform.extract',
+        location: 'menubar/transform',
+        group: '1_transform',
+        order: 50,
+        icon: 'external-link',
+        shortcut: normalizeShortcut('e'),
+        label: loc('Extract in Place', '原地展开'),
+        disabled: noDocument,
+        run: () => runExtractSelection(),
+      },
+      {
+        id: 'menu.transform.select-schema',
+        location: 'menubar/transform',
+        group: '2_schema_diag',
+        order: 10,
+        icon: 'sliders',
+        label: loc('Select JSON Schema…', '选择 JSON Schema…'),
+        disabled: noDocument,
+        run: () => openSchemaPicker(),
+      },
+      {
+        id: 'menu.transform.next-problem',
+        location: 'menubar/transform',
+        group: '2_schema_diag',
+        order: 20,
+        icon: 'alert',
+        shortcut: normalizeShortcut('F8'),
+        label: loc('Jump to Next Problem', '跳转到下一个问题'),
+        disabled: noDocument,
+        run: () => jumpToNextProblem(),
+      },
+      {
+        id: 'menu.transform.extensions',
+        location: 'menubar/transform',
+        group: '3_extensions',
+        order: 10,
+        icon: 'puzzle',
+        shortcut: normalizeShortcut('Ctrl+Shift+X'),
+        label: loc('Extensions', '扩展'),
+        run: () => openPluginManagerModal(),
+      },
 
       // Help
+      {
+        id: 'menu.help.command-palette',
+        location: 'menubar/help',
+        group: '1_help',
+        order: 10,
+        icon: 'command',
+        shortcut: normalizeShortcut('Ctrl+K'),
+        label: loc('Command Palette', '命令面板'),
+        run: () => openCommandPalette(),
+      },
       {
         id: 'menu.help.shortcuts',
         location: 'menubar/help',
         group: '1_help',
-        order: 10,
+        order: 20,
         icon: 'keyboard',
         shortcut: normalizeShortcut('?'),
-        label: both('Keyboard Shortcuts', '键盘快捷键'),
+        label: loc('Keyboard Shortcuts', '键盘快捷键'),
         run: () => openShortcutsModal(),
       },
       {
-        id: 'menu.help.settings',
+        id: 'menu.help.about',
         location: 'menubar/help',
-        group: '1_help',
-        order: 20,
-        icon: 'settings',
-        shortcut: normalizeShortcut('Ctrl+,'),
-        label: both('Settings', '设置'),
-        run: () => openSettingsModal(),
+        group: '2_about',
+        order: 10,
+        icon: 'info',
+        label: loc('About TypeTree', '关于 TypeTree'),
+        run: () => openAboutModal(),
       },
     ];
     return [ui.menuRegistry.registerMany(descriptors)];
   }
 
   function openDiffModal(): void {
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     const baseline = tab.session.baselineText;
     const current = exportTabText(tab);
     diffBaselineTextSignal.set(baseline);
@@ -5104,7 +6151,7 @@ export function createJsonWorkbenchState(
     void ui.openModal({
       id: 'dirty-span-diff',
       kind: 'diff',
-      title: isEn ? 'Dirty-Span Diff' : '最小差异对比',
+      title: isEn ? 'Review Changes' : '查看更改',
       width: 820,
       diffBefore: baseline,
       diffAfter: current,
@@ -5138,8 +6185,9 @@ export function createJsonWorkbenchState(
   }
 
   function revertToBaseline(): void {
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     markInteracted();
-    const tab = getActiveTab();
     const session = tab.session;
     const baseline = session.baselineText;
     const parsed = parseJsonText(baseline);
@@ -5204,6 +6252,12 @@ export function createJsonWorkbenchState(
     updateSettings({ locale: nextLocale });
   }
 
+  function toggleTheme(): void {
+    updateSettings({
+      themeMode: theme.resolvedMode.peek() === 'dark' ? 'light' : 'dark',
+    });
+  }
+
   function openPluginManagerModal(): void {
     pluginManagerModalOpenSignal.set(true);
   }
@@ -5224,7 +6278,40 @@ export function createJsonWorkbenchState(
 
   function setViewMode(mode: WorkbenchViewMode): void {
     markInteracted();
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
+    if (mode === 'table') {
+      const reader = tab.session.store.reader;
+      const targetTableId =
+        activeTableIdSignal.peek() ??
+        findFirstTabularNode(reader, reader.rootId);
+      if (targetTableId === null) {
+        ui.notify(
+          loc(
+            'No tabular array or record collection found in this document',
+            '当前文档中未找到适合表格视图的数组或记录集合',
+          )(),
+          { hue: 'amber' },
+        );
+        return;
+      }
+      tab.session.viewMode = mode;
+      tab.session.updatedAt = Date.now();
+      viewModeSignal.set(mode);
+      const selectedId = resolveSelectedNodeId(
+        tab.session.store.selection.peek(),
+      );
+      if (
+        selectedId === null ||
+        selectedId === NONE_ID ||
+        !isNodeAncestorOf(reader, targetTableId, selectedId)
+      ) {
+        selectNode(targetTableId);
+      }
+      tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+      scheduleSessionSave();
+      return;
+    }
     tab.session.viewMode = mode;
     tab.session.updatedAt = Date.now();
     viewModeSignal.set(mode);
@@ -5234,7 +6321,8 @@ export function createJsonWorkbenchState(
 
   function setActiveSchemaUri(uri: string | null): void {
     markInteracted();
-    const tab = getActiveTab();
+    const tab = activeTabRuntime;
+    if (tab === null) return;
     tab.session.activeSchemaUri = uri;
     tab.session.updatedAt = Date.now();
     activeSchemaUriSignal.set(uri);
@@ -5244,6 +6332,14 @@ export function createJsonWorkbenchState(
 
   function setFrameMs(ms: number): void {
     frameMsSignal.set(ms);
+    const sample: FrameMetricSample = { frameMs: ms };
+    for (const listener of Array.from(frameMetricListeners)) {
+      try {
+        listener(sample);
+      } catch {
+        // A misbehaving metric subscriber must not affect the frame loop.
+      }
+    }
   }
 
   function setZoomPercent(pct: number): void {
@@ -5942,9 +7038,9 @@ export function createJsonWorkbenchState(
         break;
       }
     }
-    const baseName =
-      getActiveTab().session.fileName.replace(/\.[^.]+$/, '') || 'table';
-    const fileName = `${baseName}.${extension}`;
+    const activeName =
+      activeTabRuntime?.session.fileName.replace(/\.[^.]+$/, '') || 'table';
+    const fileName = `${activeName}.${extension}`;
     downloadTextFile(fileName, text, mime);
     const notifyMessage =
       i18n.locale.peek().toLowerCase().startsWith('en')
@@ -5961,12 +7057,13 @@ export function createJsonWorkbenchState(
       const session = tab.session;
       const dirty =
         tab.historySignatureSignal.peek() !== tab.savedSignatureSignal.peek();
-      const cleanStress = session.presetId === 'stress-5k' && !dirty;
+      const text = exportTabText(tab);
+      const includeSource = dirty || text.length <= MAX_SESSION_SOURCE_CHARS;
       tabs.push({
         id: session.id,
         title: session.fileName,
         formatLabel: session.formatLabel,
-        ...(cleanStress ? {} : { sourceText: exportTabText(tab) }),
+        ...(includeSource ? { sourceText: text } : {}),
         ...(session.presetId !== undefined
           ? { presetId: session.presetId }
           : {}),
@@ -6054,11 +7151,11 @@ export function createJsonWorkbenchState(
       for (const rawTab of snapshot.tabs) {
         let sourceText = rawTab.sourceText;
         if (sourceText === undefined) {
-          const preset =
-            rawTab.presetId !== undefined
-              ? getWorkbenchPresetById(rawTab.presetId)
-              : undefined;
-          sourceText = preset !== undefined ? preset.getSource() : '{\n  \n}\n';
+          if (rawTab.dirty === true) {
+            sourceText = '{\n  \n}\n';
+          } else {
+            continue;
+          }
         }
         let store: DocStore | null = null;
         let formatStyle: JsonFormatStyle | null = null;
@@ -6155,13 +7252,15 @@ export function createJsonWorkbenchState(
 
   const revSignal = computed<number>(() => storeSignal().revSignal());
   const activeSavedRevSignal = computed<number>(() => {
+    tabStateVersionSignal();
     activeTabIdSignal();
-    return getActiveTab().savedRevSignal();
+    return activeTabRuntime?.savedRevSignal() ?? 0;
   });
   const dirtySignal = computed<boolean>(() => {
+    tabStateVersionSignal();
     activeTabIdSignal();
     revSignal();
-    return isTabDirty(getActiveTab());
+    return activeTabRuntime !== null ? isTabDirty(activeTabRuntime) : false;
   });
   const selectionSignal = computed<SemanticSelection | null>(() =>
     storeSignal().selection(),
@@ -6171,6 +7270,9 @@ export function createJsonWorkbenchState(
     readonly items: readonly UnifiedDiagnostic[];
     readonly nodeCount: number;
   }>(() => {
+    const locale = i18n.locale();
+    const isEn = locale.toLowerCase().startsWith('en');
+    if (!hasOpenDocumentSignal()) return { items: [], nodeCount: 0 };
     const store = storeSignal();
     revSignal();
     const reader = store.reader;
@@ -6192,7 +7294,9 @@ export function createJsonWorkbenchState(
             nodeId: id,
             severity: 'error',
             source: 'syntax',
-            message: `Syntax error: ${reader.rawText(id).slice(0, 48)}`,
+            message: isEn
+              ? `Syntax error: ${reader.rawText(id).slice(0, 48)}`
+              : `语法错误：${reader.rawText(id).slice(0, 48)}`,
             path: computeJsonPath(reader, id),
           }),
         );
@@ -6203,7 +7307,9 @@ export function createJsonWorkbenchState(
             nodeId: id,
             severity: 'warning',
             source: 'duplicate',
-            message: `Duplicate key "${readJsonKey(reader, id)}"`,
+            message: isEn
+              ? `Duplicate key "${readJsonKey(reader, id)}"`
+              : `重复键 "${readJsonKey(reader, id)}"`,
             path: computeJsonPath(reader, id),
           }),
         );
@@ -6221,9 +7327,17 @@ export function createJsonWorkbenchState(
     () => fastScanSignal().items,
   );
   const schemaDiagnosticsSignal = signal<readonly UnifiedDiagnostic[]>([]);
+  const localizedSchemaDiagnosticsSignal = computed<
+    readonly UnifiedDiagnostic[]
+  >(() => {
+    const isEn = i18n.locale().toLowerCase().startsWith('en');
+    return schemaDiagnosticsSignal().map((diagnostic) =>
+      localizeSchemaDiagnostic(diagnostic, isEn),
+    );
+  });
   const diagnosticsSignal = computed<readonly UnifiedDiagnostic[]>(() => [
     ...fastDiagnosticsSignal(),
-    ...schemaDiagnosticsSignal(),
+    ...localizedSchemaDiagnosticsSignal(),
   ]);
 
   const diagnosticMapSignal = signal<ReadonlyMap<NodeId, 'error' | 'warning'>>(
@@ -6231,6 +7345,7 @@ export function createJsonWorkbenchState(
   );
 
   const selectedPathSignal = computed<string>(() => {
+    if (!hasOpenDocumentSignal()) return '';
     const store = storeSignal();
     revSignal();
     const sel = selectionSignal();
@@ -6251,9 +7366,11 @@ export function createJsonWorkbenchState(
   });
 
   const selectionSummarySignal = computed<string>(() => {
+    const locale = i18n.locale();
+    const isEn = locale.toLowerCase().startsWith('en');
+    if (!hasOpenDocumentSignal()) return i18n.t('selection.none');
     const store = storeSignal();
     revSignal();
-    i18n.locale();
     const sel = selectionSignal();
     if (sel === null) return i18n.t('selection.none');
     const reader = store.reader;
@@ -6261,38 +7378,53 @@ export function createJsonWorkbenchState(
       case 'nodes': {
         const count = sel.nodeIds.length;
         const focus = sel.focusId;
-        const kindLabel =
-          !reader.exists(focus)
-            ? 'none'
-            : reader.kind(focus) === NodeKind.Error
-              ? 'error'
-              : (reader.flags(focus) & FLAG_IS_KEY) !== 0
-                ? 'key'
-                : reader.kind(focus) === NodeKind.Mapping
-                  ? `object(${Math.floor(reader.childCount(focus) / 2)})`
-                  : reader.kind(focus) === NodeKind.Sequence
-                    ? `array(${reader.childCount(focus)})`
-                    : reader.subKind(focus) === ScalarSubKind.BigInt
-                      ? 'bigint'
-                      : reader.subKind(focus) === ScalarSubKind.Number
-                        ? 'number'
-                        : reader.subKind(focus) === ScalarSubKind.String
-                          ? 'string'
-                          : reader.subKind(focus) === ScalarSubKind.Null
-                            ? 'null'
-                            : 'boolean';
-        return count > 1 ? `${count} nodes · ${kindLabel}` : kindLabel;
+        let kindLabel: string;
+        if (!reader.exists(focus)) {
+          kindLabel = isEn ? 'None' : '无';
+        } else if (reader.kind(focus) === NodeKind.Error) {
+          kindLabel = isEn ? 'Syntax Error' : '语法错误';
+        } else if ((reader.flags(focus) & FLAG_IS_KEY) !== 0) {
+          kindLabel = isEn ? 'Key' : '键';
+        } else if (reader.kind(focus) === NodeKind.Mapping) {
+          const n = Math.floor(reader.childCount(focus) / 2);
+          kindLabel = isEn
+            ? `Object · ${n} ${n === 1 ? 'item' : 'items'}`
+            : `对象 · ${n} 项`;
+        } else if (reader.kind(focus) === NodeKind.Sequence) {
+          const n = reader.childCount(focus);
+          kindLabel = isEn
+            ? `Array · ${n} ${n === 1 ? 'item' : 'items'}`
+            : `数组 · ${n} 项`;
+        } else if (reader.subKind(focus) === ScalarSubKind.BigInt) {
+          kindLabel = isEn ? 'BigInt' : '大整数';
+        } else if (reader.subKind(focus) === ScalarSubKind.Number) {
+          kindLabel = isEn ? 'Number' : '数字';
+        } else if (reader.subKind(focus) === ScalarSubKind.String) {
+          kindLabel = isEn ? 'String' : '字符串';
+        } else if (reader.subKind(focus) === ScalarSubKind.Null) {
+          kindLabel = isEn ? 'Null' : '空值';
+        } else {
+          kindLabel = isEn ? 'Boolean' : '布尔值';
+        }
+        return count > 1
+          ? isEn
+            ? `${count} nodes · ${kindLabel}`
+            : `${count} 个节点 · ${kindLabel}`
+          : kindLabel;
       }
       case 'slot':
-        return `slot @ ${sel.index}`;
+        return isEn ? `Slot #${sel.index}` : `插入位 #${sel.index}`;
       case 'cells':
-        return `cell [${sel.focus.colKey}]`;
+        return isEn
+          ? `Cell [${sel.focus.colKey}]`
+          : `单元格 [${sel.focus.colKey}]`;
       case 'text':
-        return 'text';
+        return isEn ? 'Text' : '文本';
     }
   });
 
   const selectedSchemaTypeSignal = computed<EvaluatedJsonType | null>(() => {
+    if (!hasOpenDocumentSignal()) return null;
     const store = storeSignal();
     revSignal();
     const sel = selectionSignal();
@@ -6315,6 +7447,7 @@ export function createJsonWorkbenchState(
   });
 
   const missingRequiredKeysSignal = computed<readonly string[]>(() => {
+    if (!hasOpenDocumentSignal()) return [];
     const store = storeSignal();
     revSignal();
     const sel = selectionSignal();
@@ -6346,27 +7479,51 @@ export function createJsonWorkbenchState(
   }>(() => {
     const query = searchQuerySignal().trim();
     const mode = searchModeSignal();
+    const viewMode = viewModeSignal();
+    drillVersionSignal();
+    if (!hasOpenDocumentSignal()) return { matches: [], error: null };
     const store = storeSignal();
     revSignal();
+    const tab = activeTabRuntime;
+    if (tab === null) return { matches: [], error: null };
     const caseSensitive = searchCaseSensitiveSignal();
     const scope = searchScopeSignal();
     if (query.length === 0) return { matches: [], error: null };
+    const reader = store.reader;
+    const drillRoot = tab.session.drillStack.activeRootId;
+    let visibleRootId = reader.rootId;
+    if (tab.session.drillStack.canPop && reader.exists(drillRoot)) {
+      visibleRootId = drillRoot;
+    } else if (viewMode === 'table') {
+      visibleRootId =
+        activeTableIdSignal() ??
+        findFirstTabularNode(reader, reader.rootId) ??
+        reader.rootId;
+    }
+    const scopeMatches = (
+      matches: readonly JsonSearchMatch[],
+    ): readonly JsonSearchMatch[] =>
+      visibleRootId === reader.rootId
+        ? matches
+        : matches.filter((match) =>
+            isNodeAncestorOf(reader, visibleRootId, match.nodeId),
+          );
     if (mode === 'jsonpath' || query.startsWith('$')) {
-      const res = queryJsonPath(store.reader, query);
+      const res = queryJsonPath(reader, query);
       return {
-        matches: res.matches,
+        matches: scopeMatches(res.matches),
         error: res.error ?? null,
       };
     }
     try {
-      const matches = searchJsonDocument(store.reader, query, {
+      const matches = searchJsonDocument(reader, query, {
         regex: mode === 'regex',
         caseSensitive,
         keysOnly: scope === 'keys',
         valuesOnly: scope === 'values',
         maxResults: 500,
       });
-      return { matches, error: null };
+      return { matches: scopeMatches(matches), error: null };
     } catch (err) {
       return {
         matches: [],
@@ -6397,6 +7554,7 @@ export function createJsonWorkbenchState(
   });
 
   const selectedNodeStatsSignal = computed<SelectedNodeStats | null>(() => {
+    if (!hasOpenDocumentSignal()) return null;
     const store = storeSignal();
     revSignal();
     const sel = selectionSignal();
@@ -6508,6 +7666,7 @@ export function createJsonWorkbenchState(
 
   const selectedNodeVariantsSignal = computed<readonly SchemaVariantInfo[]>(
     () => {
+      if (!hasOpenDocumentSignal()) return [];
       const store = storeSignal();
       revSignal();
       const sel = selectionSignal();
@@ -6569,32 +7728,25 @@ export function createJsonWorkbenchState(
   const formatLabelSignal = computed<string>(() => {
     tabStateVersionSignal();
     activeTabIdSignal();
-    return getActiveTab().session.formatLabel;
+    return activeTabRuntime?.session.formatLabel ?? '';
   });
 
-  const tabPresetsSignal = computed<readonly WorkbenchTabPreset[]>(() => {
-    const locale = i18n.locale();
-    const isZh = locale.toLowerCase().startsWith('zh');
-    return WORKBENCH_PRESETS.map((preset) => ({
-      id: preset.id,
-      label: isZh ? preset.labelZh : preset.label,
-      detail: preset.fileName,
-      icon: preset.isStressTest === true ? 'table' : 'blocks',
-    }));
-  });
+  const tabPresetsSignal = computed<readonly WorkbenchTabPreset[]>(() => []);
 
   const drillRootIdSignal = computed<NodeId>(() => {
     tabStateVersionSignal();
     activeTabIdSignal();
     drillVersionSignal();
-    return getActiveTab().session.drillStack.activeRootId;
+    return activeTabRuntime?.session.drillStack.activeRootId ?? NONE_ID;
   });
 
   const drillLabelSignal = computed<string | null>(() => {
     tabStateVersionSignal();
     activeTabIdSignal();
     drillVersionSignal();
-    const stack = getActiveTab().session.drillStack;
+    const tab = activeTabRuntime;
+    if (tab === null) return null;
+    const stack = tab.session.drillStack;
     if (!stack.canPop) return null;
     const last = stack.breadcrumbs[stack.breadcrumbs.length - 1];
     return last?.label ?? null;
@@ -6606,8 +7758,10 @@ export function createJsonWorkbenchState(
     selectionSignal();
     activeTabIdSignal();
     drillVersionSignal();
+    if (!hasOpenDocumentSignal()) return null;
+    const tab = activeTabRuntime;
+    if (tab === null) return null;
     const reader = store.reader;
-    const tab = getActiveTab();
     const selected = resolveSelectedNodeId(selectionSignal());
     if (
       selected !== null &&
@@ -6711,9 +7865,11 @@ export function createJsonWorkbenchState(
     selectionSignal();
     activeTabIdSignal();
     drillVersionSignal();
+    if (!hasOpenDocumentSignal()) return [];
+    const tab = activeTabRuntime;
+    if (tab === null) return [];
     const reader = store.reader;
     if (reader.rootId === NONE_ID || !reader.exists(reader.rootId)) return [];
-    const tab = getActiveTab();
     const drillRoot =
       tab.session.drillStack.canPop &&
       reader.exists(tab.session.drillStack.activeRootId)
@@ -6792,6 +7948,9 @@ export function createJsonWorkbenchState(
     const selection = selectionSignal();
     activeTabIdSignal();
     drillVersionSignal();
+    if (!hasOpenDocumentSignal()) return null;
+    const tab = activeTabRuntime;
+    if (tab === null) return null;
     const viewMode = viewModeSignal();
     const reader = store.reader;
     if (reader.rootId === NONE_ID || !reader.exists(reader.rootId)) return null;
@@ -6822,27 +7981,11 @@ export function createJsonWorkbenchState(
         cur = parent;
       }
     }
-    const drillRoot = getActiveTab().session.drillStack.activeRootId;
+    const drillRoot = tab.session.drillStack.activeRootId;
     if (isActiveTableCandidate(drillRoot)) return drillRoot;
     if (isActiveTableCandidate(reader.rootId)) return reader.rootId;
     if (viewMode === 'table') {
-      let child = reader.firstChild(reader.rootId);
-      while (child !== NONE_ID) {
-        if (reader.exists(child) && detectTabularKind(reader, child) !== null) {
-          return child;
-        }
-        let grand = reader.firstChild(child);
-        while (grand !== NONE_ID) {
-          if (
-            reader.exists(grand) &&
-            detectTabularKind(reader, grand) !== null
-          ) {
-            return grand;
-          }
-          grand = reader.nextSibling(grand);
-        }
-        child = reader.nextSibling(child);
-      }
+      return findFirstTabularNode(reader, reader.rootId);
     }
     return null;
   });
@@ -6866,8 +8009,84 @@ export function createJsonWorkbenchState(
   const activeCodecIdSignal = computed<string>(() => {
     tabStateVersionSignal();
     activeTabIdSignal();
-    return getActiveTab().session.codecId ?? JSON_CODEC_ID;
+    return activeTabRuntime?.session.codecId ?? JSON_CODEC_ID;
   });
+
+  const documentOutlineSignal = computed<readonly DocumentOutlineItem[]>(
+    () => {
+      if (!hasOpenDocumentSignal()) return [];
+      const store = storeSignal();
+      revSignal();
+      const reader = store.reader;
+      const rootId = reader.rootId;
+      if (rootId === NONE_ID || !reader.exists(rootId)) return [];
+      const items: DocumentOutlineItem[] = [];
+      const maxItems = 200;
+      const pushNode = (id: NodeId, depth: number, label: string): void => {
+        if (items.length >= maxItems || depth > 2) return;
+        if (id === NONE_ID || !reader.exists(id)) return;
+        if ((reader.flags(id) & FLAG_IS_KEY) !== 0) return;
+        const kind = reader.kind(id);
+        const isErr = kind === NodeKind.Error || isJsonError(reader, id);
+        const isObj = isJsonObject(reader, id);
+        const isArr = isJsonArray(reader, id);
+        const childCount = isObj
+          ? Math.floor(reader.childCount(id) / 2)
+          : isArr
+            ? reader.childCount(id)
+            : undefined;
+        const raw = !isObj && !isArr ? reader.rawText(id) : '';
+        const displayLabel =
+          label.length > 0
+            ? label
+            : raw.length > 60
+              ? `${raw.slice(0, 60)}…`
+              : raw;
+        items.push({
+          nodeId: id,
+          path: computeJsonPath(reader, id),
+          label: displayLabel,
+          kind: isErr ? 'error' : isObj ? 'object' : isArr ? 'array' : 'scalar',
+          depth,
+          ...(childCount !== undefined ? { childCount } : {}),
+        });
+        if (depth >= 2 || items.length >= maxItems) return;
+        if (isObj) {
+          for (const pair of mappingPairsOf(reader, id)) {
+            if (items.length >= maxItems) break;
+            pushNode(pair.valueId, depth + 1, pair.key);
+          }
+        } else if (isArr) {
+          let child = reader.firstChild(id);
+          let index = 0;
+          while (child !== NONE_ID && items.length < maxItems) {
+            pushNode(child, depth + 1, `[${index}]`);
+            child = reader.nextSibling(child);
+            index++;
+          }
+        }
+      };
+      const rootObj = isJsonObject(reader, rootId);
+      const rootArr = isJsonArray(reader, rootId);
+      if (rootObj) {
+        for (const pair of mappingPairsOf(reader, rootId)) {
+          if (items.length >= maxItems) break;
+          pushNode(pair.valueId, 1, pair.key);
+        }
+      } else if (rootArr) {
+        let child = reader.firstChild(rootId);
+        let index = 0;
+        while (child !== NONE_ID && items.length < maxItems) {
+          pushNode(child, 1, `[${index}]`);
+          child = reader.nextSibling(child);
+          index++;
+        }
+      } else {
+        pushNode(rootId, 0, '$');
+      }
+      return items;
+    },
+  );
 
   const workbenchService: WorkbenchService = {
     store: storeSignal,
@@ -6879,7 +8098,8 @@ export function createJsonWorkbenchState(
       loadDocumentBytes(bytes, fileName, codecId);
     },
     exportDocumentBytes(codecId) {
-      const tab = getActiveTab();
+      const tab = activeTabRuntime;
+      if (tab === null) return new Uint8Array(0);
       const targetCodecId = codecId ?? tab.session.codecId ?? JSON_CODEC_ID;
       if (targetCodecId !== JSON_CODEC_ID) {
         const codec = facets
@@ -6896,14 +8116,99 @@ export function createJsonWorkbenchState(
       revealNode(nodeId);
     },
     setViewMode(mode) {
-      if (
-        mode === 'tree' ||
-        mode === 'table' ||
-        mode === 'split' ||
-        mode === 'raw'
-      ) {
+      if (isWorkbenchViewMode(mode)) {
         setViewMode(mode);
       }
+    },
+    openDocument(opts: OpenDocumentOptions) {
+      markInteracted();
+      const init = parseBytesToTabInit(
+        opts.fileName,
+        opts.bytes,
+        opts.codecId,
+      );
+      if (init === null) return;
+      const replaceActive =
+        opts.openInNewTab === false && activeTabRuntime !== null;
+      let tab: TabRuntime;
+      if (replaceActive) {
+        const active = activeTabRuntime;
+        if (active === null) return;
+        const oldId = active.session.id;
+        const index = tabRuntimes.indexOf(active);
+        disposeTabRuntime(active);
+        if (index >= 0) tabRuntimes.splice(index, 1);
+        if (activeTabRuntime === active) activeTabRuntime = null;
+        const replacement = createTabRuntime({ ...init, id: oldId });
+        if (opts.schemaUri !== undefined) {
+          replacement.session.activeSchemaUri = opts.schemaUri;
+        }
+        if (
+          opts.viewMode !== undefined &&
+          isWorkbenchViewMode(opts.viewMode)
+        ) {
+          replacement.session.viewMode = opts.viewMode;
+        }
+        tab = replacement;
+        if (index >= 0) {
+          tabRuntimes.splice(index, 0, tab);
+        } else {
+          tabRuntimes.push(tab);
+        }
+        activateTabRuntime(tab);
+      } else {
+        const created = createTabRuntime(init);
+        if (opts.schemaUri !== undefined) {
+          created.session.activeSchemaUri = opts.schemaUri;
+        }
+        if (
+          opts.viewMode !== undefined &&
+          isWorkbenchViewMode(opts.viewMode)
+        ) {
+          created.session.viewMode = opts.viewMode;
+        }
+        tab = created;
+        tabRuntimes.push(tab);
+        activateTabRuntime(tab);
+      }
+      if (opts.schemaUri !== undefined) {
+        activeSchemaUriSignal.set(tab.session.activeSchemaUri);
+      }
+      if (tab.session.viewMode === 'table') {
+        const reader = tab.session.store.reader;
+        const tableId = findFirstTabularNode(reader, reader.rootId);
+        if (tableId !== null) selectNode(tableId);
+      }
+      appendOutputLog(
+        'document',
+        'info',
+        `Loaded ${tab.session.fileName} (${tab.session.formatLabel})`,
+      );
+    },
+    registerSchema(reg: DynamicSchemaRegistration): Disposer {
+      const dispose = registerRuntimeSchema({
+        uri: reg.uri,
+        name: reg.name,
+        schema: reg.schema,
+        ...(reg.fileMatch !== undefined ? { fileMatch: reg.fileMatch } : {}),
+      });
+      schemaCatalogVersionSignal.set(schemaCatalogVersionSignal.peek() + 1);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        dispose();
+        schemaCatalogVersionSignal.set(schemaCatalogVersionSignal.peek() + 1);
+      };
+    },
+    subscribeFrameMetrics(cb: (sample: FrameMetricSample) => void): Disposer {
+      frameMetricListeners.add(cb);
+      let active = true;
+      return () => {
+        if (!active) return;
+        active = false;
+        frameMetricListeners.delete(cb);
+      };
     },
   };
 
@@ -6943,33 +8248,7 @@ export function createJsonWorkbenchState(
   kernelCtx.provideService(UiShellServiceKey, ui);
   kernelCtx.provideService(WorkbenchServiceKey, workbenchService);
 
-  const initialTab = createTabRuntime({
-    fileName: 'services-workbench.jsonc',
-    formatLabel: formatLabelForJsonText(
-      'services-workbench.jsonc',
-      initialParsed.meta,
-    ),
-    store: initialStore,
-    baselineText: DEMO_JSONC_SOURCE,
-    rawSourceText: DEMO_JSONC_SOURCE,
-    formatStyle: initialParsed.meta.style,
-    codecMeta: initialParsed.meta,
-    activeSchemaUri: initialSchemaUri,
-    viewMode: 'tree',
-    presetId: 'services-workbench',
-    codecId: JSON_CODEC_ID,
-  });
-  tabRuntimes.push(initialTab);
-  activeTabRuntime = initialTab;
-  activeTabIdSignal.set(initialTab.session.id);
-  syncActiveTabMirrors(initialTab);
-  switchDocStoreService(initialTab.session.store);
-  tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
-  appendOutputLog(
-    'document',
-    'info',
-    `Loaded ${initialTab.session.fileName} (${initialTab.session.formatLabel})`,
-  );
+  switchDocStoreService(emptyDocStore);
 
   const mountedPlugin: MountedExtension = createJsonPluginExtension({
     viewState: delegatingViewState,
@@ -6982,6 +8261,8 @@ export function createJsonWorkbenchState(
     adapter: createWebPluginHostAdapter({
       builtinModules: {
         '@typetree/plugin-csv': () => import('@typetree/plugin-csv'),
+        '@typetree/plugin-dev-fixtures': () =>
+          import('@typetree/plugin-dev-fixtures'),
         '@typetree/plugin-inspector-extras': () =>
           import('@typetree/plugin-inspector-extras'),
         '@typetree/plugin-json-stats': () => import('@typetree/plugin-json-stats'),
@@ -7000,11 +8281,12 @@ export function createJsonWorkbenchState(
     viewId: string,
     binding: BuiltinViewBinding | null,
   ): void {
+    const canonicalId = canonicalBuiltinViewId(viewId);
     if (binding === null) {
-      builtinViewBindings.delete(viewId);
+      builtinViewBindings.delete(canonicalId);
       return;
     }
-    builtinViewBindings.set(viewId, binding);
+    builtinViewBindings.set(canonicalId, binding);
   }
 
   function setBuiltinContainerBadge(
@@ -7035,41 +8317,34 @@ export function createJsonWorkbenchState(
 
   registerBuiltinContainer({
     id: 'explorer',
-    title: 'Explorer',
+    title: loc('Explorer', '资源管理器'),
     icon: 'files',
     location: 'sidebar',
     order: 10,
   });
   registerBuiltinContainer({
-    id: 'history',
-    title: 'History',
-    icon: 'history',
-    location: 'sidebar',
-    order: 20,
-  });
-  registerBuiltinContainer({
     id: 'extensions',
-    title: 'Extensions',
+    title: loc('Extensions', '扩展'),
     icon: 'puzzle',
     location: 'sidebar',
-    order: 40,
+    order: 50,
     badge: () => {
       const override = builtinContainerBadges.get('extensions');
       if (override !== undefined) return override();
-      const count = pluginManager.plugins.peek().length;
+      const count = pluginManager.plugins().length;
       return count > 0 ? { count, tone: 'accent' } : undefined;
     },
   });
   registerBuiltinContainer({
     id: 'inspector',
-    title: 'Inspector',
+    title: loc('Inspector', '检查器'),
     icon: 'panel-right',
     location: 'secondary',
     order: 10,
   });
   registerBuiltinContainer({
     id: 'bottom',
-    title: 'Panel',
+    title: loc('Panel', '面板'),
     icon: 'panel-bottom',
     location: 'bottom',
     order: 10,
@@ -7092,7 +8367,7 @@ export function createJsonWorkbenchState(
   registerBuiltinView({
     id: 'explorer.editors',
     containerId: 'explorer',
-    title: 'Open Editors',
+    title: loc('Open Documents', '已打开文档'),
     icon: 'files',
     order: 10,
     collapsible: true,
@@ -7102,32 +8377,53 @@ export function createJsonWorkbenchState(
     mount: bindBuiltinMount('explorer.editors'),
   });
   registerBuiltinView({
-    id: 'explorer.samples',
+    id: 'explorer.outline',
     containerId: 'explorer',
-    title: 'Quick Samples & Actions',
-    icon: 'blocks',
+    title: loc('Outline', '文档大纲'),
+    icon: 'outline',
     order: 20,
     collapsible: true,
-    defaultCollapsed: persistedLayout.collapsedPanes['explorer.samples'] === true,
+    defaultCollapsed: persistedLayout.collapsedPanes['explorer.outline'] === true,
     defaultHeight: 220,
     keepAlive: true,
-    mount: bindBuiltinMount('explorer.samples'),
+    mount: bindBuiltinMount('explorer.outline'),
   });
   registerBuiltinView({
-    id: 'history.timeline',
-    containerId: 'history',
-    title: 'Timeline',
-    icon: 'history',
-    order: 10,
+    id: 'explorer.recent',
+    containerId: 'explorer',
+    title: loc('Recent Files', '最近文件'),
+    icon: 'clock',
+    order: 30,
     collapsible: true,
-    defaultCollapsed: persistedLayout.collapsedPanes['history.timeline'] === true,
+    defaultCollapsed:
+      persistedLayout.collapsedPanes['explorer.recent'] ?? true,
+    defaultHeight: 140,
     keepAlive: true,
-    mount: bindBuiltinMount('history.timeline'),
+    mount: bindBuiltinMount('explorer.recent'),
+  });
+  registerBuiltinView({
+    id: 'explorer.history',
+    containerId: 'explorer',
+    title: loc('History', '历史记录'),
+    icon: 'history',
+    order: 40,
+    collapsible: true,
+    defaultCollapsed:
+      persistedLayout.collapsedPanes['explorer.history'] ?? true,
+    defaultHeight: 160,
+    keepAlive: true,
+    badge: () => {
+      const binding = builtinViewBindings.get('explorer.history');
+      if (binding?.badge !== undefined) return binding.badge();
+      const count = timelineSignal().filter((entry) => !entry.isRedo).length;
+      return count > 0 ? { count, tone: 'neutral' } : undefined;
+    },
+    mount: bindBuiltinMount('explorer.history'),
   });
   registerBuiltinView({
     id: 'extensions.list',
     containerId: 'extensions',
-    title: 'Extensions',
+    title: loc('Extensions', '扩展'),
     icon: 'puzzle',
     order: 10,
     collapsible: true,
@@ -7138,7 +8434,7 @@ export function createJsonWorkbenchState(
   registerBuiltinView({
     id: 'inspector.node',
     containerId: 'inspector',
-    title: 'Node Inspector',
+    title: loc('Node Inspector', '节点检查器'),
     icon: 'code',
     order: 10,
     collapsible: true,
@@ -7147,34 +8443,36 @@ export function createJsonWorkbenchState(
     mount: bindBuiltinMount('inspector.node'),
   });
   registerBuiltinView({
-    id: 'problems',
+    id: 'bottom.problems',
     containerId: 'bottom',
-    title: 'Problems',
+    title: loc('Problems', '问题'),
     icon: 'alert',
     order: 10,
     keepAlive: true,
     badge: () => {
-      const binding = builtinViewBindings.get('problems');
+      const binding = builtinViewBindings.get('bottom.problems');
       if (binding?.badge !== undefined) return binding.badge();
-      const list = diagnosticsSignal.peek();
+      const list = diagnosticsSignal();
       if (list.length === 0) return undefined;
       const hasError = list.some((diag) => diag.severity === 'error');
       return { count: list.length, tone: hasError ? 'error' : 'warning' };
     },
-    mount: bindBuiltinMount('problems'),
+    mount: bindBuiltinMount('bottom.problems'),
   });
   registerBuiltinView({
-    id: 'output',
+    id: 'bottom.output',
     containerId: 'bottom',
-    title: 'Output',
+    title: loc('Output', '输出'),
     icon: 'terminal',
     order: 20,
     keepAlive: true,
     badge: () => {
-      const binding = builtinViewBindings.get('output');
-      return binding?.badge?.();
+      const binding = builtinViewBindings.get('bottom.output');
+      if (binding?.badge !== undefined) return binding.badge();
+      const count = outputLogSignal().length;
+      return count > 0 ? { count, tone: 'neutral' } : undefined;
     },
-    mount: bindBuiltinMount('output'),
+    mount: bindBuiltinMount('bottom.output'),
   });
 
   ui.setSidebarWidth(persistedLayout.sidebarWidth);
@@ -7207,6 +8505,16 @@ export function createJsonWorkbenchState(
       return;
     }
     saveWorkbenchLayout(layout);
+  });
+
+  const stopThemeSettingsSync = effect(() => {
+    const mode = theme.mode();
+    const current = settingsSignal.peek();
+    if (current.themeMode !== mode) {
+      const next = { ...current, themeMode: mode };
+      settingsSignal.set(next);
+      saveWorkbenchSettings(next);
+    }
   });
 
   let previousPluginStatuses = new Map<string, string>();
@@ -7254,7 +8562,30 @@ export function createJsonWorkbenchState(
     previousPluginStatuses = nextStatuses;
   });
 
-  void pluginManager.boot().catch(() => {});
+  void pluginManager
+    .boot()
+    .then(async () => {
+      if (disposed) return;
+      if (
+        import.meta.env?.DEV === true &&
+        typeof location !== 'undefined' &&
+        new URLSearchParams(location.search).has('dev')
+      ) {
+        const existing = pluginManager.plugins
+          .peek()
+          .find((entry) => entry.id === '@typetree/plugin-dev-fixtures');
+        if (existing === undefined) {
+          await pluginManager.install({
+            kind: 'index',
+            indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
+            pluginId: '@typetree/plugin-dev-fixtures',
+          });
+        } else if (!existing.enabled) {
+          await pluginManager.enable('@typetree/plugin-dev-fixtures');
+        }
+      }
+    })
+    .catch(() => {});
 
   const slowPluginSignal = computed<{
     readonly id: string;
@@ -7287,7 +8618,7 @@ export function createJsonWorkbenchState(
       clearTimeout(validationTimer);
       validationTimer = null;
     }
-    if (schema === null) {
+    if (!hasOpenDocumentSignal() || schema === null) {
       schemaDiagnosticsSignal.set([]);
       return;
     }
@@ -7395,7 +8726,7 @@ export function createJsonWorkbenchState(
     theme,
     viewState: delegatingViewState,
     get drillStack(): TableDrillStack {
-      return getActiveTab().session.drillStack;
+      return activeTabRuntime?.session.drillStack ?? emptyDrillStack;
     },
     pluginManager,
     extensionHost,
@@ -7409,6 +8740,7 @@ export function createJsonWorkbenchState(
     selection: selectionSignal,
     fileName: fileNameSignal,
     dirty: dirtySignal,
+    hasOpenDocument: hasOpenDocumentSignal,
     viewMode: viewModeSignal,
     frameMs: frameMsSignal,
     locale: i18n.locale,
@@ -7416,9 +8748,13 @@ export function createJsonWorkbenchState(
     codecMeta: codecMetaSignal,
     activeSchemaUri: activeSchemaUriSignal,
     activeSchema: activeSchemaSignal,
+    schemaCatalog: schemaCatalogSignal,
+    recentFiles: recentFilesSignal,
+    pendingCloseConfirm: pendingCloseConfirmSignal,
+    documentOutline: documentOutlineSignal,
     diagnostics: diagnosticsSignal,
     fastDiagnostics: fastDiagnosticsSignal,
-    schemaDiagnostics: schemaDiagnosticsSignal,
+    schemaDiagnostics: localizedSchemaDiagnosticsSignal,
     diagnosticMap: diagnosticMapSignal,
     selectedPath: selectedPathSignal,
     selectionSummary: selectionSummarySignal,
@@ -7476,13 +8812,14 @@ export function createJsonWorkbenchState(
     setViewMode,
     setActiveSchemaUri,
     toggleLocale,
+    toggleTheme,
     setFrameMs,
     selectNode,
     setSelection,
     loadJsoncText,
-    resetDemo: () =>
-      loadJsoncText(DEMO_JSONC_SOURCE, 'services-workbench.jsonc'),
-    newDocument: () => loadJsoncText('{\n  \n}\n', 'untitled.json'),
+    resetDemo: () => newTab(),
+    newDocument: () => newTab(),
+    newFromClipboard,
     exportPatchedText,
     savePatchedDocument,
     saveFile,
@@ -7494,6 +8831,7 @@ export function createJsonWorkbenchState(
     jumpHistory,
     jumpToNode,
     jumpToFirstDiagnostic,
+    jumpToNextProblem,
     revealNode,
     drillInto,
     jumpDrill,
@@ -7507,6 +8845,12 @@ export function createJsonWorkbenchState(
     closeTab,
     closeOtherTabs,
     closeAllTabs,
+    requestCloseTab,
+    requestCloseOtherTabs,
+    requestCloseAllTabs,
+    confirmCloseSave,
+    confirmCloseDiscard,
+    cancelCloseConfirm,
     duplicateTab,
     copyTabPath,
     newTab,
@@ -7514,6 +8858,9 @@ export function createJsonWorkbenchState(
     loadDocumentBytes,
     openFile,
     openDroppedFiles,
+    openRecentFile,
+    removeRecentFile,
+    clearRecentFiles,
 
     openSearch,
     closeSearch,
@@ -7562,11 +8909,16 @@ export function createJsonWorkbenchState(
 
     editScalar,
     commitWidgetScalar,
-    repairErrorNode,
+    repairErrorNode: repairSyntaxError,
+    repairSyntaxError,
     openRepairErrorModal,
     insertMissingRequiredKey,
     openTypeSelector,
     openPasteModal,
+    openLoadSchemaModal,
+    openSchemaPicker,
+    loadSchemaFromText,
+    openAboutModal,
     openJsTransformModal,
     closeJsTransformModal,
     setJsTransformExpression,
@@ -7609,7 +8961,9 @@ export function createJsonWorkbenchState(
     zoomFit,
 
     copySelection,
+    cutSelection,
     pasteFromText,
+    pasteFromClipboard,
     copyTableTsv,
     pasteTableTsv,
 
@@ -7631,7 +8985,12 @@ export function createJsonWorkbenchState(
       stopDiagnosticMapSync();
       stopAutoSaveEffect();
       stopLayoutPersist();
+      stopThemeSettingsSync();
       stopPluginLogSync();
+      stopCatalogSync();
+      frameMetricListeners.clear();
+      pendingCloseConfirmSignal.set(null);
+      pendingCloseTargetTabIds = [];
       detachExtensionHost();
       stopRevealView();
       stopUiRevealView();

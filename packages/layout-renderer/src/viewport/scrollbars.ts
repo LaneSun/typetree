@@ -2,8 +2,8 @@ import type { Disposer } from '@typetree/kernel';
 import type { ViewportLayoutController, ScrollBounds } from './clock.js';
 
 export interface ScrollbarOverlayOptions {
-  readonly trackPx?: number; // default 8
-  readonly thumbPx?: number; // default 4
+  readonly trackPx?: number; // default 10
+  readonly thumbPx?: number; // default 5
   readonly minThumbPx?: number; // default 24
 }
 
@@ -107,6 +107,8 @@ export class CanvasScrollbarOverlay {
   }> = [];
   private readonly _unsubscribeMetrics: Disposer;
   private _drag: ScrollbarDragState | null = null;
+  private _hoveredY = false;
+  private _hoveredX = false;
   private _disposed = false;
   private _lastVerticalMetrics: ScrollbarThumbMetrics;
   private _lastHorizontalMetrics: ScrollbarThumbMetrics;
@@ -118,8 +120,8 @@ export class CanvasScrollbarOverlay {
   ) {
     this._host = host;
     this._clock = clock;
-    this._trackPx = options?.trackPx ?? 8;
-    this._thumbPx = options?.thumbPx ?? 4;
+    this._trackPx = options?.trackPx ?? 10;
+    this._thumbPx = options?.thumbPx ?? 5;
     this._minThumbPx = options?.minThumbPx ?? 24;
 
     this._vTrack = createElementFor(host, 'div');
@@ -131,11 +133,11 @@ export class CanvasScrollbarOverlay {
 
     // Track base styles
     for (const track of [this._vTrack, this._hTrack]) {
+      track.setAttribute?.('data-tt-scrollbar', 'true');
       track.style.position = 'absolute';
       track.style.zIndex = '15';
       track.style.display = 'none';
       track.style.background = 'transparent';
-      track.style.borderRadius = 'var(--tt-radius, 2px)';
       track.style.boxShadow = 'none';
       track.style.touchAction = 'none';
       track.style.userSelect = 'none';
@@ -151,10 +153,10 @@ export class CanvasScrollbarOverlay {
 
     // Thumb base styles
     for (const thumb of [this._vThumb, this._hThumb]) {
+      thumb.setAttribute?.('data-tt-scrollbar', 'true');
       thumb.style.position = 'absolute';
       thumb.style.zIndex = '15';
       thumb.style.background = 'var(--tt-border-strong)';
-      thumb.style.borderRadius = 'var(--tt-radius, 2px)';
       thumb.style.boxShadow = 'none';
       thumb.style.touchAction = 'none';
       thumb.style.userSelect = 'none';
@@ -291,8 +293,25 @@ export class CanvasScrollbarOverlay {
       thumb.style.background = 'var(--tt-border-strong)';
       this._drag = null;
     }
+    this._hoveredY = false;
+    this._hoveredX = false;
     removeElementSafely(this._vTrack);
     removeElementSafely(this._hTrack);
+  }
+
+  private _applyThumbThickness(axis: 'x' | 'y', expanded: boolean): void {
+    const hoverThumbPx = Math.min(this._trackPx, Math.max(this._thumbPx, this._thumbPx + 2));
+    const hoverThumbOffset = Math.floor((this._trackPx - hoverThumbPx) / 2);
+    const thumbOffset = Math.floor((this._trackPx - this._thumbPx) / 2);
+    const thickness = expanded ? hoverThumbPx : this._thumbPx;
+    const offset = expanded ? hoverThumbOffset : thumbOffset;
+    if (axis === 'y') {
+      this._vThumb.style.width = `${thickness}px`;
+      this._vThumb.style.left = `${offset}px`;
+    } else {
+      this._hThumb.style.height = `${thickness}px`;
+      this._hThumb.style.top = `${offset}px`;
+    }
   }
 
   private _bindAxisEvents(
@@ -300,21 +319,36 @@ export class CanvasScrollbarOverlay {
     track: HTMLElement,
     thumb: HTMLElement,
   ): void {
+    const addRaw = (
+      target: HTMLElement,
+      type: string,
+      listener: (event: Event) => void,
+    ): void => {
+      target.addEventListener(type, listener);
+      this._listeners.push({ target, type, listener });
+    };
     const add = (
       target: HTMLElement,
       type: string,
       handler: (e: PointerEvent) => void,
     ): void => {
-      const listener = (event: Event): void => {
+      addRaw(target, type, (event) => {
         handler(event as PointerEvent);
-      };
-      target.addEventListener(type, listener);
-      this._listeners.push({ target, type, listener });
+      });
+    };
+
+    const isHovered = (): boolean => (axis === 'y' ? this._hoveredY : this._hoveredX);
+    const setHovered = (value: boolean): void => {
+      if (axis === 'y') {
+        this._hoveredY = value;
+      } else {
+        this._hoveredX = value;
+      }
     };
 
     const onThumbPointerDown = (e: PointerEvent): void => {
-      if (e.button !== 0) return;
       e.stopPropagation?.();
+      if (e.button !== 0) return;
       e.preventDefault?.();
       const bounds = this._clock.getScrollBounds();
       this.sync(bounds);
@@ -341,11 +375,11 @@ export class CanvasScrollbarOverlay {
     };
 
     const onThumbPointerMove = (e: PointerEvent): void => {
+      e.stopPropagation?.();
       const drag = this._drag;
       if (drag === null || drag.axis !== axis || drag.pointerId !== e.pointerId) {
         return;
       }
-      e.stopPropagation?.();
       const client = axis === 'y' ? e.clientY : e.clientX;
       const deltaPx = client - drag.startClient;
       const nextScroll = computeScrollFromThumbDelta(
@@ -375,6 +409,9 @@ export class CanvasScrollbarOverlay {
         // ignore pointer capture release failures
       }
       drag.thumb.style.background = 'var(--tt-border-strong)';
+      if (!isHovered()) {
+        this._applyThumbThickness(axis, false);
+      }
     };
 
     add(thumb, 'pointerdown', onThumbPointerDown);
@@ -384,12 +421,12 @@ export class CanvasScrollbarOverlay {
     add(thumb, 'lostpointercapture', onThumbPointerFinish);
 
     const onTrackPointerDown = (e: PointerEvent): void => {
+      e.stopPropagation?.();
       if (e.button !== 0) return;
       const target = e.target;
       if (target !== undefined && target !== null && target !== track) {
         return;
       }
-      e.stopPropagation?.();
       e.preventDefault?.();
       const bounds = this._clock.getScrollBounds();
       this.sync(bounds);
@@ -414,6 +451,31 @@ export class CanvasScrollbarOverlay {
       }
     };
     add(track, 'pointerdown', onTrackPointerDown);
+
+    const onTrackPointerEnter = (): void => {
+      setHovered(true);
+      this._applyThumbThickness(axis, true);
+    };
+    const onTrackPointerLeave = (): void => {
+      setHovered(false);
+      if (this._drag === null || this._drag.axis !== axis) {
+        this._applyThumbThickness(axis, false);
+      }
+    };
+    add(track, 'pointerenter', onTrackPointerEnter);
+    add(track, 'pointerleave', onTrackPointerLeave);
+
+    const blockInteraction = (event: Event): void => {
+      event.stopPropagation?.();
+      event.preventDefault?.();
+    };
+    addRaw(track, 'pointermove', (event) => {
+      event.stopPropagation?.();
+    });
+    addRaw(track, 'dblclick', blockInteraction);
+    addRaw(track, 'contextmenu', blockInteraction);
+    addRaw(thumb, 'dblclick', blockInteraction);
+    addRaw(thumb, 'contextmenu', blockInteraction);
   }
 }
 

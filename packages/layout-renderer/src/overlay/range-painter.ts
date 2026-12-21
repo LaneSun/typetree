@@ -89,7 +89,74 @@ function unionRects(rects: readonly Rect[]): Rect {
   };
 }
 
-function buildHandles(bounds: Rect, includeScalerRight: boolean): HandleGeometry[] {
+function computeScalerPillHeight(boundsHeight: number): number {
+  return Math.min(24, Math.max(14, Math.round(boundsHeight * 0.45)));
+}
+
+function computeHandleHitRect(
+  kind: HandleKind,
+  bounds: Rect,
+  hasScalerRight: boolean,
+): Rect {
+  const left = bounds.x;
+  const top = bounds.y;
+  const right = bounds.x + bounds.width;
+  const bottom = bounds.y + bounds.height;
+  const cx = left + bounds.width / 2;
+  const cy = top + bounds.height / 2;
+  const horizLen = Math.min(14, Math.max(6, Math.round(bounds.width * 0.5)));
+  const vertLen = Math.min(14, Math.max(6, Math.round(bounds.height * 0.5)));
+
+  switch (kind) {
+    case 'edge-top':
+      return { x: cx - horizLen / 2, y: top - 7, width: horizLen, height: 8 };
+    case 'edge-bottom':
+      return { x: cx - horizLen / 2, y: bottom - 1, width: horizLen, height: 8 };
+    case 'edge-left':
+      return { x: left - 7, y: cy - vertLen / 2, width: 8, height: vertLen };
+    case 'edge-right':
+      return hasScalerRight
+        ? { x: right - 2, y: cy - vertLen / 2, width: 5, height: vertLen }
+        : { x: right - 1, y: cy - vertLen / 2, width: 8, height: vertLen };
+    case 'scaler-right': {
+      const pillH = computeScalerPillHeight(bounds.height);
+      return {
+        x: right + 8,
+        y: cy - pillH / 2 - 4,
+        width: 14,
+        height: pillH + 8,
+      };
+    }
+    case 'corner-tl':
+    case 'corner-tr':
+    case 'corner-bl':
+    case 'corner-br':
+      return { x: 0, y: 0, width: 0, height: 0 };
+  }
+}
+
+function isVerticalFlowContainer(box: LayoutNodeBox | undefined): boolean {
+  if (box === undefined) return false;
+  const container = box.container ?? box.descriptor.container;
+  if (
+    container === 'kv-grid' ||
+    container === 'stack' ||
+    container === 'data-table'
+  ) {
+    return true;
+  }
+  if (container === 'matrix-grid') {
+    const cols = Math.max(1, box.columns ?? box.descriptor.columns ?? 1);
+    return cols === 1;
+  }
+  return false;
+}
+
+function buildHandles(
+  bounds: Rect,
+  includeScalerRight: boolean,
+  suppressHorizontalEdges: boolean,
+): HandleGeometry[] {
   const left = bounds.x;
   const top = bounds.y;
   const right = bounds.x + bounds.width;
@@ -101,36 +168,45 @@ function buildHandles(bounds: Rect, includeScalerRight: boolean): HandleGeometry
     {
       kind: 'edge-top',
       rect: { x: cx - 3, y: top - 1, width: 6, height: 2 },
-      hitRect: { x: cx - 7, y: top - 5, width: 14, height: 10 },
+      hitRect: computeHandleHitRect('edge-top', bounds, includeScalerRight),
       cursor: 'pointer',
     },
     {
       kind: 'edge-bottom',
       rect: { x: cx - 3, y: bottom - 1, width: 6, height: 2 },
-      hitRect: { x: cx - 7, y: bottom - 5, width: 14, height: 10 },
-      cursor: 'pointer',
-    },
-    {
-      kind: 'edge-left',
-      rect: { x: left - 1, y: cy - 3, width: 2, height: 6 },
-      hitRect: { x: left - 5, y: cy - 7, width: 10, height: 14 },
-      cursor: 'pointer',
-    },
-    {
-      kind: 'edge-right',
-      rect: { x: right - 1, y: cy - 3, width: 2, height: 6 },
-      hitRect: includeScalerRight
-        ? { x: right - 9, y: cy - 7, width: 10, height: 14 }
-        : { x: right - 5, y: cy - 7, width: 10, height: 14 },
+      hitRect: computeHandleHitRect('edge-bottom', bounds, includeScalerRight),
       cursor: 'pointer',
     },
   ];
 
+  if (!suppressHorizontalEdges) {
+    handles.push(
+      {
+        kind: 'edge-left',
+        rect: { x: left - 1, y: cy - 3, width: 2, height: 6 },
+        hitRect: computeHandleHitRect('edge-left', bounds, includeScalerRight),
+        cursor: 'pointer',
+      },
+      {
+        kind: 'edge-right',
+        rect: { x: right - 1, y: cy - 3, width: 2, height: 6 },
+        hitRect: computeHandleHitRect('edge-right', bounds, includeScalerRight),
+        cursor: 'pointer',
+      },
+    );
+  }
+
   if (includeScalerRight) {
+    const pillH = computeScalerPillHeight(bounds.height);
     handles.push({
       kind: 'scaler-right',
-      rect: { x: right + 2, y: cy - 7, width: 5, height: 14 },
-      hitRect: { x: right + 1, y: cy - 11, width: 16, height: 22 },
+      rect: {
+        x: Math.round(right + 10),
+        y: Math.round(cy - pillH / 2),
+        width: 6,
+        height: pillH,
+      },
+      hitRect: computeHandleHitRect('scaler-right', bounds, true),
       cursor: 'ew-resize',
     });
   }
@@ -139,25 +215,25 @@ function buildHandles(bounds: Rect, includeScalerRight: boolean): HandleGeometry
     {
       kind: 'corner-tl',
       rect: { x: left - 1, y: top - 1, width: 5, height: 5 },
-      hitRect: { x: left - 4, y: top - 4, width: 8, height: 8 },
+      hitRect: { x: 0, y: 0, width: 0, height: 0 },
       cursor: 'default',
     },
     {
       kind: 'corner-tr',
       rect: { x: right - 4, y: top - 1, width: 5, height: 5 },
-      hitRect: { x: right - 4, y: top - 4, width: 8, height: 8 },
+      hitRect: { x: 0, y: 0, width: 0, height: 0 },
       cursor: 'default',
     },
     {
       kind: 'corner-bl',
       rect: { x: left - 1, y: bottom - 4, width: 5, height: 5 },
-      hitRect: { x: left - 4, y: bottom - 4, width: 8, height: 8 },
+      hitRect: { x: 0, y: 0, width: 0, height: 0 },
       cursor: 'default',
     },
     {
       kind: 'corner-br',
       rect: { x: right - 4, y: bottom - 4, width: 5, height: 5 },
-      hitRect: { x: right - 4, y: bottom - 4, width: 8, height: 8 },
+      hitRect: { x: 0, y: 0, width: 0, height: 0 },
       cursor: 'default',
     },
   );
@@ -180,6 +256,7 @@ export function computeRangeVisual(
   let nodeRects: Rect[];
   let nodeIds: NodeId[];
   let includeScalerRight: boolean;
+  let suppressHorizontalEdges = false;
 
   if (selection.type === 'nodes') {
     const seen = new Set<NodeId>();
@@ -200,6 +277,17 @@ export function computeRangeVisual(
 
     if (nodeRects.length === 0) return null;
     bounds = unionRects(nodeRects);
+
+    const firstId = nodeIds[0];
+    const firstBox = firstId !== undefined ? layout.getBox(firstId) : undefined;
+    const parentId =
+      firstBox !== undefined && firstBox.parentId !== NONE_ID
+        ? firstBox.parentId
+        : firstId !== undefined
+          ? reader.parent(firstId)
+          : NONE_ID;
+    const parentBox = parentId !== NONE_ID ? layout.getBox(parentId) : undefined;
+    suppressHorizontalEdges = isVerticalFlowContainer(parentBox);
   } else {
     // selection.type === 'cells'
     nodeRects = [];
@@ -210,6 +298,7 @@ export function computeRangeVisual(
     const { containerId, anchor, focus } = selection;
     const tableBox = layout.getBox(containerId);
     const tableMeta = tableBox?.descriptor.tableMeta;
+    suppressHorizontalEdges = isVerticalFlowContainer(tableBox);
 
     const addNodeId = (id: NodeId | undefined): void => {
       if (id === undefined || id === NONE_ID) return;
@@ -268,7 +357,11 @@ export function computeRangeVisual(
   }
 
   const showBoxes = nodeRects.length > 1;
-  const handles = buildHandles(bounds, includeScalerRight);
+  const handles = buildHandles(
+    bounds,
+    includeScalerRight,
+    suppressHorizontalEdges,
+  );
 
   return {
     bounds,
@@ -294,47 +387,78 @@ export function hitTestHandles(
   worldX: number,
   worldY: number,
   range: OverlayRangeVisual | null,
+  camera?: FrameCamera,
 ): HandleGeometry | null {
   if (range === null || range.handles.length === 0) return null;
 
+  let pointX = worldX;
+  let pointY = worldY;
+  let bounds = range.bounds;
+  if (camera !== undefined) {
+    const zoom =
+      camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+    pointX = (worldX - camera.x) * zoom;
+    pointY = (worldY - camera.y) * zoom;
+    bounds = {
+      x: (range.bounds.x - camera.x) * zoom,
+      y: (range.bounds.y - camera.y) * zoom,
+      width: range.bounds.width * zoom,
+      height: range.bounds.height * zoom,
+    };
+  }
+
+  const hasScalerRight = range.handles.some(
+    (handle) => handle.kind === 'scaler-right',
+  );
+
   for (const handle of range.handles) {
-    if (handle.kind === 'scaler-right' && pointInRect(worldX, worldY, handle.hitRect)) {
+    if (handle.kind !== 'scaler-right') continue;
+    const hitRect =
+      camera !== undefined
+        ? computeHandleHitRect(handle.kind, bounds, hasScalerRight)
+        : handle.hitRect;
+    if (pointInRect(pointX, pointY, hitRect)) {
       return handle;
     }
   }
   for (const handle of range.handles) {
-    if (isEdgeHandle(handle.kind) && pointInRect(worldX, worldY, handle.hitRect)) {
-      return handle;
-    }
-  }
-  for (const handle of range.handles) {
-    if (isCornerHandle(handle.kind) && pointInRect(worldX, worldY, handle.hitRect)) {
+    if (!isEdgeHandle(handle.kind)) continue;
+    const hitRect =
+      camera !== undefined
+        ? computeHandleHitRect(handle.kind, bounds, hasScalerRight)
+        : handle.hitRect;
+    if (pointInRect(pointX, pointY, hitRect)) {
       return handle;
     }
   }
   return null;
 }
 
-function traceRoundedRect(
+function strokeSharpRect(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   width: number,
   height: number,
-  radius: number,
 ): void {
-  const r = Math.max(0, Math.min(radius, width / 2, height / 2));
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.lineTo(x + width - r, y);
-  ctx.quadraticCurveTo(x + width, y, x + width, y + r);
-  ctx.lineTo(x + width, y + height - r);
-  ctx.quadraticCurveTo(x + width, y + height, x + width - r, y + height);
-  ctx.lineTo(x + r, y + height);
-  ctx.quadraticCurveTo(x, y + height, x, y + height - r);
-  ctx.lineTo(x, y + r);
-  ctx.quadraticCurveTo(x, y, x + r, y);
-  ctx.closePath();
+  const w = Math.max(0, width);
+  const h = Math.max(0, height);
+  if (w <= 0 || h <= 0) return;
+  if (typeof ctx.strokeRect === 'function') {
+    ctx.strokeRect(x, y, w, h);
+  } else if (typeof ctx.rect === 'function') {
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.stroke();
+  } else {
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.lineTo(x + w, y);
+    ctx.lineTo(x + w, y + h);
+    ctx.lineTo(x, y + h);
+    ctx.closePath();
+    ctx.stroke();
+  }
 }
 
 export function paintOverlayRange(
@@ -358,7 +482,6 @@ export function paintOverlayRange(
     const safeDpr = resolveContextDpr(ctx, dpr);
     const { lineWidth: stroke1W } = strokeWidthForCssPx(1, safeDpr);
     const { lineWidth: stroke2W } = strokeWidthForCssPx(2, safeDpr);
-    const microRadius = Math.min(palette.radius > 0 ? palette.radius : 2, 2);
 
     const boundsRect = snapRectEdges(
       (range.bounds.x - camera.x) * zoom,
@@ -389,68 +512,95 @@ export function paintOverlayRange(
           nodeRect.height * zoom,
           safeDpr,
         );
-        traceRoundedRect(
-          ctx,
+        ctx.fillRect(
           snapped.x,
           snapped.y,
           snapped.width,
           snapped.height,
-          microRadius,
         );
-        ctx.fill();
       }
       ctx.globalAlpha = 1;
     }
 
-    // Outer 2px sharp selection border with 2px micro-radius (zero shadow).
+    // Outer 2px sharp selection border (zero shadow).
     ctx.globalAlpha = 1;
     ctx.strokeStyle = accent;
     ctx.lineWidth = stroke2W;
-    traceRoundedRect(ctx, left, top, width, height, microRadius);
-    ctx.stroke();
+    strokeSharpRect(ctx, left, top, width, height);
 
     for (const handle of range.handles) {
       const kind = handle.kind;
-      const leftPx = Math.round(left);
-      const rightPx = Math.round(right);
-      const topPx = Math.round(top);
-      const bottomPx = Math.round(bottom);
+      const leftPx = snapFillPx(left, safeDpr);
+      const rightPx = snapFillPx(right, safeDpr);
+      const topPx = snapFillPx(top, safeDpr);
+      const bottomPx = snapFillPx(bottom, safeDpr);
 
       if (isCornerHandle(kind)) {
-        let x0 = leftPx - 1;
-        let y0 = topPx - 1;
-        if (kind === 'corner-tr') {
-          x0 = rightPx - 4;
-          y0 = topPx - 1;
-        } else if (kind === 'corner-bl') {
-          x0 = leftPx - 1;
-          y0 = bottomPx - 4;
-        } else if (kind === 'corner-br') {
-          x0 = rightPx - 4;
-          y0 = bottomPx - 4;
-        }
-
+        if (!range.focused) continue;
         const emphasized = hoveredHandle === kind || activeHandle === kind;
         ctx.fillStyle = emphasized ? palette.cursorAccent : accent;
-        const arm = 2;
-        const bracket = 5;
-        if (kind === 'corner-tl' || kind === 'corner-bl') {
-          // Vertical arm on the left edge.
-          ctx.fillRect(x0, y0, arm, bracket);
-          if (kind === 'corner-tl') {
-            ctx.fillRect(x0, y0, bracket, arm);
-          } else {
-            ctx.fillRect(x0, y0 + bracket - arm, bracket, arm);
-          }
+        const arm = snapFillPx(2, safeDpr);
+        const bracket = snapFillPx(5, safeDpr);
+        const ox = snapFillPx(1, safeDpr);
+        ctx.beginPath();
+        if (kind === 'corner-tl') {
+          const x0 = snapFillPx(left - ox, safeDpr);
+          const y0 = snapFillPx(top - ox, safeDpr);
+          const x1 = snapFillPx(x0 + arm, safeDpr);
+          const x2 = snapFillPx(x0 + bracket, safeDpr);
+          const y1 = snapFillPx(y0 + arm, safeDpr);
+          const y2 = snapFillPx(y0 + bracket, safeDpr);
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x2, y0);
+          ctx.lineTo(x2, y1);
+          ctx.lineTo(x1, y1);
+          ctx.lineTo(x1, y2);
+          ctx.lineTo(x0, y2);
+          ctx.closePath();
+        } else if (kind === 'corner-tr') {
+          const x2 = snapFillPx(right + ox, safeDpr);
+          const y0 = snapFillPx(top - ox, safeDpr);
+          const x1 = snapFillPx(x2 - arm, safeDpr);
+          const x0 = snapFillPx(x2 - bracket, safeDpr);
+          const y1 = snapFillPx(y0 + arm, safeDpr);
+          const y2 = snapFillPx(y0 + bracket, safeDpr);
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x2, y0);
+          ctx.lineTo(x2, y2);
+          ctx.lineTo(x1, y2);
+          ctx.lineTo(x1, y1);
+          ctx.lineTo(x0, y1);
+          ctx.closePath();
+        } else if (kind === 'corner-bl') {
+          const x0 = snapFillPx(left - ox, safeDpr);
+          const y2 = snapFillPx(bottom + ox, safeDpr);
+          const x1 = snapFillPx(x0 + arm, safeDpr);
+          const x2 = snapFillPx(x0 + bracket, safeDpr);
+          const y1 = snapFillPx(y2 - arm, safeDpr);
+          const y0 = snapFillPx(y2 - bracket, safeDpr);
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y0);
+          ctx.lineTo(x1, y1);
+          ctx.lineTo(x2, y1);
+          ctx.lineTo(x2, y2);
+          ctx.lineTo(x0, y2);
+          ctx.closePath();
         } else {
-          // Vertical arm on the right edge.
-          ctx.fillRect(x0 + bracket - arm, y0, arm, bracket);
-          if (kind === 'corner-tr') {
-            ctx.fillRect(x0, y0, bracket, arm);
-          } else {
-            ctx.fillRect(x0, y0 + bracket - arm, bracket, arm);
-          }
+          const x2 = snapFillPx(right + ox, safeDpr);
+          const y2 = snapFillPx(bottom + ox, safeDpr);
+          const x1 = snapFillPx(x2 - arm, safeDpr);
+          const x0 = snapFillPx(x2 - bracket, safeDpr);
+          const y1 = snapFillPx(y2 - arm, safeDpr);
+          const y0 = snapFillPx(y2 - bracket, safeDpr);
+          ctx.moveTo(x1, y0);
+          ctx.lineTo(x2, y0);
+          ctx.lineTo(x2, y2);
+          ctx.lineTo(x0, y2);
+          ctx.lineTo(x0, y1);
+          ctx.lineTo(x1, y1);
+          ctx.closePath();
         }
+        ctx.fill();
         continue;
       }
 
@@ -478,13 +628,18 @@ export function paintOverlayRange(
 
         const barWidth = horizontal ? (emphasized ? 8 : 6) : emphasized ? 4 : 2;
         const barHeight = horizontal ? (emphasized ? 4 : 2) : emphasized ? 8 : 6;
-        const bx = ex - barWidth / 2;
-        const by = ey - barHeight / 2;
+        const bx = snapFillPx(ex - barWidth / 2, safeDpr);
+        const by = snapFillPx(ey - barHeight / 2, safeDpr);
 
         // Only paint 1px contrast cutout when hovered/active so the resting selection border stays seamless.
         if (emphasized) {
           ctx.fillStyle = palette.bg;
-          ctx.fillRect(bx - 1, by - 1, barWidth + 2, barHeight + 2);
+          ctx.fillRect(
+            snapFillPx(bx - 1, safeDpr),
+            snapFillPx(by - 1, safeDpr),
+            barWidth + 2,
+            barHeight + 2,
+          );
         }
 
         ctx.fillStyle = emphasized ? palette.cursorAccent : accent;
@@ -495,29 +650,39 @@ export function paintOverlayRange(
       if (kind === 'scaler-right') {
         const isHovered = hoveredHandle === kind;
         const isActive = activeHandle === kind;
-        const sx = Math.round(right + 2);
-        const sy = cy - 7;
+        const pillH = computeScalerPillHeight(height);
+        const pillW = 6;
+        const sx = Math.round(right + 10);
+        const sy = Math.round(cy - pillH / 2);
+
+        if (isHovered || isActive) {
+          const connectorX = snapFillPx(right + 1, safeDpr);
+          ctx.fillStyle = isActive ? palette.cursorAccent : accent;
+          ctx.fillRect(
+            connectorX,
+            snapFillPx(cy, safeDpr),
+            Math.max(0, sx - connectorX),
+            stroke1W,
+          );
+        }
 
         ctx.fillStyle = isActive
           ? palette.cursorAccent
           : isHovered
             ? palette.selection
             : palette.bgElevated;
-        traceRoundedRect(ctx, sx, sy, 5, 14, 2);
-        ctx.fill();
+        ctx.fillRect(sx, sy, pillW, pillH);
 
         ctx.strokeStyle =
           isActive || isHovered ? palette.cursorAccent : accent;
         ctx.lineWidth = stroke1W;
-        traceRoundedRect(
+        strokeSharpRect(
           ctx,
           sx + stroke1W / 2,
           sy + stroke1W / 2,
-          5 - stroke1W,
-          14 - stroke1W,
-          2,
+          pillW - stroke1W,
+          pillH - stroke1W,
         );
-        ctx.stroke();
 
         const gripColor = isActive
           ? palette.bg
@@ -525,8 +690,10 @@ export function paintOverlayRange(
             ? palette.fgBright
             : accent;
         ctx.fillStyle = gripColor;
-        ctx.fillRect(sx + 1, cy - 5, 1, 10);
-        ctx.fillRect(sx + 3, cy - 5, 1, 10);
+        const gripH = Math.max(6, pillH - 4);
+        const gripY = Math.round(cy - gripH / 2);
+        ctx.fillRect(sx + 1, gripY, 1, gripH);
+        ctx.fillRect(sx + 4, gripY, 1, gripH);
       }
     }
 
@@ -543,25 +710,22 @@ export function paintOverlayRange(
           : label.length * 7;
       const badgeWidth = Math.max(18, Math.ceil(measured) + 10);
       const badgeHeight = 18;
-      const bx = Math.round(right + 10);
+      const bx = Math.round(right + 20);
       const by = Math.round(cy - badgeHeight / 2);
 
       ctx.save();
       ctx.fillStyle = palette.selection;
-      traceRoundedRect(ctx, bx, by, badgeWidth, badgeHeight, 2);
-      ctx.fill();
+      ctx.fillRect(bx, by, badgeWidth, badgeHeight);
 
       ctx.strokeStyle = palette.bg;
       ctx.lineWidth = stroke1W;
-      traceRoundedRect(
+      strokeSharpRect(
         ctx,
         bx + stroke1W / 2,
         by + stroke1W / 2,
         Math.max(0, badgeWidth - stroke1W),
         Math.max(0, badgeHeight - stroke1W),
-        2,
       );
-      ctx.stroke();
 
       ctx.fillStyle = palette.bg;
       ctx.textAlign = 'center';
@@ -595,7 +759,6 @@ export function paintSearchHighlights(
       camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
     const safeDpr = resolveContextDpr(ctx, dpr);
     const { lineWidth: stroke2W } = strokeWidthForCssPx(2, safeDpr);
-    const microRadius = 2;
     const hasViewport = camera.viewportWidth > 0 && camera.viewportHeight > 0;
 
     const toScreen = (rect: Rect): Rect =>
@@ -622,23 +785,30 @@ export function paintSearchHighlights(
     for (const highlight of highlights) {
       const rect = toScreen(highlight);
       if (isCulled(rect)) continue;
-      traceRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, microRadius);
-      ctx.fill();
+      ctx.fillRect(rect.x, rect.y, rect.width, rect.height);
     }
 
     if (activeHighlight !== null) {
       const rect = toScreen(activeHighlight);
       if (!isCulled(rect)) {
-        ctx.globalAlpha = 0.28;
-        ctx.fillStyle = palette.searchActive;
-        traceRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, microRadius);
-        ctx.fill();
-
+        const innerW = rect.width - stroke2W * 2;
+        const innerH = rect.height - stroke2W * 2;
+        if (innerW > 0 && innerH > 0) {
+          ctx.globalAlpha = 0.28;
+          ctx.fillStyle = palette.searchActive;
+          ctx.fillRect(rect.x + stroke2W, rect.y + stroke2W, innerW, innerH);
+        }
         ctx.globalAlpha = 1;
         ctx.strokeStyle = palette.searchActive;
         ctx.lineWidth = stroke2W;
-        traceRoundedRect(ctx, rect.x, rect.y, rect.width, rect.height, microRadius);
-        ctx.stroke();
+        const half2 = stroke2W / 2;
+        strokeSharpRect(
+          ctx,
+          rect.x + half2,
+          rect.y + half2,
+          Math.max(0, rect.width - stroke2W),
+          Math.max(0, rect.height - stroke2W),
+        );
       }
     }
   } finally {

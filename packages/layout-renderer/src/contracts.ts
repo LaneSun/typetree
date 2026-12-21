@@ -128,6 +128,7 @@ export interface DataTableMeta {
   readonly getExtraCount?: (rowId: NodeId) => number;
   readonly getCellNodeId?: (rowId: NodeId, colKey: string) => NodeId | undefined;
   readonly getCellText?: (rowId: NodeId, colKey: string) => string;
+  readonly getCellHue?: (rowId: NodeId, colKey: string) => HueRef | undefined;
   readonly isGhostCell?: (rowId: NodeId, colKey: string) => boolean;
   readonly footerSummary?: Readonly<Record<string, TableFooterCell>>;
   readonly footerHeight?: number;
@@ -224,6 +225,7 @@ export interface SceneFrameRect {
   readonly badgeText?: string;
   readonly showArrow?: boolean;
   readonly badgeAnchorY?: number;
+  readonly hasWidget?: boolean;
 }
 
 export interface SceneDecor {
@@ -237,6 +239,7 @@ export interface SceneDecor {
   readonly label?: string;
   readonly collapsed?: boolean;
   readonly isHovered?: boolean;
+  readonly hideClosingQuote?: boolean;
 }
 
 export interface SceneTextRun {
@@ -342,6 +345,7 @@ export interface LayoutReader {
   readonly contentSize: Size;
   getBox(nodeId: NodeId): LayoutNodeBox | undefined;
   getCellRect(tableId: NodeId, rowId: NodeId, colKey: string): Rect | undefined;
+  getTextRect?(nodeId: NodeId, camera?: FrameCamera): Rect | undefined;
   hitTest(worldX: number, worldY: number, camera: FrameCamera): HitTarget;
 }
 
@@ -380,8 +384,16 @@ export interface ColResizeGuide {
   readonly y2: number;
 }
 
+export interface EditingCellKey {
+  readonly tableId: NodeId;
+  readonly rowId: NodeId;
+  readonly colKey: string;
+}
+
 export interface RenderHoverState {
   readonly hoveredFoldNodeId?: NodeId | null;
+  readonly editingNodeId?: NodeId | null;
+  readonly editingCellKey?: EditingCellKey | null;
 }
 
 export interface OverlayState {
@@ -429,6 +441,8 @@ export interface InlineEditRequest {
   readonly onTabCommit?: (direction: 1 | -1, nextText: string) => void;
   readonly portalRoot?: HTMLElement;
   readonly forceMultiline?: boolean;
+  readonly textRect?: Rect;
+  readonly onInvalidBlur?: (error: string) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +515,7 @@ export interface ViewportControllerCallbacks {
   onTableColumnResizeCommit?(tableId: NodeId, colKey: string, finalWidth: number): void;
   onTableColumnAutoFit?(tableId: NodeId, colKey: string): void;
   onTableSummaryClick?(tableId: NodeId, colKey: string, rect: Rect): void;
+  onArmedClick?(target: HitTarget): void;
   onFocusStack?: FocusStack;
 }
 

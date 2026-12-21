@@ -43,6 +43,20 @@ export const JSON_STATS_I18N_EN: Readonly<Record<string, string>> = Object.freez
   'jsonStats.empty.noSubtrees': 'No nested containers',
   'jsonStats.empty.noDuplicates': 'No duplicate keys',
   'jsonStats.empty.noEmptyContainers': 'No empty containers',
+  'jsonStats.type.object': 'Obj',
+  'jsonStats.type.array': 'Arr',
+  'jsonStats.type.string': 'Str',
+  'jsonStats.type.number': 'Num',
+  'jsonStats.type.boolean': 'Bool',
+  'jsonStats.type.null': 'Null',
+  'jsonStats.type.error': 'Err',
+  'jsonStats.audit.more': '+{count} more',
+  'jsonStats.status.text': '{nodes}n · d{depth}',
+  'jsonStats.status.tooltip':
+    '{title}: {nodes} nodes, max depth {depth}, {size}',
+  'jsonStats.notify.summary':
+    'Doc Stats: {nodes} nodes · max depth {depth} · {size} · {dups} duplicate keys · {empty} empty containers',
+  'jsonStats.fallback.summary': '{nodes} nodes · max depth {depth} · {size}',
 });
 
 export const JSON_STATS_I18N_ZH: Readonly<Record<string, string>> = Object.freeze({
@@ -53,7 +67,7 @@ export const JSON_STATS_I18N_ZH: Readonly<Record<string, string>> = Object.freez
   'jsonStats.menu.analytics': 'JSON 分析',
   'jsonStats.panel.nodes': '节点',
   'jsonStats.panel.maxDepth': '最大深度',
-  'jsonStats.panel.estimatedSize': '估算大小',
+  'jsonStats.panel.estimatedSize': '预估大小',
   'jsonStats.audit.title': '审计',
   'jsonStats.status.title': '文档统计',
   'jsonStats.section.types': '类型分布',
@@ -65,6 +79,20 @@ export const JSON_STATS_I18N_ZH: Readonly<Record<string, string>> = Object.freez
   'jsonStats.empty.noSubtrees': '无嵌套容器',
   'jsonStats.empty.noDuplicates': '无重复键',
   'jsonStats.empty.noEmptyContainers': '无空容器',
+  'jsonStats.type.object': '对象',
+  'jsonStats.type.array': '数组',
+  'jsonStats.type.string': '字符串',
+  'jsonStats.type.number': '数字',
+  'jsonStats.type.boolean': '布尔',
+  'jsonStats.type.null': '空',
+  'jsonStats.type.error': '错误',
+  'jsonStats.audit.more': '另有 {count} 项',
+  'jsonStats.status.text': '{nodes} 节点 · 深度 {depth}',
+  'jsonStats.status.tooltip':
+    '{title}：{nodes} 个节点，最大深度 {depth}，{size}',
+  'jsonStats.notify.summary':
+    '文档统计：{nodes} 个节点 · 最大深度 {depth} · {size} · {dups} 个重复键 · {empty} 个空容器',
+  'jsonStats.fallback.summary': '{nodes} 个节点 · 最大深度 {depth} · {size}',
 });
 
 const AUDIT_DISPLAY_LIMIT = 20;
@@ -118,7 +146,6 @@ const TYPE_DEFS: readonly TypeDef[] = [
 
 const PANEL_CSS = `
 .tt-json-stats {
-  --tt-radius: 2px;
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -187,13 +214,13 @@ const PANEL_CSS = `
   gap: 1px;
   overflow: hidden;
   background: var(--tt-bg-surface, var(--tt-bg-sunken));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
 }
 .tt-json-stats .tt-js-seg {
   min-width: 1px;
   height: 4px;
   background: currentColor;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
 }
 .tt-json-stats .tt-js-legend {
   display: flex;
@@ -230,12 +257,12 @@ const PANEL_CSS = `
   height: 4px;
   overflow: hidden;
   background: var(--tt-bg-surface, var(--tt-bg-sunken));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
 }
 .tt-json-stats .tt-js-depth-bar {
   height: 4px;
   background: var(--tt-hue-cyan-fg);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
 }
 .tt-json-stats .tt-js-depth-count {
   min-width: 24px;
@@ -257,7 +284,7 @@ const PANEL_CSS = `
   text-align: left;
   background: transparent;
   border: 0;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
   cursor: pointer;
   box-shadow: none;
 }
@@ -319,17 +346,33 @@ const PANEL_CSS = `
 
 type ClickAdder = (node: HTMLElement, handler: () => void) => void;
 
-type Translate = (key: string, fallback: string) => string;
+type TranslateParams = Readonly<Record<string, string | number>>;
+
+type Translate = (
+  key: string,
+  fallback: string,
+  params?: TranslateParams,
+) => string;
+
+function interpolate(template: string, params?: TranslateParams): string {
+  if (params === undefined) return template;
+  return template.replace(/\{(\w+)\}/g, (match, token: string) =>
+    Object.prototype.hasOwnProperty.call(params, token)
+      ? String(params[token])
+      : match,
+  );
+}
 
 function translate(
   api: ExtensionAPI,
   key: string,
   fallback: string,
+  params?: TranslateParams,
 ): string {
   const registry = api.ctx.getService(I18nRegistryKey);
-  if (registry === undefined) return fallback;
+  if (registry === undefined) return interpolate(fallback, params);
   const value = registry.t(key);
-  return value === key ? fallback : value;
+  return interpolate(value === key ? fallback : value, params);
 }
 
 function makeElement<K extends keyof HTMLElementTagNameMap>(
@@ -400,6 +443,7 @@ function renderTypeDistribution(
 
   for (const def of TYPE_DEFS) {
     const count = displayCounts[def.key];
+    const label = t(`jsonStats.type.${def.key}`, def.label);
     if (count > 0) {
       const segment = makeElement(
         doc,
@@ -408,7 +452,7 @@ function renderTypeDistribution(
       );
       segment.setAttribute('data-type', def.key);
       segment.setAttribute('style', `flex:${count} 1 0`);
-      segment.setAttribute('title', `${def.label}: ${count}`);
+      segment.setAttribute('title', `${label}: ${count}`);
       bar.appendChild(segment);
     }
     if (def.key === 'error' && count === 0) continue;
@@ -418,7 +462,7 @@ function renderTypeDistribution(
       `tt-js-legend-item tt-js-hue-${def.hue}`,
     );
     item.setAttribute('data-legend', def.key);
-    item.appendChild(makeElement(doc, 'span', 'tt-js-legend-label', def.label));
+    item.appendChild(makeElement(doc, 'span', 'tt-js-legend-label', label));
     item.appendChild(makeElement(doc, 'span', 'tt-js-muted', String(count)));
     legend.appendChild(item);
   }
@@ -580,7 +624,9 @@ function renderDuplicateKeys(
           doc,
           'span',
           'tt-js-more',
-          `+${duplicateKeys.length - AUDIT_DISPLAY_LIMIT} more`,
+          t('jsonStats.audit.more', '+{count} more', {
+            count: duplicateKeys.length - AUDIT_DISPLAY_LIMIT,
+          }),
         ),
       );
     }
@@ -636,7 +682,9 @@ function renderEmptyContainers(
           doc,
           'span',
           'tt-js-more',
-          `+${emptyContainers.length - AUDIT_DISPLAY_LIMIT} more`,
+          t('jsonStats.audit.more', '+{count} more', {
+            count: emptyContainers.length - AUDIT_DISPLAY_LIMIT,
+          }),
         ),
       );
     }
@@ -743,7 +791,8 @@ export function createJsonStatsExtension(): ExtensionDefinition {
     id: '@typetree/plugin-json-stats',
     version: '2.0.0-alpha.0',
     activate(api: ExtensionAPI): void {
-      const t: Translate = (key, fallback) => translate(api, key, fallback);
+      const t: Translate = (key, fallback, params) =>
+        translate(api, key, fallback, params);
 
       if (api.ctx.getService(I18nRegistryKey) !== undefined) {
         api.registerI18n('en-US', JSON_STATS_I18N_EN);
@@ -756,6 +805,7 @@ export function createJsonStatsExtension(): ExtensionDefinition {
       let computedOnce = false;
       let lastStore: DocStore | undefined;
       let lastRev = -1;
+      let lastHasOpenDoc = true;
       let lastLocale: string | undefined;
       let storeSubscription: Disposer | undefined;
       let statusRegistered = false;
@@ -788,19 +838,50 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         const stats =
           store !== undefined ? computeDocumentStats(store.reader) : ZERO_STATS;
         api.notify(
-          `Doc Stats: ${stats.totalNodes} nodes · max depth ${stats.maxDepth} · ${formatBytesCompact(stats.estimatedBytes)} · ${stats.duplicateKeys.length} duplicate keys · ${stats.emptyContainers.length} empty containers`,
+          t(
+            'jsonStats.notify.summary',
+            'Doc Stats: {nodes} nodes · max depth {depth} · {size} · {dups} duplicate keys · {empty} empty containers',
+            {
+              nodes: stats.totalNodes,
+              depth: stats.maxDepth,
+              size: formatBytesCompact(stats.estimatedBytes),
+              dups: stats.duplicateKeys.length,
+              empty: stats.emptyContainers.length,
+            },
+          ),
         );
       };
 
       const syncStatus = (): void => {
         if (api.scope.disposed) return;
+        const wb = api.ctx.getService(WorkbenchServiceKey);
+        const hasOpenDoc =
+          wb === undefined || wb.fileName.peek().trim().length > 0;
+        if (!hasOpenDoc) {
+          if (statusDisposer !== undefined) {
+            const disposeStatus = statusDisposer;
+            statusDisposer = undefined;
+            statusRegistered = false;
+            disposeStatus();
+          }
+          return;
+        }
         const stats = currentStats;
         const hue = stats.duplicateKeys.length > 0 ? 'amber' : 'neutral';
-        const text = `${stats.totalNodes}n · d${stats.maxDepth}`;
-        const title = `${t(
-          'jsonStats.status.title',
-          'Document Statistics',
-        )}: ${stats.totalNodes} nodes, max depth ${stats.maxDepth}, ${formatBytesCompact(stats.estimatedBytes)}`;
+        const text = t('jsonStats.status.text', '{nodes}n · d{depth}', {
+          nodes: stats.totalNodes,
+          depth: stats.maxDepth,
+        });
+        const title = t(
+          'jsonStats.status.tooltip',
+          '{title}: {nodes} nodes, max depth {depth}, {size}',
+          {
+            title: t('jsonStats.status.title', 'Document Statistics'),
+            nodes: stats.totalNodes,
+            depth: stats.maxDepth,
+            size: formatBytesCompact(stats.estimatedBytes),
+          },
+        );
         if (!statusRegistered) {
           statusRegistered = true;
           statusDisposer = api.registerStatusItem({
@@ -826,10 +907,15 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         const rev = store?.rev ?? 0;
         const i18n = api.ctx.getService(I18nRegistryKey);
         const locale = i18n?.locale.peek() ?? '';
+        const wb = api.ctx.getService(WorkbenchServiceKey);
+        const hasOpenDoc =
+          wb === undefined || wb.fileName.peek().trim().length > 0;
         const localeChanged = locale !== lastLocale;
+        const openChanged = hasOpenDoc !== lastHasOpenDoc;
         if (
           !force &&
           !localeChanged &&
+          !openChanged &&
           computedOnce &&
           store === lastStore &&
           rev === lastRev
@@ -839,6 +925,7 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         computedOnce = true;
         lastStore = store;
         lastRev = rev;
+        lastHasOpenDoc = hasOpenDoc;
         lastLocale = locale;
         currentStats =
           store !== undefined ? computeDocumentStats(store.reader) : ZERO_STATS;
@@ -885,7 +972,15 @@ export function createJsonStatsExtension(): ExtensionDefinition {
           const renderFallback = (): void => {
             if (disposed) return;
             const stats = currentStats;
-            el.innerHTML = `<div class="tt-pane-root tt-json-stats">${stats.totalNodes} nodes · max depth ${stats.maxDepth} · ${formatBytesCompact(stats.estimatedBytes)}</div>`;
+            el.innerHTML = `<div class="tt-pane-root tt-json-stats">${t(
+              'jsonStats.fallback.summary',
+              '{nodes} nodes · max depth {depth} · {size}',
+              {
+                nodes: stats.totalNodes,
+                depth: stats.maxDepth,
+                size: formatBytesCompact(stats.estimatedBytes),
+              },
+            )}</div>`;
           };
           const dispose = (): void => {
             if (disposed) return;
@@ -949,7 +1044,7 @@ export function createJsonStatsExtension(): ExtensionDefinition {
 
       api.registerViewContainer({
         id: 'analytics',
-        title: t('jsonStats.container.title', 'JSON Analytics'),
+        title: () => t('jsonStats.container.title', 'JSON Analytics'),
         icon: 'bar-chart',
         location: 'sidebar',
         order: 30,
@@ -957,7 +1052,7 @@ export function createJsonStatsExtension(): ExtensionDefinition {
       api.registerView({
         id: 'json-stats.overview',
         containerId: 'analytics',
-        title: t('jsonStats.panel.title', 'Document Statistics'),
+        title: () => t('jsonStats.panel.title', 'Document Statistics'),
         icon: 'bar-chart',
         order: 10,
         collapsible: true,
@@ -1036,6 +1131,7 @@ export function createJsonStatsExtension(): ExtensionDefinition {
           workbench !== undefined ? workbench.store() : directStore;
         if (workbench !== undefined) {
           workbench.rev();
+          workbench.fileName();
         }
         nextStore?.revSignal();
         bindStore(nextStore);

@@ -6,10 +6,13 @@
 
   interface Props {
     notices: readonly ToastNotice[];
+    locale?: string;
     onDismiss?: (id: string) => void;
   }
 
-  let { notices, onDismiss }: Props = $props();
+  let { notices, locale, onDismiss }: Props = $props();
+
+  const isZh = $derived(locale !== undefined && locale.toLowerCase().startsWith('zh'));
 
   const HUE_ICON: Record<string, IconName> = {
     neutral: 'info',
@@ -43,7 +46,7 @@
 <div
   class="tt-toast-host"
   role="region"
-  aria-label="Notifications"
+  aria-label={isZh ? '通知' : 'Notifications'}
   aria-live="polite"
 >
   {#each notices as notice (notice.id)}
@@ -67,7 +70,7 @@
       <button
         type="button"
         class="tt-toast-dismiss"
-        aria-label="Dismiss notification"
+        aria-label={isZh ? '关闭通知' : 'Dismiss notification'}
         onclick={() => onDismiss?.(notice.id)}
       >
         {@html renderIconSvg('x', 12)}
@@ -102,7 +105,7 @@
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong, oklch(0.36 0.01 250));
     border-left: 2px solid var(--tt-toast-accent);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-elevated, oklch(0.22 0.008 250));
     color: var(--tt-fg, oklch(0.82 0.008 250));
     box-shadow: none;
@@ -168,7 +171,7 @@
     padding: 0 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong, oklch(0.36 0.01 250));
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-bright, oklch(0.94 0.006 250));
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -192,7 +195,7 @@
     height: 18px;
     padding: 0;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted, oklch(0.65 0.006 250));
     cursor: pointer;

@@ -68,7 +68,7 @@ const COLOR_POPOVER_CSS = `
   flex-direction: column;
   gap: 6px;
   border: 1px solid var(--tt-border-strong);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: var(--tt-bg-elevated);
   color: var(--tt-fg);
   box-shadow: none;
@@ -93,7 +93,7 @@ const COLOR_POPOVER_CSS = `
   height: 120px;
   box-sizing: border-box;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
 }
 .sv-cursor {
@@ -103,7 +103,7 @@ const COLOR_POPOVER_CSS = `
   box-sizing: border-box;
   border: 1px solid oklch(1 0 0);
   outline: 1px solid oklch(0 0 0);
-  border-radius: 1px;
+  border-radius: 0px;
   pointer-events: none;
   box-shadow: none;
 }
@@ -121,7 +121,7 @@ const COLOR_POPOVER_CSS = `
   flex: none;
   box-sizing: border-box;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   touch-action: none;
@@ -152,7 +152,7 @@ const COLOR_POPOVER_CSS = `
   height: 12px;
   box-sizing: border-box;
   border: 1px solid oklch(0 0 0);
-  border-radius: 1px;
+  border-radius: 0px;
   background: oklch(1 0 0);
   pointer-events: none;
   box-shadow: none;
@@ -172,14 +172,15 @@ const COLOR_POPOVER_CSS = `
   height: 20px;
   box-sizing: border-box;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: ${CHECKERBOARD};
   overflow: hidden;
   box-shadow: none;
 }
 .compare-half {
   display: block;
-  width: 18px;
+  flex: 1 1 0;
+  min-width: 0;
   height: 100%;
   box-sizing: border-box;
   margin: 0;
@@ -225,7 +226,7 @@ const COLOR_POPOVER_CSS = `
   color: var(--tt-fg-bright);
   background: var(--tt-bg-sunken);
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
 }
@@ -266,7 +267,7 @@ const COLOR_POPOVER_CSS = `
   margin: 0;
   padding: 0;
   border: 1px solid var(--tt-border);
-  border-radius: 2px;
+  border-radius: 0px;
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -296,7 +297,7 @@ const COLOR_POPOVER_CSS = `
   color: var(--tt-fg);
   background: var(--tt-bg-sunken);
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -623,11 +624,7 @@ export function openColorPickerPopover(
       setInlineStyle(container, 'width', '224px');
       setInlineStyle(container, 'padding', '8px');
       setInlineStyle(container, 'border', '1px solid var(--tt-border-strong)');
-      setInlineStyle(
-        container,
-        'borderRadius',
-        'var(--tt-radius, 2px)',
-      );
+      setInlineStyle(container, 'borderRadius', '0px');
       setInlineStyle(container, 'background', 'var(--tt-bg-elevated)');
       setInlineStyle(container, 'color', 'var(--tt-fg)');
       setInlineStyle(container, 'boxShadow', 'none');
@@ -668,7 +665,7 @@ export function openColorPickerPopover(
       setInlineStyle(svCursor, 'height', '8px');
       setInlineStyle(svCursor, 'border', '1px solid oklch(1 0 0)');
       setInlineStyle(svCursor, 'outline', '1px solid oklch(0 0 0)');
-      setInlineStyle(svCursor, 'borderRadius', '1px');
+      setInlineStyle(svCursor, 'borderRadius', '0px');
       setInlineStyle(svCursor, 'pointerEvents', 'none');
       setInlineStyle(svCursor, 'boxShadow', 'none');
 
@@ -778,14 +775,14 @@ export function openColorPickerPopover(
       beforeHalf.setAttribute('data-swatch', 'before');
       beforeHalf.setAttribute('aria-label', 'Before color — click to reset');
       beforeHalf.setAttribute('title', 'Before — click to reset');
-      setInlineStyle(beforeHalf, 'width', '18px');
+      setInlineStyle(beforeHalf, 'flex', '1 1 0');
       setInlineStyle(beforeHalf, 'height', '100%');
       setInlineStyle(beforeHalf, 'boxShadow', 'none');
       const draftHalf = doc.createElement('div');
       draftHalf.className = 'compare-half compare-draft';
       draftHalf.setAttribute('data-swatch', 'draft');
       draftHalf.setAttribute('aria-label', 'Draft color');
-      setInlineStyle(draftHalf, 'width', '18px');
+      setInlineStyle(draftHalf, 'flex', '1 1 0');
       setInlineStyle(draftHalf, 'height', '100%');
       setInlineStyle(draftHalf, 'pointerEvents', 'none');
       compare.appendChild(beforeHalf);
@@ -821,7 +818,7 @@ export function openColorPickerPopover(
         setInlineStyle(button, 'width', '16px');
         setInlineStyle(button, 'height', '16px');
         setInlineStyle(button, 'border', '1px solid var(--tt-border)');
-        setInlineStyle(button, 'borderRadius', '2px');
+        setInlineStyle(button, 'borderRadius', '0px');
         setInlineStyle(button, 'boxShadow', 'none');
         setInlineStyle(button, 'backgroundColor', swatchValue);
         listen<MouseEvent>(button, 'click', () => {
@@ -861,7 +858,7 @@ export function openColorPickerPopover(
         setInlineStyle(button, 'width', '16px');
         setInlineStyle(button, 'height', '16px');
         setInlineStyle(button, 'border', '1px solid var(--tt-border)');
-        setInlineStyle(button, 'borderRadius', '2px');
+        setInlineStyle(button, 'borderRadius', '0px');
         setInlineStyle(button, 'boxShadow', 'none');
         setInlineStyle(button, 'backgroundColor', swatchValue);
         listen<MouseEvent>(button, 'click', () => {

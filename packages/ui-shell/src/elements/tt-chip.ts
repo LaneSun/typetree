@@ -1,4 +1,4 @@
-import { ICON_PATHS } from '../tokens/icons.js';
+import { ICON_PATHS, computeIconStrokeWidth } from '../tokens/icons.js';
 
 const BaseHTMLElement: typeof HTMLElement =
   typeof HTMLElement !== 'undefined'
@@ -27,7 +27,7 @@ const CHIP_CSS = `
   line-height: 1;
   white-space: nowrap;
   border: 1px solid var(--_chip-stroke, var(--tt-border));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   color: var(--_chip-fg, var(--tt-fg));
   background: var(--_chip-bg, var(--tt-bg-elevated));
@@ -45,7 +45,7 @@ button {
   color: inherit;
   background: transparent;
   border: none;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -224,9 +224,9 @@ export class TtChipElement extends BaseHTMLElement {
         svg.setAttribute('viewBox', '0 0 24 24');
         svg.setAttribute('fill', 'none');
         svg.setAttribute('stroke', 'currentColor');
-        svg.setAttribute('stroke-width', '2');
-        svg.setAttribute('stroke-linecap', 'round');
-        svg.setAttribute('stroke-linejoin', 'round');
+        svg.setAttribute('stroke-width', String(computeIconStrokeWidth(10)));
+        svg.setAttribute('stroke-linecap', 'square');
+        svg.setAttribute('stroke-linejoin', 'miter');
         svg.setAttribute('aria-hidden', 'true');
 
         const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');

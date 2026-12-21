@@ -51,6 +51,9 @@ importers:
       '@typetree/plugin-csv':
         specifier: workspace:*
         version: link:../../packages/plugin-csv
+      '@typetree/plugin-dev-fixtures':
+        specifier: workspace:*
+        version: link:../../packages/plugin-dev-fixtures
       '@typetree/plugin-inspector-extras':
         specifier: workspace:*
         version: link:../../packages/plugin-inspector-extras
@@ -129,6 +132,18 @@ importers:
         version: 22.20.8
 
   packages/plugin-csv:
+    dependencies:
+      '@typetree/core':
+        specifier: workspace:*
+        version: link:../core
+      '@typetree/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@typetree/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
+
+  packages/plugin-dev-fixtures:
     dependencies:
       '@typetree/core':
         specifier: workspace:*

@@ -30,7 +30,7 @@ button.toggle {
   color: var(--tt-fg);
   background: var(--tt-bg-sunken);
   border: 1px solid var(--tt-border-strong);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -44,7 +44,7 @@ button.toggle:hover:not(:disabled) {
   width: 10px;
   height: 10px;
   box-sizing: border-box;
-  border-radius: 1px;
+  border-radius: 0px;
   border: 1px solid var(--tt-border-strong);
   background: var(--tt-bg-sunken);
   box-shadow: none;
@@ -355,7 +355,7 @@ const SEGMENTED_CSS = `
   height: 20px;
   background: var(--tt-bg-sunken);
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   overflow: hidden;
   user-select: none;

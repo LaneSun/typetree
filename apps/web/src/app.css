@@ -36,7 +36,7 @@ body,
   padding: 0;
   overflow: hidden;
   border: 1px solid var(--tt-border-strong);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0px;
   background: var(--tt-bg-elevated);
   color: var(--tt-fg);
   box-shadow: none;
@@ -82,7 +82,7 @@ body,
   margin: 0;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0px;
   background: transparent;
   color: var(--tt-fg-muted);
   box-shadow: none;
@@ -137,7 +137,7 @@ body,
   padding: 0 6px;
   box-sizing: border-box;
   border: 1px solid transparent;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0px;
   background: transparent;
   color: var(--tt-fg);
   font: inherit;
@@ -189,7 +189,7 @@ body,
   padding: 0 5px;
   box-sizing: border-box;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0px;
   background: var(--tt-bg);
   color: var(--tt-fg-muted);
   box-shadow: none;

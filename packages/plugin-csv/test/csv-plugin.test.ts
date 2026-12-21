@@ -21,20 +21,20 @@ import {
   FacetRegistryKey,
   I18nRegistryKey,
   MenuFacet,
+  StatusBarFacet,
   UiShellHostKey,
   WorkbenchServiceKey,
   ensureWorkbenchExtensionHost,
-  type CommandContext,
   type CommandDefinition,
   type ExtensionMenuItemDescriptor,
   type ExtensionNotifyOptions,
   type ExtensionStatusBarItem,
   type WorkbenchService,
 } from '@typetree/plugin-sdk';
+import * as csvPluginModule from '../src/index.js';
 import csvPluginDefault, {
   CSV_I18N_EN,
   CSV_I18N_ZH,
-  SAMPLE_CSV_DATA,
   createCsvPluginExtension,
   csvCodecPlugin,
   csvPluginExtension,
@@ -49,6 +49,22 @@ import csvPluginDefault, {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8');
+
+const TEST_CSV_DATA: string = [
+  'service,region,requests,p95_ms,error_rate,billable,zip_code,recorded_at,notes',
+  'gateway,us-east-1,18420,42.5,0.0012,true,02138,2026-12-01T00:00:00Z,"Primary edge ingress, healthy"',
+  'auth,us-west-2,9321,18.75,0.0004,true,07030,2026-12-01T00:01:00Z,"Token exchange ""fast path"" under 20ms"',
+  'billing,eu-west-1,4120,128.4,0.0041,true,00142,2026-12-01T00:02:00Z,"Invoice settlement, retries enabled"',
+  'search,us-east-1,27504,63.2,0.0020,false,01001,2026-12-01T00:03:00Z,"Full-text index ""hot"" shard, ranked"',
+  'ledger,eu-central-1,2870,211.9,0.0085,true,08030,2026-12-01T00:04:00Z,"Double-entry commits, fsync on"',
+  'notify,ap-southeast-1,15600,37.4,0.0018,true,04107,2026-12-01T00:05:00Z,"Push fanout, batching enabled"',
+  'analytics,us-west-2,1240,640.25,0.012,false,03031,2026-12-01T00:06:00Z,"Columnar rollups, cold tier"',
+  'ml-ranking,eu-west-1,7892,89.6,0.0034,true,02139,2026-12-01T00:07:00Z,"Embedding lookup, ""v2"" model, shaded"',
+  'support,ap-northeast-1,3390,55.1,0.0022,true,06103,2026-12-01T00:08:00Z,"Ticket routing, SLA guarded"',
+  'audit,us-east-1,890,310.0,0.0009,true,02001,2026-12-01T00:09:00Z,"Compliance trail, immutable"',
+  'export,eu-central-1,640,415.7,0.0064,false,00142,2026-12-01T00:10:00Z,"CSV batch export, compressed"',
+  'health-check,global,52000,12.5,0.0001,true,07030,2026-12-01T00:11:00Z,"Synthetic probes, ""global"" anycast"',
+].join('\n');
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -277,13 +293,6 @@ function resolveMenuLabel(
   return typeof item.label === 'function' ? item.label() : item.label;
 }
 
-function resolveMenuDetail(
-  item: ExtensionMenuItemDescriptor,
-): string | undefined {
-  if (item.detail === undefined) return undefined;
-  return typeof item.detail === 'function' ? item.detail() : item.detail;
-}
-
 function stubClipboard(): ReturnType<
   typeof vi.fn<(text: string) => Promise<void>>
 > {
@@ -320,6 +329,7 @@ function makeWorkbench(store: DocStore) {
     loadSpy,
     setViewMode,
     fileNameSignal,
+    activeCodecSignal,
     selectionSignal,
   };
 }
@@ -836,6 +846,9 @@ describe('csvCodecPlugin metadata and detect', () => {
     );
 
     expect(detect(encode('{"a":1}'))).toBe(0);
+    expect(detect(encode('// JSONC comment\n{"a": 1, "b": 2}'), 'services-workbench.jsonc')).toBe(0);
+    expect(detect(encode('/* block comment */\n{"a": 1, "b": 2}'))).toBe(0);
+    expect(detect(encode('a,b\n1,2'), 'config.jsonc')).toBe(0);
     expect(detect(encode('[1,2]'), 'data.csv')).toBe(0);
     expect(detect(encode('{not csv'), 'data.tsv')).toBe(0);
     expect(detect(new Uint8Array([0x61, 0x00, 0x62]), 'data.csv')).toBe(0);
@@ -854,9 +867,9 @@ describe('csvCodecPlugin metadata and detect', () => {
   });
 });
 
-describe('SAMPLE_CSV_DATA', () => {
+describe('TEST_CSV_DATA', () => {
   it('parses cleanly with 12 rows and 9 columns', () => {
-    const parsed = parseCsvRows(SAMPLE_CSV_DATA);
+    const parsed = parseCsvRows(TEST_CSV_DATA);
     expect(parsed.diagnostics).toEqual([]);
     expect(parsed.headers).toEqual([
       'service',
@@ -876,7 +889,7 @@ describe('SAMPLE_CSV_DATA', () => {
   });
 
   it('contains typed metrics and preserves leading-zero zip codes', () => {
-    const parsed = parseCsvRows(SAMPLE_CSV_DATA);
+    const parsed = parseCsvRows(TEST_CSV_DATA);
     for (const row of parsed.rows) {
       expect(inferCsvCellValue(row[2]!).subKind).toBe(ScalarSubKind.Number);
       expect(inferCsvCellValue(row[3]!).subKind).toBe(ScalarSubKind.Number);
@@ -892,9 +905,9 @@ describe('SAMPLE_CSV_DATA', () => {
     expect(parsed.rows[0]?.[6]).toBe('02138');
     expect(parsed.rows[1]?.[6]).toBe('07030');
     expect(parsed.rows[2]?.[6]).toBe('00142');
-    expect(SAMPLE_CSV_DATA).toContain('""fast path""');
+    expect(TEST_CSV_DATA).toContain('""fast path""');
 
-    const parsedBytes = encode(SAMPLE_CSV_DATA);
+    const parsedBytes = encode(TEST_CSV_DATA);
     const tape = csvCodecPlugin.parse(parsedBytes);
     expect(tape.diagnostics).toEqual([]);
     const reader = DocStore.fromTape(
@@ -907,7 +920,7 @@ describe('SAMPLE_CSV_DATA', () => {
     expect(rowIds).toHaveLength(12);
     const firstPairs = mappingPairs(reader, rowIds[0]!);
     expect(firstPairs.map((p) => p.key)).toEqual(
-      parseCsvRows(SAMPLE_CSV_DATA).headers,
+      parseCsvRows(TEST_CSV_DATA).headers,
     );
     expect(reader.subKind(firstPairs[0]!.valueId)).toBe(ScalarSubKind.String);
     expect(reader.rawText(firstPairs[0]!.valueId)).toBe('"gateway"');
@@ -921,15 +934,19 @@ describe('SAMPLE_CSV_DATA', () => {
     expect(serialized).toContain('02138');
     expect(serialized).toContain('00142');
     const roundTrip = parseCsvRows(serialized);
-    expect(roundTrip.headers).toEqual(parseCsvRows(SAMPLE_CSV_DATA).headers);
-    expect(roundTrip.rows).toEqual(parseCsvRows(SAMPLE_CSV_DATA).rows);
+    expect(roundTrip.headers).toEqual(parseCsvRows(TEST_CSV_DATA).headers);
+    expect(roundTrip.rows).toEqual(parseCsvRows(TEST_CSV_DATA).rows);
     expect(roundTrip.diagnostics).toEqual([]);
   });
 });
 
 describe('createCsvPluginExtension lifecycle', () => {
-  it('mounts codec, commands, status item, and i18n then disposes with zero leaks', () => {
-    const host = createHost();
+  it('mounts codec, commands, menu, reactive status item, and i18n then disposes with zero leaks', () => {
+    const store = storeFromCsv(TEST_CSV_DATA);
+    const { workbench, fileNameSignal, activeCodecSignal } = makeWorkbench(store);
+    fileNameSignal.set('metrics.csv');
+    activeCodecSignal.set(csvCodecPlugin.id);
+    const host = createHost({ workbench });
     const extension = createCsvPluginExtension();
     expect(extension.id).toBe('@typetree/plugin-csv');
     expect(extension.version).toBe('2.0.0-alpha.0');
@@ -947,31 +964,56 @@ describe('createCsvPluginExtension lifecycle', () => {
       'csv.exportCsv',
       'csv.exportTsv',
       'csv.importCsv',
-      'csv.loadSample',
     ]);
     const titles = new Map(
       commands.map((cmd) => [cmd.id, `${cmd.titleKey}|${cmd.category}`]),
     );
-    expect(titles.get('csv.loadSample')).toBe(
-      'csv.command.loadSample|CSV',
-    );
     expect(titles.get('csv.exportCsv')).toBe('csv.command.exportCsv|CSV');
     expect(titles.get('csv.exportTsv')).toBe('csv.command.exportTsv|CSV');
     expect(titles.get('csv.importCsv')).toBe('csv.command.importCsv|CSV');
+    expect(titles.has('csv.loadSample')).toBe(false);
 
-    for (const key of [
+    const requiredI18nKeys = [
+      'csv.category',
+      'csv.command.exportCsv',
+      'csv.command.exportTsv',
       'csv.command.importCsv',
       'csv.menu.importCsv',
       'csv.menu.exportCsv',
-      'csv.menu.tableExportCsv',
-      'csv.menu.tableExportDetail',
-    ]) {
+      'csv.delimiter.comma',
+      'csv.delimiter.tab',
+      'csv.delimiter.semicolon',
+      'csv.status.delimiterTitle',
+      'csv.label.table',
+      'csv.label.rows',
+      'csv.label.columns',
+      'csv.label.delimiter',
+      'csv.notify.loaded',
+      'csv.notify.exportedCsv',
+      'csv.notify.exportedTsv',
+      'csv.notify.delimiterChanged',
+      'csv.notify.pickerUnavailable',
+      'csv.notify.importFailed',
+    ];
+    for (const key of requiredI18nKeys) {
       expect(CSV_I18N_EN[key]).toBeDefined();
       expect(CSV_I18N_ZH[key]).toBeDefined();
     }
+    for (const key of [
+      'csv.command.loadSample',
+      'csv.status.ready',
+      'csv.status.title',
+      'csv.menu.tableExportCsv',
+      'csv.menu.tableExportDetail',
+    ]) {
+      expect(CSV_I18N_EN[key]).toBeUndefined();
+      expect(CSV_I18N_ZH[key]).toBeUndefined();
+    }
+    expect(Object.isFrozen(CSV_I18N_EN)).toBe(true);
+    expect(Object.isFrozen(CSV_I18N_ZH)).toBe(true);
 
-    expect(host.facets.query(MenuFacet, NodeKind.None)).toHaveLength(3);
-    expect(host.menuItems.size).toBe(3);
+    expect(host.facets.query(MenuFacet, NodeKind.None)).toHaveLength(2);
+    expect(host.menuItems.size).toBe(2);
     const workbenchHost = ensureWorkbenchExtensionHost(host.rootCtx);
     const fileMenus = workbenchHost.getMenuItemsForLocation('menubar/file');
     expect(fileMenus.map((item) => item.id)).toEqual([
@@ -991,22 +1033,7 @@ describe('createCsvPluginExtension lifecycle', () => {
       'Import CSV…',
       'Export as CSV…',
     ]);
-
-    const tableMenus = workbenchHost.getMenuItemsForLocation('table/toolbar');
-    expect(tableMenus.map((item) => item.id)).toEqual([
-      'csv.menu.table.exportCsv',
-    ]);
-    expect(tableMenus[0]).toMatchObject({
-      id: 'csv.menu.table.exportCsv',
-      location: 'table/toolbar',
-      group: '2_plugin_export',
-      order: 10,
-      icon: 'table',
-    });
-    expect(resolveMenuLabel(tableMenus[0]!)).toBe('CSV · Plugin (.csv)');
-    expect(resolveMenuDetail(tableMenus[0]!)).toBe(
-      'RFC 4180 · plugin',
-    );
+    expect(workbenchHost.getMenuItemsForLocation('table/toolbar')).toEqual([]);
 
     expect(host.statusItems.size).toBe(1);
     const statusItem = host.statusItems.get('csv.delimiter');
@@ -1016,8 +1043,8 @@ describe('createCsvPluginExtension lifecycle', () => {
       align: 'right',
       order: 35,
       icon: 'table',
-      text: 'CSV · Ready',
-      title: 'CSV: Load Sample Metrics Table',
+      text: 'CSV (,)',
+      title: 'CSV Delimiter: Comma — Click to cycle',
       hue: 'cyan',
     });
     expect(typeof statusItem?.onClick).toBe('function');
@@ -1025,12 +1052,11 @@ describe('createCsvPluginExtension lifecycle', () => {
     expect(mounted.capabilities).toEqual({
       codecs: 1,
       lenses: 0,
-      commands: 4,
+      commands: 3,
       panels: 0,
       statusItems: 1,
     });
 
-    expect(host.i18n.t('csv.command.loadSample')).toBe('Load Sample Metrics Table');
     expect(host.i18n.t('csv.command.exportCsv')).toBe(
       CSV_I18N_EN['csv.command.exportCsv'],
     );
@@ -1038,22 +1064,20 @@ describe('createCsvPluginExtension lifecycle', () => {
       CSV_I18N_EN['csv.command.importCsv'],
     );
     host.i18n.setLocale('zh-CN');
-    expect(host.i18n.t('csv.command.loadSample')).toBe(
-      CSV_I18N_ZH['csv.command.loadSample'],
-    );
     expect(host.i18n.t('csv.command.importCsv')).toBe(
       CSV_I18N_ZH['csv.command.importCsv'],
     );
-    expect(host.i18n.t('csv.status.ready')).toBe(CSV_I18N_ZH['csv.status.ready']);
+    expect(host.statusItems.get('csv.delimiter')?.title).toBe(
+      'CSV 分隔符：逗号 — 点击切换',
+    );
     expect(fileMenus.map(resolveMenuLabel)).toEqual([
       '导入 CSV…',
       '导出为 CSV…',
     ]);
-    expect(resolveMenuLabel(tableMenus[0]!)).toBe('CSV · 插件 (.csv)');
-    expect(resolveMenuDetail(tableMenus[0]!)).toBe(
-      'RFC 4180 · 插件',
-    );
     host.i18n.setLocale('en-US');
+    expect(host.statusItems.get('csv.delimiter')?.title).toBe(
+      'CSV Delimiter: Comma — Click to cycle',
+    );
 
     mounted.dispose();
     expect(host.facets.query(CodecFacet, NodeKind.None)).toEqual([]);
@@ -1071,18 +1095,19 @@ describe('createCsvPluginExtension lifecycle', () => {
       statusItems: 0,
     });
     host.i18n.setLocale('en-US');
-    expect(host.i18n.t('csv.command.loadSample')).toBe('csv.command.loadSample');
+    expect(host.i18n.t('csv.command.importCsv')).toBe('csv.command.importCsv');
     host.i18n.setLocale('zh-CN');
-    expect(host.i18n.t('csv.command.loadSample')).toBe('csv.command.loadSample');
+    expect(host.i18n.t('csv.command.importCsv')).toBe('csv.command.importCsv');
   });
 
   it('mounts without an i18n service and skips i18n registration cleanly', () => {
     const host = createHost({ provideI18n: false });
     const mounted = createCsvPluginExtension().mount(host.rootCtx);
     expect(host.facets.query(CodecFacet, NodeKind.None)).toHaveLength(1);
-    expect(host.facets.query(CommandFacet, NodeKind.None)).toHaveLength(4);
-    expect(host.facets.query(MenuFacet, NodeKind.None)).toHaveLength(3);
-    expect(host.menuItems.size).toBe(3);
+    expect(host.facets.query(CommandFacet, NodeKind.None)).toHaveLength(3);
+    expect(host.facets.query(MenuFacet, NodeKind.None)).toHaveLength(2);
+    expect(host.menuItems.size).toBe(2);
+    expect(host.statusItems.size).toBe(0);
     expect(
       resolveMenuLabel(
         getMenuItem(host.menuItems, 'csv.menu.file.import'),
@@ -1096,147 +1121,267 @@ describe('createCsvPluginExtension lifecycle', () => {
   });
 });
 
-describe('csv.loadSample command', () => {
-  it('loads through WorkbenchServiceKey and status bar click', () => {
-    const workbenchStore = new DocStore();
-    const { workbench, loadSpy, setViewMode } = makeWorkbench(workbenchStore);
+describe('commercial cleanup surface', () => {
+  it('does not export SAMPLE_CSV_DATA and registers only the commercial commands and menus', () => {
+    expect('SAMPLE_CSV_DATA' in csvPluginModule).toBe(false);
+    const store = storeFromCsv(TEST_CSV_DATA);
+    const host = createHost({ store });
+    const mounted = createCsvPluginExtension().mount(host.rootCtx);
+    expect(
+      host.facets
+        .query(CommandFacet, NodeKind.None)
+        .map((command) => command.id)
+        .sort(),
+    ).toEqual(['csv.exportCsv', 'csv.exportTsv', 'csv.importCsv']);
+    expect(
+      host.facets
+        .query(MenuFacet, NodeKind.None)
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual(['csv.menu.file.export', 'csv.menu.file.import']);
+    mounted.dispose();
+  });
+});
+
+describe('csv.delimiter status bar item', () => {
+  it('is hidden for non-CSV documents and cleanly reveals, cycles, syncs, localizes, and hides reactively', () => {
+    const store = storeFromCsv(TEST_CSV_DATA);
+    const { workbench, loadSpy, fileNameSignal, activeCodecSignal } =
+      makeWorkbench(store);
+    fileNameSignal.set('notes.json');
+    activeCodecSignal.set('typetree.json.codec');
     const host = createHost({ workbench });
     const mounted = createCsvPluginExtension().mount(host.rootCtx);
 
-    const command = getCommand(host.facets, 'csv.loadSample');
-    command.execute({ ctx: host.rootCtx });
+    expect(host.statusItems.has('csv.delimiter')).toBe(false);
+    expect(host.facets.query(StatusBarFacet, NodeKind.None)).toEqual([]);
 
-    expect(loadSpy).toHaveBeenCalledTimes(1);
-    const [bytes, fileName, codecId] = loadSpy.mock.calls[0]!;
-    expect(Array.from(bytes)).toEqual(Array.from(encode(SAMPLE_CSV_DATA)));
-    expect(fileName).toBe('api-metrics-sample.csv');
-    expect(codecId).toBe('typetree.csv.codec');
-    expect(setViewMode).toHaveBeenCalledWith('table');
+    activeCodecSignal.set(csvCodecPlugin.id);
+    fileNameSignal.set('metrics.csv');
+    expect(host.statusItems.get('csv.delimiter')).toMatchObject({
+      id: 'csv.delimiter',
+      align: 'right',
+      order: 35,
+      icon: 'table',
+      text: 'CSV (,)',
+      title: 'CSV Delimiter: Comma — Click to cycle',
+      hue: 'cyan',
+    });
+
+    const revBefore = store.rev;
+    const sourceBefore = store.reader.rawText(store.reader.rootId);
+    host.statusItems.get('csv.delimiter')?.onClick?.();
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(store.rev).toBe(revBefore);
+    expect(store.reader.rawText(store.reader.rootId)).toBe(sourceBefore);
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('TSV (\\t)');
+    expect(host.statusItems.get('csv.delimiter')?.title).toBe(
+      'CSV Delimiter: Tab — Click to cycle',
+    );
     expect(host.notifySpy).toHaveBeenCalledTimes(1);
-    const message = host.notifySpy.mock.calls[0]?.[0] ?? '';
-    expect(message).toContain('12');
-    expect(message).toContain('9');
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      'CSV delimiter changed to Tab',
+    );
 
     host.statusItems.get('csv.delimiter')?.onClick?.();
-    expect(loadSpy).toHaveBeenCalledTimes(2);
-    expect(host.notifySpy).toHaveBeenCalledTimes(2);
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('CSV (;)');
+    expect(host.statusItems.get('csv.delimiter')?.title).toBe(
+      'CSV Delimiter: Semicolon — Click to cycle',
+    );
+    expect(host.notifySpy.mock.calls[1]?.[0]).toBe(
+      'CSV delimiter changed to Semicolon',
+    );
+
+    host.statusItems.get('csv.delimiter')?.onClick?.();
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('CSV (,)');
+    expect(host.notifySpy.mock.calls[2]?.[0]).toBe(
+      'CSV delimiter changed to Comma',
+    );
+
+    host.i18n.setLocale('zh-CN');
+    expect(host.statusItems.get('csv.delimiter')?.title).toBe(
+      'CSV 分隔符：逗号 — 点击切换',
+    );
+    host.statusItems.get('csv.delimiter')?.onClick?.();
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('TSV (\\t)');
+    expect(host.statusItems.get('csv.delimiter')?.title).toBe(
+      'CSV 分隔符：制表符 — 点击切换',
+    );
+    expect(host.notifySpy.mock.calls[3]?.[0]).toBe(
+      'CSV 分隔符已切换为 制表符',
+    );
+    host.i18n.setLocale('en-US');
+
+    host.statusItems.get('csv.delimiter')?.onClick?.();
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('CSV (;)');
+    fileNameSignal.set('data.tsv');
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('TSV (\\t)');
+    expect(host.statusItems.get('csv.delimiter')?.title).toBe(
+      'CSV Delimiter: Tab — Click to cycle',
+    );
+
+    fileNameSignal.set('metrics.csv');
+    getCommand(host.facets, 'csv.importCsv').execute({
+      ctx: host.rootCtx,
+      args: { text: 'a;b\n1;2', fileName: 'metrics.csv' },
+    });
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('CSV (;)');
+    expect(host.statusItems.get('csv.delimiter')?.title).toBe(
+      'CSV Delimiter: Semicolon — Click to cycle',
+    );
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(store.rev).toBe(revBefore);
+
+    activeCodecSignal.set('typetree.json.codec');
+    fileNameSignal.set('data.json');
+    expect(host.statusItems.has('csv.delimiter')).toBe(false);
+    expect(host.facets.query(StatusBarFacet, NodeKind.None)).toEqual([]);
+    expect(mounted.capabilities.statusItems).toBe(0);
 
     mounted.dispose();
+    expect(host.statusItems.size).toBe(0);
   });
+});
 
-  it('loads into a standalone Sequence DocStore with atomic undo/redo', () => {
+describe('csv.importCsv safety and localization', () => {
+  it('never loads sample data on headless import, picker cancel, picker failure, or file read failure', async () => {
     const store = storeFromValue([1, 2]);
     const rootId = store.reader.rootId;
-    expect(store.reader.kind(rootId)).toBe(NodeKind.Sequence);
-    expect(store.reader.childCount(rootId)).toBe(2);
-
-    const host = createHost();
+    const host = createHost({ store });
     const mounted = createCsvPluginExtension().mount(host.rootCtx);
-    const command = getCommand(host.facets, 'csv.loadSample');
-    const cmdCtx: CommandContext = { ctx: host.rootCtx, store };
-    command.execute(cmdCtx);
+    const importCommand = getCommand(host.facets, 'csv.importCsv');
 
-    expect(store.rev).toBe(1);
-    expect(store.reader.childCount(rootId)).toBe(12);
-    const rowIds = Array.from(store.reader.childrenOf(rootId));
-    expect(rowIds).toHaveLength(12);
-    for (const rowId of rowIds) {
-      expect(store.reader.kind(rowId)).toBe(NodeKind.Mapping);
-      expect(store.reader.childCount(rowId)).toBe(18);
-    }
-    const expectedHeaders = parseCsvRows(SAMPLE_CSV_DATA).headers;
-    const firstPairs = mappingPairs(store.reader, rowIds[0]!);
-    expect(firstPairs.map((p) => p.key)).toEqual(expectedHeaders);
-    expect(store.reader.subKind(firstPairs[0]!.valueId)).toBe(
-      ScalarSubKind.String,
-    );
-    expect(store.reader.rawText(firstPairs[0]!.valueId)).toBe('"gateway"');
-    expect(store.reader.subKind(firstPairs[2]!.valueId)).toBe(
-      ScalarSubKind.Number,
-    );
-    expect(store.reader.rawText(firstPairs[2]!.valueId)).toBe('18420');
-    expect(store.reader.subKind(firstPairs[5]!.valueId)).toBe(
-      ScalarSubKind.BoolTrue,
-    );
-    expect(store.reader.subKind(firstPairs[6]!.valueId)).toBe(
-      ScalarSubKind.String,
-    );
-    expect(store.reader.rawText(firstPairs[6]!.valueId)).toBe('"02138"');
-
-    expect(host.notifySpy).toHaveBeenCalledTimes(1);
-    const message = host.notifySpy.mock.calls[0]?.[0] ?? '';
-    expect(message).toContain('12');
-    expect(message).toContain('9');
-
-    expect(store.history.undo()).toBe(true);
-    expect(store.rev).toBe(2);
-    expect(store.reader.kind(rootId)).toBe(NodeKind.Sequence);
+    await importCommand.execute({ ctx: host.rootCtx });
+    expect(store.rev).toBe(0);
     expect(store.reader.childCount(rootId)).toBe(2);
-    const restored = Array.from(store.reader.childrenOf(rootId));
-    expect(restored.map((id) => store.reader.kind(id))).toEqual([
-      NodeKind.Scalar,
-      NodeKind.Scalar,
-    ]);
-    expect(restored.map((id) => store.reader.rawText(id))).toEqual(['1', '2']);
+    expect(host.notifySpy).toHaveBeenCalledTimes(1);
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      CSV_I18N_EN['csv.notify.pickerUnavailable'],
+    );
+    expect(host.notifySpy.mock.calls[0]?.[1]).toEqual({ hue: 'amber' });
 
-    expect(store.history.redo()).toBe(true);
-    expect(store.rev).toBe(3);
-    expect(store.reader.childCount(rootId)).toBe(12);
-    expect(
-      store.reader.kind(Array.from(store.reader.childrenOf(rootId))[0]!),
-    ).toBe(NodeKind.Mapping);
+    host.notifySpy.mockClear();
+    host.i18n.setLocale('zh-CN');
+    await importCommand.execute({ ctx: host.rootCtx });
+    expect(store.rev).toBe(0);
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      CSV_I18N_ZH['csv.notify.pickerUnavailable'],
+    );
+    expect(host.notifySpy.mock.calls[0]?.[1]).toEqual({ hue: 'amber' });
+    host.i18n.setLocale('en-US');
+    host.notifySpy.mockClear();
+
+    const abort = Object.assign(new Error('cancelled'), {
+      name: 'AbortError',
+    });
+    vi.stubGlobal('window', {
+      showOpenFilePicker: vi.fn(async () => {
+        throw abort;
+      }),
+    });
+    await expect(
+      importCommand.execute({ ctx: host.rootCtx }),
+    ).resolves.toBeUndefined();
+    expect(store.rev).toBe(0);
+    expect(host.notifySpy).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+
+    vi.stubGlobal('window', {
+      showOpenFilePicker: vi.fn(async () => {
+        throw new Error('picker broken');
+      }),
+    });
+    await importCommand.execute({ ctx: host.rootCtx });
+    expect(store.rev).toBe(0);
+    expect(host.notifySpy).toHaveBeenCalledTimes(1);
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      CSV_I18N_EN['csv.notify.importFailed'],
+    );
+    expect(host.notifySpy.mock.calls[0]?.[1]).toEqual({ hue: 'red' });
+    host.notifySpy.mockClear();
+    vi.unstubAllGlobals();
+
+    const failingInput = createFakeFileInput({
+      action: 'change',
+      readError: new Error('read failed'),
+    });
+    vi.stubGlobal('document', failingInput.documentStub);
+    await importCommand.execute({ ctx: host.rootCtx });
+    expect(store.rev).toBe(0);
+    expect(store.reader.childCount(rootId)).toBe(2);
+    expect(failingInput.removed).toHaveLength(1);
+    expect(failingInput.getInput()?.onchange).toBeNull();
+    expect(host.notifySpy).toHaveBeenCalledTimes(1);
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      CSV_I18N_EN['csv.notify.importFailed'],
+    );
+    expect(host.notifySpy.mock.calls[0]?.[1]).toEqual({ hue: 'red' });
+
+    host.notifySpy.mockClear();
+    host.i18n.setLocale('zh-CN');
+    const failingInputZh = createFakeFileInput({
+      action: 'change',
+      readError: new Error('read failed'),
+    });
+    vi.stubGlobal('document', failingInputZh.documentStub);
+    await importCommand.execute({ ctx: host.rootCtx });
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      CSV_I18N_ZH['csv.notify.importFailed'],
+    );
+    host.i18n.setLocale('en-US');
 
     mounted.dispose();
   });
 
-  it('loads into a standalone Mapping DocStore via DocStoreKey with undo/redo', () => {
-    const store = storeFromValue({ existing: 1 });
-    const rootId = store.reader.rootId;
-    expect(store.reader.kind(rootId)).toBe(NodeKind.Mapping);
-    expect(store.reader.childCount(rootId)).toBe(2);
-
+  it('localizes load and export notifications reactively in en-US and zh-CN', () => {
+    const store = storeFromCsv('a,b\n1,2');
     const host = createHost({ store });
+    const writeText = stubClipboard();
     const mounted = createCsvPluginExtension().mount(host.rootCtx);
-    const command = getCommand(host.facets, 'csv.loadSample');
-    command.execute({ ctx: host.rootCtx });
 
-    expect(store.rev).toBe(1);
-    expect(store.reader.kind(rootId)).toBe(NodeKind.Mapping);
-    expect(store.reader.childCount(rootId)).toBe(2);
-    const pairs = mappingPairs(store.reader, rootId);
-    expect(pairs).toHaveLength(1);
-    expect(pairs[0]?.key).toBe('rows');
-    const sequenceId = pairs[0]!.valueId;
-    expect(store.reader.kind(sequenceId)).toBe(NodeKind.Sequence);
-    expect(store.reader.childCount(sequenceId)).toBe(12);
-    const firstRowId = Array.from(store.reader.childrenOf(sequenceId))[0]!;
-    expect(store.reader.kind(firstRowId)).toBe(NodeKind.Mapping);
-    const firstRowPairs = mappingPairs(store.reader, firstRowId);
-    expect(firstRowPairs.map((p) => p.key)).toEqual(
-      parseCsvRows(SAMPLE_CSV_DATA).headers,
+    getCommand(host.facets, 'csv.importCsv').execute({
+      ctx: host.rootCtx,
+      args: { text: 'x,y\n3,4', fileName: 'two.csv' },
+    });
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      'Loaded 1 rows × 2 columns from CSV',
     );
-    expect(store.reader.rawText(firstRowPairs[6]!.valueId)).toBe('"02138"');
+    host.notifySpy.mockClear();
 
-    expect(host.notifySpy).toHaveBeenCalledTimes(1);
-    const message = host.notifySpy.mock.calls[0]?.[0] ?? '';
-    expect(message).toContain('12');
-    expect(message).toContain('9');
-
-    expect(store.history.undo()).toBe(true);
-    expect(store.reader.kind(rootId)).toBe(NodeKind.Mapping);
-    expect(store.reader.childCount(rootId)).toBe(2);
-    const restoredPairs = mappingPairs(store.reader, rootId);
-    expect(restoredPairs).toHaveLength(1);
-    expect(restoredPairs[0]?.key).toBe('existing');
-    expect(store.reader.rawText(restoredPairs[0]!.valueId)).toBe('1');
-
-    expect(store.history.redo()).toBe(true);
-    const redonePairs = mappingPairs(store.reader, rootId);
-    expect(redonePairs[0]?.key).toBe('rows');
-    expect(store.reader.kind(redonePairs[0]!.valueId)).toBe(
-      NodeKind.Sequence,
+    const csvText = serializeCsv(store.reader, { delimiter: ',' });
+    const csvBytes = encode(csvText).byteLength;
+    const csvRows = parseCsvRows(csvText, ',').rows.length;
+    getCommand(host.facets, 'csv.exportCsv').execute({ ctx: host.rootCtx });
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      `Exported ${csvRows} rows (${csvBytes} bytes) as CSV`,
     );
-    expect(store.reader.childCount(redonePairs[0]!.valueId)).toBe(12);
+    host.notifySpy.mockClear();
+
+    const tsvText = serializeCsv(store.reader, { delimiter: '\t' });
+    const tsvBytes = encode(tsvText).byteLength;
+    const tsvRows = parseCsvRows(tsvText, '\t').rows.length;
+    host.i18n.setLocale('zh-CN');
+    getCommand(host.facets, 'csv.exportTsv').execute({ ctx: host.rootCtx });
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      `已导出 ${tsvRows} 行（${tsvBytes} 字节）为 TSV`,
+    );
+    host.notifySpy.mockClear();
+
+    getCommand(host.facets, 'csv.importCsv').execute({
+      ctx: host.rootCtx,
+      args: { text: 'x,y\n3,4', fileName: 'two.csv' },
+    });
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      '已从 CSV 加载 1 行 × 2 列',
+    );
+    expect(writeText).toHaveBeenCalledTimes(2);
+
+    host.i18n.setLocale('en-US');
+    host.notifySpy.mockClear();
+    getCommand(host.facets, 'csv.exportCsv').execute({ ctx: host.rootCtx });
+    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
+      `Exported ${csvRows} rows (${csvBytes} bytes) as CSV`,
+    );
 
     mounted.dispose();
   });
@@ -1244,7 +1389,7 @@ describe('csv.loadSample command', () => {
 
 describe('csv.exportCsv and csv.exportTsv commands', () => {
   it('copies CSV/TSV to clipboard and notifies exact row and UTF-8 byte counts', () => {
-    const store = storeFromCsv(SAMPLE_CSV_DATA);
+    const store = storeFromCsv(TEST_CSV_DATA);
     const host = createHost({ store });
     const writeText = vi
       .fn<(text: string) => Promise<void>>()
@@ -1318,7 +1463,7 @@ describe('csv.exportCsv and csv.exportTsv commands', () => {
   });
 
   it('ignores clipboard rejection and missing clipboard safely', async () => {
-    const store = storeFromCsv(SAMPLE_CSV_DATA);
+    const store = storeFromCsv(TEST_CSV_DATA);
     const host = createHost({ store });
     const rejectingWrite = vi
       .fn<(text: string) => Promise<void>>()
@@ -1363,6 +1508,7 @@ function createFakeFileInput(options: {
   readonly action: 'change' | 'cancel';
   readonly bytes?: Uint8Array;
   readonly fileName?: string;
+  readonly readError?: Error;
 }) {
   const listeners = new Map<string, Set<() => void>>();
   const appended: unknown[] = [];
@@ -1370,7 +1516,10 @@ function createFakeFileInput(options: {
   const bytes = options.bytes ?? new Uint8Array(0);
   const file: FakeInputFile = {
     name: options.fileName ?? 'input.csv',
-    arrayBuffer: () => Promise.resolve(bytes.buffer as ArrayBuffer),
+    arrayBuffer: () =>
+      options.readError !== undefined
+        ? Promise.reject(options.readError)
+        : Promise.resolve(bytes.buffer as ArrayBuffer),
   };
   const body = {
     appendChild(node: unknown): void {
@@ -1431,36 +1580,6 @@ function createFakeFileInput(options: {
     appended,
     removed,
     getInput: () => created,
-  };
-}
-
-function makeNestedTableDoc() {
-  const store = storeFromValue({
-    meta: { title: 'report', version: 2 },
-    metrics: [
-      { service: 'api', requests: 10 },
-      { service: 'web', requests: 20 },
-    ],
-    notes: 'keep out',
-  });
-  const reader = store.reader;
-  const rootPairs = mappingPairs(reader, reader.rootId);
-  const metricsPair = rootPairs.find((pair) => pair.key === 'metrics');
-  if (metricsPair === undefined) throw new Error('Missing metrics table');
-  const tableId = metricsPair.valueId;
-  const rowIds = Array.from(reader.childrenOf(tableId));
-  const firstRowId = rowIds[0];
-  if (firstRowId === undefined) throw new Error('Missing table row');
-  const rowPairs = mappingPairs(reader, firstRowId);
-  const requestsPair = rowPairs.find((pair) => pair.key === 'requests');
-  if (requestsPair === undefined) throw new Error('Missing cell');
-  return {
-    store,
-    reader,
-    tableId,
-    rowIds,
-    firstRowId,
-    cellNodeId: requestsPair.valueId,
   };
 }
 
@@ -1649,7 +1768,7 @@ describe('csv.importCsv command and file import menu', () => {
     mounted.dispose();
   });
 
-  it('cleans up hidden input on cancel without importing and falls back to sample headlessly', async () => {
+  it('cleans up hidden input on cancel without importing and never falls back to sample data headlessly', async () => {
     const store = storeFromValue([1, 2]);
     const host = createHost({ store });
     const mounted = createCsvPluginExtension().mount(host.rootCtx);
@@ -1674,23 +1793,20 @@ describe('csv.importCsv command and file import menu', () => {
     );
     vi.unstubAllGlobals();
     await getMenuItem(headlessHost.menuItems, 'csv.menu.file.import').run?.();
-    expect(loadSpy).toHaveBeenCalledTimes(1);
-    const [sampleBytes, sampleName, sampleCodec] = loadSpy.mock.calls[0]!;
-    expect(decode(sampleBytes)).toBe(SAMPLE_CSV_DATA);
-    expect(sampleName).toBe('api-metrics-sample.csv');
-    expect(sampleCodec).toBe('typetree.csv.codec');
-    expect(setViewMode).toHaveBeenCalledWith('table');
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(setViewMode).not.toHaveBeenCalled();
     expect(headlessHost.notifySpy).toHaveBeenCalledTimes(1);
-    const sampleMessage = headlessHost.notifySpy.mock.calls[0]?.[0] ?? '';
-    expect(sampleMessage).toContain('12');
-    expect(sampleMessage).toContain('9');
+    expect(headlessHost.notifySpy.mock.calls[0]?.[0]).toBe(
+      CSV_I18N_EN['csv.notify.pickerUnavailable'],
+    );
+    expect(headlessHost.notifySpy.mock.calls[0]?.[1]).toEqual({ hue: 'amber' });
     headlessMounted.dispose();
   });
 });
 
-describe('csv file export and table toolbar menu', () => {
+describe('csv file export', () => {
   it('menubar/file export copies CSV, notifies, and downloads with workbench file stem', () => {
-    const store = storeFromCsv(SAMPLE_CSV_DATA);
+    const store = storeFromCsv(TEST_CSV_DATA);
     const { workbench, fileNameSignal } = makeWorkbench(store);
     fileNameSignal.set('reports/metrics.json');
     const host = createHost({ workbench });
@@ -1764,168 +1880,5 @@ describe('csv file export and table toolbar menu', () => {
     expect(removed).toHaveLength(1);
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-download');
     mounted.dispose();
-  });
-
-  it('table/toolbar exports only the nested table subtree for explicit menuCtx targets', () => {
-    const { store, reader, tableId } = makeNestedTableDoc();
-    const host = createHost({ store });
-    const writeText = stubClipboard();
-    const mounted = createCsvPluginExtension().mount(host.rootCtx);
-    const menu = getMenuItem(host.menuItems, 'csv.menu.table.exportCsv');
-    const expected = serializeNodeToCsv(reader, tableId, { delimiter: ',' });
-    expect(expected).toBe('service,requests\napi,10\nweb,20');
-
-    menu.run?.({ tableId });
-    expect(writeText).toHaveBeenCalledTimes(1);
-    expect(writeText.mock.calls[0]?.[0]).toBe(expected);
-    expect(writeText.mock.calls[0]?.[0]).not.toContain('meta');
-    expect(writeText.mock.calls[0]?.[0]).not.toContain('keep out');
-    expect(host.notifySpy.mock.calls[0]?.[0]).toBe(
-      `Exported 2 rows (${encode(expected).byteLength} bytes) as CSV`,
-    );
-
-    for (const target of [
-      { containerId: tableId },
-      { nodeId: tableId },
-      tableId,
-      { tableId, containerId: 0 },
-    ]) {
-      writeText.mockClear();
-      host.notifySpy.mockClear();
-      menu.run?.(target);
-      expect(writeText.mock.calls[0]?.[0]).toBe(expected);
-    }
-    mounted.dispose();
-  });
-
-  it('table/toolbar exports the enclosing table for cells and nodes selections', () => {
-    const cellsDoc = makeNestedTableDoc();
-    cellsDoc.store.setSelection({
-      type: 'cells',
-      containerId: cellsDoc.tableId,
-      anchor: { rowId: cellsDoc.firstRowId, colKey: 'service' },
-      focus: { rowId: cellsDoc.firstRowId, colKey: 'service' },
-    });
-    const cellsHost = createHost({ store: cellsDoc.store });
-    const cellsWrite = stubClipboard();
-    const cellsMounted = createCsvPluginExtension().mount(cellsHost.rootCtx);
-    const cellsMenu = getMenuItem(
-      cellsHost.menuItems,
-      'csv.menu.table.exportCsv',
-    );
-    cellsMenu.run?.();
-    expect(cellsWrite.mock.calls[0]?.[0]).toBe(
-      serializeNodeToCsv(cellsDoc.reader, cellsDoc.tableId),
-    );
-    cellsMounted.dispose();
-
-    vi.unstubAllGlobals();
-    const nodesDoc = makeNestedTableDoc();
-    nodesDoc.store.setSelection({
-      type: 'nodes',
-      anchorId: nodesDoc.cellNodeId,
-      focusId: nodesDoc.cellNodeId,
-      nodeIds: [nodesDoc.cellNodeId],
-    });
-    const nodesHost = createHost({ store: nodesDoc.store });
-    const nodesWrite = stubClipboard();
-    const nodesMounted = createCsvPluginExtension().mount(nodesHost.rootCtx);
-    const nodesMenu = getMenuItem(
-      nodesHost.menuItems,
-      'csv.menu.table.exportCsv',
-    );
-    nodesMenu.run?.();
-    expect(nodesWrite.mock.calls[0]?.[0]).toBe(
-      serializeNodeToCsv(nodesDoc.reader, nodesDoc.tableId),
-    );
-    nodesMounted.dispose();
-
-    vi.unstubAllGlobals();
-    const textDoc = makeNestedTableDoc();
-    textDoc.store.setSelection({
-      type: 'text',
-      nodeId: textDoc.cellNodeId,
-      anchorOffset: 0,
-      focusOffset: 0,
-    });
-    const textHost = createHost({ store: textDoc.store });
-    const textWrite = stubClipboard();
-    const textMounted = createCsvPluginExtension().mount(textHost.rootCtx);
-    getMenuItem(textHost.menuItems, 'csv.menu.table.exportCsv').run?.();
-    expect(textWrite.mock.calls[0]?.[0]).toBe(
-      serializeNodeToCsv(textDoc.reader, textDoc.tableId),
-    );
-    textMounted.dispose();
-
-    vi.unstubAllGlobals();
-    const slotDoc = makeNestedTableDoc();
-    slotDoc.store.setSelection({
-      type: 'slot',
-      parentId: slotDoc.tableId,
-      index: 0,
-    });
-    const slotHost = createHost({ store: slotDoc.store });
-    const slotWrite = stubClipboard();
-    const slotMounted = createCsvPluginExtension().mount(slotHost.rootCtx);
-    getMenuItem(slotHost.menuItems, 'csv.menu.table.exportCsv').run?.();
-    expect(slotWrite.mock.calls[0]?.[0]).toBe(
-      serializeNodeToCsv(slotDoc.reader, slotDoc.tableId),
-    );
-    slotMounted.dispose();
-  });
-
-  it('table/toolbar resolves mapping-of-mappings selections and falls back to root', () => {
-    const mappingDoc = storeFromValue({
-      users: {
-        alice: { age: 30 },
-        bob: { age: 40 },
-      },
-    });
-    const reader = mappingDoc.reader;
-    const usersPair = mappingPairs(reader, reader.rootId).find(
-      (pair) => pair.key === 'users',
-    );
-    if (usersPair === undefined) throw new Error('Missing users mapping');
-    const alicePair = mappingPairs(reader, usersPair.valueId).find(
-      (pair) => pair.key === 'alice',
-    );
-    if (alicePair === undefined) throw new Error('Missing alice mapping');
-    const agePair = mappingPairs(reader, alicePair.valueId).find(
-      (pair) => pair.key === 'age',
-    );
-    if (agePair === undefined) throw new Error('Missing age scalar');
-    mappingDoc.setSelection({
-      type: 'nodes',
-      anchorId: agePair.valueId,
-      focusId: agePair.valueId,
-      nodeIds: [agePair.valueId],
-    });
-    const mappingHost = createHost({ store: mappingDoc });
-    const mappingWrite = stubClipboard();
-    const mappingMounted = createCsvPluginExtension().mount(
-      mappingHost.rootCtx,
-    );
-    getMenuItem(mappingHost.menuItems, 'csv.menu.table.exportCsv').run?.();
-    expect(mappingWrite.mock.calls[0]?.[0]).toBe(
-      serializeNodeToCsv(mappingDoc.reader, usersPair.valueId),
-    );
-    expect(mappingWrite.mock.calls[0]?.[0]).toBe(
-      '__key,age\nalice,30\nbob,40',
-    );
-    mappingMounted.dispose();
-
-    vi.unstubAllGlobals();
-    const rootStore = storeFromValue({ alpha: 1, beta: 'two' });
-    const rootHost = createHost({ store: rootStore });
-    const rootWrite = stubClipboard();
-    const rootMounted = createCsvPluginExtension().mount(rootHost.rootCtx);
-    getMenuItem(rootHost.menuItems, 'csv.menu.table.exportCsv').run?.();
-    const expected = serializeCsv(rootStore.reader, { delimiter: ',' });
-    expect(expected).toBe('alpha,beta\n1,two');
-    expect(rootWrite.mock.calls[0]?.[0]).toBe(expected);
-    expect(rootHost.notifySpy.mock.calls[0]?.[0]).toBe(
-      `Exported 1 rows (${encode(expected).byteLength} bytes) as CSV`,
-    );
-    rootMounted.dispose();
   });
 });

@@ -2,7 +2,13 @@ import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effect } from '@typetree/core';
 import { createThemeService } from '../src/tokens/theme-service.js';
-import { ICON_PATHS, isIconName, renderIconSvg } from '../src/tokens/icons.js';
+import {
+  ICON_PATHS,
+  ICON_RECTS,
+  computeIconStrokeWidth,
+  isIconName,
+  renderIconSvg,
+} from '../src/tokens/icons.js';
 import {
   ELEMENT_TAG_MAP,
   TtBadgeElement,
@@ -172,7 +178,7 @@ const EXPECTED_DARK_PALETTE = {
   cursorAccent: 'oklch(0.66 0.18 240)',
   searchHighlight: 'oklch(0.68 0.14 82 / 0.28)',
   searchActive: 'oklch(0.72 0.17 82 / 0.52)',
-  radius: 2,
+  radius: 0,
   fontMono: "'JetBrains Mono', ui-monospace, monospace",
   fontSans: 'system-ui, -apple-system, sans-serif',
   fontSizePx: 12,
@@ -180,20 +186,20 @@ const EXPECTED_DARK_PALETTE = {
 } as const;
 
 const EXPECTED_LIGHT_PALETTE = {
-  bg: 'oklch(0.97 0 0)',
-  bgSunken: 'oklch(1 0 0)',
-  bgElevated: 'oklch(0.94 0 0)',
-  border: 'oklch(0.91 0 0)',
-  borderStrong: 'oklch(0.82 0 0)',
+  bg: 'oklch(0.99 0 0)',
+  bgSunken: 'oklch(0.935 0 0)',
+  bgElevated: 'oklch(0.96 0 0)',
+  border: 'oklch(0.80 0 0)',
+  borderStrong: 'oklch(0.62 0 0)',
   fg: 'oklch(0.32 0 0)',
   fgBright: 'oklch(0.15 0 0)',
   fgMuted: 'oklch(0.56 0 0)',
-  selection: 'oklch(0.61 0.14 240)',
-  selectionFill: 'oklch(0.61 0.14 240 / 0.22)',
-  cursorAccent: 'oklch(0.53 0.18 240)',
-  searchHighlight: 'oklch(0.51 0.14 82 / 0.28)',
-  searchActive: 'oklch(0.47 0.17 82 / 0.52)',
-  radius: 2,
+  selection: 'oklch(0.48 0.17 250)',
+  selectionFill: 'oklch(0.48 0.17 250 / 0.18)',
+  cursorAccent: 'oklch(0.46 0.19 250)',
+  searchHighlight: 'oklch(0.53 0.14 82 / 0.28)',
+  searchActive: 'oklch(0.49 0.17 82 / 0.52)',
+  radius: 0,
   fontMono: "'JetBrains Mono', ui-monospace, monospace",
   fontSans: 'system-ui, -apple-system, sans-serif',
   fontSizePx: 12,
@@ -303,7 +309,7 @@ describe('createThemeService', () => {
         mode: 'light',
         resolved: 'light',
         dataTheme: 'light',
-        bg: 'oklch(0.97 0 0)',
+        bg: 'oklch(0.99 0 0)',
       });
 
       service.setMode('dark');
@@ -326,7 +332,7 @@ describe('createThemeService', () => {
         mode: 'light',
         resolved: 'light',
         dataTheme: 'light',
-        bg: 'oklch(0.97 0 0)',
+        bg: 'oklch(0.99 0 0)',
       });
 
       service.toggleMode();
@@ -366,7 +372,7 @@ describe('createThemeService', () => {
       expect(service.resolvedMode()).toBe('light');
       expect(target.getAttribute('data-theme')).toBe('light');
       expect(service.palette()).toMatchObject(EXPECTED_LIGHT_PALETTE);
-      expect(observed).toEqual(['light:light:oklch(0.97 0 0)']);
+      expect(observed).toEqual(['light:light:oklch(0.99 0 0)']);
 
       matchMediaState.dispatch(true);
       expect(service.mode()).toBe('system');
@@ -379,7 +385,7 @@ describe('createThemeService', () => {
       expect(service.resolvedMode()).toBe('light');
       expect(target.getAttribute('data-theme')).toBe('light');
       expect(service.palette()).toMatchObject(EXPECTED_LIGHT_PALETTE);
-      expect(observed.at(-1)).toBe('light:light:oklch(0.97 0 0)');
+      expect(observed.at(-1)).toBe('light:light:oklch(0.99 0 0)');
 
       matchMediaState.dispatch(true);
       expect(service.resolvedMode()).toBe('dark');
@@ -710,6 +716,10 @@ const REQUIRED_ICON_NAMES = [
   'layers',
   'list',
   'keyboard',
+  'command',
+  'outline',
+  'list-tree',
+  'clipboard-paste',
 ] as const;
 
 function assertValidSvgPath(path: string): void {
@@ -721,8 +731,8 @@ function assertValidSvgPath(path: string): void {
 }
 
 describe('icons', () => {
-  it('defines all 75 required icon paths as valid SVG path strings', () => {
-    expect(REQUIRED_ICON_NAMES).toHaveLength(75);
+  it('defines all 79 required icon paths as valid SVG path strings', () => {
+    expect(REQUIRED_ICON_NAMES).toHaveLength(79);
     expect(Object.keys(ICON_PATHS).sort()).toEqual(
       [...REQUIRED_ICON_NAMES].sort(),
     );
@@ -734,15 +744,32 @@ describe('icons', () => {
       expect(typeof path).toBe('string');
       assertValidSvgPath(path);
     }
+
+    for (const dotsName of ['ellipsis', 'more-horizontal', 'dots'] as const) {
+      expect(ICON_PATHS[dotsName]).not.toContain('M5 12h.01');
+    }
+  });
+
+  it('computes constant physical stroke width from icon pixel size', () => {
+    expect(computeIconStrokeWidth(12)).toBe(2);
+    expect(computeIconStrokeWidth(16)).toBe(1.5);
+    expect(computeIconStrokeWidth(18)).toBe(1.33);
+    expect(computeIconStrokeWidth(10)).toBe(2.4);
+    expect(computeIconStrokeWidth(20)).toBe(1.2);
+    expect(computeIconStrokeWidth(6)).toBe(3);
+    for (const invalid of [0, -4, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(computeIconStrokeWidth(invalid)).toBe(2);
+    }
   });
 
   it('renders default 12px SVG markup with exact accessible attributes and path', () => {
     const svg = renderIconSvg('search');
-    const expected = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON_PATHS.search}"/></svg>`;
+    const expected = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="${ICON_PATHS.search}"/></svg>`;
 
     expect(svg).toBe(expected);
     expect(svg).toContain('width="12" height="12"');
     expect(svg).toContain('stroke-width="2"');
+    expect(svg).toContain('stroke-linecap="square" stroke-linejoin="miter"');
     expect(svg).toContain('viewBox="0 0 24 24"');
     expect(svg).toContain('fill="none"');
     expect(svg).toContain('stroke="currentColor"');
@@ -753,7 +780,7 @@ describe('icons', () => {
   it('honors valid custom sizes, custom stroke widths, and falls back to 12 for invalid sizes', () => {
     const custom = renderIconSvg('check', 18);
     expect(custom).toContain('width="18" height="18"');
-    expect(custom).toContain('stroke-width="2"');
+    expect(custom).toContain('stroke-width="1.33"');
     expect(custom).toContain(`<path d="${ICON_PATHS.check}"/>`);
 
     const customStroke = renderIconSvg('explorer', 16, 1.5);
@@ -761,12 +788,17 @@ describe('icons', () => {
     expect(customStroke).toContain('stroke-width="1.5"');
     expect(customStroke).toContain(`<path d="${ICON_PATHS.explorer}"/>`);
     expect(customStroke).toBe(
-      `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICON_PATHS.explorer}"/></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><path d="${ICON_PATHS.explorer}"/></svg>`,
     );
+
+    const explicitStroke = renderIconSvg('explorer', 16, 2.5);
+    expect(explicitStroke).toContain('stroke-width="2.5"');
+    expect(explicitStroke).toContain(`<path d="${ICON_PATHS.explorer}"/>`);
 
     for (const invalid of [0, -4, Number.NaN, Number.POSITIVE_INFINITY]) {
       const svg = renderIconSvg('check', invalid);
       expect(svg).toContain('width="12" height="12"');
+      expect(svg).toContain('stroke-width="2"');
       expect(svg).toContain(`<path d="${ICON_PATHS.check}"/>`);
     }
 
@@ -778,6 +810,8 @@ describe('icons', () => {
     ]) {
       const svg = renderIconSvg('check', 12, invalidStroke);
       expect(svg).toContain('stroke-width="2"');
+      const svg16 = renderIconSvg('check', 16, invalidStroke);
+      expect(svg16).toContain('stroke-width="1.5"');
     }
   });
 
@@ -789,10 +823,35 @@ describe('icons', () => {
 
     for (const invalidName of ['toString', '__proto__', 'constructor']) {
       const svg = renderIconSvg(invalidName);
-      const expected = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"></svg>`;
+      const expected = `<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"></svg>`;
       expect(svg).toBe(expected);
       expect(svg).not.toContain('<path');
       expect(svg).not.toContain('undefined');
+    }
+  });
+
+  it('renders ellipsis, more-horizontal, and dots as three filled 2x2 rects without path dots', () => {
+    const rectNames = ['ellipsis', 'more-horizontal', 'dots'] as const;
+    const expectedRects = [
+      { x: 4, y: 11, width: 2, height: 2 },
+      { x: 11, y: 11, width: 2, height: 2 },
+      { x: 18, y: 11, width: 2, height: 2 },
+    ] as const;
+    const expectedMarkup = expectedRects.map(
+      (rect) =>
+        `<rect x="${rect.x}" y="${rect.y}" width="${rect.width}" height="${rect.height}" fill="currentColor" stroke="none"/>`,
+    );
+
+    for (const name of rectNames) {
+      expect(ICON_RECTS[name]).toEqual(expectedRects);
+      const svg = renderIconSvg(name);
+      expect(svg).toContain(
+        'stroke-linecap="square" stroke-linejoin="miter"',
+      );
+      expect(svg).not.toContain('<path');
+      expect(svg).not.toContain('M5 12h.01');
+      expect(svg).toContain(expectedMarkup.join(''));
+      expect([...svg.matchAll(/<rect\b[^>]*\/>/g)]).toHaveLength(3);
     }
   });
 });
@@ -835,7 +894,7 @@ describe('tokens.css static visual constitution', () => {
     'utf8',
   );
 
-  it('imports tailwindcss and locks @theme radius to 2px and shadows to none', () => {
+  it('imports tailwindcss and locks @theme radius to 0px and shadows to none', () => {
     expect(css).toContain('@import "tailwindcss";');
 
     const theme = findCssBlock(css, /@theme\b/);
@@ -848,7 +907,7 @@ describe('tokens.css static visual constitution', () => {
       ...theme.matchAll(/--radius-[\w-]+:\s*([^;]+);/g),
     ].map((match) => match[1]!.trim());
     expect(radiusValues).toHaveLength(8);
-    expect(radiusValues.every((value) => value === '2px')).toBe(true);
+    expect(radiusValues.every((value) => value === '0px')).toBe(true);
 
     const shadowValues = [
       ...theme.matchAll(/--shadow-[\w-]+:\s*([^;]+);/g),
@@ -857,7 +916,7 @@ describe('tokens.css static visual constitution', () => {
     expect(shadowValues.every((value) => value === 'none')).toBe(true);
 
     const root = findCssBlock(css, /:root(?=\s*\{)/);
-    expect(root).toContain('--tt-radius: 2px;');
+    expect(root).toContain('--tt-radius: 0px;');
     expect(root).toContain('--tt-font-size: 12px;');
     expect(root).toContain('--tt-line-height: 18px;');
     expect(root).toContain(
@@ -882,15 +941,19 @@ describe('tokens.css static visual constitution', () => {
       '--tt-hue-l-bg: 0.72;',
       '--tt-hue-l-stroke: 0.68;',
       '--tt-hue-l-fill: 0.72;',
+      '--tt-backdrop-dim: oklch(0 0 0 / 0.35);',
       'color-scheme: dark;',
     ];
     for (const declaration of darkExpectations) {
       expect(dark).toContain(declaration);
     }
 
-    const light = findCssBlock(css, /\[data-theme="light"\](?=\s*\{)/);
+    const light = findCssBlock(
+      css,
+      /\n\n\[data-theme="light"\](?=\s*\{)/,
+    );
     const lightExpectations = [
-      '--tt-l-base: 0.97;',
+      '--tt-l-base: 0.99;',
       '--tt-l-dir: -1;',
       '--tt-l-fbase: 0.32;',
       '--tt-l-fdir: -1;',
@@ -898,6 +961,24 @@ describe('tokens.css static visual constitution', () => {
       '--tt-hue-l-bg: 0.56;',
       '--tt-hue-l-stroke: 0.52;',
       '--tt-hue-l-fill: 0.56;',
+      '--tt-hue-c-fg: 0.115;',
+      '--tt-hue-c-bg: 0.10;',
+      '--tt-hue-c-stroke: 0.11;',
+      '--tt-hue-c-fill: 0.11;',
+      '--tt-hue-a-bg: 0.11;',
+      '--tt-hue-a-stroke: 0.42;',
+      '--tt-hue-a-fill: 0.18;',
+      '--tt-bg: oklch(0.99 0 0);',
+      '--tt-bg-sunken: oklch(0.935 0 0);',
+      '--tt-bg-chrome: oklch(0.945 0 0);',
+      '--tt-bg-elevated: oklch(0.96 0 0);',
+      '--tt-border: oklch(0.80 0 0);',
+      '--tt-border-strong: oklch(0.62 0 0);',
+      '--tt-selection: oklch(0.48 0.17 250);',
+      '--tt-cursor-accent: oklch(0.46 0.19 250);',
+      '--tt-focus-ring: oklch(0.48 0.17 250);',
+      '--tt-accent: oklch(0.48 0.17 250);',
+      '--tt-backdrop-dim: oklch(0 0 0 / 0.18);',
       'color-scheme: light;',
     ];
     for (const declaration of lightExpectations) {

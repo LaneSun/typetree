@@ -64,6 +64,7 @@
     onSelectTab?: (tabId: string) => void;
     onCloseTab?: (tabId: string) => void;
     onNewTab?: () => void;
+    onOpenFile?: () => void;
     onSelectPreset?: (presetId: string) => void;
     onClickTabDirty?: (tabId: string) => void;
     breadcrumbs?: readonly BreadcrumbSegmentView[];
@@ -97,6 +98,12 @@
     onCloseAllTabs?: () => void;
     onDuplicateTab?: (tabId: string) => void;
     onCopyTabPath?: (tabId: string) => void;
+    showHeaderPanelToggles?: boolean;
+    hideBreadcrumbTreeControls?: boolean;
+    hideStatusZoom?: boolean;
+    showFrameBudget?: boolean;
+    showStatusSelectedPath?: boolean;
+    showStatusLayoutToggles?: boolean;
   }
 
   let {
@@ -126,6 +133,7 @@
     onSelectTab,
     onCloseTab,
     onNewTab,
+    onOpenFile,
     onSelectPreset,
     onClickTabDirty,
     breadcrumbs,
@@ -159,6 +167,12 @@
     onCloseAllTabs,
     onDuplicateTab,
     onCopyTabPath,
+    showHeaderPanelToggles = true,
+    hideBreadcrumbTreeControls = false,
+    hideStatusZoom = false,
+    showFrameBudget = false,
+    showStatusSelectedPath = false,
+    showStatusLayoutToggles,
   }: Props = $props();
 
   const internal = untrack(() => getUiShellInternalState(service));
@@ -297,6 +311,7 @@
     registry={service.menuRegistry}
     context={menuContext}
     focusStack={service.focusStack}
+    {locale}
   />
 {/snippet}
 
@@ -304,9 +319,19 @@
   <Header
     {fileName}
     {dirty}
+    {locale}
     sidebarOpen={sidebarOpen()}
+    bottomPanelOpen={bottomPanelOpen()}
+    inspectorOpen={inspectorOpen()}
+    showPanelToggles={showHeaderPanelToggles}
     resolvedTheme={resolvedTheme()}
     onToggleSidebar={() => service.toggleSidebar()}
+    onToggleBottomPanel={hasBottomPanel
+      ? () => service.toggleBottomPanel()
+      : undefined}
+    onToggleInspector={hasRightSidebar
+      ? () => service.toggleInspector()
+      : undefined}
     onToggleTheme={() => service.theme.toggleMode()}
     onOpenCommander={(anchor) => onOpenCommander?.(anchor)}
     leftActions={headerLeftActions}
@@ -327,6 +352,7 @@
       <ActivityBar
         containers={sidebarContainers}
         activeId={activeSidebarContainer?.id ?? activeActivityId()}
+        {locale}
         sidebarOpen={sidebarOpen()}
         onSelect={(id) => service.selectActivity(id)}
         bottomActions={activityBarBottomActions}
@@ -339,6 +365,7 @@
     {:else if sidebarContainers.length > 0}
       <ViewContainerHost
         side="left"
+        {locale}
         open={sidebarOpen()}
         width={sidebarWidth()}
         container={activeSidebarContainer}
@@ -377,6 +404,7 @@
           {onSelectTab}
           {onCloseTab}
           {onNewTab}
+          {onOpenFile}
           {onSelectPreset}
           onClickDirty={onClickTabDirty}
           {onTabContextMenu}
@@ -396,6 +424,7 @@
           {onExitDrill}
           onCopyPath={onCopyBreadcrumbPath}
           rightActions={breadcrumbRightActions}
+          hideTreeControls={hideBreadcrumbTreeControls}
         />
       {/if}
 
@@ -416,6 +445,7 @@
           open={bottomPanelOpen()}
           height={bottomPanelHeight()}
           maximized={bottomPanelMaximized()}
+          {locale}
           views={bottomViews}
           activeViewId={activeBottomViewId()}
           menuRegistry={service.menuRegistry}
@@ -435,6 +465,7 @@
     {:else if secondaryContainers.length > 0}
       <ViewContainerHost
         side="right"
+        {locale}
         open={inspectorOpen()}
         width={inspectorWidth()}
         container={activeSecondaryContainer}
@@ -471,6 +502,10 @@
     {slowPlugin}
     resolvedTheme={resolvedTheme()}
     {locale}
+    hideZoom={hideStatusZoom}
+    {showFrameBudget}
+    showSelectedPath={showStatusSelectedPath}
+    showLayoutToggles={showStatusLayoutToggles ?? !showHeaderPanelToggles}
     items={statusItems()}
     {onDiagnosticClick}
     onToggleTheme={() => service.theme.toggleMode()}
@@ -495,12 +530,14 @@
     items={activeCommander?.items ?? []}
     options={activeCommander?.options}
     focusStack={service.focusStack}
+    {locale}
     onResolve={(item) => internal.resolveCommander(item)}
   />
 
   <ContextMenu
     request={activeContextMenu}
     focusStack={service.focusStack}
+    {locale}
     onClose={() => internal.clearContextMenu()}
   />
 
@@ -508,11 +545,13 @@
     request={activeModal}
     focusStack={service.focusStack}
     {shortcuts}
+    {locale}
     onClose={() => service.closeModal()}
   />
 
   <ToastHost
     notices={activeToasts}
+    {locale}
     onDismiss={(id) => internal.dismissToast(id)}
   />
 </div>

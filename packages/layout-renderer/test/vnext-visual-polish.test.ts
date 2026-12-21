@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DocReader,
@@ -253,6 +254,7 @@ interface RecCall {
   readonly textBaseline: string;
   readonly lineCap: string;
   readonly lineJoin: string;
+  readonly miterLimit: number;
   readonly path?: readonly RecPathCommand[];
 }
 
@@ -275,6 +277,7 @@ class RecordingContext {
   textBaseline = 'alphabetic';
   lineCap = 'butt';
   lineJoin = 'miter';
+  miterLimit = 10;
   fontBoundingBoxAscent: number | undefined;
   fontBoundingBoxDescent: number | undefined;
   charWidth = 7;
@@ -299,6 +302,7 @@ class RecordingContext {
       textBaseline: this.textBaseline,
       lineCap: this.lineCap,
       lineJoin: this.lineJoin,
+      miterLimit: this.miterLimit,
       ...(path !== undefined ? { path } : {}),
     });
   }
@@ -366,6 +370,10 @@ class RecordingContext {
     this.push('fillRect', [x, y, width, height]);
   }
 
+  strokeRect(x: number, y: number, width: number, height: number): void {
+    this.push('strokeRect', [x, y, width, height]);
+  }
+
   clearRect(x: number, y: number, width: number, height: number): void {
     this.push('clearRect', [x, y, width, height]);
   }
@@ -417,6 +425,16 @@ class FakeDocument {
       return new FakeCanvasElement(this, tag);
     }
     return new FakeElement(this, tag);
+  }
+
+  createElementNS(_namespace: string, tag: string): FakeElement {
+    return new FakeElement(this, tag);
+  }
+
+  createTextNode(text: string): FakeElement {
+    const node = new FakeElement(this, '#text');
+    node.textContent = text;
+    return node;
   }
 }
 
@@ -619,16 +637,26 @@ function asCanvas(rec: RecordingContext): CanvasRenderingContext2D {
   return rec.asContext();
 }
 
-function assertNoHalfFillRects(rec: RecordingContext, label: string): void {
+function assertNoHalfFillRects(
+  rec: RecordingContext,
+  label: string,
+  dpr = 1,
+): void {
   const fillRects = rec.calls.filter((call) => call.op === 'fillRect');
   for (const call of fillRects) {
     for (const value of call.args) {
       expect(typeof value, `${label} fillRect numeric`).toBe('number');
-      const n = value as number;
-      expect(
-        Math.abs(n - Math.floor(n) - 0.5),
-        `${label} fillRect .5 coordinate ${String(n)}`,
-      ).toBeGreaterThan(1e-9);
+      const raw = value as number;
+      const isHalfCss = Math.abs(raw - Math.floor(raw) - 0.5) < 1e-9;
+      if (isHalfCss) {
+        // A .5 CSS coordinate is only crisp when it lands on a whole device
+        // pixel (e.g. 125.5 CSS at DPR 2 === 251 physical).
+        const scaled = raw * dpr;
+        expect(
+          Math.abs(scaled - Math.round(scaled)),
+          `${label} fillRect blurry .5 coordinate ${String(raw)} at dpr=${dpr}`,
+        ).toBeLessThan(1e-9);
+      }
     }
   }
 }
@@ -1007,7 +1035,7 @@ describe('Wave 3 visual polish — device-pixel snapping invariants', () => {
       expect(
         rangeRec.calls.filter((call) => call.op === 'fillRect').length,
       ).toBeGreaterThan(10);
-      assertNoHalfFillRects(rangeRec, `range dpr=${dpr}`);
+      assertNoHalfFillRects(rangeRec, `range dpr=${dpr}`, dpr);
       expect(
         rangeRec.calls.some(
           (call) => call.op === 'fillText' && call.args[0] === '×4',
@@ -1026,13 +1054,18 @@ describe('Wave 3 visual polish — device-pixel snapping invariants', () => {
         darkPalette,
         dpr,
       );
+      // Sharp 0px constitution: 1 highlight fillRect + 1 inset active
+      // highlight fillRect + 1 crisp strokeRect border, all zero-.5 devices.
       expect(
         searchRec.calls.filter((call) => call.op === 'fillRect'),
-      ).toHaveLength(0);
-      assertNoHalfFillRects(searchRec, `search dpr=${dpr}`);
+      ).toHaveLength(2);
+      assertNoHalfFillRects(searchRec, `search dpr=${dpr}`, dpr);
       expect(
-        searchRec.calls.filter((call) => call.op === 'fill').length,
-      ).toBeGreaterThanOrEqual(2);
+        searchRec.calls.filter((call) => call.op === 'strokeRect'),
+      ).toHaveLength(1);
+      expect(
+        searchRec.calls.filter((call) => call.op === 'fill'),
+      ).toHaveLength(0);
     }
   });
 
@@ -1608,7 +1641,7 @@ describe('Wave 3 visual polish — device-pixel snapping invariants', () => {
       );
       const amber = darkPalette.resolveHue('amber');
       const microPillIndex = rec.calls.findIndex(
-        (call) => call.op === 'fill' && call.fillStyle === amber.fill,
+        (call) => call.op === 'fillRect' && call.fillStyle === amber.fill,
       );
       expect(microPillIndex).toBeGreaterThanOrEqual(0);
       const badgeTextIndex = rec.calls.findIndex(
@@ -1650,14 +1683,21 @@ describe('Wave 3 visual polish — device-pixel snapping invariants', () => {
       const blue = darkPalette.resolveHue('blue');
       const pillBoxFill = findOrThrow(
         rec.calls,
-        (call) => call.op === 'fill' && call.fillStyle === blue.fill,
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === darkPalette.bg &&
+          (call.args[0] as number) !== 0,
         'boolean pill box fill',
       );
-      const firstCommand = must(pillBoxFill.path?.[0], 'pill box path start');
-      expect(firstCommand.op).toBe('moveTo');
-      expect(firstCommand.args).toEqual([15, 15]);
+      expect(pillBoxFill.args).toEqual([14, 15, 8, 8]);
+      const pillStroke = findOrThrow(
+        rec.calls,
+        (call) => call.op === 'strokeRect' && call.strokeStyle === blue.stroke,
+        'boolean pill box stroke',
+      );
+      expect(pillStroke.args).toEqual([14.5, 15.5, 7, 7]);
       const pillTop = 15;
-      const pillSize = 9;
+      const pillSize = 8;
       const firstLineCenter = 10 + Math.min(60, darkPalette.lineHeightPx) / 2;
       expect(
         Math.abs(pillTop + pillSize / 2 - firstLineCenter),
@@ -1898,7 +1938,8 @@ describe('Wave 3 visual polish — folding gutter and collapsed chips', () => {
       ),
     ).toBe(true);
 
-    // Solid collapsed chip: fill + border + 16px divider, brightened on hover.
+    // Solid collapsed chip: crisp fillRect + strokeRect border + 14px
+    // border-color divider at full opacity, brightened on hover.
     const chipRect: Rect = { x: 20, y: 30, width: 200, height: 18 };
     const chipPacket = createPacket({
       frames: [
@@ -1921,12 +1962,12 @@ describe('Wave 3 visual polish — folding gutter and collapsed chips', () => {
     );
     expect(
       normal.calls.some(
-        (call) => call.op === 'fill' && call.fillStyle === blue.bg,
+        (call) => call.op === 'fillRect' && call.fillStyle === blue.bg,
       ),
     ).toBe(true);
     expect(
       normal.calls.some(
-        (call) => call.op === 'stroke' && call.strokeStyle === blue.stroke,
+        (call) => call.op === 'strokeRect' && call.strokeStyle === blue.stroke,
       ),
     ).toBe(true);
     const normalDivider = findOrThrow(
@@ -1938,11 +1979,12 @@ describe('Wave 3 visual polish — folding gutter and collapsed chips', () => {
         call.path[1]?.op === 'lineTo',
       'normal collapsed chip divider',
     );
+    expect(normalDivider.strokeStyle).toBe(darkPalette.border);
     expect(normalDivider.path?.map((cmd) => cmd.args)).toEqual([
-      [36.5, 31],
-      [36.5, 47],
+      [34.5, 31],
+      [34.5, 47],
     ]);
-    expect(normalDivider.globalAlpha).toBeCloseTo(0.35, 10);
+    expect(normalDivider.globalAlpha).toBe(1);
 
     const hovered = new RecordingContext();
     paintBackgroundCanvas(
@@ -1958,7 +2000,7 @@ describe('Wave 3 visual polish — folding gutter and collapsed chips', () => {
     );
     expect(
       hovered.calls.some(
-        (call) => call.op === 'fill' && call.fillStyle === blue.fill,
+        (call) => call.op === 'fillRect' && call.fillStyle === blue.fill,
       ),
     ).toBe(true);
     const hoveredDivider = findOrThrow(
@@ -1970,7 +2012,8 @@ describe('Wave 3 visual polish — folding gutter and collapsed chips', () => {
         call.path[1]?.op === 'lineTo',
       'hovered collapsed chip divider',
     );
-    expect(hoveredDivider.globalAlpha).toBeCloseTo(0.55, 10);
+    expect(hoveredDivider.strokeStyle).toBe(darkPalette.border);
+    expect(hoveredDivider.globalAlpha).toBe(1);
   });
 
   it('truncates collapsedPreview to 220px, matches chip line height, and renders dual-tone DOM spans', () => {
@@ -2356,8 +2399,8 @@ describe('Wave 3 visual polish — 2D matrix-grid and dynamic table scaling', ()
 // ===========================================================================
 
 describe('Wave 3 visual polish — FloatingInlineEditor geometry & clamping', () => {
-  it('single-line: singleton textarea, hidden scrollbars, 7px quotes inset, content floor, auto-grow and viewport clamping', () => {
-    expect(DECOR_QUOTES_X).toBe(7);
+  it('single-line: singleton textarea, hidden scrollbars, 13px quotes inset, content floor, auto-grow and viewport clamping', () => {
+    expect(DECOR_QUOTES_X).toBe(13);
     const { host, editor, input } = createEditorHarness({
       x: 0,
       y: 0,
@@ -2386,27 +2429,35 @@ describe('Wave 3 visual polish — FloatingInlineEditor geometry & clamping', ()
     expect(input.style.overflow).toBe('hidden');
     expect(input.style.overflowY).toBe('hidden');
     expect(input.style.overflowX).toBe('hidden');
-    expect(input.style.lineHeight).toBe('16px');
-    expect(wrapper.style.height).toBe('18px');
-    // Quotes inset = 7px; content floor = 6 chars * 7px + chromeX(10) + 12 = 64px.
-    expect(wrapper.style.left).toBe('107px');
-    expect(wrapper.style.width).toBe('64px');
-    expect(wrapper.style.top).toBe('40px');
+    // Outward chrome: the textarea itself is borderless/paddingless/transparent.
+    expect(input.style.border).toBe('0');
+    expect(input.style.padding).toBe('0');
+    expect(input.style.backgroundColor).toBe('transparent');
+    expect(input.style.lineHeight).toBe('18px');
+    expect(wrapper.style.border).toBe(`1px solid ${darkPalette.selection}`);
+    expect(wrapper.style.padding).toBe('0px 3px 0px 3px');
+    expect(wrapper.style.backgroundColor).toBe(darkPalette.bgSunken);
+    // Quotes inset = 13px: textRect {x:113, width:0}; floor = 6 chars * 7px +
+    // 8px = 50px; wrapper = floor + chromeW(8) = 58px; height = 18 + 2 = 20px.
+    expect(wrapper.style.height).toBe('20px');
+    expect(wrapper.style.left).toBe('109px');
+    expect(wrapper.style.width).toBe('58px');
+    expect(wrapper.style.top).toBe('39px');
 
     // Single-line mode ignores scrollHeight and never shows a scrollbar.
     input.scrollHeight = 500;
     input.dispatch('input', {});
     expect(input.style.overflowY).toBe('hidden');
-    expect(wrapper.style.height).toBe('18px');
-    expect(wrapper.style.width).toBe('64px');
+    expect(wrapper.style.height).toBe('20px');
+    expect(wrapper.style.width).toBe('58px');
 
     // Auto-grows horizontally as text is typed.
     input.value = 'abcdefghij';
     input.dispatch('input', {});
-    // 10 chars * 7px + chromeX(10) + 12 = 92px.
-    expect(wrapper.style.width).toBe('92px');
-    expect(wrapper.style.left).toBe('107px');
-    expect(wrapper.style.height).toBe('18px');
+    // 10 chars * 7px + 8 = 78px content + chromeW(8) = 86px wrapper.
+    expect(wrapper.style.width).toBe('86px');
+    expect(wrapper.style.left).toBe('109px');
+    expect(wrapper.style.height).toBe('20px');
 
     // Reuse singleton textarea/wrapper, then clamp against viewport right edge.
     const onCommit2 = vi.fn();
@@ -2425,13 +2476,15 @@ describe('Wave 3 visual polish — FloatingInlineEditor geometry & clamping', ()
     expect(editor.element).toBe(textarea);
     expect(host.children).toHaveLength(1);
     expect(host.children[0]).toBe(wrapper);
-    expect(wrapper.style.width).toBe('100px');
-    expect(wrapper.style.left).toBe('494px');
-    expect(wrapper.style.top).toBe('100px');
+    // contentW = 100px; wrapper = 100 + chromeW(8) = 108px; clamped to
+    // viewport width - 4 = 596 => left = 596 - 108 = 488; top = 100 - 1 = 99.
+    expect(wrapper.style.width).toBe('108px');
+    expect(wrapper.style.left).toBe('488px');
+    expect(wrapper.style.top).toBe('99px');
     const left = Number.parseFloat(wrapper.style.left);
     const width = Number.parseFloat(wrapper.style.width);
-    expect(left + width).toBeLessThanOrEqual(600 - 6);
-    expect(left + width).toBe(594);
+    expect(left + width).toBeLessThanOrEqual(600 - 4);
+    expect(left + width).toBe(596);
     expect(left).toBeGreaterThanOrEqual(4);
 
     // Shift+Enter promotes single-line to multiline with \n inserted at cursor.
@@ -2463,9 +2516,14 @@ describe('Wave 3 visual polish — FloatingInlineEditor geometry & clamping', ()
     expect(input.className).toContain('tt-inline-multi');
     expect(input.className).not.toContain('tt-inline-single');
     expect(input.style.whiteSpace).toBe('pre-wrap');
-    expect(wrapper.style.height).toBe('62px');
+    // Multiline minHeight = 18*3 + chromeH(6) = 60px; left = tx0 - 1 - padL(4)
+    // = 15px; top = ty0 - 1 - padT(2) = 27px.
+    expect(wrapper.style.height).toBe('60px');
     expect(wrapper.style.width).toBe('220px');
-    expect(wrapper.style.left).toBe('20px');
+    expect(wrapper.style.left).toBe('15px');
+    expect(wrapper.style.top).toBe('27px');
+    expect(wrapper.style.padding).toBe('2px 4px 2px 4px');
+    expect(input.style.lineHeight).toBe('18px');
     editor.dispose();
   });
 
@@ -2492,23 +2550,30 @@ describe('Wave 3 visual polish — FloatingInlineEditor geometry & clamping', ()
     const wrapper = must(host.children[0], 'multiline wrapper');
     expect(input.className).toContain('tt-inline-multi');
     expect(input.style.whiteSpace).toBe('pre-wrap');
-    // Wide 900px request in 600px viewport clamps to viewportWidth - 12 = 588.
-    expect(wrapper.style.width).toBe('588px');
-    expect(wrapper.style.left).toBe('6px');
-    expect(wrapper.style.top).toBe('30px');
-    expect(wrapper.style.height).toBe('62px');
-    expect(input.style.overflowY).toBe('hidden');
+    expect(input.style.border).toBe('0');
+    expect(input.style.padding).toBe('0');
+    expect(input.style.backgroundColor).toBe('transparent');
     expect(input.style.lineHeight).toBe('18px');
+    expect(wrapper.style.border).toBe(`1px solid ${darkPalette.selection}`);
+    expect(wrapper.style.padding).toBe('2px 4px 2px 4px');
+    expect(wrapper.style.backgroundColor).toBe(darkPalette.bgSunken);
+    // Wide 900px request in 600px viewport clamps to viewportWidth - 8 = 592.
+    expect(wrapper.style.width).toBe('592px');
+    expect(wrapper.style.left).toBe('4px');
+    expect(wrapper.style.top).toBe('27px');
+    // minHeight = 18*3 + chromeH(6) = 60px.
+    expect(wrapper.style.height).toBe('60px');
+    expect(input.style.overflowY).toBe('hidden');
     expect(input.style.fontSize).toBe('12px');
 
-    // scrollHeight + 2 === maxHeight(240) stays hidden.
-    input.scrollHeight = 238;
+    // scrollHeight + 6 === maxHeight(240) stays hidden.
+    input.scrollHeight = 234;
     input.dispatch('input', {});
     expect(input.style.overflowY).toBe('hidden');
     expect(wrapper.style.height).toBe('240px');
 
-    // scrollHeight + 2 > maxHeight(240) enables internal scrolling and caps height.
-    input.scrollHeight = 239;
+    // scrollHeight + 6 > maxHeight(240) enables internal scrolling and caps height.
+    input.scrollHeight = 235;
     input.dispatch('input', {});
     expect(input.style.overflowY).toBe('auto');
     expect(wrapper.style.height).toBe('240px');
@@ -2588,7 +2653,8 @@ describe('Wave 3 visual polish — FloatingInlineEditor geometry & clamping', ()
       (editor.element as unknown as FakeElement).parentNode,
       'wrapper',
     );
-    expect(wrapper.style.height).toBe('62px');
+    // minHeight = 18*3 + chromeH(6) = 60px.
+    expect(wrapper.style.height).toBe('60px');
 
     editor.setPalette(palette2);
     expect(editor.isOpen).toBe(true);
@@ -2597,9 +2663,1189 @@ describe('Wave 3 visual polish — FloatingInlineEditor geometry & clamping', ()
     expect(input.style.lineHeight).toBe('24px');
     expect(input.style.color).toBe(palette2.resolveHue('blue').fg);
     expect(wrapper.style.backgroundColor).toBe(palette2.bgSunken);
-    // minHeight = lineHeight * 3 + 8 = 24 * 3 + 8 = 80.
-    expect(wrapper.style.height).toBe('80px');
+    // minHeight = lineHeight * 3 + chromeH(6) = 24 * 3 + 6 = 78.
+    expect(wrapper.style.height).toBe('78px');
     expect(input.style.overflowY).toBe('hidden');
     editor.dispose();
+  });
+});
+
+// ===========================================================================
+// 5. Wave 4A-2 — Sharp 0px Swiss geometry & semantic invariants
+// ===========================================================================
+
+function rectFromFillRectCall(call: RecCall): Rect {
+  const [x, y, width, height] = call.args as [
+    number,
+    number,
+    number,
+    number,
+  ];
+  return { x, y, width, height };
+}
+
+function hasPositiveOverlap(a: Rect, b: Rect): boolean {
+  const overlapW =
+    Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x);
+  const overlapH =
+    Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y);
+  return overlapW > 1e-9 && overlapH > 1e-9;
+}
+
+function expectPairwiseDisjoint(rects: readonly Rect[], label: string): void {
+  for (let i = 0; i < rects.length; i++) {
+    for (let j = i + 1; j < rects.length; j++) {
+      const a = rects[i];
+      const b = rects[j];
+      expect(a, `${label} rect ${i}`).toBeDefined();
+      expect(b, `${label} rect ${j}`).toBeDefined();
+      if (a === undefined || b === undefined) continue;
+      expect(
+        hasPositiveOverlap(a, b),
+        `${label} overlap between ${JSON.stringify(a)} and ${JSON.stringify(b)}`,
+      ).toBe(false);
+    }
+  }
+}
+
+function createTableFixture(extraMeta: Partial<DataTableMeta> = {}): {
+  readonly tableId: NodeId;
+  readonly row0: NodeId;
+  readonly row1: NodeId;
+  readonly cellIds: readonly NodeId[];
+  readonly meta: DataTableMeta;
+  readonly reader: DocReader;
+  readonly arena: LayoutArena;
+} {
+  const doc = new TestDoc();
+  const row0 = doc.allocLeaf('r0');
+  const row1 = doc.allocLeaf('r1');
+  const cellIds = ['a', 'b', 'c', 'd'].map((text) => doc.allocLeaf(text));
+  const tableId = doc.allocContainer();
+  doc.setRootChildren([tableId]);
+  const reader = doc.build();
+  const meta: DataTableMeta = {
+    columns: [
+      { key: 'name', title: 'Name' },
+      { key: 'status', title: 'Status' },
+    ],
+    rowIds: [row0, row1],
+    totalRows: 2,
+    maxPreviewRows: 2,
+    getCellText: (rowId, colKey) => `${rowId}:${colKey}`,
+    getCellNodeId: (rowId, colKey) => {
+      const r = rowId === row0 ? 0 : 1;
+      const c = colKey === 'name' ? 0 : 1;
+      return cellIds[r * 2 + c];
+    },
+    ...extraMeta,
+  };
+  const descriptors = new Map<NodeId, PrimitiveDescriptor>();
+  descriptors.set(
+    reader.rootId,
+    container(reader.rootId, 'stack', [tableId]),
+  );
+  descriptors.set(tableId, {
+    nodeId: tableId,
+    surface: 'none',
+    decor: 'none',
+    hue: 'blue',
+    container: 'data-table',
+    tableMeta: meta,
+  });
+  const arena = computeArena(reader, descriptors, new TextMeasurer(), 0);
+  return { tableId, row0, row1, cellIds, meta, reader, arena };
+}
+
+describe('Wave 4A-2 — Sharp 0px Swiss geometry, zero alpha-stacking & semantic layout invariants', () => {
+  it('paints sbracket as six strictly disjoint unified-1px fillRects at every zoom and DPR', () => {
+    const blue = darkPalette.resolveHue('blue');
+    for (const zoom of [1, 1.5, 2, 4]) {
+      for (const dpr of [1, 1.5, 2]) {
+        const rec = new RecordingContext();
+        paintBackgroundCanvas(
+          rec.asContext(),
+          makeCamera({
+            x: 0,
+            y: 0,
+            zoom,
+            viewportWidth: 800,
+            viewportHeight: 600,
+          }),
+          createPacket({
+            decors: [
+              {
+                nodeId: 1,
+                kind: 'sbracket',
+                rect: { x: 20, y: 30, width: 100, height: 30 },
+                hue: 'blue',
+              },
+            ],
+          }),
+          darkPalette,
+          undefined,
+          undefined,
+          undefined,
+          dpr,
+        );
+        const nonBackgroundFillRects = rec.calls.filter(
+          (call) =>
+            call.op === 'fillRect' &&
+            !(
+              call.fillStyle === darkPalette.bg &&
+              call.args[0] === 0 &&
+              call.args[1] === 0
+            ),
+        );
+        expect(
+          nonBackgroundFillRects,
+          `sbracket fillRects zoom=${zoom} dpr=${dpr}`,
+        ).toHaveLength(6);
+        expect(
+          nonBackgroundFillRects.every((call) => call.fillStyle === blue.stroke),
+        ).toBe(true);
+
+        const { lineWidth: strokeW } = strokeWidthForCssPx(1, dpr);
+        expect(strokeW).not.toBeCloseTo(2 * zoom, 6);
+        const rects = nonBackgroundFillRects.map(rectFromFillRectCall);
+        for (const rect of rects) {
+          expect(rect.width).toBeGreaterThan(0);
+          expect(rect.height).toBeGreaterThan(0);
+          expect(Math.min(rect.width, rect.height)).toBeCloseTo(strokeW, 10);
+        }
+        expectPairwiseDisjoint(
+          rects,
+          `sbracket zoom=${zoom} dpr=${dpr}`,
+        );
+      }
+    }
+  });
+
+  it('paintOverlayCursor partitions disjoint bg backing and cursorAccent primary layers with zero .5 device blur', () => {
+    const camera = makeCamera({
+      x: 2.3,
+      y: 4.1,
+      zoom: 1.25,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    for (const orientation of ['vertical', 'horizontal'] as const) {
+      for (const length of [4, 5, 28]) {
+        for (const dpr of [1, 1.25, 1.5, 2]) {
+          const rec = new RecordingContext();
+          paintOverlayCursor(
+            rec.asContext(),
+            camera,
+            {
+              orientation,
+              x: 20.3,
+              y: 10.7,
+              length,
+              focused: true,
+            },
+            darkPalette,
+            0,
+            dpr,
+          );
+          const fillRects = rec.calls.filter(
+            (call) => call.op === 'fillRect',
+          );
+          const backing = fillRects.filter(
+            (call) => call.fillStyle === darkPalette.bg,
+          );
+          const primary = fillRects.filter(
+            (call) => call.fillStyle === darkPalette.cursorAccent,
+          );
+          expect(backing.length).toBeGreaterThanOrEqual(1);
+          expect(primary.length).toBeGreaterThanOrEqual(1);
+          expect(backing.length + primary.length).toBe(fillRects.length);
+
+          for (const call of fillRects) {
+            for (const value of call.args) {
+              expect(typeof value).toBe('number');
+              const scaled = (value as number) * dpr;
+              expect(
+                Math.abs(scaled - Math.round(scaled)),
+                `cursor ${orientation} len=${length} dpr=${dpr} value=${String(value)}`,
+              ).toBeLessThan(1e-8);
+            }
+          }
+          expectPairwiseDisjoint(
+            backing.map(rectFromFillRectCall),
+            `cursor backing ${orientation} len=${length} dpr=${dpr}`,
+          );
+          expectPairwiseDisjoint(
+            primary.map(rectFromFillRectCall),
+            `cursor primary ${orientation} len=${length} dpr=${dpr}`,
+          );
+        }
+      }
+    }
+  });
+
+  it('paints focused range corner L-brackets as closed 6-vertex polygons, skips unfocused corners, and keeps fillRects disjoint', () => {
+    const bounds: Rect = { x: 10.3, y: 20.7, width: 100.4, height: 70.2 };
+    const zeroRect: Rect = { x: 0, y: 0, width: 0, height: 0 };
+    const handles: HandleGeometry[] = [
+      {
+        kind: 'edge-top',
+        rect: zeroRect,
+        hitRect: zeroRect,
+        cursor: 'pointer',
+      },
+      {
+        kind: 'edge-bottom',
+        rect: zeroRect,
+        hitRect: zeroRect,
+        cursor: 'pointer',
+      },
+      {
+        kind: 'edge-left',
+        rect: zeroRect,
+        hitRect: zeroRect,
+        cursor: 'pointer',
+      },
+      {
+        kind: 'edge-right',
+        rect: zeroRect,
+        hitRect: zeroRect,
+        cursor: 'pointer',
+      },
+      {
+        kind: 'corner-tl',
+        rect: zeroRect,
+        hitRect: zeroRect,
+        cursor: 'default',
+      },
+      {
+        kind: 'corner-tr',
+        rect: zeroRect,
+        hitRect: zeroRect,
+        cursor: 'default',
+      },
+      {
+        kind: 'corner-bl',
+        rect: zeroRect,
+        hitRect: zeroRect,
+        cursor: 'default',
+      },
+      {
+        kind: 'corner-br',
+        rect: zeroRect,
+        hitRect: zeroRect,
+        cursor: 'default',
+      },
+    ];
+    const baseRange: OverlayRangeVisual = {
+      bounds,
+      nodeRects: [bounds],
+      nodeIds: [1],
+      showBoxes: false,
+      handles,
+      focused: true,
+    };
+    const camera = makeCamera({
+      x: 2.3,
+      y: 4.1,
+      zoom: 1.25,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+
+    const isCornerLPath = (call: RecCall): boolean => {
+      const path = call.path;
+      if (path === undefined) return false;
+      let moveTo = 0;
+      let lineTo = 0;
+      let closePath = 0;
+      for (const cmd of path) {
+        if (cmd.op === 'moveTo') moveTo++;
+        else if (cmd.op === 'lineTo') lineTo++;
+        else if (cmd.op === 'closePath') closePath++;
+      }
+      return moveTo === 1 && lineTo === 5 && closePath === 1;
+    };
+
+    for (const dpr of [1, 2]) {
+      const focusedRec = new RecordingContext();
+      paintOverlayRange(
+        focusedRec.asContext(),
+        camera,
+        baseRange,
+        darkPalette,
+        undefined,
+        undefined,
+        dpr,
+      );
+      const fills = focusedRec.calls.filter((call) => call.op === 'fill');
+      const cornerFills = fills.filter(isCornerLPath);
+      expect(cornerFills).toHaveLength(4);
+      for (const fill of cornerFills) {
+        expect(fill.fillStyle).toBe(darkPalette.selection);
+        const path = must(fill.path, 'corner L path');
+        expect(path).toHaveLength(7);
+        expect(path.filter((cmd) => cmd.op === 'moveTo')).toHaveLength(1);
+        expect(path.filter((cmd) => cmd.op === 'lineTo')).toHaveLength(5);
+        expect(path.filter((cmd) => cmd.op === 'closePath')).toHaveLength(1);
+      }
+      const fillRects = focusedRec.calls
+        .filter((call) => call.op === 'fillRect')
+        .map(rectFromFillRectCall);
+      expectPairwiseDisjoint(fillRects, `focused range fillRects dpr=${dpr}`);
+    }
+
+    const unfocusedRec = new RecordingContext();
+    paintOverlayRange(
+      unfocusedRec.asContext(),
+      camera,
+      { ...baseRange, focused: false },
+      darkPalette,
+    );
+    expect(
+      unfocusedRec.calls.filter(
+        (call) => call.op === 'fill' && isCornerLPath(call),
+      ),
+    ).toHaveLength(0);
+  });
+
+  it('insets search active highlight fill by stroke2W and strokeRect by stroke2W/2 with zero border overlap', () => {
+    const camera = makeCamera({
+      x: 2.3,
+      y: 4.1,
+      zoom: 1.25,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    const active: Rect = { x: 60.3, y: 30.7, width: 50.4, height: 20.2 };
+    for (const dpr of [1, 1.25, 1.5, 2]) {
+      const rec = new RecordingContext();
+      paintSearchHighlights(
+        rec.asContext(),
+        camera,
+        [],
+        active,
+        darkPalette,
+        dpr,
+      );
+      const expected = snapRectEdges(
+        (active.x - camera.x) * camera.zoom,
+        (active.y - camera.y) * camera.zoom,
+        active.width * camera.zoom,
+        active.height * camera.zoom,
+        dpr,
+      );
+      const { lineWidth: stroke2W } = strokeWidthForCssPx(2, dpr);
+      const innerFill = findOrThrow(
+        rec.calls,
+        (call) =>
+          call.op === 'fillRect' &&
+          call.fillStyle === darkPalette.searchActive &&
+          call.globalAlpha === 0.28,
+        `search active inner fill dpr=${dpr}`,
+      );
+      const borderStroke = findOrThrow(
+        rec.calls,
+        (call) =>
+          call.op === 'strokeRect' &&
+          call.strokeStyle === darkPalette.searchActive,
+        `search active border stroke dpr=${dpr}`,
+      );
+      const innerArgs = innerFill.args as [number, number, number, number];
+      const strokeArgs = borderStroke.args as [number, number, number, number];
+
+      expect(innerArgs[0]).toBeCloseTo(expected.x + stroke2W, 10);
+      expect(innerArgs[1]).toBeCloseTo(expected.y + stroke2W, 10);
+      expect(innerArgs[2]).toBeCloseTo(
+        expected.width - stroke2W * 2,
+        10,
+      );
+      expect(innerArgs[3]).toBeCloseTo(
+        expected.height - stroke2W * 2,
+        10,
+      );
+      expect(strokeArgs[0]).toBeCloseTo(expected.x + stroke2W / 2, 10);
+      expect(strokeArgs[1]).toBeCloseTo(expected.y + stroke2W / 2, 10);
+      expect(strokeArgs[2]).toBeCloseTo(expected.width - stroke2W, 10);
+      expect(strokeArgs[3]).toBeCloseTo(expected.height - stroke2W, 10);
+      expect(borderStroke.lineWidth).toBeCloseTo(stroke2W, 10);
+
+      // Strict inset on all four sides by stroke2W.
+      expect(innerArgs[0] - expected.x).toBeCloseTo(stroke2W, 10);
+      expect(innerArgs[1] - expected.y).toBeCloseTo(stroke2W, 10);
+      expect(
+        expected.x + expected.width - (innerArgs[0] + innerArgs[2]),
+      ).toBeCloseTo(stroke2W, 10);
+      expect(
+        expected.y + expected.height - (innerArgs[1] + innerArgs[3]),
+      ).toBeCloseTo(stroke2W, 10);
+
+      // The border band's inner hole equals the translucent fill rect.
+      const half = stroke2W / 2;
+      const holeLeft = strokeArgs[0] + half;
+      const holeTop = strokeArgs[1] + half;
+      const holeRight = strokeArgs[0] + strokeArgs[2] - half;
+      const holeBottom = strokeArgs[1] + strokeArgs[3] - half;
+      expect(holeLeft).toBeCloseTo(innerArgs[0], 10);
+      expect(holeTop).toBeCloseTo(innerArgs[1], 10);
+      expect(holeRight).toBeCloseTo(innerArgs[0] + innerArgs[2], 10);
+      expect(holeBottom).toBeCloseTo(innerArgs[1] + innerArgs[3], 10);
+    }
+  });
+
+  it('batches default grid lines into one palette.border stroke and custom color lines into one stroke', () => {
+    const defaultColor = 'rgba(128, 128, 128, 0.22)';
+    const customColor = 'oklch(0.55 0.18 150)';
+    const gridLines = [
+      ...Array.from({ length: 6 }, (_, i) => ({
+        x1: 20,
+        y1: 20 + i * 30,
+        x2: 300,
+        y2: 20 + i * 30,
+        color: i === 0 ? '' : defaultColor,
+      })),
+      { x1: 40, y1: 10, x2: 40, y2: 280, color: customColor },
+      { x1: 60, y1: 10, x2: 60, y2: 280, color: customColor },
+    ];
+    const rec = new RecordingContext();
+    paintBackgroundCanvas(
+      rec.asContext(),
+      makeCamera(),
+      createPacket({ gridLines }),
+      darkPalette,
+    );
+    const strokes = rec.calls.filter((call) => call.op === 'stroke');
+    expect(strokes).toHaveLength(2);
+    const defaultStroke = findOrThrow(
+      strokes,
+      (call) => call.strokeStyle === darkPalette.border,
+      'batched palette.border grid stroke',
+    );
+    const customStroke = findOrThrow(
+      strokes,
+      (call) => call.strokeStyle === customColor,
+      'batched custom grid stroke',
+    );
+    const defaultPath = must(defaultStroke.path, 'default grid path');
+    const customPath = must(customStroke.path, 'custom grid path');
+    expect(
+      defaultPath.filter((cmd) => cmd.op === 'moveTo'),
+    ).toHaveLength(6);
+    expect(
+      defaultPath.filter((cmd) => cmd.op === 'lineTo'),
+    ).toHaveLength(6);
+    expect(customPath.filter((cmd) => cmd.op === 'moveTo')).toHaveLength(2);
+    expect(customPath.filter((cmd) => cmd.op === 'lineTo')).toHaveLength(2);
+  });
+
+  it('honors symmetric quotes spacing, avoids empty quote collision, and suppresses inline-editing text/quote', () => {
+    expect(new TextMeasurer().getQuotesInset()).toBe(13);
+    const scaledQuotes = new TextMeasurer({ fontSize: 16 }).getQuotesInset();
+    expect(scaledQuotes).toBe(14);
+    expect(scaledQuotes).toBeGreaterThan(13);
+
+    const camera = makeCamera({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    for (const text of ['hello', 'ab\ncd', ''] as const) {
+      const doc = new TestDoc();
+      const id = doc.allocLeaf(text);
+      doc.setRootChildren([id]);
+      const reader = doc.build();
+      const measurer = new TextMeasurer();
+      const descriptors = new Map<NodeId, PrimitiveDescriptor>();
+      descriptors.set(
+        reader.rootId,
+        container(reader.rootId, 'stack', [id]),
+      );
+      descriptors.set(id, leaf(id, text, { decor: 'quotes', hue: 'blue' }));
+      const arena = computeArena(reader, descriptors, measurer, 0);
+      const box = must(arena.getBox(id), `quoted box ${JSON.stringify(text)}`);
+      const extras = must(
+        arena.getExtras(id),
+        `quoted extras ${JSON.stringify(text)}`,
+      );
+      const textRect = must(extras.textRect, 'quoted textRect');
+
+      const leftMargin = textRect.x - box.rect.x;
+      const rightMargin =
+        box.rect.x + box.rect.width - (textRect.x + textRect.width);
+      expect(leftMargin, `quotes left margin ${JSON.stringify(text)}`).toBe(13);
+      expect(rightMargin, `quotes right margin ${JSON.stringify(text)}`).toBe(
+        13,
+      );
+      expect(textRect.x).toBeGreaterThanOrEqual(box.rect.x);
+      expect(textRect.x + textRect.width).toBeLessThanOrEqual(
+        box.rect.x + box.rect.width,
+      );
+      expect(textRect.y).toBeGreaterThanOrEqual(box.rect.y);
+      expect(textRect.y + textRect.height).toBeLessThanOrEqual(
+        box.rect.y + box.rect.height,
+      );
+
+      const packet = compileSceneIR(arena, camera, reader, 1);
+      const decor = findOrThrow(
+        packet.decors,
+        (item) => item.nodeId === id && item.kind === 'quotes',
+        `quotes decor ${JSON.stringify(text)}`,
+      );
+      expect(decor.rect.x).toBe(box.rect.x);
+      const lastLineEndX = must(decor.lastLineEndX, 'lastLineEndX');
+      const rec = new RecordingContext();
+      paintBackgroundCanvas(rec.asContext(), camera, packet, darkPalette);
+      const quoteCalls = rec.calls.filter(
+        (call) => call.op === 'fillText' && call.args[0] === '"',
+      );
+      expect(quoteCalls).toHaveLength(2);
+      const opening = must(quoteCalls[0], 'opening quote');
+      const closing = must(quoteCalls[1], 'closing quote');
+      const openingX = opening.args[1] as number;
+      const closingX = closing.args[1] as number;
+      const wQuote = Math.ceil(measurer.measureLineWidth('"', true));
+      const gQuote = Math.max(
+        2,
+        Math.round(darkPalette.fontSizePx * 0.17),
+      );
+
+      expect(openingX).toBeCloseTo(box.rect.x + 3, 10);
+      expect(closingX).toBeCloseTo(
+        snapFillPx(lastLineEndX + gQuote, 1),
+        10,
+      );
+      // Symmetric 3px outer margin (opening and closing glyph edges).
+      expect(
+        box.rect.x + box.rect.width - (lastLineEndX + gQuote + wQuote),
+      ).toBeCloseTo(3, 8);
+      const renderedOuterRightMargin =
+        box.rect.x + box.rect.width - (closingX + wQuote);
+      expect(Math.abs(renderedOuterRightMargin - 3)).toBeLessThanOrEqual(0.51);
+      if (text === '') {
+        expect(openingX + wQuote).toBeLessThan(closingX);
+      }
+    }
+
+    // Inline editing suppresses the text run and closing quote.
+    const doc = new TestDoc();
+    const strId = doc.allocLeaf('hello');
+    doc.setRootChildren([strId]);
+    const reader = doc.build();
+    const measurer = new TextMeasurer();
+    const descriptors = new Map<NodeId, PrimitiveDescriptor>();
+    descriptors.set(
+      reader.rootId,
+      container(reader.rootId, 'stack', [strId]),
+    );
+    descriptors.set(
+      strId,
+      leaf(strId, 'hello', { decor: 'quotes', hue: 'blue' }),
+    );
+    const arena = computeArena(reader, descriptors, measurer, 0);
+    const editedPacket = compileSceneIR(arena, camera, reader, 2, {
+      editingNodeId: strId,
+    });
+    expect(
+      editedPacket.textRuns.some((run) => run.nodeId === strId),
+    ).toBe(false);
+    const editedDecor = findOrThrow(
+      editedPacket.decors,
+      (item) => item.nodeId === strId && item.kind === 'quotes',
+      'edited quotes decor',
+    );
+    expect(editedDecor.hideClosingQuote).toBe(true);
+    const editedRec = new RecordingContext();
+    paintBackgroundCanvas(
+      editedRec.asContext(),
+      camera,
+      editedPacket,
+      darkPalette,
+    );
+    const editedQuotes = editedRec.calls.filter(
+      (call) => call.op === 'fillText' && call.args[0] === '"',
+    );
+    expect(editedQuotes).toHaveLength(1);
+    expect(typeof editedQuotes[0]?.args[1]).toBe('number');
+  });
+
+  it('omits only the inline-edited DataTable cell textRun while preserving its frame', () => {
+    const fixture = createTableFixture();
+    const camera = makeCamera({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    const targetCellId = must(fixture.cellIds[0], 'target cell id');
+    const siblingCellId = must(fixture.cellIds[1], 'sibling cell id');
+    const basePacket = compileSceneIR(
+      fixture.arena,
+      camera,
+      fixture.reader,
+      1,
+    );
+    expect(
+      basePacket.textRuns.some(
+        (run) => run.nodeId === targetCellId && run.colKey === 'name',
+      ),
+    ).toBe(true);
+    expect(
+      basePacket.frames.some((frame) => frame.nodeId === targetCellId),
+    ).toBe(true);
+
+    const editedPacket = compileSceneIR(
+      fixture.arena,
+      camera,
+      fixture.reader,
+      2,
+      {
+        editingCellKey: {
+          tableId: fixture.tableId,
+          rowId: fixture.row0,
+          colKey: 'name',
+        },
+      },
+    );
+    expect(
+      editedPacket.textRuns.some(
+        (run) => run.nodeId === targetCellId && run.colKey === 'name',
+      ),
+    ).toBe(false);
+    expect(
+      editedPacket.textRuns.some(
+        (run) => run.nodeId === siblingCellId && run.colKey === 'status',
+      ),
+    ).toBe(true);
+    expect(
+      editedPacket.frames.some(
+        (frame) =>
+          frame.nodeId === targetCellId && frame.surface === 'inline',
+      ),
+    ).toBe(true);
+  });
+
+  it('uses semantic DataTable getCellHue with descriptor.hue fallback', () => {
+    const doc = new TestDoc();
+    const row0 = doc.allocLeaf('r0');
+    const row1 = doc.allocLeaf('r1');
+    const cellIds = ['a', 'b', 'c', 'd'].map((text) => doc.allocLeaf(text));
+    const tableId = doc.allocContainer();
+    doc.setRootChildren([tableId]);
+    const reader = doc.build();
+    const meta: DataTableMeta = {
+      columns: [
+        { key: 'name', title: 'Name' },
+        { key: 'status', title: 'Status' },
+      ],
+      rowIds: [row0, row1],
+      totalRows: 2,
+      maxPreviewRows: 2,
+      getCellText: () => 'v',
+      getCellNodeId: (rowId, colKey) => {
+        const r = rowId === row0 ? 0 : 1;
+        const c = colKey === 'name' ? 0 : 1;
+        return cellIds[r * 2 + c];
+      },
+      getCellHue: (rowId, colKey) =>
+        colKey === 'status'
+          ? rowId === row0
+            ? 'green'
+            : 'purple'
+          : undefined,
+    };
+    const descriptors = new Map<NodeId, PrimitiveDescriptor>();
+    descriptors.set(
+      reader.rootId,
+      container(reader.rootId, 'stack', [tableId]),
+    );
+    descriptors.set(tableId, {
+      nodeId: tableId,
+      surface: 'none',
+      decor: 'none',
+      hue: 'blue',
+      container: 'data-table',
+      tableMeta: meta,
+    });
+    const arena = computeArena(reader, descriptors, new TextMeasurer(), 0);
+    const camera = makeCamera({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    const packet = compileSceneIR(arena, camera, reader, 1);
+    const findCellRun = (cellId: NodeId): SceneTextRun =>
+      findOrThrow(
+        packet.textRuns,
+        (run) =>
+          run.nodeId === cellId &&
+          run.colKey !== undefined &&
+          run.rowId !== undefined,
+        `cell run ${cellId}`,
+      );
+    expect(findCellRun(must(cellIds[0], 'cell name0')).hue).toBe('blue');
+    expect(findCellRun(must(cellIds[1], 'cell status0')).hue).toBe('green');
+    expect(findCellRun(must(cellIds[2], 'cell name1')).hue).toBe('blue');
+    expect(findCellRun(must(cellIds[3], 'cell status1')).hue).toBe('purple');
+  });
+
+  it('returns exact compileSceneIR textRun rects from LayoutArena.getTextRect for normal and sticky KV keys', () => {
+    const camera = makeCamera({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    const doc = new TestDoc();
+    const leafId = doc.allocLeaf('hello');
+    doc.setRootChildren([leafId]);
+    const reader = doc.build();
+    const descriptors = new Map<NodeId, PrimitiveDescriptor>();
+    descriptors.set(
+      reader.rootId,
+      container(reader.rootId, 'stack', [leafId]),
+    );
+    descriptors.set(
+      leafId,
+      leaf(leafId, 'hello', { decor: 'quotes', hue: 'blue' }),
+    );
+    const arena = computeArena(reader, descriptors, new TextMeasurer(), 0);
+    const packet = compileSceneIR(arena, camera, reader, 1);
+    const normalRun = findOrThrow(
+      packet.textRuns,
+      (run) => run.nodeId === leafId,
+      'normal leaf run',
+    );
+    expect(arena.getTextRect(leafId, camera)).toEqual(normalRun.rect);
+
+    // Sticky KV-grid key fixture.
+    const kvDoc = new TestDoc();
+    const key0 = kvDoc.allocLeaf('a');
+    const val0 = kvDoc.allocLeaf('v');
+    const key1 = kvDoc.allocLeaf('long_key_name');
+    const stackRows = Array.from({ length: 10 }, (_, i) =>
+      kvDoc.allocLeaf(`r${i}`),
+    );
+    const stackId = kvDoc.allocContainer(stackRows);
+    const kvReader = kvDoc.build();
+    const kvDescriptors = new Map<NodeId, PrimitiveDescriptor>();
+    kvDescriptors.set(
+      kvReader.rootId,
+      container(kvReader.rootId, 'kv-grid', [key0, val0, key1, stackId]),
+    );
+    kvDescriptors.set(key0, leaf(key0));
+    kvDescriptors.set(val0, leaf(val0));
+    kvDescriptors.set(
+      key1,
+      leaf(key1, undefined, { surface: 'fill', decor: 'arrow' }),
+    );
+    kvDescriptors.set(
+      stackId,
+      container(stackId, 'stack', stackRows),
+    );
+    for (const rowId of stackRows) {
+      kvDescriptors.set(rowId, leaf(rowId));
+    }
+    const kvArena = computeArena(
+      kvReader,
+      kvDescriptors,
+      new TextMeasurer(),
+      0,
+    );
+    const key1Box = must(kvArena.getBox(key1), 'key1 box');
+    const key1Extras = must(kvArena.getExtras(key1), 'key1 extras');
+    const rowTop = key1Box.rect.y;
+    const rowBottom = key1Box.rect.y + key1Box.rect.height;
+    const labelHeight = must(key1Extras.kvLabelHeight, 'kv label height');
+
+    const topCamera = makeCamera({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    const topPacket = compileSceneIR(kvArena, topCamera, kvReader, 1);
+    const key1TopRun = findOrThrow(
+      topPacket.textRuns,
+      (run) => run.nodeId === key1,
+      'key1 top run',
+    );
+    expect(kvArena.getTextRect(key1, topCamera)).toEqual(key1TopRun.rect);
+    const key0TopRun = findOrThrow(
+      topPacket.textRuns,
+      (run) => run.nodeId === key0,
+      'key0 top run',
+    );
+    expect(kvArena.getTextRect(key0, topCamera)).toEqual(key0TopRun.rect);
+
+    const midY = rowTop + 100;
+    const midCamera = makeCamera({
+      x: 0,
+      y: midY,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    const midPacket = compileSceneIR(kvArena, midCamera, kvReader, 2);
+    const key1MidRun = findOrThrow(
+      midPacket.textRuns,
+      (run) => run.nodeId === key1,
+      'key1 mid run',
+    );
+    expect(key1MidRun.isSticky).toBe(true);
+    expect(key1MidRun.rect.y).toBe(midY);
+    expect(kvArena.getTextRect(key1, midCamera)).toEqual(key1MidRun.rect);
+
+    const bottomCamera = makeCamera({
+      x: 0,
+      y: rowBottom,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    const bottomPacket = compileSceneIR(kvArena, bottomCamera, kvReader, 3);
+    const key1BottomRun = findOrThrow(
+      bottomPacket.textRuns,
+      (run) => run.nodeId === key1,
+      'key1 bottom run',
+    );
+    expect(key1BottomRun.isSticky).toBe(true);
+    expect(key1BottomRun.rect.y).toBe(rowBottom - labelHeight);
+    expect(kvArena.getTextRect(key1, bottomCamera)).toEqual(
+      key1BottomRun.rect,
+    );
+  });
+
+  it('replaces default borders with a single diagnostic stroke and guards extra blue fill borders with hasWidget', () => {
+    const camera = makeCamera({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    const diagnosticErrorStroke = 'oklch(0.66 0.22 25)';
+    const cases: Array<{
+      readonly label: string;
+      readonly frame: SceneFrameRect;
+      readonly forbiddenStroke?: string;
+    }> = [
+      {
+        label: 'code',
+        frame: {
+          nodeId: 1,
+          rect: { x: 10, y: 10, width: 100, height: 30 },
+          surface: 'code',
+          hue: 'green',
+          diagnosticSeverity: 'error',
+        },
+        forbiddenStroke: darkPalette.border,
+      },
+      {
+        label: 'badge',
+        frame: {
+          nodeId: 2,
+          rect: { x: 10, y: 10, width: 100, height: 30 },
+          surface: 'badge',
+          hue: 'blue',
+          diagnosticSeverity: 'error',
+        },
+        forbiddenStroke: darkPalette.resolveHue('blue').stroke,
+      },
+      {
+        label: 'placeholder',
+        frame: {
+          nodeId: 3,
+          rect: { x: 10, y: 10, width: 100, height: 30 },
+          surface: 'placeholder',
+          hue: 'green',
+          diagnosticSeverity: 'error',
+        },
+        forbiddenStroke: darkPalette.resolveHue('green').stroke,
+      },
+      {
+        label: 'isCollapsedChip',
+        frame: {
+          nodeId: 4,
+          rect: { x: 10, y: 10, width: 100, height: 30 },
+          surface: 'fill',
+          hue: 'blue',
+          isCollapsedChip: true,
+          diagnosticSeverity: 'error',
+        },
+        forbiddenStroke: darkPalette.resolveHue('blue').stroke,
+      },
+      {
+        label: 'fill+blue',
+        frame: {
+          nodeId: 5,
+          rect: { x: 10, y: 10, width: 100, height: 30 },
+          surface: 'fill',
+          hue: 'blue',
+          diagnosticSeverity: 'error',
+        },
+        forbiddenStroke: darkPalette.resolveHue('blue').stroke,
+      },
+    ];
+
+    for (const entry of cases) {
+      const rec = new RecordingContext();
+      paintBackgroundCanvas(
+        rec.asContext(),
+        camera,
+        createPacket({ frames: [entry.frame] }),
+        darkPalette,
+      );
+      const strokeRects = rec.calls.filter(
+        (call) => call.op === 'strokeRect',
+      );
+      expect(
+        strokeRects,
+        `${entry.label} diagnostic strokeRect count`,
+      ).toHaveLength(1);
+      expect(strokeRects[0]?.strokeStyle).toBe(diagnosticErrorStroke);
+      if (entry.forbiddenStroke !== undefined) {
+        expect(
+          strokeRects.some(
+            (call) => call.strokeStyle === entry.forbiddenStroke,
+          ),
+          `${entry.label} must not stack default border`,
+        ).toBe(false);
+      }
+      if (entry.label === 'placeholder') {
+        expect(
+          rec.calls.some((call) => call.op === 'setLineDash'),
+        ).toBe(false);
+      }
+      if (entry.label === 'isCollapsedChip') {
+        const strokes = rec.calls.filter((call) => call.op === 'stroke');
+        const divider = findOrThrow(
+          strokes,
+          (call) =>
+            call.path?.length === 2 &&
+            call.path[0]?.op === 'moveTo' &&
+            call.path[1]?.op === 'lineTo',
+          'collapsed chip divider',
+        );
+        expect(divider.strokeStyle).toBe(darkPalette.border);
+      } else if (entry.label !== 'code') {
+        expect(
+          rec.calls.filter((call) => call.op === 'stroke'),
+          `${entry.label} default stroke calls`,
+        ).toHaveLength(0);
+      }
+    }
+
+    const blue = darkPalette.resolveHue('blue');
+    const baseFrame: SceneFrameRect = {
+      nodeId: 10,
+      rect: { x: 10, y: 10, width: 120, height: 30 },
+      surface: 'fill',
+      hue: 'blue',
+    };
+    const guardedRec = new RecordingContext();
+    paintBackgroundCanvas(
+      guardedRec.asContext(),
+      camera,
+      createPacket({ frames: [{ ...baseFrame, hasWidget: true }] }),
+      darkPalette,
+    );
+    expect(
+      guardedRec.calls.filter((call) => call.op === 'strokeRect'),
+    ).toHaveLength(0);
+    expect(
+      guardedRec.calls.filter((call) => call.op === 'stroke'),
+    ).toHaveLength(0);
+
+    const controlRec = new RecordingContext();
+    paintBackgroundCanvas(
+      controlRec.asContext(),
+      camera,
+      createPacket({ frames: [baseFrame] }),
+      darkPalette,
+    );
+    const controlStrokes = controlRec.calls.filter(
+      (call) => call.op === 'strokeRect',
+    );
+    expect(controlStrokes).toHaveLength(1);
+    expect(controlStrokes[0]?.strokeStyle).toBe(blue.stroke);
+  });
+
+  it('sets bracket/chevron miter geometry and permissive bevel aliases', () => {
+    const camera = makeCamera({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    });
+    const decorPacket = (
+      kind: 'abracket' | 'cbracket' | 'fold-chevron',
+    ): SceneIRPacket =>
+      createPacket({
+        decors: [
+          {
+            nodeId: 1,
+            kind,
+            rect: { x: 20, y: 30, width: 100, height: 40 },
+            hue: 'blue',
+          },
+        ],
+      });
+
+    const abracketRec = new RecordingContext();
+    paintBackgroundCanvas(
+      abracketRec.asContext(),
+      camera,
+      decorPacket('abracket'),
+      darkPalette,
+    );
+    const abracketStroke = findOrThrow(
+      abracketRec.calls,
+      (call) => call.op === 'stroke',
+      'abracket stroke',
+    );
+    expect(abracketStroke.lineJoin).toBe('bevel');
+    expect(abracketStroke.miterLimit).toBe(2);
+    expect(abracketStroke.lineCap).toBe('square');
+
+    const cbracketRec = new RecordingContext();
+    paintBackgroundCanvas(
+      cbracketRec.asContext(),
+      camera,
+      decorPacket('cbracket'),
+      darkPalette,
+    );
+    const cbracketStroke = findOrThrow(
+      cbracketRec.calls,
+      (call) => call.op === 'stroke',
+      'cbracket stroke',
+    );
+    const quadratics = must(
+      cbracketStroke.path,
+      'cbracket path',
+    ).filter((cmd) => cmd.op === 'quadraticCurveTo');
+    expect(quadratics).toHaveLength(8);
+    const controlYsByControlX = new Map<number, number[]>();
+    for (const cmd of quadratics) {
+      const controlX = cmd.args[0] as number;
+      const controlY = cmd.args[1] as number;
+      const list = controlYsByControlX.get(controlX) ?? [];
+      list.push(controlY);
+      controlYsByControlX.set(controlX, list);
+    }
+    expect(controlYsByControlX.size).toBe(2);
+    for (const ys of controlYsByControlX.values()) {
+      expect(ys).toHaveLength(4);
+      const sorted = [...ys].sort((a, b) => a - b);
+      const midSeparation = (sorted[2] ?? 0) - (sorted[1] ?? 0);
+      expect(midSeparation).toBeGreaterThanOrEqual(1 - 1e-9);
+    }
+
+    const chevronRec = new RecordingContext();
+    paintBackgroundCanvas(
+      chevronRec.asContext(),
+      camera,
+      decorPacket('fold-chevron'),
+      darkPalette,
+    );
+    const chevronStroke = findOrThrow(
+      chevronRec.calls,
+      (call) => call.op === 'stroke',
+      'fold-chevron stroke',
+    );
+    expect(chevronStroke.lineWidth).toBe(strokeWidthForCssPx(1, 1).lineWidth);
+    expect(chevronStroke.lineCap).toBe('square');
+    expect(chevronStroke.lineJoin).toBe('miter');
+  });
+
+  it('renders sharp 0px collapsed-table SVG geometry with stroke-width 1', () => {
+    const doc = new FakeDocument();
+    const containerEl = doc.createElement('div');
+    const pool = new FlatDomPool(asElement(containerEl));
+    pool.sync(
+      makeCamera({
+        x: 0,
+        y: 0,
+        zoom: 1,
+        viewportWidth: 800,
+        viewportHeight: 600,
+      }),
+      {
+        textRuns: [
+          {
+            nodeId: 1,
+            rect: { x: 10, y: 20, width: 120, height: 18 },
+            text: '⊞ 3×2',
+            hue: 'blue',
+            mono: true,
+            align: 'left',
+            multiline: false,
+            isCollapsedChip: true,
+            collapsedPreview: '3×2 preview',
+          },
+        ],
+        widgetSlots: [],
+      },
+      darkPalette,
+    );
+    const leafEl = must(containerEl.children[0], 'collapsed table leaf');
+    const summaryEl = must(leafEl.children[0], 'collapsed table summary');
+    const svg = findOrThrow(
+      summaryEl.children,
+      (child) => child.tagName === 'SVG',
+      'collapsed table svg',
+    );
+    const rectEl = findOrThrow(
+      svg.children,
+      (child) => child.tagName === 'RECT',
+      'collapsed table rect',
+    );
+    const pathEl = findOrThrow(
+      svg.children,
+      (child) => child.tagName === 'PATH',
+      'collapsed table path',
+    );
+    expect(rectEl.getAttribute('rx')).toBe('0');
+    expect(rectEl.getAttribute('stroke-width')).toBe('1');
+    expect(rectEl.getAttribute('x')).toBe('0.5');
+    expect(rectEl.getAttribute('y')).toBe('0.5');
+    expect(rectEl.getAttribute('width')).toBe('9');
+    expect(rectEl.getAttribute('height')).toBe('9');
+    expect(pathEl.getAttribute('stroke-width')).toBe('1');
+    expect(pathEl.getAttribute('d')).toBe('M0.5 4H9.5M4 4V9.5');
+    pool.dispose();
+  });
+
+  it('keeps tokens.css aligned with the 0px radius, crisp light OKLCH ladder, and red error token', () => {
+    const css = readFileSync(
+      new URL('../src/theme/tokens.css', import.meta.url),
+      'utf8',
+    );
+    expect(css).toContain('--tt-radius: 0px');
+    expect(css).not.toContain(":root[data-theme='light']");
+    expect(css).toContain("[data-theme='light']");
+    for (const token of [
+      'oklch(0.985 0 0)',
+      'oklch(0.945 0 0)',
+      'oklch(0.995 0 0)',
+      'oklch(0.78 0 0)',
+      'oklch(0.58 0 0)',
+      'oklch(0.22 0 0)',
+      'oklch(0.10 0 0)',
+      'oklch(0.45 0 0)',
+      'oklch(0.48 0.17 250)',
+      'oklch(0.46 0.19 250)',
+    ]) {
+      expect(css, `tokens.css missing ${token}`).toContain(token);
+    }
+    expect(css).toMatch(
+      /\.tt-dom-leaf\.tt-error\s*\{[^}]*color:\s*var\(--tt-hue-red-fg\)/s,
+    );
   });
 });

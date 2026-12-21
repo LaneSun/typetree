@@ -13,17 +13,22 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
   },
   {
     keys: 'Tab / Shift+Tab',
-    description: 'Move between fields or commit and advance',
+    description: 'Commit and advance (while editing) / Insert type selector',
     group: 'Navigation',
   },
   {
     keys: 'Enter / F2',
-    description: 'Edit selected value or rename key',
+    description: 'Edit selected value, activate widget, or rename key',
     group: 'Navigation',
   },
   {
     keys: 'Space',
-    description: 'Toggle boolean value',
+    description: 'Toggle boolean value or activate widget',
+    group: 'Navigation',
+  },
+  {
+    keys: 'F8',
+    description: 'Jump to next problem',
     group: 'Navigation',
   },
   {
@@ -44,13 +49,8 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
     group: 'Editing',
   },
   {
-    keys: 'Ctrl/⌘ D',
-    description: 'Duplicate selection',
-    group: 'Editing',
-  },
-  {
-    keys: 'Del / Backspace',
-    description: 'Delete selection',
+    keys: 'Ctrl/⌘ X',
+    description: 'Cut selection',
     group: 'Editing',
   },
   {
@@ -64,8 +64,18 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
     group: 'Editing',
   },
   {
+    keys: 'Ctrl/⌘ D',
+    description: 'Duplicate selection',
+    group: 'Editing',
+  },
+  {
+    keys: 'Del / Backspace',
+    description: 'Delete selection',
+    group: 'Editing',
+  },
+  {
     keys: 'Ctrl/⌘ Shift+T',
-    description: 'JS Transform selected nodes or cells',
+    description: 'JS expression transform',
     group: 'Editing',
   },
   {
@@ -96,13 +106,13 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
     group: 'View & Fold',
   },
   {
-    keys: 'Ctrl/⌘ I',
-    description: 'Toggle inspector panel',
+    keys: 'Ctrl/⌘ B',
+    description: 'Toggle sidebar',
     group: 'View & Fold',
   },
   {
-    keys: 'Ctrl/⌘ B',
-    description: 'Toggle sidebar',
+    keys: 'Ctrl/⌘ I',
+    description: 'Toggle inspector panel',
     group: 'View & Fold',
   },
   {
@@ -129,7 +139,7 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
   },
   {
     keys: 'Ctrl/⌘ Shift+D',
-    description: 'Dirty-Span Diff',
+    description: 'Review changes',
     group: 'Find & Replace',
   },
 
@@ -140,8 +150,18 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
     group: 'Files & Workbench',
   },
   {
+    keys: 'Ctrl/⌘ Alt+N',
+    description: 'New document',
+    group: 'Files & Workbench',
+  },
+  {
     keys: 'Ctrl/⌘ O',
     description: 'Open file',
+    group: 'Files & Workbench',
+  },
+  {
+    keys: 'Ctrl/⌘ Shift+V',
+    description: 'New from clipboard',
     group: 'Files & Workbench',
   },
   {
@@ -155,18 +175,13 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
     group: 'Files & Workbench',
   },
   {
-    keys: 'Ctrl/⌘ Alt+N',
-    description: 'New tab',
-    group: 'Files & Workbench',
-  },
-  {
     keys: 'Ctrl/⌘ ,',
     description: 'Open settings',
     group: 'Files & Workbench',
   },
   {
     keys: 'Ctrl/⌘ Shift+X',
-    description: 'Plugins',
+    description: 'Extensions',
     group: 'Files & Workbench',
   },
   {
@@ -185,17 +200,22 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
   },
   {
     keys: 'Tab / Shift+Tab',
-    description: '在字段间切换或提交并前进',
+    description: '提交并前进（编辑时）/ 插入类型选择器',
     group: '导航',
   },
   {
     keys: 'Enter / F2',
-    description: '编辑选中值或重命名键',
+    description: '编辑选中值、激活控件或重命名键',
     group: '导航',
   },
   {
     keys: 'Space',
-    description: '切换布尔值',
+    description: '切换布尔值或激活控件',
+    group: '导航',
+  },
+  {
+    keys: 'F8',
+    description: '跳转到下一个问题',
     group: '导航',
   },
   {
@@ -216,18 +236,13 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
     group: '编辑',
   },
   {
-    keys: 'Ctrl/⌘ D',
-    description: '复制选中项',
-    group: '编辑',
-  },
-  {
-    keys: 'Del / Backspace',
-    description: '删除选中项',
+    keys: 'Ctrl/⌘ X',
+    description: '剪切选中项',
     group: '编辑',
   },
   {
     keys: 'Ctrl/⌘ C',
-    description: '复制到剪贴板',
+    description: '复制选中项',
     group: '编辑',
   },
   {
@@ -236,8 +251,18 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
     group: '编辑',
   },
   {
+    keys: 'Ctrl/⌘ D',
+    description: '创建副本',
+    group: '编辑',
+  },
+  {
+    keys: 'Del / Backspace',
+    description: '删除选中项',
+    group: '编辑',
+  },
+  {
     keys: 'Ctrl/⌘ Shift+T',
-    description: '对选中节点或单元格执行 JS 变换',
+    description: 'JS 表达式变换',
     group: '编辑',
   },
   {
@@ -268,13 +293,13 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
     group: '视图与折叠',
   },
   {
-    keys: 'Ctrl/⌘ I',
-    description: '切换检查器面板',
+    keys: 'Ctrl/⌘ B',
+    description: '切换侧边栏',
     group: '视图与折叠',
   },
   {
-    keys: 'Ctrl/⌘ B',
-    description: '切换侧边栏',
+    keys: 'Ctrl/⌘ I',
+    description: '切换检查器面板',
     group: '视图与折叠',
   },
   {
@@ -301,7 +326,7 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
   },
   {
     keys: 'Ctrl/⌘ Shift+D',
-    description: 'Dirty-Span 差异对比',
+    description: '查看更改',
     group: '查找与替换',
   },
 
@@ -312,8 +337,18 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
     group: '文件与工作台',
   },
   {
+    keys: 'Ctrl/⌘ Alt+N',
+    description: '新建文档',
+    group: '文件与工作台',
+  },
+  {
     keys: 'Ctrl/⌘ O',
     description: '打开文件',
+    group: '文件与工作台',
+  },
+  {
+    keys: 'Ctrl/⌘ Shift+V',
+    description: '从剪贴板新建',
     group: '文件与工作台',
   },
   {
@@ -327,18 +362,13 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
     group: '文件与工作台',
   },
   {
-    keys: 'Ctrl/⌘ Alt+N',
-    description: '新建标签页',
-    group: '文件与工作台',
-  },
-  {
     keys: 'Ctrl/⌘ ,',
     description: '打开设置',
     group: '文件与工作台',
   },
   {
     keys: 'Ctrl/⌘ Shift+X',
-    description: '插件',
+    description: '扩展',
     group: '文件与工作台',
   },
   {

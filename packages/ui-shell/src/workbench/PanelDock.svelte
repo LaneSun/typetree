@@ -7,6 +7,7 @@
     PluginContext,
     ViewBadgeState,
   } from '@typetree/plugin-sdk';
+  import { resolveLocalizedText } from '@typetree/plugin-sdk';
   import {
     BOTTOM_PANEL_DEFAULT_HEIGHT,
     BOTTOM_PANEL_MIN_HEIGHT,
@@ -24,6 +25,7 @@
     open: boolean;
     height: number;
     maximized?: boolean;
+    locale?: string;
     views: readonly ExtensionViewDescriptor[];
     activeViewId: string;
     menuRegistry?: MenuRegistry;
@@ -42,6 +44,7 @@
     open,
     height,
     maximized,
+    locale,
     views,
     activeViewId,
     menuRegistry,
@@ -56,6 +59,9 @@
     renderView,
   }: Props = $props();
 
+  const isZh = $derived(
+    locale !== undefined && locale.toLowerCase().startsWith('zh'),
+  );
   const resolvedMinHeight = $derived(minHeight ?? BOTTOM_PANEL_MIN_HEIGHT);
   const resolvedDefaultHeight = $derived(
     defaultHeight ?? BOTTOM_PANEL_DEFAULT_HEIGHT,
@@ -156,13 +162,15 @@
     return visitedMap[view.id] === true;
   }
 
-  const tabItems = $derived(
-    views.map((view) => ({
+  const tabItems = $derived.by(() => {
+    void locale;
+    return views.map((view) => ({
       view,
+      title: resolveLocalizedText(view.title),
       active: isActiveView(view),
       badge: view.badge?.(),
-    })),
-  );
+    }));
+  });
 
   function badgeVisible(value: ViewBadgeState | undefined): boolean {
     if (value === undefined) return false;
@@ -344,20 +352,20 @@
 {#if open && views.length > 0}
   <section
     class="tt-panel-dock"
-    aria-label="Bottom panel"
+    aria-label={isZh ? '底部面板' : 'Bottom panel'}
     style={`height: ${maximized === true ? '60%' : `${height}px`}; min-height: ${resolvedMinHeight}px; max-height: 60%;`}
     bind:this={dockEl}
   >
     <div class="tt-pd-inner">
       <div class="tt-pd-tabs-row">
-        <div class="tt-pd-tabs" role="tablist" aria-label="Bottom panel views">
+        <div class="tt-pd-tabs" role="tablist" aria-label={isZh ? '底部面板视图' : 'Bottom panel views'}>
           {#each tabItems as item (item.view.id)}
             <button
               type="button"
               role="tab"
               class={`tt-pd-tab${item.active ? ' tt-pd-tab--active' : ''}`}
               aria-selected={item.active}
-              title={item.view.title}
+              title={item.title}
               data-view-id={item.view.id}
               onclick={() => onSelectView?.(item.view.id)}
             >
@@ -366,7 +374,7 @@
                   {@html renderIconSvg(item.view.icon, 12)}
                 </span>
               {/if}
-              <span class="tt-pd-tab-title">{item.view.title}</span>
+              <span class="tt-pd-tab-title">{item.title}</span>
               {#if badgeVisible(item.badge)}
                 <span
                   class={`tt-pane-badge tt-pd-tab-badge${badgeToneClass(item.badge?.tone)}`}
@@ -399,8 +407,20 @@
             <button
               type="button"
               class="tt-pd-action"
-              aria-label={maximized === true ? 'Restore panel' : 'Maximize panel'}
-              title={maximized === true ? 'Restore panel' : 'Maximize panel'}
+              aria-label={maximized === true
+                ? isZh
+                  ? '还原'
+                  : 'Restore'
+                : isZh
+                  ? '最大化'
+                  : 'Maximize'}
+              title={maximized === true
+                ? isZh
+                  ? '还原'
+                  : 'Restore'
+                : isZh
+                  ? '最大化'
+                  : 'Maximize'}
               onclick={() => onToggleMaximize?.()}
             >
               <span class="tt-pd-action-icon" aria-hidden="true">
@@ -415,8 +435,8 @@
             <button
               type="button"
               class="tt-pd-action"
-              aria-label="Close panel"
-              title="Close panel"
+              aria-label={isZh ? '关闭' : 'Close'}
+              title={isZh ? '关闭' : 'Close'}
               onclick={() => onClose?.()}
             >
               <span class="tt-pd-action-icon" aria-hidden="true">
@@ -455,7 +475,7 @@
       class={`tt-pd-resizer${heightResizing ? ' tt-pd-resizer--active' : ''}`}
       role="separator"
       aria-orientation="horizontal"
-      aria-label="Resize bottom panel"
+      aria-label={isZh ? '调整底部面板高度' : 'Resize bottom panel'}
       aria-valuemin={resolvedMinHeight}
       aria-valuenow={height}
       tabindex="0"
@@ -507,7 +527,8 @@
     align-items: stretch;
     flex: 1 1 auto;
     min-width: 0;
-    height: 100%;
+    margin-bottom: -1px;
+    height: calc(100% + 1px);
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
@@ -518,17 +539,17 @@
   }
 
   .tt-pd-tab {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 4px;
     flex: 0 0 auto;
-    height: 22px;
-    line-height: 20px;
+    height: calc(100% - 1px);
+    line-height: 22px;
     padding: 0 6px;
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-bottom: 2px solid transparent;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -548,8 +569,18 @@
   }
 
   .tt-pd-tab--active {
-    border-bottom-color: var(--tt-selection);
     color: var(--tt-fg-bright);
+  }
+
+  .tt-pd-tab--active::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--tt-selection);
+    pointer-events: none;
   }
 
   .tt-pd-tab-icon {
@@ -598,7 +629,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;

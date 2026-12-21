@@ -8,6 +8,7 @@
     PluginContext,
     ViewContainerDescriptor,
   } from '@typetree/plugin-sdk';
+  import { resolveLocalizedText } from '@typetree/plugin-sdk';
   import type { AnchorRect } from '../contracts.js';
   import {
     INSPECTOR_DEFAULT_WIDTH,
@@ -31,6 +32,7 @@
     open: boolean;
     width: number;
     side?: 'left' | 'right';
+    locale?: string;
     container: ViewContainerDescriptor | null;
     views: readonly ExtensionViewDescriptor[];
     menuRegistry?: MenuRegistry;
@@ -51,6 +53,7 @@
     open,
     width,
     side,
+    locale,
     container,
     views,
     menuRegistry,
@@ -66,6 +69,21 @@
     headerActions,
     renderView,
   }: Props = $props();
+
+  const isZh = $derived(
+    locale !== undefined && locale.toLowerCase().startsWith('zh'),
+  );
+  const containerTitle = $derived.by(() => {
+    void locale;
+    return container !== null ? resolveLocalizedText(container.title) : '';
+  });
+  const hostLabel = $derived(
+    containerTitle !== ''
+      ? containerTitle
+      : isZh
+        ? '视图容器'
+        : 'View container',
+  );
 
   const resolvedSide = $derived(side === 'right' ? 'right' : 'left');
   const lowerWidth = $derived(
@@ -209,6 +227,7 @@
   );
 
   const moreEntries = $derived.by((): readonly ResolvedMenuEntry[] => {
+    void locale;
     const entries: ResolvedMenuEntry[] = [];
     let order = 0;
     for (const view of views) {
@@ -217,7 +236,7 @@
         id: `tt-vc-toggle:${view.id}`,
         group: '1_views',
         order: order++,
-        label: view.title,
+        label: resolveLocalizedText(view.title),
         ...(view.icon !== undefined ? { icon: view.icon } : {}),
         checked: !isHidden(view),
         disabled: false,
@@ -530,11 +549,11 @@
   <aside
     class={`tt-vc-host tt-vc-host--${resolvedSide}`}
     style:width={`${width}px`}
-    aria-label={container?.title ?? 'View container'}
+    aria-label={hostLabel}
   >
     <div class="tt-vc-inner">
       <div class="tt-vc-header">
-        <span class="tt-vc-title">{container?.title ?? ''}</span>
+        <span class="tt-vc-title">{containerTitle}</span>
         {#if headerActions !== undefined}
           <div class="tt-vc-header-actions">
             {@render headerActions()}
@@ -543,8 +562,8 @@
         <button
           type="button"
           class="tt-vc-btn"
-          aria-label="More actions"
-          title="More actions"
+          aria-label={isZh ? '更多视图' : 'More views'}
+          title={isZh ? '更多视图' : 'More views'}
           aria-haspopup="menu"
           aria-expanded={moreOpen}
           bind:this={moreButtonEl}
@@ -558,8 +577,8 @@
           <button
             type="button"
             class="tt-vc-btn"
-            aria-label="Close"
-            title="Close"
+            aria-label={isZh ? '关闭' : 'Close'}
+            title={isZh ? '关闭' : 'Close'}
             onclick={() => onClose?.()}
           >
             <span class="tt-vc-btn-icon" aria-hidden="true">
@@ -574,6 +593,7 @@
           {#if renderView !== undefined}
             <ViewPane
               view={item.view}
+              {locale}
               collapsed={isCollapsed(item.view)}
               {pluginContext}
               actions={item.actions}
@@ -588,6 +608,7 @@
           {:else}
             <ViewPane
               view={item.view}
+              {locale}
               collapsed={isCollapsed(item.view)}
               {pluginContext}
               actions={item.actions}
@@ -606,7 +627,7 @@
                 class={`tt-vc-row-splitter-hit${activeSplitterKey === splitterKey(index) ? ' tt-vc-row-splitter-hit--active' : ''}`}
                 role="separator"
                 aria-orientation="horizontal"
-                aria-label="Resize views"
+                aria-label={isZh ? '调整视图大小' : 'Resize views'}
                 tabindex="0"
                 onpointerdown={(ev) => handleRowPointerDown(ev, index)}
                 onpointermove={handleRowPointerMove}
@@ -626,7 +647,7 @@
       class={`tt-vc-edge-resizer tt-vc-edge-resizer--${resolvedSide}${edgeResizing ? ' tt-vc-edge-resizer--active' : ''}`}
       role="separator"
       aria-orientation="vertical"
-      aria-label="Resize sidebar"
+      aria-label={isZh ? '调整侧栏宽度' : 'Resize sidebar'}
       aria-valuemin={lowerWidth}
       aria-valuemax={upperWidth}
       aria-valuenow={width}
@@ -648,7 +669,7 @@
     {focusStack}
     context={moreMenuContext}
     ignoreElements={[moreButtonEl]}
-    ariaLabel="Container actions"
+    ariaLabel={isZh ? '视图' : 'Views'}
     onClose={() => {
       moreOpen = false;
     }}
@@ -700,10 +721,10 @@
     flex: 0 0 auto;
     height: 23px;
     min-height: 23px;
-    padding: 0 4px;
+    padding: 0 4px 0 8px;
     box-sizing: border-box;
     border-bottom: 1px solid var(--tt-border);
-    background: var(--tt-bg-elevated);
+    background: var(--tt-bg-chrome, var(--tt-bg-elevated));
     color: var(--tt-fg-muted);
     user-select: none;
   }
@@ -740,7 +761,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;

@@ -22,6 +22,15 @@ interface SaveFilePickerOptions {
   readonly types?: readonly FilePickerAcceptType[];
 }
 
+interface PermissionCapableFileHandle {
+  queryPermission?: (descriptor: {
+    readonly mode: 'read';
+  }) => Promise<PermissionState>;
+  requestPermission?: (descriptor: {
+    readonly mode: 'read';
+  }) => Promise<PermissionState>;
+}
+
 interface PickerWindow extends Window {
   showOpenFilePicker?: (
     options?: OpenFilePickerOptions,
@@ -41,6 +50,86 @@ interface DroppedEntry {
 }
 
 const FILE_INPUT_ACCEPT = '.json,.jsonc,.csv,.tsv,.txt';
+
+export const BINARY_FILE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.ico',
+  '.tif',
+  '.tiff',
+  '.avif',
+  '.pdf',
+  '.zip',
+  '.gz',
+  '.tar',
+  '.7z',
+  '.rar',
+  '.xz',
+  '.bz2',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.bin',
+  '.dmg',
+  '.msi',
+  '.app',
+  '.wasm',
+  '.class',
+  '.pyc',
+  '.o',
+  '.a',
+  '.mp3',
+  '.mp4',
+  '.mov',
+  '.avi',
+  '.mkv',
+  '.wav',
+  '.flac',
+  '.ogg',
+  '.webm',
+  '.ttf',
+  '.otf',
+  '.woff',
+  '.woff2',
+  '.eot',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.sqlite',
+  '.db',
+  '.parquet',
+  '.arrow',
+]);
+
+function extractLowercaseExtension(fileName: string): string {
+  const slash = Math.max(fileName.lastIndexOf('/'), fileName.lastIndexOf('\\'));
+  const basename = (
+    slash >= 0 ? fileName.slice(slash + 1) : fileName
+  ).toLowerCase();
+  const dot = basename.lastIndexOf('.');
+  if (dot < 0) return '';
+  if (dot === 0 && basename.indexOf('.', 1) === -1) return '';
+  return basename.slice(dot);
+}
+
+export function isBinaryFile(fileName: string, bytes: Uint8Array): boolean {
+  if (BINARY_FILE_EXTENSIONS.has(extractLowercaseExtension(fileName))) {
+    return true;
+  }
+  const limit = Math.min(bytes.byteLength, 4096);
+  for (let i = 0; i < limit; i++) {
+    if (bytes[i] === 0x00) return true;
+  }
+  return false;
+}
 
 const PICKER_TYPES: readonly FilePickerAcceptType[] = [
   {
@@ -105,12 +194,13 @@ async function readFileToPicked(
     : { name: file.name, text, bytes };
 }
 
-function pickFileWithInputFallback(): Promise<PickedFile | null> {
-  if (typeof document === 'undefined') return Promise.resolve(null);
+function pickFilesWithInputFallback(): Promise<readonly PickedFile[]> {
+  if (typeof document === 'undefined') return Promise.resolve([]);
 
-  return new Promise<PickedFile | null>((resolve) => {
+  return new Promise<readonly PickedFile[]>((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
+    input.multiple = true;
     input.accept = FILE_INPUT_ACCEPT;
     input.style.position = 'fixed';
     input.style.left = '-9999px';
@@ -134,7 +224,7 @@ function pickFileWithInputFallback(): Promise<PickedFile | null> {
       }
     };
 
-    const settle = (result: PickedFile | null): void => {
+    const settle = (result: readonly PickedFile[]): void => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -142,22 +232,31 @@ function pickFileWithInputFallback(): Promise<PickedFile | null> {
     };
 
     const onChange = (): void => {
-      const file = input.files?.[0];
-      if (file === undefined) {
-        settle(null);
+      const files = input.files;
+      if (files === null || files.length === 0) {
+        settle([]);
         return;
       }
-      void readFileToPicked(file)
+      const selected: File[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        if (file !== undefined) selected.push(file);
+      }
+      if (selected.length === 0) {
+        settle([]);
+        return;
+      }
+      void Promise.all(selected.map((file) => readFileToPicked(file)))
         .then((picked) => {
           settle(picked);
         })
         .catch(() => {
-          settle(null);
+          settle([]);
         });
     };
 
     const onCancel = (): void => {
-      settle(null);
+      settle([]);
     };
 
     const onFocus = (): void => {
@@ -166,7 +265,7 @@ function pickFileWithInputFallback(): Promise<PickedFile | null> {
       focusTimer = window.setTimeout(() => {
         if (settled) return;
         if (input.files === null || input.files.length === 0) {
-          settle(null);
+          settle([]);
         }
       }, 300);
     };
@@ -179,27 +278,60 @@ function pickFileWithInputFallback(): Promise<PickedFile | null> {
   });
 }
 
-export async function openFileWithPicker(): Promise<PickedFile | null> {
+export async function openFilesWithPicker(): Promise<readonly PickedFile[]> {
   if (typeof window !== 'undefined') {
     const pickerWindow = window as PickerWindow;
     if (typeof pickerWindow.showOpenFilePicker === 'function') {
       try {
         const handles = await pickerWindow.showOpenFilePicker({
-          multiple: false,
+          multiple: true,
           excludeAcceptAllOption: false,
           types: PICKER_TYPES,
         });
-        const handle = handles[0];
-        if (handle === undefined) return null;
-        const file = await handle.getFile();
-        return await readFileToPicked(file, handle);
+        const picked: PickedFile[] = [];
+        for (const handle of handles) {
+          const file = await handle.getFile();
+          picked.push(await readFileToPicked(file, handle));
+        }
+        return picked;
       } catch (error) {
-        if (isAbortError(error)) return null;
+        if (isAbortError(error)) return [];
         // SecurityError and other picker failures fall through to <input>.
       }
     }
   }
-  return pickFileWithInputFallback();
+  return pickFilesWithInputFallback();
+}
+
+export async function openFileWithPicker(): Promise<PickedFile | null> {
+  const files = await openFilesWithPicker();
+  return files[0] ?? null;
+}
+
+export async function readPickedFileFromHandle(
+  handle: FileSystemFileHandle,
+): Promise<PickedFile | null> {
+  try {
+    const permissionHandle =
+      handle as FileSystemFileHandle & PermissionCapableFileHandle;
+    if (typeof permissionHandle.queryPermission === 'function') {
+      let state = await permissionHandle.queryPermission({ mode: 'read' });
+      if (state === 'prompt') {
+        if (typeof permissionHandle.requestPermission !== 'function') {
+          return null;
+        }
+        state = await permissionHandle.requestPermission({ mode: 'read' });
+      }
+      if (state !== 'granted') return null;
+    } else if (typeof permissionHandle.requestPermission === 'function') {
+      const state = await permissionHandle.requestPermission({ mode: 'read' });
+      if (state !== 'granted') return null;
+    }
+    const file = await handle.getFile();
+    return await readFileToPicked(file, handle);
+  } catch {
+    return null;
+  }
 }
 
 async function writeHandle(

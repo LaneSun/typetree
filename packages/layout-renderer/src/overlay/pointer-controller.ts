@@ -11,6 +11,7 @@ import type {
   ColResizeGuide,
   DataTableMeta,
   FrameCamera,
+  HandleGeometry,
   HandleKind,
   HitTarget,
   LayoutNodeBox,
@@ -62,6 +63,7 @@ export interface PointerControllerOptions {
   readonly dragThresholdPx?: number;
   readonly defaultColumnStepPx?: number;
   readonly doubleClickMs?: number;
+  readonly isEditing?: () => boolean;
 }
 
 type PressKind =
@@ -112,7 +114,51 @@ const DEFAULT_DRAG_THRESHOLD_PX = 4;
 const DEFAULT_COLUMN_STEP_PX = 44;
 const DEFAULT_DOUBLE_CLICK_MS = 350;
 const DOUBLE_CLICK_DISTANCE_PX = 6;
-const NATIVE_DBLCLICK_ECHO_MS = 50;
+
+const IGNORED_CONTROL_SELECTOR =
+  '[data-tt-inline-editor], [data-tt-scrollbar], [data-tt-widget-control]';
+
+function isIgnoredControlTarget(target: EventTarget | null): boolean {
+  if (target === null || target === undefined || typeof target !== 'object') {
+    return false;
+  }
+  const el = target as {
+    readonly closest?: (selector: string) => Element | null;
+    readonly getAttribute?: (name: string) => string | null;
+    readonly parentNode?: unknown;
+  };
+  if (typeof el.closest === 'function') {
+    try {
+      if (el.closest(IGNORED_CONTROL_SELECTOR) !== null) return true;
+    } catch {
+      // fall through to manual ancestor walk
+    }
+  }
+  let cur: {
+    readonly getAttribute?: (name: string) => string | null;
+    readonly parentNode?: unknown;
+  } | null = el;
+  for (let depth = 0; depth < 64 && cur !== null; depth++) {
+    if (typeof cur.getAttribute === 'function') {
+      if (
+        cur.getAttribute('data-tt-inline-editor') !== null ||
+        cur.getAttribute('data-tt-scrollbar') !== null ||
+        cur.getAttribute('data-tt-widget-control') !== null
+      ) {
+        return true;
+      }
+    }
+    const next: unknown = cur.parentNode;
+    cur =
+      next !== null && next !== undefined && typeof next === 'object'
+        ? (next as {
+            readonly getAttribute?: (name: string) => string | null;
+            readonly parentNode?: unknown;
+          })
+        : null;
+  }
+  return false;
+}
 
 function safeZoom(camera: FrameCamera): number {
   return camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
@@ -357,6 +403,7 @@ export class PointerController {
   private readonly _dragThresholdPx: number;
   private readonly _defaultColumnStepPx: number;
   private readonly _doubleClickMs: number;
+  private readonly _isEditing: (() => boolean) | undefined;
 
   private _mode: PointerMode = 'idle';
   private _hoveredHandle: HandleKind | null = null;
@@ -364,6 +411,7 @@ export class PointerController {
   private _activeHandle: HandleKind | null = null;
   private _scalerBadge: string | undefined = undefined;
   private _disposed = false;
+  private _wasArmedOnDown = false;
 
   private _pressKind: PressKind | null = null;
   private _pressStartX = 0;
@@ -392,6 +440,13 @@ export class PointerController {
 
   private readonly _onPointerMove = (e: PointerEvent): void => {
     if (this._mode === 'idle') {
+      if (isIgnoredControlTarget(e.target)) return;
+      if (
+        this._host.style.cursor === 'grabbing' ||
+        ((e.buttons ?? 0) & 4) !== 0
+      ) {
+        return;
+      }
       const world = this.clientToWorld(e.clientX, e.clientY);
       this._updateHover(world.x, world.y);
       return;
@@ -412,6 +467,7 @@ export class PointerController {
   };
 
   private readonly _onPointerDown = (e: PointerEvent): void => {
+    if (isIgnoredControlTarget(e.target)) return;
     if (this._mode !== 'idle') return;
     if (e.button !== 0) return;
 
@@ -423,7 +479,7 @@ export class PointerController {
     const layout = this._getLayout();
     const camera = this._getCamera();
 
-    const handleHit = hitTestHandles(world.x, world.y, range);
+    const handleHit = this._hitTestHandlesIfAllowed(world.x, world.y, range, camera);
     if (handleHit !== null) {
       if (handleHit.kind === 'scaler-right') {
         const scalableIds = collectScalableNodeIds(range, layout);
@@ -521,7 +577,13 @@ export class PointerController {
         } else {
           nextSel = singleNodeSelection(target.nodeId);
         }
+        const wasArmed =
+          !e.shiftKey &&
+          this._isHostFocused() &&
+          this._isTargetSoleSelected(target, currentSel) &&
+          this._isEditing?.() !== true;
         this._emitSelection(nextSel);
+        this._wasArmedOnDown = wasArmed;
         this._mode = 'pressing';
         this._pressKind = 'node';
         this._anchorNodeId = nextSel.anchorId;
@@ -553,7 +615,13 @@ export class PointerController {
             focus: focusCoord,
           };
         }
+        const wasArmed =
+          !e.shiftKey &&
+          this._isHostFocused() &&
+          this._isTargetSoleSelected(target, currentSel) &&
+          this._isEditing?.() !== true;
         this._emitSelection(nextSel);
+        this._wasArmedOnDown = wasArmed;
         this._mode = 'pressing';
         this._pressKind = 'cell';
         this._anchorTableId = target.tableId;
@@ -710,21 +778,28 @@ export class PointerController {
   };
 
   private readonly _onPointerLeave = (): void => {
-    if (this._mode !== 'idle') return;
+    if (this._mode !== 'idle' || this._host.style.cursor === 'grabbing') return;
     this._setHoveredHandle(null);
     this._setHoveredFoldNodeId(null);
     this._host.style.cursor = 'default';
   };
 
   private readonly _onDblClick = (e: MouseEvent): void => {
+    if (isIgnoredControlTarget(e.target)) return;
     const now = Date.now();
-    if (now - this._lastDblClickHandledAt < NATIVE_DBLCLICK_ECHO_MS) {
+    if (now - this._lastDblClickHandledAt < this._doubleClickMs) {
       return;
     }
 
     const world = this.clientToWorld(e.clientX, e.clientY);
     const range = this._getRangeVisual();
-    const handleHit = hitTestHandles(world.x, world.y, range);
+    const camera = this._getCamera();
+    const handleHit = this._hitTestHandlesIfAllowed(
+      world.x,
+      world.y,
+      range,
+      camera,
+    );
     if (
       handleHit !== null &&
       (isEdgeHandle(handleHit.kind) || handleHit.kind === 'scaler-right')
@@ -732,11 +807,7 @@ export class PointerController {
       return;
     }
 
-    const target = this._getLayout().hitTest(
-      world.x,
-      world.y,
-      this._getCamera(),
-    );
+    const target = this._getLayout().hitTest(world.x, world.y, camera);
     if (target.kind === 'node') {
       const box = this._getLayout().getBox(target.nodeId);
       if (
@@ -758,11 +829,18 @@ export class PointerController {
   };
 
   private readonly _onContextMenu = (e: MouseEvent): void => {
+    if (isIgnoredControlTarget(e.target)) return;
     e.preventDefault?.();
 
     const world = this.clientToWorld(e.clientX, e.clientY);
     const range = this._getRangeVisual();
-    const handleHit = hitTestHandles(world.x, world.y, range);
+    const camera = this._getCamera();
+    const handleHit = this._hitTestHandlesIfAllowed(
+      world.x,
+      world.y,
+      range,
+      camera,
+    );
     if (handleHit !== null) {
       const nodeIds = range !== null ? range.nodeIds : [];
       this._callbacks.onContextMenu?.(e.clientX, e.clientY, {
@@ -774,7 +852,7 @@ export class PointerController {
     }
 
     const layout = this._getLayout();
-    const target = layout.hitTest(world.x, world.y, this._getCamera());
+    const target = layout.hitTest(world.x, world.y, camera);
     const currentSel = this._getSelection();
 
     if (target.kind === 'node') {
@@ -822,6 +900,7 @@ export class PointerController {
     this._defaultColumnStepPx =
       options.defaultColumnStepPx ?? DEFAULT_COLUMN_STEP_PX;
     this._doubleClickMs = options.doubleClickMs ?? DEFAULT_DOUBLE_CLICK_MS;
+    this._isEditing = options.isEditing;
 
     this._host.addEventListener('pointermove', this._onPointerMove);
     this._host.addEventListener('pointerdown', this._onPointerDown);
@@ -887,9 +966,58 @@ export class PointerController {
     return { x, y };
   }
 
+  private _hitTestHandlesIfAllowed(
+    worldX: number,
+    worldY: number,
+    range: OverlayRangeVisual | null,
+    camera: FrameCamera,
+  ): HandleGeometry | null {
+    if (this._isEditing?.() === true) return null;
+    return hitTestHandles(worldX, worldY, range, camera);
+  }
+
+  private _isHostFocused(): boolean {
+    const doc = this._host.ownerDocument;
+    if (doc !== null && doc !== undefined && 'activeElement' in doc) {
+      return doc.activeElement === this._host;
+    }
+    return false;
+  }
+
+  private _isTargetSoleSelected(
+    target: HitTarget,
+    selection: SemanticSelection | null,
+  ): boolean {
+    if (selection === null) return false;
+    if (target.kind === 'node') {
+      return (
+        selection.type === 'nodes' &&
+        selection.nodeIds.length === 1 &&
+        selection.nodeIds[0] === target.nodeId
+      );
+    }
+    if (target.kind === 'cell') {
+      return (
+        selection.type === 'cells' &&
+        selection.containerId === target.tableId &&
+        selection.anchor.rowId === target.rowId &&
+        selection.anchor.colKey === target.colKey &&
+        selection.focus.rowId === target.rowId &&
+        selection.focus.colKey === target.colKey
+      );
+    }
+    return false;
+  }
+
   private _updateHover(worldX: number, worldY: number): void {
     const range = this._getRangeVisual();
-    const handleHit = hitTestHandles(worldX, worldY, range);
+    const camera = this._getCamera();
+    const handleHit = this._hitTestHandlesIfAllowed(
+      worldX,
+      worldY,
+      range,
+      camera,
+    );
 
     if (handleHit !== null) {
       this._setHoveredFoldNodeId(null);
@@ -900,7 +1028,7 @@ export class PointerController {
 
     this._setHoveredHandle(null);
     const layout = this._getLayout();
-    const target = layout.hitTest(worldX, worldY, this._getCamera());
+    const target = layout.hitTest(worldX, worldY, camera);
     if (target.kind === 'fold-toggle') {
       this._host.style.cursor = 'pointer';
       this._setHoveredFoldNodeId(target.nodeId);
@@ -982,9 +1110,7 @@ export class PointerController {
       ...(this._colResizeGuide !== null
         ? { colResizeGuide: this._colResizeGuide }
         : {}),
-      ...(this._hoveredFoldNodeId !== null
-        ? { hoveredFoldNodeId: this._hoveredFoldNodeId }
-        : {}),
+      hoveredFoldNodeId: this._hoveredFoldNodeId,
     };
     this._callbacks.onOverlayChange?.(snapshot);
   }
@@ -1530,6 +1656,13 @@ export class PointerController {
       y: e.clientY,
       target,
     };
+    if (
+      this._wasArmedOnDown &&
+      this._callbacks.onArmedClick !== undefined
+    ) {
+      this._lastDblClickHandledAt = now;
+      this._callbacks.onArmedClick(target);
+    }
   }
 
   private _isCellInsideSelection(
@@ -1619,5 +1752,6 @@ export class PointerController {
     this._anchorTableId = null;
     this._anchorCell = null;
     this._pressTarget = null;
+    this._wasArmedOnDown = false;
   }
 }

@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Disposer } from '@typetree/kernel';
+  import { resolveLocalizedText } from '@typetree/plugin-sdk';
   import type { InspectorTabDescriptor } from '../contracts.js';
   import {
     INSPECTOR_DEFAULT_WIDTH,
@@ -40,6 +41,14 @@
   const dockLabel = $derived(isEnglish ? 'Inspector' : '检查器');
   const resizeLabel = $derived(isEnglish ? 'Resize inspector' : '调整检查器宽度');
   const closeLabel = $derived(isEnglish ? 'Close inspector' : '关闭检查器');
+
+  const tabItems = $derived.by(() => {
+    void locale;
+    return tabs.map((tab) => ({
+      tab,
+      title: resolveLocalizedText(tab.title),
+    }));
+  });
 
   const resolvedTab = $derived.by(() =>
     tabs.length === 0
@@ -157,26 +166,26 @@
     <div class="tt-id-inner">
     <div class="tt-id-header">
       <div class="tt-id-tabs" role="tablist" aria-label={dockLabel}>
-        {#each tabs as tab (tab.id)}
+        {#each tabItems as item (item.tab.id)}
           <button
             type="button"
-            class={`tt-id-tab${resolvedTab?.id === tab.id ? ' tt-id-tab--active' : ''}`}
+            class={`tt-id-tab${resolvedTab?.id === item.tab.id ? ' tt-id-tab--active' : ''}`}
             role="tab"
-            aria-selected={resolvedTab?.id === tab.id}
-            data-tab-id={tab.id}
-            onclick={() => onSelectTab?.(tab.id)}
+            aria-selected={resolvedTab?.id === item.tab.id}
+            data-tab-id={item.tab.id}
+            onclick={() => onSelectTab?.(item.tab.id)}
           >
-            {#if tab.icon}
+            {#if item.tab.icon}
               <span class="tt-id-tab-icon" aria-hidden="true">
-                {@html renderIconSvg(tab.icon, 12)}
+                {@html renderIconSvg(item.tab.icon, 12)}
               </span>
             {/if}
-            <span class="tt-id-tab-title">{tab.title}</span>
-            {#if tab.badge !== undefined && tab.badge !== ''}
+            <span class="tt-id-tab-title">{item.title}</span>
+            {#if item.tab.badge !== undefined && item.tab.badge !== ''}
               <span
-                class={`tt-id-tab-badge${tab.badgeHue === undefined ? ' tt-id-tab-badge--neutral' : ''}`}
-                style={badgeStyle(tab)}
-              >{tab.badge}</span>
+                class={`tt-id-tab-badge${item.tab.badgeHue === undefined ? ' tt-id-tab-badge--neutral' : ''}`}
+                style={badgeStyle(item.tab)}
+              >{item.tab.badge}</span>
             {/if}
           </button>
         {/each}
@@ -257,7 +266,7 @@
     min-height: 23px;
     box-sizing: border-box;
     border-bottom: 1px solid var(--tt-border);
-    background: var(--tt-bg-elevated);
+    background: var(--tt-bg-chrome, var(--tt-bg-elevated));
     box-shadow: none;
   }
 
@@ -266,7 +275,8 @@
     align-items: stretch;
     flex: 1 1 auto;
     min-width: 0;
-    height: 100%;
+    margin-bottom: -1px;
+    height: calc(100% + 1px);
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
@@ -277,17 +287,17 @@
   }
 
   .tt-id-tab {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 4px;
     flex: 0 1 auto;
     min-width: 0;
-    height: 100%;
+    height: calc(100% - 1px);
     padding: 0 7px;
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-bottom: 2px solid transparent;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -313,7 +323,17 @@
   .tt-id-tab--active {
     background: var(--tt-bg);
     color: var(--tt-fg-bright);
-    border-bottom: 2px solid var(--tt-selection);
+  }
+
+  .tt-id-tab--active::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--tt-selection);
+    pointer-events: none;
   }
 
   .tt-id-tab-icon {
@@ -348,7 +368,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-neutral-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 10px;
     font-weight: 400;

@@ -1,18 +1,184 @@
 <script lang="ts">
+  import type { FocusStack } from '@typetree/core';
+  import type { ExtensionMenuItemDescriptor } from '@typetree/plugin-sdk';
   import type { WorkbenchTabView } from '@typetree/ui-shell';
-  import { renderIconSvg } from '@typetree/ui-shell';
+  import {
+    MenuSurface,
+    fromSignal,
+    renderIconSvg,
+    resolveMenuEntries,
+    type AnchorRect,
+    type MenuRegistry,
+    type ResolvedMenuEntry,
+  } from '@typetree/ui-shell';
 
   interface Props {
     tabs: readonly WorkbenchTabView[];
     locale?: string;
+    menuRegistry?: MenuRegistry;
+    menuContext?: unknown | (() => unknown);
+    focusStack?: FocusStack;
     onSelectTab: (tabId: string) => void;
     onCloseTab: (tabId: string) => void;
     onNewTab: () => void;
+    onCloseOtherTabs?: (tabId: string) => void;
+    onCloseAllTabs?: () => void;
+    onDuplicateTab?: (tabId: string) => void;
+    onCopyTabPath?: (tabId: string) => void;
   }
 
-  let { tabs, locale, onSelectTab, onCloseTab, onNewTab }: Props = $props();
+  let {
+    tabs,
+    locale,
+    menuRegistry,
+    menuContext,
+    focusStack,
+    onSelectTab,
+    onCloseTab,
+    onNewTab,
+    onCloseOtherTabs,
+    onCloseAllTabs,
+    onDuplicateTab,
+    onCopyTabPath,
+  }: Props = $props();
 
   const isEn = $derived((locale ?? 'zh-CN').toLowerCase().startsWith('en'));
+
+  interface TabContextMenuState {
+    readonly tab: WorkbenchTabView;
+    readonly anchor: AnchorRect;
+  }
+
+  let tabMenu = $state<TabContextMenuState | null>(null);
+
+  const registryReaders = new WeakMap<
+    MenuRegistry,
+    () => readonly ExtensionMenuItemDescriptor[]
+  >();
+
+  function readRegistryItems(
+    registry: MenuRegistry,
+  ): readonly ExtensionMenuItemDescriptor[] {
+    let reader = registryReaders.get(registry);
+    if (reader === undefined) {
+      reader = fromSignal(registry.items);
+      registryReaders.set(registry, reader);
+    }
+    return reader();
+  }
+
+  function resolveBaseContext(): unknown {
+    if (typeof menuContext === 'function') {
+      return (menuContext as () => unknown)();
+    }
+    return menuContext;
+  }
+
+  function buildTabContext(tab: WorkbenchTabView): Record<string, unknown> {
+    const base = resolveBaseContext();
+    const baseObject: Record<string, unknown> =
+      typeof base === 'object' && base !== null
+        ? { ...(base as Record<string, unknown>) }
+        : {};
+    return { ...baseObject, tab, tabId: tab.id };
+  }
+
+  const tabMenuContext = $derived.by((): unknown => {
+    const current = tabMenu;
+    if (current === null) return undefined;
+    return buildTabContext(current.tab);
+  });
+
+  const tabContextEntries = $derived.by((): readonly ResolvedMenuEntry[] => {
+    const current = tabMenu;
+    if (current === null) return [];
+    const tab = current.tab;
+    const ctx = buildTabContext(tab);
+    const builtins: ExtensionMenuItemDescriptor[] = [
+      {
+        id: 'tt-tab-close',
+        location: 'tab/context',
+        group: '1_close',
+        order: 0,
+        label: isEn ? 'Close' : '关闭',
+        icon: 'x',
+        run: () => {
+          onCloseTab(tab.id);
+        },
+      },
+      {
+        id: 'tt-tab-close-others',
+        location: 'tab/context',
+        group: '1_close',
+        order: 1,
+        label: isEn ? 'Close Others' : '关闭其他',
+        icon: 'x',
+        disabled: () => onCloseOtherTabs === undefined || tabs.length <= 1,
+        run: () => {
+          onCloseOtherTabs?.(tab.id);
+        },
+      },
+      {
+        id: 'tt-tab-close-all',
+        location: 'tab/context',
+        group: '1_close',
+        order: 2,
+        label: isEn ? 'Close All' : '关闭全部',
+        icon: 'trash',
+        disabled: () => onCloseAllTabs === undefined || tabs.length === 0,
+        run: () => {
+          onCloseAllTabs?.();
+        },
+      },
+    ];
+    if (onDuplicateTab !== undefined) {
+      builtins.push({
+        id: 'tt-tab-duplicate',
+        location: 'tab/context',
+        group: '2_actions',
+        order: 0,
+        label: isEn ? 'Duplicate' : '复制标签页',
+        icon: 'copy',
+        run: () => {
+          onDuplicateTab?.(tab.id);
+        },
+      });
+    }
+    builtins.push({
+      id: 'tt-tab-copy-path',
+      location: 'tab/context',
+      group: '2_actions',
+      order: 1,
+      label: isEn ? 'Copy Path' : '复制路径',
+      icon: 'clipboard',
+      run: () => {
+        if (onCopyTabPath !== undefined) {
+          onCopyTabPath(tab.id);
+        } else {
+          void navigator.clipboard?.writeText(tab.title).catch(() => {});
+        }
+      },
+    });
+    const registryDescriptors =
+      menuRegistry !== undefined ? readRegistryItems(menuRegistry) : [];
+    return resolveMenuEntries(
+      [...builtins, ...registryDescriptors],
+      'tab/context',
+      ctx,
+    );
+  });
+
+  function handleRowContextMenu(event: MouseEvent, tab: WorkbenchTabView): void {
+    event.preventDefault();
+    tabMenu = {
+      tab,
+      anchor: { x: event.clientX, y: event.clientY, width: 0, height: 0 },
+    };
+  }
+
+  function closeTabMenu(): void {
+    tabMenu = null;
+  }
 
   function handleRowKeyDown(event: KeyboardEvent, tabId: string): void {
     if (event.target !== event.currentTarget) return;
@@ -43,6 +209,7 @@
           data-tab-id={tab.id}
           onclick={() => onSelectTab(tab.id)}
           onkeydown={(event) => handleRowKeyDown(event, tab.id)}
+          oncontextmenu={(event) => handleRowContextMenu(event, tab)}
         >
           {#if tab.formatBadge}
             <span class="tt-ed-badge">{tab.formatBadge}</span>
@@ -84,6 +251,20 @@
   <button type="button" class="tt-ed-new" onclick={onNewTab}>
     {isEn ? '+ New Tab' : '+ 新建标签页'}
   </button>
+
+  {#if tabMenu !== null}
+    <MenuSurface
+      open={true}
+      entries={tabContextEntries}
+      anchor={tabMenu.anchor}
+      placement="point"
+      context={tabMenuContext}
+      {focusStack}
+      ariaLabel={isEn ? 'Tab menu' : '标签页菜单'}
+      onClose={closeTabMenu}
+      onCloseAll={closeTabMenu}
+    />
+  {/if}
 </div>
 
 <style>
@@ -114,7 +295,7 @@
     gap: 4px;
     height: 21px;
     min-height: 21px;
-    padding: 0 3px 0 4px;
+    padding: 0 4px 0 6px;
     box-sizing: border-box;
     border-left: 2px solid transparent;
     border-bottom: 1px solid var(--tt-border);
@@ -124,6 +305,10 @@
     cursor: pointer;
     outline: none;
     user-select: none;
+  }
+
+  .tt-ed-row:last-child {
+    border-bottom: 0;
   }
 
   .tt-ed-row:hover {
@@ -151,7 +336,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -188,9 +373,9 @@
 
   .tt-ed-dirty-dot {
     display: block;
-    width: 6px;
-    height: 6px;
-    border-radius: var(--tt-radius, 2px);
+    width: 5px;
+    height: 5px;
+    border-radius: 0px;
     background: var(--tt-hue-amber-fg);
   }
 
@@ -205,7 +390,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;
@@ -255,7 +440,7 @@
     box-sizing: border-box;
     border: 0;
     border-top: 1px solid var(--tt-border);
-    border-radius: 0;
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: inherit;

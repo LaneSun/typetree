@@ -40,7 +40,7 @@ button.trigger {
   color: var(--tt-fg);
   background: var(--tt-bg-sunken);
   border: 1px solid var(--tt-border-strong);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   cursor: pointer;

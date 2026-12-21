@@ -159,20 +159,20 @@ export function createThemePalette(
   const dark = mode === 'dark';
   const palette: ThemePaletteSnapshot = {
     mode,
-    bg: dark ? 'oklch(0.22 0 0)' : 'oklch(0.97 0 0)',
-    bgSunken: dark ? 'oklch(0.19 0 0)' : 'oklch(1 0 0)',
-    bgElevated: dark ? 'oklch(0.25 0 0)' : 'oklch(0.95 0 0)',
-    border: dark ? 'oklch(0.30 0 0)' : 'oklch(0.88 0 0)',
-    borderStrong: dark ? 'oklch(0.38 0 0)' : 'oklch(0.76 0 0)',
-    fg: dark ? 'oklch(0.78 0 0)' : 'oklch(0.32 0 0)',
-    fgBright: dark ? 'oklch(0.92 0 0)' : 'oklch(0.18 0 0)',
-    fgMuted: dark ? 'oklch(0.56 0 0)' : 'oklch(0.52 0 0)',
-    selection: dark ? 'oklch(0.68 0.16 240)' : 'oklch(0.52 0.18 240)',
-    selectionFill: dark ? 'oklch(0.62 0.16 240 / 0.22)' : 'oklch(0.56 0.18 240 / 0.18)',
-    cursorAccent: dark ? 'oklch(0.74 0.20 240)' : 'oklch(0.48 0.22 240)',
+    bg: dark ? 'oklch(0.22 0 0)' : 'oklch(0.985 0 0)',
+    bgSunken: dark ? 'oklch(0.19 0 0)' : 'oklch(0.945 0 0)',
+    bgElevated: dark ? 'oklch(0.25 0 0)' : 'oklch(0.995 0 0)',
+    border: dark ? 'oklch(0.30 0 0)' : 'oklch(0.78 0 0)',
+    borderStrong: dark ? 'oklch(0.38 0 0)' : 'oklch(0.58 0 0)',
+    fg: dark ? 'oklch(0.78 0 0)' : 'oklch(0.22 0 0)',
+    fgBright: dark ? 'oklch(0.92 0 0)' : 'oklch(0.10 0 0)',
+    fgMuted: dark ? 'oklch(0.56 0 0)' : 'oklch(0.45 0 0)',
+    selection: dark ? 'oklch(0.68 0.16 240)' : 'oklch(0.48 0.17 250)',
+    selectionFill: dark ? 'oklch(0.62 0.16 240 / 0.22)' : 'oklch(0.48 0.17 250 / 0.18)',
+    cursorAccent: dark ? 'oklch(0.74 0.20 240)' : 'oklch(0.46 0.19 250)',
     searchHighlight: dark ? 'oklch(0.78 0.15 85 / 0.28)' : 'oklch(0.82 0.16 85 / 0.35)',
     searchActive: dark ? 'oklch(0.80 0.19 75 / 0.55)' : 'oklch(0.74 0.20 75 / 0.55)',
-    radius: 2,
+    radius: 0,
     fontMono: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     fontSans: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
     fontSizePx: DEFAULT_FONT_SIZE,
@@ -182,3 +182,6 @@ export function createThemePalette(
 
   return Object.freeze(palette);
 }
+
+export const DARK_THEME_PALETTE: ThemePaletteSnapshot = createThemePalette('dark');
+export const LIGHT_THEME_PALETTE: ThemePaletteSnapshot = createThemePalette('light');

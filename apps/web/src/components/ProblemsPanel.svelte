@@ -71,6 +71,17 @@
     return result;
   });
 
+  function severityLabel(severity: ProblemItemView['severity']): string {
+    switch (severity) {
+      case 'error':
+        return isEn ? 'Error' : '错误';
+      case 'warning':
+        return isEn ? 'Warning' : '警告';
+      case 'hint':
+        return isEn ? 'Hint' : '提示';
+    }
+  }
+
   function sourceTag(source: ProblemItemView['source']): string {
     switch (source) {
       case 'syntax':
@@ -217,9 +228,9 @@
   >
     <div class="tt-prob-head" role="row">
       <span class="tt-prob-head-cell tt-prob-head-sev" role="columnheader" aria-label={isEn ? 'Severity' : '级别'}></span>
-      <span class="tt-prob-head-cell" role="columnheader">{isEn ? 'Message' : '消息'}</span>
-      <span class="tt-prob-head-cell" role="columnheader">{isEn ? 'Node Path' : '节点路径'}</span>
-      <span class="tt-prob-head-cell tt-prob-head-loc" role="columnheader">Ln:Col</span>
+      <span class="tt-prob-head-cell" role="columnheader">{isEn ? 'Message' : '信息'}</span>
+      <span class="tt-prob-head-cell" role="columnheader">{isEn ? 'Path' : '路径'}</span>
+      <span class="tt-prob-head-cell tt-prob-head-loc" role="columnheader">{isEn ? 'Ln:Col' : '行:列'}</span>
       <span class="tt-prob-head-cell tt-prob-head-act" role="columnheader">{isEn ? 'Action' : '操作'}</span>
     </div>
 
@@ -244,7 +255,7 @@
           onclick={() => onJump(item.nodeId)}
           onkeydown={(event) => handleRowKeyDown(event, item)}
         >
-          <span class="tt-prob-sev" role="cell" data-sev={item.severity} aria-label={item.severity}>
+          <span class="tt-prob-sev" role="cell" data-sev={item.severity} aria-label={severityLabel(item.severity)}>
             {@html renderIconSvg(item.severity === 'hint' ? 'info' : 'alert', 12)}
           </span>
           <span class="tt-prob-msg-cell" role="cell">
@@ -320,7 +331,7 @@
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid transparent;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: inherit;
@@ -359,7 +370,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
   }
 
@@ -400,7 +411,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-bright);
     font-family: inherit;
@@ -421,7 +432,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     cursor: pointer;
     outline: none;
@@ -548,7 +559,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -627,7 +638,7 @@
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-amber-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-amber-bg);
     color: var(--tt-hue-amber-fg);
     font-family: var(--tt-font-mono, ui-monospace, monospace);

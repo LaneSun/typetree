@@ -21,7 +21,7 @@ const CODE_EDITOR_CSS = `
   width: 100%;
   box-sizing: border-box;
   border: 1px solid var(--tt-border-strong);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: var(--tt-bg-sunken);
   box-shadow: none;
   overflow: hidden;

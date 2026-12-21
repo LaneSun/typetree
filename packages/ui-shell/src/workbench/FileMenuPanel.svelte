@@ -51,7 +51,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);

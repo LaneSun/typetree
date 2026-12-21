@@ -446,6 +446,14 @@ class MockCanvasContext {
     this.record('fillRect', [x, y, width, height]);
   }
 
+  strokeRect(x: number, y: number, width: number, height: number): void {
+    this.record('strokeRect', [x, y, width, height]);
+  }
+
+  rect(x: number, y: number, width: number, height: number): void {
+    this.record('rect', [x, y, width, height]);
+  }
+
   fillText(text: string, x: number, y: number): void {
     this.record('fillText', [x, y], text);
   }
@@ -623,6 +631,7 @@ interface PointerEventOptions {
   readonly button?: number;
   readonly pointerId?: number;
   readonly shiftKey?: boolean;
+  readonly target?: unknown;
 }
 
 interface TestPointerEvent {
@@ -631,6 +640,7 @@ interface TestPointerEvent {
   readonly clientY: number;
   readonly pointerId: number;
   readonly shiftKey: boolean;
+  readonly target?: unknown;
   readonly preventDefault: ReturnType<typeof vi.fn>;
   readonly stopPropagation: ReturnType<typeof vi.fn>;
 }
@@ -646,6 +656,7 @@ function makePointerEvent(
     clientY,
     pointerId: options.pointerId ?? 1,
     shiftKey: options.shiftKey ?? false,
+    ...(options.target !== undefined ? { target: options.target } : {}),
     preventDefault: vi.fn(),
     stopPropagation: vi.fn(),
   };
@@ -696,6 +707,7 @@ interface ControllerHarnessOptions {
   readonly dragThresholdPx?: number;
   readonly defaultColumnStepPx?: number;
   readonly doubleClickMs?: number;
+  readonly isEditing?: () => boolean;
 }
 
 function createControllerHarness(options: ControllerHarnessOptions) {
@@ -720,6 +732,7 @@ function createControllerHarness(options: ControllerHarnessOptions) {
     onActiveHandleChange: vi.fn(),
     onScalerBadgeChange: vi.fn(),
     onOverlayChange: vi.fn(),
+    onArmedClick: vi.fn(),
   };
 
   const callbacks: PointerControllerCallbacks = {
@@ -743,6 +756,7 @@ function createControllerHarness(options: ControllerHarnessOptions) {
     onScalerBadgeChange: (badge) => spies.onScalerBadgeChange(badge),
     onOverlayChange: (snapshot: PointerOverlaySnapshot) =>
       spies.onOverlayChange(snapshot),
+    onArmedClick: (target) => spies.onArmedClick(target),
   };
 
   const controller = new PointerController({
@@ -763,6 +777,9 @@ function createControllerHarness(options: ControllerHarnessOptions) {
       : {}),
     ...(options.doubleClickMs !== undefined
       ? { doubleClickMs: options.doubleClickMs }
+      : {}),
+    ...(options.isEditing !== undefined
+      ? { isEditing: options.isEditing }
       : {}),
   });
 
@@ -825,62 +842,62 @@ describe('overlay range handles & painting', () => {
     expect(handleOf(range, 'edge-top')).toEqual({
       kind: 'edge-top',
       rect: { x: 197, y: 49, width: 6, height: 2 },
-      hitRect: { x: 193, y: 45, width: 14, height: 10 },
+      hitRect: { x: 193, y: 43, width: 14, height: 8 },
       cursor: 'pointer',
     });
     expect(handleOf(range, 'edge-bottom')).toEqual({
       kind: 'edge-bottom',
       rect: { x: 197, y: 149, width: 6, height: 2 },
-      hitRect: { x: 193, y: 145, width: 14, height: 10 },
+      hitRect: { x: 193, y: 149, width: 14, height: 8 },
       cursor: 'pointer',
     });
     expect(handleOf(range, 'edge-left')).toEqual({
       kind: 'edge-left',
       rect: { x: 99, y: 97, width: 2, height: 6 },
-      hitRect: { x: 95, y: 93, width: 10, height: 14 },
+      hitRect: { x: 93, y: 93, width: 8, height: 14 },
       cursor: 'pointer',
     });
     expect(handleOf(range, 'edge-right')).toEqual({
       kind: 'edge-right',
       rect: { x: 299, y: 97, width: 2, height: 6 },
-      hitRect: { x: 291, y: 93, width: 10, height: 14 },
+      hitRect: { x: 298, y: 93, width: 5, height: 14 },
       cursor: 'pointer',
     });
 
     const scaler = handleOf(range, 'scaler-right');
     expect(scaler).toEqual({
       kind: 'scaler-right',
-      rect: { x: 302, y: 93, width: 5, height: 14 },
-      hitRect: { x: 301, y: 89, width: 16, height: 22 },
+      rect: { x: 310, y: 88, width: 6, height: 24 },
+      hitRect: { x: 308, y: 84, width: 14, height: 32 },
       cursor: 'ew-resize',
     });
-    // Protrudes 2px to the right of bounds right edge (300).
-    expect(scaler.rect.x - 300).toBe(2);
+    // Protrudes 10px to the right of bounds right edge (300).
+    expect(scaler.rect.x - 300).toBe(10);
+    // Exact 5px dead-zone [303, 308] between edge-right and scaler-right.
+    const edgeRightHandle = handleOf(range, 'edge-right');
+    expect(edgeRightHandle.hitRect.x + edgeRightHandle.hitRect.width).toBe(303);
+    expect(scaler.hitRect.x).toBe(308);
+    expect(scaler.hitRect.x - (edgeRightHandle.hitRect.x + edgeRightHandle.hitRect.width)).toBe(5);
 
-    expect(handleOf(range, 'corner-tl')).toEqual({
-      kind: 'corner-tl',
-      rect: { x: 99, y: 49, width: 5, height: 5 },
-      hitRect: { x: 96, y: 46, width: 8, height: 8 },
-      cursor: 'default',
-    });
-    expect(handleOf(range, 'corner-tr')).toEqual({
-      kind: 'corner-tr',
-      rect: { x: 296, y: 49, width: 5, height: 5 },
-      hitRect: { x: 296, y: 46, width: 8, height: 8 },
-      cursor: 'default',
-    });
-    expect(handleOf(range, 'corner-bl')).toEqual({
-      kind: 'corner-bl',
-      rect: { x: 99, y: 146, width: 5, height: 5 },
-      hitRect: { x: 96, y: 146, width: 8, height: 8 },
-      cursor: 'default',
-    });
-    expect(handleOf(range, 'corner-br')).toEqual({
-      kind: 'corner-br',
-      rect: { x: 296, y: 146, width: 5, height: 5 },
-      hitRect: { x: 296, y: 146, width: 8, height: 8 },
-      cursor: 'default',
-    });
+    for (const kind of [
+      'corner-tl',
+      'corner-tr',
+      'corner-bl',
+      'corner-br',
+    ] as const) {
+      expect(handleOf(range, kind).hitRect).toEqual({
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+      });
+      expect(handleOf(range, kind).cursor).toBe('default');
+    }
+
+    expect(handleOf(range, 'corner-tl').rect).toEqual({ x: 99, y: 49, width: 5, height: 5 });
+    expect(handleOf(range, 'corner-tr').rect).toEqual({ x: 296, y: 49, width: 5, height: 5 });
+    expect(handleOf(range, 'corner-bl').rect).toEqual({ x: 99, y: 146, width: 5, height: 5 });
+    expect(handleOf(range, 'corner-br').rect).toEqual({ x: 296, y: 146, width: 5, height: 5 });
 
     for (const kind of [
       'edge-top',
@@ -912,12 +929,30 @@ describe('overlay range handles & painting', () => {
     expect(overlapRight - overlapLeft).toBeLessThanOrEqual(0);
   });
 
-  it('hit-tests all 9 handles exactly with priority scaler > edge > corner', () => {
+  it('hit-tests scalable edge handles & scaler cleanly, corners are visual-only and dead-zone returns null', () => {
     const { range } = singleScalableRange();
 
-    for (const handle of range.handles) {
+    for (const kind of [
+      'edge-top',
+      'edge-bottom',
+      'edge-left',
+      'edge-right',
+      'scaler-right',
+    ] as const) {
+      const handle = handleOf(range, kind);
       const point = centerOf(handle.rect);
-      expect(hitTestHandles(point.x, point.y, range)?.kind).toBe(handle.kind);
+      expect(hitTestHandles(point.x, point.y, range)?.kind).toBe(kind);
+    }
+
+    // Corners are purely visual decoration; their hit rects are empty.
+    for (const kind of [
+      'corner-tl',
+      'corner-tr',
+      'corner-bl',
+      'corner-br',
+    ] as const) {
+      const point = centerOf(handleOf(range, kind).rect);
+      expect(hitTestHandles(point.x, point.y, range)).toBeNull();
     }
 
     // Center and exterior are empty.
@@ -925,11 +960,14 @@ describe('overlay range handles & painting', () => {
     expect(hitTestHandles(400, 300, range)).toBeNull();
     expect(hitTestHandles(200, 100, null)).toBeNull();
 
-    // Shared boundary x=301: scaler-right wins over edge-right.
-    expect(hitTestHandles(301, 100, range)?.kind).toBe('scaler-right');
+    // Exact dead-zone [303, 308] between edge-right and scaler-right.
+    expect(hitTestHandles(305, 100, range)).toBeNull();
+    expect(hitTestHandles(308, 100, range)?.kind).toBe('scaler-right');
+    expect(hitTestHandles(302, 100, range)?.kind).toBe('edge-right');
+    // Shared boundary x=303 resolves to edge-right (scaler hit starts at 308).
+    expect(hitTestHandles(303, 100, range)?.kind).toBe('edge-right');
 
-    // Small height makes edge-left and corner-tl hit rects overlap;
-    // edge-* outranks corner-*.
+    // Short nodes still have no corner hit interference.
     const { range: shortRange } = singleScalableRange({
       x: 100,
       y: 50,
@@ -937,13 +975,15 @@ describe('overlay range handles & painting', () => {
       height: 10,
     });
     const edgeLeft = handleOf(shortRange, 'edge-left');
-    const cornerTl = handleOf(shortRange, 'corner-tl');
-    expect(edgeLeft.hitRect.x <= 100 && edgeLeft.hitRect.y <= 52).toBe(true);
-    expect(cornerTl.hitRect.x <= 100 && cornerTl.hitRect.y <= 52).toBe(true);
-    expect(hitTestHandles(100, 52, shortRange)?.kind).toBe('edge-left');
+    const edgeLeftPoint = centerOf(edgeLeft.rect);
+    expect(hitTestHandles(edgeLeftPoint.x, edgeLeftPoint.y, shortRange)?.kind).toBe(
+      'edge-left',
+    );
+    const cornerTlPoint = centerOf(handleOf(shortRange, 'corner-tl').rect);
+    expect(hitTestHandles(cornerTlPoint.x, cornerTlPoint.y, shortRange)).toBeNull();
   });
 
-  it('paints multi-node fill, 2px rounded border, hover edge expansion, scaler bars & badge', () => {
+  it('paints multi-node fill, sharp 2px border, hover edge expansion, scaler bars & badge', () => {
     const layout = new TestLayout();
     const arr1Rect: Rect = { x: 10, y: 20, width: 100, height: 30 };
     const arr2Rect: Rect = { x: 10, y: 60, width: 100, height: 30 };
@@ -974,47 +1014,56 @@ describe('overlay range handles & painting', () => {
 
     expect(ctx.ops.every((op) => op.shadowBlur === 0)).toBe(true);
 
-    // Multi-node 32% translucent fill for each selected rect.
+    // Multi-node 32% translucent sharp fills for each selected rect.
     const nodeFills = ctx.ops.filter(
       (op) =>
-        op.op === 'fill' &&
+        op.op === 'fillRect' &&
         Math.abs(op.globalAlpha - 0.32) < 1e-9 &&
         op.fillStyle === palette.selection,
     );
     expect(nodeFills).toHaveLength(2);
+    expect(hasFillRectOp(ctx, [10, 20, 100, 30], { fillStyle: palette.selection })).toBe(true);
+    expect(hasFillRectOp(ctx, [10, 60, 100, 30], { fillStyle: palette.selection })).toBe(true);
 
-    // Outer 2px rounded border.
+    // Outer 2px sharp border uses strokeRect (zero curves).
     const borderStrokes = ctx.ops.filter(
       (op) =>
-        op.op === 'stroke' &&
+        op.op === 'strokeRect' &&
         op.lineWidth === 2 &&
         op.strokeStyle === palette.selection,
     );
     expect(borderStrokes).toHaveLength(1);
-    expect(ctx.ops.some((op) => op.op === 'quadraticCurveTo')).toBe(true);
+    expect(borderStrokes[0]?.args).toEqual([10, 20, 100, 70]);
+    expect(ctx.ops.some((op) => op.op === 'quadraticCurveTo')).toBe(false);
     expect(hasFillRectOp(ctx, [12, 20, 2, 10])).toBe(false);
-    // Rounded corner trace starts at x+radius (10+2), y=20.
-    expect(
-      ctx.ops.some(
-        (op) =>
-          op.op === 'moveTo' &&
-          op.args.length === 2 &&
-          op.args[0] === 12 &&
-          op.args[1] === 20,
-      ),
-    ).toBe(true);
 
     // Non-hovered edge-top bar is 6x2 at screen (57,19).
     expect(
       hasFillRectOp(ctx, [57, 19, 6, 2], { fillStyle: palette.selection }),
     ).toBe(true);
 
-    // Scaler-right double vertical grip bars at sx = right + 2 = 112.
+    // Scaler-right pill at sx = right + 10 = 120 with sharp fillRect + strokeRect.
+    const scalerFill = ctx.ops.find(
+      (op) =>
+        op.op === 'fillRect' &&
+        op.fillStyle === palette.bgElevated &&
+        op.args[0] === 120 &&
+        op.args[1] === 43,
+    );
+    expect(scalerFill?.args).toEqual([120, 43, 6, 24]);
+    const scalerStroke = ctx.ops.find(
+      (op) =>
+        op.op === 'strokeRect' &&
+        op.lineWidth === 1 &&
+        op.strokeStyle === palette.selection,
+    );
+    expect(scalerStroke?.args).toEqual([120.5, 43.5, 5, 23]);
+    // Grip bars at sx + 1 = 121 and sx + 4 = 124.
     expect(
-      hasFillRectOp(ctx, [113, 50, 1, 10], { fillStyle: palette.selection }),
+      hasFillRectOp(ctx, [121, 45, 1, 20], { fillStyle: palette.selection }),
     ).toBe(true);
     expect(
-      hasFillRectOp(ctx, [115, 50, 1, 10], { fillStyle: palette.selection }),
+      hasFillRectOp(ctx, [124, 45, 1, 20], { fillStyle: palette.selection }),
     ).toBe(true);
     for (const op of ctx.ops.filter((entry) => entry.op === 'fillRect')) {
       for (const value of op.args) {
@@ -1022,13 +1071,23 @@ describe('overlay range handles & painting', () => {
         expect(Math.abs(value - Math.floor(value) - 0.5)).toBeGreaterThan(1e-9);
       }
     }
-    expect(
-      ctx.ops.some(
-        (op) => op.op === 'fill' && op.fillStyle === palette.bgElevated,
-      ),
-    ).toBe(true);
 
-    // ×4 badge text and its rounded badge background.
+    // ×4 badge at bx = right + 20 = 130 with sharp badge background.
+    const badgeFill = ctx.ops.find(
+      (op) =>
+        op.op === 'fillRect' &&
+        op.fillStyle === palette.selection &&
+        op.args[0] === 130 &&
+        op.args[1] === 46,
+    );
+    expect(badgeFill?.args).toEqual([130, 46, 24, 18]);
+    const badgeStroke = ctx.ops.find(
+      (op) =>
+        op.op === 'strokeRect' &&
+        op.strokeStyle === palette.bg &&
+        op.lineWidth === 1,
+    );
+    expect(badgeStroke?.args).toEqual([130.5, 46.5, 23, 17]);
     const badgeText = ctx.ops.find(
       (op) => op.op === 'fillText' && op.text === '×4',
     );
@@ -1036,7 +1095,7 @@ describe('overlay range handles & painting', () => {
     expect(badgeText?.textAlign).toBe('center');
     expect(badgeText?.textBaseline).toBe('middle');
     expect(badgeText?.font).toBe(`600 11px ${palette.fontMono}`);
-    expect(badgeText?.args).toEqual([132, 55]);
+    expect(badgeText?.args).toEqual([142, 55]);
 
     // Hovered edge-top expands 6x2 -> 8x4 with cursorAccent.
     const hoverCtx = new MockCanvasContext();
@@ -1058,7 +1117,7 @@ describe('overlay range handles & painting', () => {
     ).toBe(true);
     expect(hoverCtx.ops.every((op) => op.shadowBlur === 0)).toBe(true);
 
-    // Active scaler body/grip uses active accents.
+    // Active scaler body/grip uses active accents and connector.
     const activeCtx = new MockCanvasContext();
     paintOverlayRange(
       activeCtx.asContext(),
@@ -1070,12 +1129,17 @@ describe('overlay range handles & painting', () => {
     );
     expect(
       activeCtx.ops.some(
-        (op) => op.op === 'fill' && op.fillStyle === palette.cursorAccent,
+        (op) => op.op === 'fillRect' && op.fillStyle === palette.cursorAccent,
       ),
     ).toBe(true);
     expect(
-      hasFillRectOp(activeCtx, [113, 50, 1, 10], {
+      hasFillRectOp(activeCtx, [121, 45, 1, 20], {
         fillStyle: palette.bg,
+      }),
+    ).toBe(true);
+    expect(
+      hasFillRectOp(activeCtx, [111, 55, 9, 1], {
+        fillStyle: palette.cursorAccent,
       }),
     ).toBe(true);
   });
@@ -1109,43 +1173,40 @@ describe('overlay range handles & painting', () => {
 
     const normalFills = ctx.ops.filter(
       (op) =>
-        op.op === 'fill' &&
+        op.op === 'fillRect' &&
         op.fillStyle === palette.searchHighlight &&
         op.globalAlpha === 1,
     );
     expect(normalFills).toHaveLength(1);
+    expect(normalFills[0]?.args).toEqual([10, 10, 40, 20]);
+    expect(ctx.ops.some((op) => op.op === 'quadraticCurveTo')).toBe(false);
+    // Culled rects are never painted.
     expect(
       ctx.ops.some(
         (op) =>
-          op.op === 'moveTo' &&
-          op.args[0] === 12 &&
-          op.args[1] === 10,
-      ),
-    ).toBe(true);
-    // Culled rects are never traced.
-    expect(
-      ctx.ops.some(
-        (op) =>
-          op.op === 'moveTo' &&
-          op.args.length === 2 &&
-          (op.args[0] === 252 || op.args[0] === -98),
+          op.op === 'fillRect' &&
+          (op.args[0] === 250 || op.args[0] === -100 || op.args[1] === 150),
       ),
     ).toBe(false);
 
     const activeFills = ctx.ops.filter(
       (op) =>
-        op.op === 'fill' &&
+        op.op === 'fillRect' &&
         op.fillStyle === palette.searchActive &&
         Math.abs(op.globalAlpha - 0.28) < 1e-9,
     );
     expect(activeFills).toHaveLength(1);
+    // Inset by stroke2W (2px) on all sides: [60+2, 30+2, 50-4, 20-4].
+    expect(activeFills[0]?.args).toEqual([62, 32, 46, 16]);
     const activeStrokes = ctx.ops.filter(
       (op) =>
-        op.op === 'stroke' &&
+        op.op === 'strokeRect' &&
         op.strokeStyle === palette.searchActive &&
         op.lineWidth === 2,
     );
     expect(activeStrokes).toHaveLength(1);
+    // Sharp outline offset by half stroke width (1px).
+    expect(activeStrokes[0]?.args).toEqual([61, 31, 48, 18]);
 
     // Active highlight fully outside viewport is culled too.
     const cullCtx = new MockCanvasContext();
@@ -1158,7 +1219,11 @@ describe('overlay range handles & painting', () => {
     );
     expect(
       cullCtx.ops.some(
-        (op) => op.op === 'fill' || op.op === 'stroke',
+        (op) =>
+          op.op === 'fillRect' ||
+          op.op === 'strokeRect' ||
+          op.op === 'fill' ||
+          op.op === 'stroke',
       ),
     ).toBe(false);
   });
@@ -1361,7 +1426,21 @@ describe('computeRangeVisual', () => {
     expect(range.nodeRects).toEqual([rects.r1a, rects.r1b, rects.r2a, rects.r2b]);
     expect(range.bounds).toEqual({ x: 100, y: 120, width: 161, height: 37 });
     expect(range.showBoxes).toBe(true);
-    expect(range.handles).toHaveLength(8);
+    expect(range.handles).toHaveLength(6);
+    expect(range.handles.map((handle) => handle.kind)).toEqual([
+      'edge-top',
+      'edge-bottom',
+      'corner-tl',
+      'corner-tr',
+      'corner-bl',
+      'corner-br',
+    ]);
+    expect(range.handles.some((handle) => handle.kind === 'edge-left')).toBe(
+      false,
+    );
+    expect(range.handles.some((handle) => handle.kind === 'edge-right')).toBe(
+      false,
+    );
     expect(range.handles.some((handle) => handle.kind === 'scaler-right')).toBe(
       false,
     );
@@ -1696,20 +1775,40 @@ describe('computeCursorVisual and cursor painting', () => {
 
     const vFills = vCtx.ops.filter((op) => op.op === 'fillRect');
     expect(vFills).toHaveLength(6);
-    // Layer 1: 4px background knockout drawn first.
+    // Layer 1: 3 strictly disjoint background knockout rects drawn first.
     expect(vFills.slice(0, 3).every((op) => op.fillStyle === palette.bg)).toBe(
       true,
     );
-    expect(vFills[0]?.args).toEqual([18, 9, 4, 32]);
-    expect(vFills[1]?.args).toEqual([16, 9, 8, 4]);
+    expect(vFills[0]?.args).toEqual([16, 9, 8, 4]);
+    expect(vFills[1]?.args).toEqual([18, 13, 4, 24]);
     expect(vFills[2]?.args).toEqual([16, 37, 8, 4]);
-    // Layer 2: 2px shaft + 6px even-width T-caps drawn after the cutout.
+    // Layer 2: 3 strictly disjoint primary cursor shaft + T-cap rects.
     expect(
       vFills.slice(3).every((op) => op.fillStyle === palette.cursorAccent),
     ).toBe(true);
-    expect(vFills[3]?.args).toEqual([19, 10, 2, 30]);
-    expect(vFills[4]?.args).toEqual([17, 10, 6, 2]);
+    expect(vFills[3]?.args).toEqual([17, 10, 6, 2]);
+    expect(vFills[4]?.args).toEqual([19, 12, 2, 26]);
     expect(vFills[5]?.args).toEqual([17, 38, 6, 2]);
+    // Strictly disjoint: no positive-area overlap between sequential rects.
+    const rectsOverlap = (
+      a: readonly number[],
+      b: readonly number[],
+    ): boolean => {
+      const [ax = 0, ay = 0, aw = 0, ah = 0] = a;
+      const [bx = 0, by = 0, bw = 0, bh = 0] = b;
+      return (
+        ax < bx + bw &&
+        ax + aw > bx &&
+        ay < by + bh &&
+        ay + ah > by
+      );
+    };
+    for (let i = 0; i < 3; i += 1) {
+      for (let j = i + 1; j < 3; j += 1) {
+        expect(rectsOverlap(vFills[i]!.args, vFills[j]!.args)).toBe(false);
+        expect(rectsOverlap(vFills[i + 3]!.args, vFills[j + 3]!.args)).toBe(false);
+      }
+    }
     // Phase 0 -> full opacity.
     expect(vFills[0]?.globalAlpha).toBeCloseTo(1, 10);
 
@@ -1733,15 +1832,21 @@ describe('computeCursorVisual and cursor painting', () => {
     expect(hFills.slice(0, 3).every((op) => op.fillStyle === palette.bg)).toBe(
       true,
     );
-    expect(hFills[0]?.args).toEqual([9, 18, 32, 4]);
-    expect(hFills[1]?.args).toEqual([9, 16, 4, 8]);
+    expect(hFills[0]?.args).toEqual([9, 16, 4, 8]);
+    expect(hFills[1]?.args).toEqual([13, 18, 24, 4]);
     expect(hFills[2]?.args).toEqual([37, 16, 4, 8]);
     expect(
       hFills.slice(3).every((op) => op.fillStyle === palette.cursorAccent),
     ).toBe(true);
-    expect(hFills[3]?.args).toEqual([10, 19, 30, 2]);
-    expect(hFills[4]?.args).toEqual([10, 17, 2, 6]);
+    expect(hFills[3]?.args).toEqual([10, 17, 2, 6]);
+    expect(hFills[4]?.args).toEqual([12, 19, 26, 2]);
     expect(hFills[5]?.args).toEqual([38, 17, 2, 6]);
+    for (let i = 0; i < 3; i += 1) {
+      for (let j = i + 1; j < 3; j += 1) {
+        expect(rectsOverlap(hFills[i]!.args, hFills[j]!.args)).toBe(false);
+        expect(rectsOverlap(hFills[i + 3]!.args, hFills[j + 3]!.args)).toBe(false);
+      }
+    }
 
     // Every fillRect coordinate is integer (zero .5 coordinates at dpr = 1).
     for (const op of [...vFills, ...hFills]) {
@@ -1854,6 +1959,7 @@ describe('PointerController', () => {
     expect(h.spies.onOverlayChange).toHaveBeenLastCalledWith({
       hoveredHandle: 'scaler-right',
       activeHandle: null,
+      hoveredFoldNodeId: null,
     });
 
     const edgePoint = centerOf(edgeTop.rect);
@@ -2311,6 +2417,7 @@ describe('PointerController', () => {
       hoveredHandle: null,
       activeHandle: 'scaler-right',
       scalerBadge: '×5',
+      hoveredFoldNodeId: null,
     });
 
     // Pointer up commits target cols.
@@ -2661,10 +2768,35 @@ function makeEditRequest(
     ...(overrides.onHeightChange !== undefined
       ? { onHeightChange: overrides.onHeightChange }
       : {}),
+    ...(overrides.textRect !== undefined ? { textRect: overrides.textRect } : {}),
+    ...(overrides.numericStep !== undefined
+      ? { numericStep: overrides.numericStep }
+      : {}),
+    ...(overrides.completions !== undefined
+      ? { completions: overrides.completions }
+      : {}),
+    ...(overrides.onAcceptCompletion !== undefined
+      ? { onAcceptCompletion: overrides.onAcceptCompletion }
+      : {}),
+    ...(overrides.onTabCommit !== undefined
+      ? { onTabCommit: overrides.onTabCommit }
+      : {}),
+    ...(overrides.portalRoot !== undefined
+      ? { portalRoot: overrides.portalRoot }
+      : {}),
+    ...(overrides.forceMultiline !== undefined
+      ? { forceMultiline: overrides.forceMultiline }
+      : {}),
+    ...(overrides.onInvalidBlur !== undefined
+      ? { onInvalidBlur: overrides.onInvalidBlur }
+      : {}),
   };
 }
 
-function createEditorHarness() {
+function createEditorHarness(options: {
+  readonly onInvalidBlur?: (error: string) => void;
+  readonly onRestoreFocus?: () => void;
+} = {}) {
   const doc = new FakeDocument();
   const host = new FakeElement(doc);
   host.rect = { x: 0, y: 0, width: 600, height: 400 };
@@ -2674,6 +2806,12 @@ function createEditorHarness() {
   const editor = new FloatingInlineEditor({
     host: host as unknown as HTMLElement,
     focusStack,
+    ...(options.onInvalidBlur !== undefined
+      ? { onInvalidBlur: options.onInvalidBlur }
+      : {}),
+    ...(options.onRestoreFocus !== undefined
+      ? { onRestoreFocus: options.onRestoreFocus }
+      : {}),
   });
   const input = editor.element as unknown as FakeElement;
   return { doc, host, focusStack, canvasFrame, editor, input };
@@ -2686,7 +2824,7 @@ describe('FloatingInlineEditor integration', () => {
     vi.useRealTimers();
   });
 
-  it('reuses a singleton textarea across sessions and positions with zoom, quotes inset & matched styling', () => {
+  it('reuses a singleton textarea across sessions and positions with zoom, quotes inset & outward chrome', () => {
     const { host, editor } = createEditorHarness();
     const palette: ThemePaletteSnapshot = createThemePalette('dark');
     const onCommit = vi.fn();
@@ -2717,24 +2855,31 @@ describe('FloatingInlineEditor integration', () => {
     expect(editor.element).toBe(textarea);
     expect(editor.isOpen).toBe(true);
 
-    // Screen rect: x=(50-10)*2=80, y=(30-5)*2=50; quotes inset=7*2=14.
-    expect(wrapper.style.left).toBe('94px');
-    expect(wrapper.style.top).toBe('50px');
-    expect(wrapper.style.width).toBe('372px');
-    expect(wrapper.style.height).toBe('36px');
+    // Screen rect: tx0=(50-10+13)*2=106, ty0=(30-5)*2=50; right-aligned wrapper
+    // width = tw(348) + chrome(8) = 356, left = tx1(454) + 4 - 356 = 102, top = 49.
+    expect(wrapper.style.left).toBe('102px');
+    expect(wrapper.style.top).toBe('49px');
+    expect(wrapper.style.width).toBe('356px');
+    expect(wrapper.style.height).toBe('50px');
+    expect(wrapper.style.padding).toBe('0px 3px 0px 3px');
+    expect(wrapper.style.border).toBe(`1px solid ${palette.selection}`);
+    expect(wrapper.style.backgroundColor).toBe(palette.bgSunken);
+    expect(wrapper.style.borderRadius).toBe('var(--tt-radius, 0px)');
     expect(textarea.style.overflow).toBe('hidden');
     expect(textarea.className).toContain('tt-inline-single');
     expect(wrapper.style.boxShadow).toBe('none');
     expect(textarea.style.boxShadow).toBe('none');
     expect(editor.errorElement.style.boxShadow).toBe('none');
-    expect(textarea.style.borderRadius).toBe('var(--tt-radius, 2px)');
+    expect(textarea.style.border).toBe('0');
+    expect(textarea.style.padding).toBe('0');
+    expect(textarea.style.backgroundColor).toBe('transparent');
+    expect(textarea.style.borderRadius).toBe('0px');
     expect(editor.errorElement.style.height).toBe('18px');
     expect(textarea.style.fontFamily).toBe(palette.fontMono);
     expect(textarea.style.fontSize).toBe('24px');
-    expect(textarea.style.lineHeight).toBe('34px');
+    expect(textarea.style.lineHeight).toBe('48px');
     const blue = palette.resolveHue('blue');
     expect(textarea.style.color).toBe(blue.fg);
-    expect(textarea.style.backgroundColor).toBe(blue.bg || palette.bgElevated);
     expect(textarea.style.textAlign).toBe('right');
     expect(textarea.style.whiteSpace).toBe('nowrap');
 
@@ -2761,11 +2906,16 @@ describe('FloatingInlineEditor integration', () => {
     expect(host.children[0]).toBe(wrapper);
     expect(wrapper.children[0]).toBe(textarea);
     expect(editor.element).toBe(textarea);
-    expect(wrapper.style.left).toBe('10px');
-    expect(wrapper.style.top).toBe('10px');
-    expect(wrapper.style.width).toBe('120px');
+    expect(wrapper.style.left).toBe('6px');
+    expect(wrapper.style.top).toBe('9px');
+    expect(wrapper.style.width).toBe('128px');
     expect(textarea.style.fontFamily).toBe(palette.fontSans);
     expect(textarea.style.fontSize).toBe(`${palette.fontSizePx}px`);
+    expect(textarea.style.lineHeight).toBe('20px');
+    expect(textarea.style.border).toBe('0');
+    expect(textarea.style.padding).toBe('0');
+    expect(textarea.style.backgroundColor).toBe('transparent');
+    expect(textarea.style.borderRadius).toBe('0px');
     expect(editor.cancel()).toBeUndefined();
     expect(editor.isOpen).toBe(false);
     expect(editor.value).toBe('world');
@@ -2891,10 +3041,12 @@ describe('FloatingInlineEditor integration', () => {
     expect(onCommit2).not.toHaveBeenCalled();
   });
 
-  it('validates in real time: shows 18px red error bar, blocks Enter/blur without truncating, clears and commits on fix', () => {
+  it('validates in real time: red wrapper border, blocks Enter without truncating, blur rolls back invalid input, and fix commits on Enter', () => {
     const { host, focusStack, editor, input } = createEditorHarness();
     const palette = createThemePalette('dark');
     const onCommit = vi.fn();
+    const onCancel = vi.fn();
+    const onInvalidBlur = vi.fn();
     editor.open(
       makeEditRequest({
         nodeId: ids.a0,
@@ -2903,9 +3055,13 @@ describe('FloatingInlineEditor integration', () => {
         validate: (value) =>
           /^\d+$/.test(value) ? null : 'Numeric value required',
         onCommit,
+        onCancel,
+        onInvalidBlur,
       }),
       { palette },
     );
+    const wrapper = host.children[0];
+    if (wrapper === undefined) throw new Error('missing wrapper');
     const error = editor.errorElement;
 
     expect(host.children).toHaveLength(1);
@@ -2923,41 +3079,72 @@ describe('FloatingInlineEditor integration', () => {
     const redStroke = palette.resolveHue('red').stroke;
     expect(error.style.backgroundColor).toBe('oklch(0.46 0.18 25)');
     expect(error.style.color).toBe('#ffffff');
-    expect(input.style.border).toContain(redStroke);
+    expect(wrapper.style.border).toBe(`1px solid ${redStroke}`);
+    expect(input.style.border).toBe('0');
 
     // Enter is blocked and does not truncate the text.
-    input.dispatch('keydown', makeKeyEvent('Enter'));
+    const blockedEnter = makeKeyEvent('Enter');
+    input.dispatch('keydown', blockedEnter);
+    expect(blockedEnter.preventDefault).toHaveBeenCalledTimes(1);
     expect(onCommit).not.toHaveBeenCalled();
     expect(editor.isOpen).toBe(true);
     expect(editor.value).toBe('429a0');
     expect(input.value).toBe('429a0');
 
-    // Blur is also blocked (stays open, no commit).
+    // Blur on invalid text auto-cancels, pops FocusLayer.InlineEdit, fires
+    // onCancel + onInvalidBlur, and does not restore focus to the host.
+    expect(focusStack.size).toBe(2);
     input.dispatch('blur', {});
     expect(onCommit).not.toHaveBeenCalled();
-    expect(editor.isOpen).toBe(true);
-    expect(editor.value).toBe('429a0');
+    expect(editor.isOpen).toBe(false);
+    expect(focusStack.size).toBe(1);
+    expect(focusStack.activeLayer.peek()).toBe(FocusLayer.CanvasNav);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onInvalidBlur).toHaveBeenCalledTimes(1);
+    expect(onInvalidBlur).toHaveBeenLastCalledWith('Numeric value required');
+    expect(host.focused).toBe(false);
+    expect(host.ownerDocument.activeElement).not.toBe(host);
 
-    // Fixing text clears the error bar.
+    // Fixing text clears the error and Enter commits cleanly in a fresh session.
+    const onCommitFix = vi.fn();
+    editor.open(
+      makeEditRequest({
+        nodeId: ids.a0,
+        rect: { x: 0, y: 0, width: 80, height: 22 },
+        initialText: '4290',
+        validate: (value) =>
+          /^\d+$/.test(value) ? null : 'Numeric value required',
+        onCommit: onCommitFix,
+      }),
+      { palette },
+    );
+    const wrapper2 = host.children[0];
+    if (wrapper2 === undefined) throw new Error('missing wrapper');
+    input.value = '429a0';
+    input.dispatch('input', {});
+    expect(editor.validationError).toBe('Numeric value required');
+    expect(wrapper2.style.border).toBe(`1px solid ${redStroke}`);
+
     input.value = '4290';
     input.dispatch('input', {});
     expect(editor.validationError).toBeNull();
     expect(error.style.display).toBe('none');
     expect(error.textContent).toBe('');
-    expect(input.style.border).toContain(palette.selection);
+    expect(wrapper2.style.border).toBe(`1px solid ${palette.selection}`);
 
     // Now Enter commits and pops the FocusStack.
     const enter = makeKeyEvent('Enter');
     input.dispatch('keydown', enter);
     expect(enter.preventDefault).toHaveBeenCalledTimes(1);
-    expect(onCommit).toHaveBeenCalledTimes(1);
-    expect(onCommit).toHaveBeenLastCalledWith('4290');
+    expect(onCommitFix).toHaveBeenCalledTimes(1);
+    expect(onCommitFix).toHaveBeenLastCalledWith('4290');
     expect(editor.isOpen).toBe(false);
     expect(focusStack.size).toBe(1);
     expect(focusStack.activeLayer.peek()).toBe(FocusLayer.CanvasNav);
+    expect(host.focused).toBe(true);
 
     input.dispatch('blur', {});
-    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onCommitFix).toHaveBeenCalledTimes(1);
   });
 
   it('multiline mode: Shift+Enter inserts newline & calls onHeightChange; Ctrl/Cmd/plain Enter commit', () => {
@@ -2980,9 +3167,16 @@ describe('FloatingInlineEditor integration', () => {
     if (wrapper === undefined) throw new Error('missing wrapper');
     expect(input.style.whiteSpace).toBe('pre-wrap');
     expect(input.className).toContain('tt-inline-multi');
-    // minHeight = lineHeight * 3 + 8 = 18 * 3 + 8 = 62.
+    // minHeight = lineHeight * 3 + chromeH(2 border + 2 top + 2 bottom) = 18*3 + 6 = 60.
     expect(input.style.overflowY).toBe('hidden');
-    expect(wrapper.style.height).toBe('62px');
+    expect(input.style.lineHeight).toBe('18px');
+    expect(input.style.border).toBe('0');
+    expect(input.style.padding).toBe('0');
+    expect(input.style.backgroundColor).toBe('transparent');
+    expect(input.style.borderRadius).toBe('0px');
+    expect(wrapper.style.padding).toBe('2px 4px 2px 4px');
+    expect(wrapper.style.borderRadius).toBe('var(--tt-radius, 0px)');
+    expect(wrapper.style.height).toBe('60px');
     expect(onHeightChange).not.toHaveBeenCalled();
 
     const shiftEnter = makeKeyEvent('Enter', { shiftKey: true });
@@ -2998,8 +3192,8 @@ describe('FloatingInlineEditor integration', () => {
     expect(onCommit).not.toHaveBeenCalled();
     expect(input.style.overflowY).toBe('hidden');
     expect(onHeightChange).toHaveBeenCalledTimes(1);
-    expect(onHeightChange).toHaveBeenLastCalledWith(82);
-    expect(wrapper.style.height).toBe('82px');
+    expect(onHeightChange).toHaveBeenLastCalledWith(86);
+    expect(wrapper.style.height).toBe('86px');
 
     // When content exceeds maxHeight (240), enable internal scrolling and clamp.
     input.scrollHeight = 300;
@@ -3010,7 +3204,7 @@ describe('FloatingInlineEditor integration', () => {
     input.scrollHeight = 80;
     input.dispatch('input', {});
     expect(input.style.overflowY).toBe('hidden');
-    expect(wrapper.style.height).toBe('82px');
+    expect(wrapper.style.height).toBe('86px');
 
     const ctrlEnter = makeKeyEvent('Enter', { ctrlKey: true });
     input.dispatch('keydown', ctrlEnter);
@@ -3059,5 +3253,711 @@ describe('FloatingInlineEditor integration', () => {
     expect(commit3).toHaveBeenLastCalledWith('mac');
     expect(editor.isOpen).toBe(false);
     expect(focusStack.activeLayer.peek()).toBe(FocusLayer.CanvasNav);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Inline editor vNext: 0.0px zero-jump alignment
+// ---------------------------------------------------------------------------
+
+function parsePx(value: string | undefined): number {
+  if (value === undefined) throw new Error('missing px style');
+  return Number.parseFloat(value);
+}
+
+describe('Inline editor vNext — 0.0px zero-jump text alignment', () => {
+  const { ids } = createDocFixture();
+
+  it('left-aligned string with explicit textRect has exact 0.0px shift at zoom 1/2 and dpr 1/2', () => {
+    const palette = createThemePalette('dark');
+    for (const zoom of [1, 2]) {
+      for (const dpr of [1, 2]) {
+        const { host, editor } = createEditorHarness();
+        const camera = makeCamera({
+          x: 20,
+          y: 10,
+          zoom,
+          viewportWidth: 800,
+          viewportHeight: 600,
+        });
+        const textRect: Rect = { x: 120, y: 100, width: 220, height: 24 };
+        editor.open(
+          makeEditRequest({
+            nodeId: ids.a0,
+            rect: textRect,
+            textRect,
+            initialText: 'hello',
+          }),
+          { camera, palette, dpr },
+        );
+        const wrapper = host.children[0];
+        if (wrapper === undefined) throw new Error('missing wrapper');
+        const tx0 = (textRect.x - camera.x) * zoom;
+        const ty0 = (textRect.y - camera.y) * zoom;
+        const wrapperLeft = parsePx(wrapper.style.left);
+        const wrapperTop = parsePx(wrapper.style.top);
+        // border(1) + padLeft(3) -> text origin; border(1) + padTop(0) -> text top.
+        expect(wrapperLeft + 1 + 3).toBe(tx0);
+        expect(wrapperTop + 1 + 0).toBe(ty0);
+        editor.cancel('programmatic');
+      }
+    }
+  });
+
+  it('right-aligned numeric textRect stays pinned at exact tx1 while wrapper grows leftward on extra digits', () => {
+    const palette = createThemePalette('dark');
+    for (const zoom of [1, 2]) {
+      for (const dpr of [1, 2]) {
+        const { host, editor, input } = createEditorHarness();
+        const camera = makeCamera({
+          x: 0,
+          y: 0,
+          zoom,
+          viewportWidth: 800,
+          viewportHeight: 600,
+        });
+        const textRect: Rect = { x: 120, y: 80, width: 50, height: 22 };
+        editor.open(
+          makeEditRequest({
+            nodeId: ids.a0,
+            rect: textRect,
+            textRect,
+            initialText: '42',
+            align: 'right',
+            numericStep: { step: 1 },
+          }),
+          { camera, palette, dpr },
+        );
+        const wrapper = host.children[0];
+        if (wrapper === undefined) throw new Error('missing wrapper');
+        const tx1 = (textRect.x + textRect.width - camera.x) * zoom;
+        const left0 = parsePx(wrapper.style.left);
+        const width0 = parsePx(wrapper.style.width);
+        // border(1) + padRight(3) inset from wrapper right edge.
+        expect(left0 + width0 - 1 - 3).toBe(tx1);
+
+        // Type 10 more digits: width grows, left shrinks, right anchor stays exact.
+        input.value = '420123456789';
+        input.dispatch('input', {});
+        const left1 = parsePx(wrapper.style.left);
+        const width1 = parsePx(wrapper.style.width);
+        expect(width1).toBeGreaterThan(width0);
+        expect(left1).toBeLessThan(left0);
+        expect(left1 + width1 - 1 - 3).toBe(tx1);
+        // Growth is strictly leftward: right edge unchanged.
+        expect(left1 + width1).toBe(left0 + width0);
+        editor.cancel('programmatic');
+      }
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Inline editor vNext: ironclad event firewall & lifecycle
+// ---------------------------------------------------------------------------
+
+describe('Inline editor vNext — event firewall & lifecycle', () => {
+  const { ids } = createDocFixture();
+
+  it('tags wrapper/error/completion popup and firewalls pointer/mouse/wheel events', () => {
+    const { doc, host, editor, input } = createEditorHarness();
+    const items = [{ label: 'alpha', insertText: 'A' }];
+    editor.open(
+      makeEditRequest({
+        nodeId: ids.a0,
+        initialText: 'x',
+        completions: () => items,
+      }),
+      { palette: createThemePalette('dark') },
+    );
+    const wrapper = host.children[0];
+    if (wrapper === undefined) throw new Error('missing wrapper');
+    const error = editor.errorElement as unknown as FakeElement;
+    const popup = editor.completionElement as unknown as FakeElement | null;
+    if (popup === null) throw new Error('missing popup');
+    expect(wrapper.getAttribute('data-tt-inline-editor')).toBe('true');
+    expect(error.getAttribute('data-tt-inline-editor')).toBe('true');
+    expect(popup.getAttribute('data-tt-inline-editor')).toBe('true');
+
+    // Border/padding target !== input: stop + prevent + re-focus input.
+    for (const type of ['pointerdown', 'mousedown']) {
+      input.blur();
+      expect(doc.activeElement).not.toBe(input);
+      const ev = makePointerEvent(5, 5, { target: wrapper });
+      wrapper.dispatch(type, ev);
+      expect(ev.stopPropagation).toHaveBeenCalledTimes(1);
+      expect(ev.preventDefault).toHaveBeenCalledTimes(1);
+      expect(doc.activeElement).toBe(input);
+      expect(input.focused).toBe(true);
+    }
+
+    for (const type of ['pointerdown', 'mousedown']) {
+      const errorEv = makePointerEvent(5, 5, { target: error });
+      error.dispatch(type, errorEv);
+      expect(errorEv.stopPropagation).toHaveBeenCalledTimes(1);
+      expect(errorEv.preventDefault).toHaveBeenCalledTimes(1);
+
+      const popupEv = makePointerEvent(5, 5, { target: popup });
+      popup.dispatch(type, popupEv);
+      expect(popupEv.stopPropagation).toHaveBeenCalledTimes(1);
+      expect(popupEv.preventDefault).toHaveBeenCalledTimes(1);
+    }
+
+    // wheel while open stops propagation, and is inert after close.
+    const wheelOpen = { stopPropagation: vi.fn(), preventDefault: vi.fn() };
+    wrapper.dispatch('wheel', wheelOpen);
+    expect(wheelOpen.stopPropagation).toHaveBeenCalledTimes(1);
+    editor.cancel('programmatic');
+    const wheelClosed = { stopPropagation: vi.fn(), preventDefault: vi.fn() };
+    wrapper.dispatch('wheel', wheelClosed);
+    expect(wheelClosed.stopPropagation).not.toHaveBeenCalled();
+  });
+
+  it('cancels via input keydown, wrapper keydown, and FocusStack dispatchKey after a blocked Enter', () => {
+    for (const route of ['input', 'wrapper', 'focusStack'] as const) {
+      const { host, focusStack, editor, input } = createEditorHarness();
+      const onCancel = vi.fn();
+      const onCommit = vi.fn();
+      editor.open(
+        makeEditRequest({
+          nodeId: ids.a0,
+          initialText: 'bad',
+          validate: () => 'Invalid',
+          onCancel,
+          onCommit,
+        }),
+      );
+      expect(editor.isOpen).toBe(true);
+
+      // Invalid Enter is blocked and keeps the session open.
+      const enter = makeKeyEvent('Enter');
+      input.dispatch('keydown', enter);
+      expect(enter.preventDefault).toHaveBeenCalledTimes(1);
+      expect(onCommit).not.toHaveBeenCalled();
+      expect(editor.isOpen).toBe(true);
+
+      if (route === 'input') {
+        const esc = makeKeyEvent('Escape');
+        input.dispatch('keydown', esc);
+        expect(esc.preventDefault).toHaveBeenCalledTimes(1);
+        expect(esc.stopPropagation).toHaveBeenCalledTimes(1);
+      } else if (route === 'wrapper') {
+        const wrapper = host.children[0];
+        if (wrapper === undefined) throw new Error('missing wrapper');
+        const esc = makeKeyEvent('Escape');
+        wrapper.dispatch('keydown', esc);
+        expect(esc.preventDefault).toHaveBeenCalledTimes(1);
+        expect(esc.stopPropagation).toHaveBeenCalledTimes(1);
+      } else {
+        expect(focusStack.dispatchKey({ key: 'Escape' })).toBe(true);
+      }
+
+      expect(editor.isOpen).toBe(false);
+      expect(onCommit).not.toHaveBeenCalled();
+      expect(onCancel).toHaveBeenCalledTimes(1);
+      expect(focusStack.size).toBe(1);
+      expect(focusStack.activeLayer.peek()).toBe(FocusLayer.CanvasNav);
+      expect(host.focused).toBe(true);
+    }
+  });
+
+  it('commit restores focus to host only for keyboard reason, never for blur/programmatic', () => {
+    const { doc, host, editor, input } = createEditorHarness();
+    const palette = createThemePalette('dark');
+    const onCommit = vi.fn();
+    editor.open(
+      makeEditRequest({
+        nodeId: ids.a0,
+        initialText: 'ok',
+        onCommit,
+      }),
+      { palette },
+    );
+    expect(doc.activeElement).toBe(input);
+    expect(editor.commit('keyboard')).toBe(true);
+    expect(onCommit).toHaveBeenLastCalledWith('ok');
+    expect(host.focused).toBe(true);
+    expect(doc.activeElement).toBe(host);
+    host.blur();
+
+    for (const reason of ['blur', 'programmatic'] as const) {
+      const committed = vi.fn();
+      editor.open(
+        makeEditRequest({
+          nodeId: ids.a0,
+          initialText: 'ok',
+          onCommit: committed,
+        }),
+        { palette },
+      );
+      expect(doc.activeElement).toBe(input);
+      const other = doc.createElement('div');
+      other.focus();
+      expect(doc.activeElement).toBe(other);
+      expect(editor.commit(reason)).toBe(true);
+      expect(committed).toHaveBeenCalledWith('ok');
+      expect(other.focused).toBe(true);
+      expect(doc.activeElement).toBe(other);
+      expect(host.focused).toBe(false);
+    }
+  });
+
+  it('blur-on-invalid auto-cancels, pops InlineEdit layer, calls onCancel/onInvalidBlur and does not refocus host', () => {
+    const rootInvalidBlur = vi.fn();
+    const { doc, host, focusStack, editor, input } = createEditorHarness({
+      onInvalidBlur: rootInvalidBlur,
+    });
+    const onCommit = vi.fn();
+    const onCancel = vi.fn();
+    const onInvalidBlur = vi.fn();
+    editor.open(
+      makeEditRequest({
+        nodeId: ids.a0,
+        initialText: 'bad',
+        validate: (value) => (value === 'good' ? null : 'Invalid value'),
+        onCommit,
+        onCancel,
+        onInvalidBlur,
+      }),
+      { palette: createThemePalette('dark') },
+    );
+    expect(focusStack.size).toBe(2);
+    expect(focusStack.frames.map((frame) => frame.layer)).toEqual([
+      FocusLayer.CanvasNav,
+      FocusLayer.InlineEdit,
+    ]);
+    expect(focusStack.activeLayer.peek()).toBe(FocusLayer.InlineEdit);
+
+    input.dispatch('blur', {});
+    expect(editor.isOpen).toBe(false);
+    expect(editor.validationError).toBeNull();
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(onInvalidBlur).toHaveBeenCalledTimes(1);
+    expect(onInvalidBlur).toHaveBeenLastCalledWith('Invalid value');
+    expect(rootInvalidBlur).toHaveBeenCalledTimes(1);
+    expect(rootInvalidBlur).toHaveBeenLastCalledWith('Invalid value');
+    expect(focusStack.size).toBe(1);
+    expect(focusStack.activeLayer.peek()).toBe(FocusLayer.CanvasNav);
+    expect(host.focused).toBe(false);
+    expect(doc.activeElement).not.toBe(host);
+  });
+
+  it('hides portaled error and completion popup when anchor moves offscreen and restores them onscreen', () => {
+    const { doc, host, editor } = createEditorHarness();
+    const portalRoot = doc.createElement('div');
+    portalRoot.rect = { x: 0, y: 0, width: 400, height: 300 };
+    const camera = makeCamera({
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    });
+    editor.open(
+      makeEditRequest({
+        nodeId: ids.a0,
+        rect: { x: 50, y: 50, width: 120, height: 20 },
+        initialText: '',
+        validate: () => 'Err',
+        completions: () => [{ label: 'alpha', insertText: 'A' }],
+        portalRoot: portalRoot as unknown as HTMLElement,
+      }),
+      { camera },
+    );
+    const wrapper = host.children[0];
+    if (wrapper === undefined) throw new Error('missing wrapper');
+    const error = editor.errorElement as unknown as FakeElement;
+    const popup = editor.completionElement as unknown as FakeElement | null;
+    if (popup === null) throw new Error('missing popup');
+    expect(wrapper.style.display).toBe('block');
+    expect(error.parentNode).toBe(portalRoot);
+    expect(popup.parentNode).toBe(portalRoot);
+    expect(error.style.display).toBe('block');
+    expect(popup.style.display).toBe('block');
+
+    // Move anchor fully offscreen to the left; wrapper stays hidden? overlays hide.
+    editor.reposition({ x: -300, y: 50, width: 120, height: 20 }, camera);
+    expect(error.style.display).toBe('none');
+    expect(popup.style.display).toBe('none');
+
+    // Scroll back onscreen -> both overlays restore.
+    editor.reposition({ x: 50, y: 50, width: 120, height: 20 }, camera);
+    expect(error.style.display).toBe('block');
+    expect(popup.style.display).toBe('block');
+    editor.cancel('programmatic');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. vNext handle collision, clear interior & vertical-flow suppression
+// ---------------------------------------------------------------------------
+
+describe('vNext handles — dead-zone, clear interior & vertical-flow suppression', () => {
+  const { reader, ids } = createDocFixture();
+
+  function scalableRange(rect: Rect): OverlayRangeVisual {
+    const layout = new TestLayout();
+    layout.addBox(makeBox(ids.arr1, rect, { scalableRight: true }));
+    const range = computeRangeVisual(
+      {
+        type: 'nodes',
+        anchorId: ids.arr1,
+        focusId: ids.arr1,
+        nodeIds: [ids.arr1],
+      },
+      layout,
+      reader,
+      true,
+    );
+    if (range === null) throw new Error('expected range');
+    return range;
+  }
+
+  it('keeps the exact 5px dead-zone [right+3, right+8] at screen zoom 1, 0.5 and 2.0', () => {
+    const range = scalableRange({ x: 100, y: 50, width: 200, height: 100 });
+    for (const zoom of [1, 0.5, 2]) {
+      const camera = makeCamera({
+        x: 10,
+        y: 20,
+        zoom,
+        viewportWidth: 800,
+        viewportHeight: 600,
+      });
+      const screenRight = (100 + 200 - camera.x) * zoom;
+      const screenCy = (50 + 100 / 2 - camera.y) * zoom;
+      const hitAt = (screenX: number): HandleGeometry | null =>
+        hitTestHandles(
+          screenX / zoom + camera.x,
+          screenCy / zoom + camera.y,
+          range,
+          camera,
+        );
+
+      expect(hitAt(screenRight - 1)?.kind).toBe('edge-right');
+      expect(hitAt(screenRight + 3)?.kind).toBe('edge-right');
+      expect(hitAt(screenRight + 3.001)).toBeNull();
+      expect(hitAt(screenRight + 5.5)).toBeNull();
+      expect(hitAt(screenRight + 7.999)).toBeNull();
+      expect(hitAt(screenRight + 8)?.kind).toBe('scaler-right');
+      expect(hitAt(screenRight + 9)?.kind).toBe('scaler-right');
+    }
+  });
+
+  it('retains a 16px clear interior on an 18px-tall node with zero edge interference', () => {
+    const top = 50;
+    const bottom = 68;
+    const range = scalableRange({ x: 100, y: top, width: 200, height: 18 });
+    const edgeTop = handleOf(range, 'edge-top');
+    const edgeBottom = handleOf(range, 'edge-bottom');
+    expect(edgeTop.hitRect.y + edgeTop.hitRect.height).toBe(top + 1);
+    expect(edgeBottom.hitRect.y).toBe(bottom - 1);
+    const clearSpan =
+      edgeBottom.hitRect.y - (edgeTop.hitRect.y + edgeTop.hitRect.height);
+    expect(clearSpan).toBe(16);
+    expect(clearSpan).toBe(bottom - 1 - (top + 1));
+
+    const cx = 200;
+    expect(hitTestHandles(cx, top - 1, range)?.kind).toBe('edge-top');
+    expect(hitTestHandles(cx, bottom + 1, range)?.kind).toBe('edge-bottom');
+    // Every point strictly inside [top + 1, bottom - 1] is clear.
+    for (let step = 1; step < 16; step += 1) {
+      expect(hitTestHandles(cx, top + 1 + step, range)).toBeNull();
+    }
+    expect(hitTestHandles(cx, top + 1.001, range)).toBeNull();
+    expect(hitTestHandles(cx, bottom - 1.001, range)).toBeNull();
+  });
+
+  it('suppresses side edges for vertical-flow parents and keeps them for multi-col matrix & inline-flow', () => {
+    const cases: Array<{
+      readonly name: string;
+      readonly parentId: NodeId;
+      readonly container: ContainerKind;
+      readonly columns?: number;
+      readonly suppress: boolean;
+    }> = [
+      { name: 'kv-grid', parentId: ids.kv, container: 'kv-grid', suppress: true },
+      { name: 'stack', parentId: ids.arr2, container: 'stack', suppress: true },
+      { name: 'data-table', parentId: ids.table, container: 'data-table', suppress: true },
+      {
+        name: 'matrix-grid cols=1',
+        parentId: ids.matrix,
+        container: 'matrix-grid',
+        columns: 1,
+        suppress: true,
+      },
+      {
+        name: 'matrix-grid cols=3',
+        parentId: ids.matrix,
+        container: 'matrix-grid',
+        columns: 3,
+        suppress: false,
+      },
+      {
+        name: 'inline-flow',
+        parentId: ids.arr1,
+        container: 'inline-flow',
+        suppress: false,
+      },
+    ];
+    for (const entry of cases) {
+      const layout = new TestLayout();
+      layout.addBox(
+        makeBox(entry.parentId, { x: 0, y: 0, width: 200, height: 100 }, {
+          container: entry.container,
+          ...(entry.columns !== undefined ? { columns: entry.columns } : {}),
+        }),
+      );
+      layout.addBox(
+        makeBox(
+          ids.a0,
+          { x: 10, y: 10, width: 80, height: 20 },
+          { parentId: entry.parentId },
+        ),
+      );
+      const range = computeRangeVisual(
+        {
+          type: 'nodes',
+          anchorId: ids.a0,
+          focusId: ids.a0,
+          nodeIds: [ids.a0],
+        },
+        layout,
+        reader,
+        true,
+      );
+      if (range === null) throw new Error(`expected range for ${entry.name}`);
+      const kinds = range.handles.map((handle) => handle.kind);
+      expect(kinds.includes('edge-left'), entry.name).toBe(!entry.suppress);
+      expect(kinds.includes('edge-right'), entry.name).toBe(!entry.suppress);
+      expect(kinds.includes('edge-top'), entry.name).toBe(true);
+      expect(kinds.includes('edge-bottom'), entry.name).toBe(true);
+      expect(range.handles).toHaveLength(entry.suppress ? 6 : 8);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. PointerController vNext: firewall, editing bypass, pan cursor & two-stage armed click
+// ---------------------------------------------------------------------------
+
+describe('PointerController vNext — firewall, editing bypass, pan & two-stage armed click', () => {
+  const { reader, ids } = createDocFixture();
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function controllerWithScalable() {
+    const layout = new TestLayout();
+    const rect: Rect = { x: 100, y: 50, width: 200, height: 100 };
+    layout.addBox(makeBox(ids.arr1, rect, { scalableRight: true }));
+    const selection: NodeSelection = {
+      type: 'nodes',
+      anchorId: ids.arr1,
+      focusId: ids.arr1,
+      nodeIds: [ids.arr1],
+    };
+    const range = computeRangeVisual(selection, layout, reader, true);
+    if (range === null) throw new Error('expected range');
+    return { layout, selection, scaler: handleOf(range, 'scaler-right') };
+  }
+
+  it('ignores events originating inside inline editor, scrollbar and widget-control roots', () => {
+    const layout = new TestLayout();
+    const rect: Rect = { x: 20, y: 20, width: 100, height: 24 };
+    layout.addBox(makeBox(ids.a0, rect));
+    layout.addHit(rect, nodeHit(ids.a0, rect));
+    const h = createControllerHarness({ reader, layout });
+    const doc = h.host.ownerDocument;
+    const point = centerOf(rect);
+
+    for (const attr of [
+      'data-tt-inline-editor',
+      'data-tt-scrollbar',
+      'data-tt-widget-control',
+    ]) {
+      const root = doc.createElement('div');
+      root.setAttribute(attr, 'true');
+      const child = doc.createElement('span');
+      root.appendChild(child);
+
+      h.host.style.cursor = 'grab';
+      h.host.dispatch(
+        'pointermove',
+        makePointerEvent(point.x, point.y, { target: child }),
+      );
+      expect(h.host.style.cursor).toBe('grab');
+      expect(h.controller.hoveredHandle).toBeNull();
+
+      h.host.dispatch(
+        'pointerdown',
+        makePointerEvent(point.x, point.y, { target: child }),
+      );
+      expect(h.controller.mode).toBe('idle');
+      expect(h.spies.onSelectionChange).not.toHaveBeenCalled();
+
+      const menu = makePointerEvent(point.x, point.y, {
+        button: 2,
+        target: child,
+      });
+      h.host.dispatch('contextmenu', menu);
+      expect(menu.preventDefault).not.toHaveBeenCalled();
+      expect(h.spies.onContextMenu).not.toHaveBeenCalled();
+
+      h.host.dispatch(
+        'dblclick',
+        makePointerEvent(point.x, point.y, { target: child }),
+      );
+      expect(h.spies.onDoubleClick).not.toHaveBeenCalled();
+    }
+  });
+
+  it('skips handle hit-testing while isEditing returns true', () => {
+    const { layout, selection, scaler } = controllerWithScalable();
+    const point = centerOf(scaler.rect);
+    const h = createControllerHarness({
+      reader,
+      layout,
+      initialSelection: selection,
+      isEditing: () => true,
+    });
+
+    h.host.dispatch('pointermove', makePointerEvent(point.x, point.y));
+    expect(h.controller.hoveredHandle).toBeNull();
+    expect(h.host.style.cursor).toBe('default');
+    expect(h.spies.onHoverHandleChange).not.toHaveBeenCalled();
+
+    h.host.dispatch('pointerdown', makePointerEvent(point.x, point.y));
+    expect(h.controller.activeHandle).toBeNull();
+    expect(h.controller.mode).toBe('pressing');
+    h.host.dispatch('pointerup', makePointerEvent(point.x, point.y));
+    expect(h.controller.mode).toBe('idle');
+    expect(h.spies.onColumnScale).not.toHaveBeenCalled();
+
+    h.host.dispatch(
+      'contextmenu',
+      makePointerEvent(point.x, point.y, { button: 2 }),
+    );
+    expect(h.spies.onContextMenu).toHaveBeenLastCalledWith(point.x, point.y, {
+      kind: 'none',
+    });
+  });
+
+  it('preserves the grabbing pan cursor across pointermove and pointerleave', () => {
+    const { layout, selection, scaler } = controllerWithScalable();
+    const point = centerOf(scaler.rect);
+    const h = createControllerHarness({
+      reader,
+      layout,
+      initialSelection: selection,
+    });
+    h.host.style.cursor = 'grabbing';
+    h.host.dispatch('pointermove', makePointerEvent(point.x, point.y));
+    expect(h.host.style.cursor).toBe('grabbing');
+    expect(h.controller.hoveredHandle).toBeNull();
+    expect(h.spies.onHoverHandleChange).not.toHaveBeenCalled();
+
+    h.host.dispatch('pointerleave', {});
+    expect(h.host.style.cursor).toBe('grabbing');
+    expect(h.controller.hoveredHandle).toBeNull();
+  });
+
+  it('two-stage wasArmedOnDown / onArmedClick fires once for focused sole-selected click and suppresses dblclick', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1000);
+    const layout = new TestLayout();
+    const rectA: Rect = { x: 20, y: 20, width: 100, height: 24 };
+    const rectB: Rect = { x: 20, y: 60, width: 100, height: 24 };
+    layout.addBox(makeBox(ids.a0, rectA));
+    layout.addBox(makeBox(ids.a1, rectB));
+    const targetA = nodeHit(ids.a0, rectA);
+    const targetB = nodeHit(ids.a1, rectB);
+    layout.addHit(rectA, targetA);
+    layout.addHit(rectB, targetB);
+    const selectedA: NodeSelection = {
+      type: 'nodes',
+      anchorId: ids.a0,
+      focusId: ids.a0,
+      nodeIds: [ids.a0],
+    };
+    const pointA = centerOf(rectA);
+    const pointB = centerOf(rectB);
+
+    // 1. Unfocused host clicking already-selected node -> not armed.
+    {
+      const h = createControllerHarness({
+        reader,
+        layout,
+        initialSelection: selectedA,
+      });
+      h.host.dispatch('pointerdown', makePointerEvent(pointA.x, pointA.y));
+      h.host.dispatch('pointerup', makePointerEvent(pointA.x, pointA.y));
+      expect(h.spies.onArmedClick).not.toHaveBeenCalled();
+      h.controller.dispose();
+    }
+
+    // 2. Focused host clicking an unselected node -> selects, not armed.
+    {
+      const h = createControllerHarness({
+        reader,
+        layout,
+        initialSelection: selectedA,
+      });
+      h.host.focus();
+      h.host.dispatch('pointerdown', makePointerEvent(pointB.x, pointB.y));
+      expect(h.spies.onSelectionChange).toHaveBeenCalledTimes(1);
+      expect(h.spies.onArmedClick).not.toHaveBeenCalled();
+      h.host.dispatch('pointerup', makePointerEvent(pointB.x, pointB.y));
+      expect(h.spies.onArmedClick).not.toHaveBeenCalled();
+      h.controller.dispose();
+    }
+
+    // 3. Focused host clicking already sole-selected node (non-drag) -> armed
+    //    fires once on pointerup, trailing native dblclick suppressed.
+    {
+      vi.setSystemTime(2000);
+      const h = createControllerHarness({
+        reader,
+        layout,
+        initialSelection: selectedA,
+      });
+      h.host.focus();
+      h.host.dispatch('pointerdown', makePointerEvent(pointA.x, pointA.y));
+      expect(h.spies.onArmedClick).not.toHaveBeenCalled();
+      h.host.dispatch('pointerup', makePointerEvent(pointA.x, pointA.y));
+      expect(h.spies.onArmedClick).toHaveBeenCalledTimes(1);
+      expect(h.spies.onArmedClick).toHaveBeenLastCalledWith(targetA);
+
+      vi.setSystemTime(2100);
+      h.host.dispatch('dblclick', makePointerEvent(pointA.x, pointA.y));
+      expect(h.spies.onDoubleClick).not.toHaveBeenCalled();
+      expect(h.spies.onArmedClick).toHaveBeenCalledTimes(1);
+      h.controller.dispose();
+    }
+
+    // 4. Focused host dragging from already sole-selected node -> not armed.
+    {
+      vi.setSystemTime(3000);
+      const h = createControllerHarness({
+        reader,
+        layout,
+        initialSelection: selectedA,
+      });
+      h.host.focus();
+      h.host.dispatch('pointerdown', makePointerEvent(pointA.x, pointA.y));
+      h.host.dispatch(
+        'pointermove',
+        makePointerEvent(pointA.x + 30, pointA.y),
+      );
+      expect(h.controller.mode).toBe('dragging-select');
+      h.host.dispatch(
+        'pointerup',
+        makePointerEvent(pointA.x + 30, pointA.y),
+      );
+      expect(h.spies.onArmedClick).not.toHaveBeenCalled();
+      h.controller.dispose();
+    }
+    expect(targetB).toBeDefined();
   });
 });

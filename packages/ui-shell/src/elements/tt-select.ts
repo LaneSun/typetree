@@ -5,7 +5,7 @@ import type {
   PortalHandle,
 } from '../contracts.js';
 import { createOverlayPortalManager } from '../portal/overlay-portal.js';
-import { ICON_PATHS } from '../tokens/icons.js';
+import { ICON_PATHS, computeIconStrokeWidth } from '../tokens/icons.js';
 import { openComboboxPopover } from './tt-combobox.js';
 
 export interface TtSelectOption {
@@ -40,7 +40,7 @@ const SELECT_CSS = `
   padding: 0 4px 0 6px;
   box-sizing: border-box;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: var(--tt-bg-elevated);
   color: var(--tt-fg);
   font-family: inherit;
@@ -127,9 +127,9 @@ function createChevronIcon(doc: Document): SVGSVGElement {
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '2');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('stroke-width', String(computeIconStrokeWidth(10)));
+  svg.setAttribute('stroke-linecap', 'square');
+  svg.setAttribute('stroke-linejoin', 'miter');
   svg.setAttribute('aria-hidden', 'true');
   const path = doc.createElementNS(ns, 'path') as SVGPathElement;
   path.setAttribute('d', ICON_PATHS['chevron-down']);

@@ -737,11 +737,6 @@ export const ESLINTRC_JSON_SCHEMA: Record<string, unknown> = {
 
 export const BUILTIN_SCHEMA_CATALOG: readonly JsonSchemaBinding[] = [
   {
-    uri: SERVICES_WORKBENCH_SCHEMA_URI,
-    name: 'Services Workbench',
-    schema: SERVICES_WORKBENCH_SCHEMA,
-  },
-  {
     uri: PACKAGE_JSON_SCHEMA_URI,
     name: 'package.json',
     schema: PACKAGE_JSON_SCHEMA,
@@ -759,6 +754,144 @@ export const BUILTIN_SCHEMA_CATALOG: readonly JsonSchemaBinding[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// Runtime Schema Registry
+// ---------------------------------------------------------------------------
+
+export type RuntimeSchemaFileMatcher =
+  | string
+  | RegExp
+  | ((baseName: string, fullFileName: string) => boolean);
+
+export interface RuntimeSchemaBinding extends JsonSchemaBinding {
+  readonly fileMatch?: readonly RuntimeSchemaFileMatcher[];
+}
+
+const runtimeSchemaRegistry = new Map<string, RuntimeSchemaBinding>();
+const catalogListeners = new Set<() => void>();
+
+function notifyCatalogListeners(): void {
+  for (const listener of [...catalogListeners]) {
+    try {
+      listener();
+    } catch {
+      // Listener failures must not break catalog updates.
+    }
+  }
+}
+
+export function registerRuntimeSchema(
+  binding: RuntimeSchemaBinding,
+): () => void {
+  const trimmedUri = binding.uri.trim();
+  const { baseUri } = splitSchemaUri(trimmedUri);
+  if (baseUri.length === 0) return () => {};
+
+  const entry: RuntimeSchemaBinding = {
+    uri: trimmedUri,
+    name: binding.name,
+    schema: binding.schema,
+    ...(binding.fileMatch !== undefined
+      ? { fileMatch: [...binding.fileMatch] }
+      : {}),
+  };
+  runtimeSchemaRegistry.set(baseUri, entry);
+  notifyCatalogListeners();
+
+  return () => {
+    if (runtimeSchemaRegistry.get(baseUri) === entry) {
+      runtimeSchemaRegistry.delete(baseUri);
+      notifyCatalogListeners();
+    }
+  };
+}
+
+export function unregisterRuntimeSchema(uri: string): boolean {
+  const { baseUri } = splitSchemaUri(uri.trim());
+  if (!runtimeSchemaRegistry.delete(baseUri)) return false;
+  notifyCatalogListeners();
+  return true;
+}
+
+export function getRuntimeSchemas(): readonly RuntimeSchemaBinding[] {
+  return [...runtimeSchemaRegistry.values()];
+}
+
+export function clearRuntimeSchemas(): void {
+  if (runtimeSchemaRegistry.size === 0) return;
+  runtimeSchemaRegistry.clear();
+  notifyCatalogListeners();
+}
+
+export function getSchemaCatalog(): readonly JsonSchemaBinding[] {
+  const catalog: JsonSchemaBinding[] = [];
+  const seenBaseUris = new Set<string>();
+
+  for (const builtin of BUILTIN_SCHEMA_CATALOG) {
+    const { baseUri } = splitSchemaUri(builtin.uri);
+    seenBaseUris.add(baseUri);
+    catalog.push(runtimeSchemaRegistry.get(baseUri) ?? builtin);
+  }
+
+  for (const [baseUri, binding] of runtimeSchemaRegistry) {
+    if (seenBaseUris.has(baseUri)) continue;
+    seenBaseUris.add(baseUri);
+    catalog.push(binding);
+  }
+
+  return catalog;
+}
+
+export function findCatalogSchemaByUri(
+  uri: string,
+): JsonSchemaBinding | undefined {
+  const { baseUri } = splitSchemaUri(uri.trim());
+  const runtime = runtimeSchemaRegistry.get(baseUri);
+  if (runtime !== undefined) return runtime;
+  return BUILTIN_SCHEMA_CATALOG.find(
+    (binding) => splitSchemaUri(binding.uri).baseUri === baseUri,
+  );
+}
+
+export function onSchemaCatalogChange(listener: () => void): () => void {
+  catalogListeners.add(listener);
+  return () => {
+    catalogListeners.delete(listener);
+  };
+}
+
+function escapeRuntimeFilePattern(pattern: string): string {
+  return pattern
+    .replace(/[.+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '.*');
+}
+
+function matchesRuntimeFileMatcher(
+  matcher: RuntimeSchemaFileMatcher,
+  base: string,
+  fileName: string,
+): boolean {
+  if (typeof matcher === 'function') {
+    try {
+      return Boolean(matcher(base, fileName));
+    } catch {
+      return false;
+    }
+  }
+  if (matcher instanceof RegExp) {
+    if (matcher.global || matcher.sticky) matcher.lastIndex = 0;
+    return matcher.test(base);
+  }
+  const pattern = matcher.trim().toLowerCase();
+  if (pattern.length === 0) return false;
+  if (!pattern.includes('*')) return base === pattern;
+  if (pattern.startsWith('*.')) {
+    const suffix = escapeRuntimeFilePattern(pattern.slice(1));
+    return new RegExp(`^.+${suffix}$`).test(base);
+  }
+  return new RegExp(`^${escapeRuntimeFilePattern(pattern)}$`).test(base);
+}
+
+// ---------------------------------------------------------------------------
 // Filename Matching & Document Schema Detection
 // ---------------------------------------------------------------------------
 
@@ -766,6 +899,18 @@ export function matchCatalogSchemaByFilename(
   fileName: string,
 ): JsonSchemaBinding | undefined {
   const base = (fileName.split(/[\\/]/).pop() ?? '').toLowerCase();
+  if (base.length === 0) return undefined;
+
+  for (const entry of runtimeSchemaRegistry.values()) {
+    if (entry.fileMatch === undefined) continue;
+    if (
+      entry.fileMatch.some((matcher) =>
+        matchesRuntimeFileMatcher(matcher, base, fileName),
+      )
+    ) {
+      return entry;
+    }
+  }
 
   let uri: string | undefined;
   if (base === 'package.json') {
@@ -779,17 +924,10 @@ export function matchCatalogSchemaByFilename(
     base === '.eslintrc.jsonc'
   ) {
     uri = ESLINTRC_JSON_SCHEMA_URI;
-  } else if (
-    base === 'services-workbench.json' ||
-    base === 'services.json' ||
-    base === 'workbench-services.json' ||
-    (base.length > '.services.json'.length && base.endsWith('.services.json'))
-  ) {
-    uri = SERVICES_WORKBENCH_SCHEMA_URI;
   }
 
   if (uri === undefined) return undefined;
-  return BUILTIN_SCHEMA_CATALOG.find((binding) => binding.uri === uri);
+  return findCatalogSchemaByUri(uri);
 }
 
 export function detectDocumentSchemaUri(
@@ -903,6 +1041,7 @@ export class SchemaRegistryCache {
   private readonly ttlMs: number;
   private readonly now: () => number;
   private readonly maxEntries: number;
+  private readonly useRuntimeCatalog: boolean;
   private readonly builtins = new Map<string, Record<string, unknown>>();
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inflight = new Map<
@@ -917,6 +1056,7 @@ export class SchemaRegistryCache {
     this.fetcher = options.fetcher;
     this.ttlMs = options.ttlMs ?? 5 * 60 * 1000;
     this.now = options.now ?? Date.now;
+    this.useRuntimeCatalog = options.builtins === undefined;
     const configuredMax = options.maxEntries ?? 128;
     this.maxEntries = Number.isFinite(configuredMax)
       ? Math.max(1, Math.floor(configuredMax))
@@ -936,6 +1076,13 @@ export class SchemaRegistryCache {
     if (entry !== undefined) {
       this.touch(baseUri, entry);
       return resolveSchemaFragment(entry.schema, fragment);
+    }
+
+    if (this.useRuntimeCatalog) {
+      const runtime = runtimeSchemaRegistry.get(baseUri);
+      if (runtime !== undefined) {
+        return resolveSchemaFragment(runtime.schema, fragment);
+      }
     }
 
     const builtin = this.builtins.get(baseUri);
@@ -973,6 +1120,13 @@ export class SchemaRegistryCache {
       }
     }
 
+    if (this.useRuntimeCatalog) {
+      const runtime = runtimeSchemaRegistry.get(baseUri);
+      if (runtime !== undefined) {
+        return resolveSchemaFragment(runtime.schema, fragment);
+      }
+    }
+
     const builtin = this.builtins.get(baseUri);
     if (builtin !== undefined) {
       return resolveSchemaFragment(builtin, fragment);
@@ -989,7 +1143,11 @@ export class SchemaRegistryCache {
 
   has(uri: string): boolean {
     const { baseUri } = splitSchemaUri(uri);
-    return this.cache.has(baseUri) || this.builtins.has(baseUri);
+    return (
+      this.cache.has(baseUri) ||
+      this.builtins.has(baseUri) ||
+      (this.useRuntimeCatalog && runtimeSchemaRegistry.has(baseUri))
+    );
   }
 
   invalidate(uri?: string): void {

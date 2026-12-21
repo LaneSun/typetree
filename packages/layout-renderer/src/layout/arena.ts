@@ -13,6 +13,7 @@ import type {
   Size,
 } from '../contracts.js';
 import {
+  computeVirtualStickyY,
   layoutDataTable,
   layoutInlineFlow,
   layoutKvGrid,
@@ -39,6 +40,24 @@ import {
   type DecorInsets,
   type TextMetrics,
 } from './measure.js';
+
+function computeBadgeExtraW(
+  descriptor: PrimitiveDescriptor,
+  measurer: TextMeasurer,
+): number {
+  if (descriptor.badgeText === undefined || descriptor.badgeText.length === 0) {
+    return 0;
+  }
+  const badgeFontPx = Math.max(9, measurer.fontSize - 2);
+  const fontRatio = badgeFontPx / Math.max(1, measurer.fontSize);
+  const badgeTextW = Math.ceil(
+    measurer.measureLineWidth(descriptor.badgeText, true) * fontRatio,
+  );
+  const pillW = badgeTextW + CELL_PAD_X * 2;
+  const arrowBreathGap =
+    descriptor.showArrow === true || descriptor.decor === 'arrow' ? 4 : 0;
+  return pillW + 4 + arrowBreathGap;
+}
 
 export interface LayoutOptions {
   readonly rootId?: NodeId; // default reader.rootId
@@ -275,13 +294,7 @@ export class LayoutArena implements LayoutReader {
             decorInsets.right > 0 ? decorInsets.right : CELL_PAD_X;
           const summaryMetrics = measurer.measure(text, mono);
           const summaryW = summaryMetrics.width;
-          const badgeExtraW =
-            descriptor.badgeText !== undefined &&
-            descriptor.badgeText.length > 0
-              ? Math.ceil(measurer.measureLineWidth(descriptor.badgeText, true)) +
-                CELL_PAD_X * 2 +
-                4
-              : 0;
+          const badgeExtraW = computeBadgeExtraW(descriptor, measurer);
           let collapsedPreview: string | undefined;
           let previewW = 0;
           if (descriptor.collapsedPreview !== undefined) {
@@ -687,19 +700,13 @@ export class LayoutArena implements LayoutReader {
         const mono = descriptor.mono ?? true;
         const padLeft =
           descriptor.booleanPill === true
-            ? (decorInsets.left > 0 ? decorInsets.left : 0) + 14
+            ? (decorInsets.left > 0 ? decorInsets.left : 0) + 16
             : decorInsets.left > 0
               ? decorInsets.left
               : CELL_PAD_X;
         const padRight =
           decorInsets.right > 0 ? decorInsets.right : CELL_PAD_X;
-        const badgeExtraW =
-          descriptor.badgeText !== undefined &&
-          descriptor.badgeText.length > 0
-            ? Math.ceil(measurer.measureLineWidth(descriptor.badgeText, true)) +
-              CELL_PAD_X * 2 +
-              4
-            : 0;
+        const badgeExtraW = computeBadgeExtraW(descriptor, measurer);
         const availW =
           maxW !== undefined
             ? Math.max(1, maxW - padLeft - padRight - badgeExtraW)
@@ -1063,6 +1070,36 @@ export class LayoutArena implements LayoutReader {
 
   getExtras(nodeId: NodeId): LayoutNodeExtras | undefined {
     return this._nodeMeta.get(nodeId);
+  }
+
+  getTextRect(nodeId: NodeId, camera?: FrameCamera): Rect | undefined {
+    const box = this._nodeBoxes.get(nodeId);
+    if (box === undefined) return undefined;
+    const extras = this._nodeMeta.get(nodeId);
+    const baseTextRect = extras?.textRect;
+    if (baseTextRect === undefined) return undefined;
+    if (
+      camera !== undefined &&
+      extras?.isKvKey === true &&
+      box.descriptor.stickyHeader !== false &&
+      extras.kvRowTop !== undefined &&
+      extras.kvRowBottom !== undefined &&
+      extras.kvLabelHeight !== undefined
+    ) {
+      const stickyY = computeVirtualStickyY(
+        camera.y,
+        extras.kvRowTop,
+        extras.kvRowBottom,
+        extras.kvLabelHeight,
+      );
+      return {
+        x: baseTextRect.x,
+        y: stickyY,
+        width: baseTextRect.width,
+        height: extras.kvLabelHeight,
+      };
+    }
+    return baseTextRect;
   }
 
   getChildren(nodeId: NodeId): readonly NodeId[] {

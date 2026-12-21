@@ -13,6 +13,7 @@ import type {
   Rect,
   ThemePaletteSnapshot,
 } from '../contracts.js';
+import { resolveContextDpr, snapFillPx } from '../render/pixel-snap.js';
 
 interface ChildEntry {
   readonly id: NodeId;
@@ -531,6 +532,7 @@ export function paintOverlayCursor(
   cursor: OverlayCursorVisual | null,
   palette: ThemePaletteSnapshot,
   blinkPhase = 0,
+  dpr?: number,
 ): void {
   if (cursor === null) return;
 
@@ -541,9 +543,17 @@ export function paintOverlayCursor(
   try {
     const zoom =
       camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
-    const sx = Math.round((cursor.x - camera.x) * zoom);
-    const sy = Math.round((cursor.y - camera.y) * zoom);
-    const len = Math.max(4, Math.round(cursor.length * zoom));
+    const safeDpr = resolveContextDpr(ctx, dpr);
+    const sx = snapFillPx((cursor.x - camera.x) * zoom, safeDpr);
+    const sy = snapFillPx((cursor.y - camera.y) * zoom, safeDpr);
+    const rawEnd =
+      cursor.orientation === 'vertical'
+        ? snapFillPx((cursor.y + cursor.length - camera.y) * zoom, safeDpr)
+        : snapFillPx((cursor.x + cursor.length - camera.x) * zoom, safeDpr);
+    const len = Math.max(
+      4,
+      cursor.orientation === 'vertical' ? rawEnd - sy : rawEnd - sx,
+    );
 
     const phase = Number.isFinite(blinkPhase) ? blinkPhase : 0;
     const alpha = cursor.focused
@@ -554,29 +564,83 @@ export function paintOverlayCursor(
     const primary = cursor.focused ? palette.cursorAccent : palette.borderStrong;
 
     if (cursor.orientation === 'vertical') {
-      // Layer 1: 4px background knockout backing + 8px T-cap outlines.
+      // Layer 1: background knockout backing (3 strictly disjoint rects).
       ctx.fillStyle = palette.bg;
-      ctx.fillRect(sx - 2, sy - 1, 4, len + 2);
-      ctx.fillRect(sx - 4, sy - 1, 8, 4);
-      ctx.fillRect(sx - 4, sy + len - 3, 8, 4);
+      const bxL = snapFillPx(sx - 4, safeDpr);
+      const bxR = snapFillPx(sx + 4, safeDpr);
+      const bsL = snapFillPx(sx - 2, safeDpr);
+      const bsR = snapFillPx(sx + 2, safeDpr);
+      const by0 = snapFillPx(sy - 1, safeDpr);
+      const by1 = snapFillPx(sy + 3, safeDpr);
+      const by2 = snapFillPx(sy + len - 3, safeDpr);
+      const by3 = snapFillPx(sy + len + 1, safeDpr);
+      if (by1 < by2) {
+        ctx.fillRect(bxL, by0, bxR - bxL, by1 - by0);
+        ctx.fillRect(bsL, by1, bsR - bsL, by2 - by1);
+        ctx.fillRect(bxL, by2, bxR - bxL, by3 - by2);
+      } else {
+        ctx.fillRect(bxL, by0, bxR - bxL, by3 - by0);
+      }
 
-      // Layer 2: 2px primary line + 6px T-shaped end caps.
+      // Layer 2: primary cursor body (3 strictly disjoint rects).
       ctx.fillStyle = primary;
-      ctx.fillRect(sx - 1, sy, 2, len);
-      ctx.fillRect(sx - 3, sy, 6, 2);
-      ctx.fillRect(sx - 3, sy + len - 2, 6, 2);
+      const pxL = snapFillPx(sx - 3, safeDpr);
+      const pxR = snapFillPx(sx + 3, safeDpr);
+      const psL = snapFillPx(sx - 1, safeDpr);
+      const psR = snapFillPx(sx + 1, safeDpr);
+      const py0 = sy;
+      const py1 = snapFillPx(sy + 2, safeDpr);
+      const py2 = snapFillPx(sy + len - 2, safeDpr);
+      const py3 = snapFillPx(sy + len, safeDpr);
+      if (py1 < py2) {
+        ctx.fillRect(pxL, py0, pxR - pxL, py1 - py0);
+        ctx.fillRect(psL, py1, psR - psL, py2 - py1);
+        ctx.fillRect(pxL, py2, pxR - pxL, py3 - py2);
+      } else if (py1 <= py3) {
+        ctx.fillRect(pxL, py0, pxR - pxL, py1 - py0);
+        if (py3 > py1) {
+          ctx.fillRect(pxL, py1, pxR - pxL, py3 - py1);
+        }
+      }
     } else {
-      // Layer 1: 4px background knockout backing + 8px T-cap outlines.
+      // Layer 1: background knockout backing (3 strictly disjoint rects).
       ctx.fillStyle = palette.bg;
-      ctx.fillRect(sx - 1, sy - 2, len + 2, 4);
-      ctx.fillRect(sx - 1, sy - 4, 4, 8);
-      ctx.fillRect(sx + len - 3, sy - 4, 4, 8);
+      const byT = snapFillPx(sy - 4, safeDpr);
+      const byB = snapFillPx(sy + 4, safeDpr);
+      const bsT = snapFillPx(sy - 2, safeDpr);
+      const bsB = snapFillPx(sy + 2, safeDpr);
+      const bx0 = snapFillPx(sx - 1, safeDpr);
+      const bx1 = snapFillPx(sx + 3, safeDpr);
+      const bx2 = snapFillPx(sx + len - 3, safeDpr);
+      const bx3 = snapFillPx(sx + len + 1, safeDpr);
+      if (bx1 < bx2) {
+        ctx.fillRect(bx0, byT, bx1 - bx0, byB - byT);
+        ctx.fillRect(bx1, bsT, bx2 - bx1, bsB - bsT);
+        ctx.fillRect(bx2, byT, bx3 - bx2, byB - byT);
+      } else {
+        ctx.fillRect(bx0, byT, bx3 - bx0, byB - byT);
+      }
 
-      // Layer 2: 2px primary line + 6px T-shaped end caps.
+      // Layer 2: primary cursor body (3 strictly disjoint rects).
       ctx.fillStyle = primary;
-      ctx.fillRect(sx, sy - 1, len, 2);
-      ctx.fillRect(sx, sy - 3, 2, 6);
-      ctx.fillRect(sx + len - 2, sy - 3, 2, 6);
+      const pyT = snapFillPx(sy - 3, safeDpr);
+      const pyB = snapFillPx(sy + 3, safeDpr);
+      const psT = snapFillPx(sy - 1, safeDpr);
+      const psB = snapFillPx(sy + 1, safeDpr);
+      const px0 = sx;
+      const px1 = snapFillPx(sx + 2, safeDpr);
+      const px2 = snapFillPx(sx + len - 2, safeDpr);
+      const px3 = snapFillPx(sx + len, safeDpr);
+      if (px1 < px2) {
+        ctx.fillRect(px0, pyT, px1 - px0, pyB - pyT);
+        ctx.fillRect(px1, psT, px2 - px1, psB - psT);
+        ctx.fillRect(px2, pyT, px3 - px2, pyB - pyT);
+      } else if (px1 <= px3) {
+        ctx.fillRect(px0, pyT, px1 - px0, pyB - pyT);
+        if (px3 > px1) {
+          ctx.fillRect(px1, pyT, px3 - px1, pyB - pyT);
+        }
+      }
     }
   } finally {
     ctx.restore();

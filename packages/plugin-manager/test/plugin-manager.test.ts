@@ -1348,6 +1348,63 @@ describe('PluginManager per-plugin serial lock', () => {
   });
 });
 
+describe('OFFICIAL_BUILTIN_INDEX', () => {
+  it('validates and registers dev fixtures while cleaning up csv commands', () => {
+    const validated = validatePluginIndexDocument(
+      OFFICIAL_BUILTIN_INDEX,
+      BUILTIN_OFFICIAL_INDEX_URL,
+    );
+    expect(validated.ok).toBe(true);
+    if (!validated.ok) return;
+    expect(validated.index.plugins.map((plugin) => plugin.id)).toContain(
+      '@typetree/plugin-dev-fixtures',
+    );
+
+    const devFixtures = OFFICIAL_BUILTIN_INDEX.plugins.find(
+      (plugin) => plugin.id === '@typetree/plugin-dev-fixtures',
+    );
+    expect(devFixtures).toBeDefined();
+    expect(devFixtures).toMatchObject({
+      id: '@typetree/plugin-dev-fixtures',
+      name: 'Dev Fixtures & Stress Benchmarks',
+      version: '2.0.0-alpha.0',
+      entry: 'builtin://@typetree/plugin-dev-fixtures',
+      tags: ['developer', 'samples', 'benchmark', 'qa'],
+      builtin: true,
+      featured: false,
+      source: {
+        kind: 'index',
+        indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
+        pluginId: '@typetree/plugin-dev-fixtures',
+        version: '2.0.0-alpha.0',
+      },
+    });
+    expect(devFixtures?.contributes).toEqual({
+      commands: [
+        'dev.openSample.services',
+        'dev.openSample.packageJson',
+        'dev.openSample.tsconfig',
+        'dev.openSample.csv',
+        'dev.benchmark.stress5k',
+        'dev.toggleFrameHud',
+      ],
+      panels: ['dev-fixtures.panel'],
+      statusItems: ['dev-fixtures.frameHud'],
+      schemas: ['typetree://schemas/services-workbench.schema.json'],
+    });
+
+    const csvPlugin = OFFICIAL_BUILTIN_INDEX.plugins.find(
+      (plugin) => plugin.id === '@typetree/plugin-csv',
+    );
+    expect(csvPlugin?.contributes?.commands).toEqual([
+      'csv.importCsv',
+      'csv.exportCsv',
+      'csv.exportTsv',
+    ]);
+    expect(csvPlugin?.contributes?.commands).not.toContain('csv.loadSample');
+  });
+});
+
 describe('createElectronPluginHostAdapter', () => {
   function createMockBridge() {
     const entries = new Map<string, ElectronHostPluginEntry>();

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   Context,
+  DocStore,
   FacetRegistry,
   FacetRegistryKey,
   FocusStack,
@@ -9,11 +10,15 @@ import {
   I18nRegistryKey,
   NodeKind,
   Prec,
+  WorkbenchServiceKey,
   defineExtension,
   extensionSdkHelpers,
   onRevealView,
   onStatusItemUpdate,
+  resolveLocalizedText,
+  signal,
   type Disposer,
+  type DynamicSchemaRegistration,
   type ExtensionAPI,
   type ExtensionHostElement,
   type ExtensionMenuItemDescriptor,
@@ -22,9 +27,14 @@ import {
   type ExtensionStatusBarItemPatch,
   type ExtensionUiShellHost,
   type ExtensionViewDescriptor,
+  type FrameMetricSample,
+  type LocalizedText,
   type MenuLocation,
+  type OpenDocumentOptions,
+  type SemanticSelection,
   type StatusItemUpdateEvent,
   type ViewContainerDescriptor,
+  type WorkbenchService,
 } from '@typetree/plugin-sdk';
 import {
   LEGACY_SIDEBAR_CONTAINER_ID,
@@ -1721,6 +1731,7 @@ describe('WorkbenchExtensionHost reactive snapshots', () => {
       WorkbenchExtensionHostKey,
     );
     expect(extensionSdkHelpers.LEGACY_SIDEBAR_CONTAINER_ID).toBe('explorer');
+    expect(extensionSdkHelpers.resolveLocalizedText).toBe(resolveLocalizedText);
     expect(extensionSdkHelpers.sidebarPanelToViewDescriptor).toBe(
       sidebarPanelToViewDescriptor,
     );
@@ -1805,5 +1816,228 @@ describe('WorkbenchExtensionHost reactive snapshots', () => {
     mountedStatus.dispose();
     expect(facets.query(StatusBarFacet, NodeKind.None)).toEqual([]);
     expect(mountedStatus.capabilities.statusItems).toBe(0);
+  });
+});
+
+describe('dynamic localized titles and resolveLocalizedText', () => {
+  it('resolves static strings, dynamic getters, and falls back to empty string on errors', () => {
+    expect(resolveLocalizedText('Explorer')).toBe('Explorer');
+    expect(resolveLocalizedText('')).toBe('');
+    expect(resolveLocalizedText('资源管理器')).toBe('资源管理器');
+
+    let locale: 'en' | 'zh' = 'en';
+    const dynamicTitle: LocalizedText = () =>
+      locale === 'en' ? 'Inspector' : '检查器';
+
+    expect(resolveLocalizedText(dynamicTitle)).toBe('Inspector');
+    locale = 'zh';
+    expect(resolveLocalizedText(dynamicTitle)).toBe('检查器');
+
+    const throwingTitle = (): string => {
+      throw new Error('i18n lookup failed');
+    };
+    expect(resolveLocalizedText(throwingTitle)).toBe('');
+
+    const malformedGetter = (() => undefined) as unknown as () => string;
+    expect(resolveLocalizedText(malformedGetter)).toBe('');
+
+    const malformedValue = 42 as unknown as string;
+    expect(resolveLocalizedText(malformedValue)).toBe('');
+  });
+
+  it('supports () => string titles across ViewContainerDescriptor, ExtensionViewDescriptor, and ExtensionSidebarPanel', () => {
+    const { rootCtx } = createHost();
+    const host = createWorkbenchExtensionHost(rootCtx);
+
+    let lang: 'en' | 'zh' = 'en';
+    const containerTitle = vi.fn(() =>
+      lang === 'en' ? 'Fixtures' : '测试夹具',
+    );
+    const viewTitle = vi.fn(() => (lang === 'en' ? 'Datasets' : '数据集'));
+    const panelTitle = vi.fn(() => (lang === 'en' ? 'Profiler' : '性能分析'));
+
+    const containerDesc: ViewContainerDescriptor = {
+      id: 'c.localized',
+      title: containerTitle,
+      icon: 'flask',
+      location: 'sidebar',
+      order: 10,
+    };
+    const viewDesc: ExtensionViewDescriptor = {
+      id: 'v.localized',
+      containerId: 'c.localized',
+      title: viewTitle,
+      order: 10,
+      mount() {},
+    };
+    const panelDesc: ExtensionSidebarPanel = {
+      id: 'p.localized',
+      title: panelTitle,
+      order: 20,
+    };
+
+    const adapted = sidebarPanelToViewDescriptor(panelDesc, 'c.localized');
+    expect(adapted.title).toBe(panelTitle);
+    expect(panelTitle).not.toHaveBeenCalled();
+
+    const mounted = defineExtension({
+      id: 'localized.workbench.ext',
+      activate(api) {
+        api.registerViewContainer(containerDesc);
+        api.registerView(viewDesc);
+        api.registerSidebarPanel(panelDesc);
+      },
+    }).mount(rootCtx);
+
+    const registeredContainer = host.viewContainers()[0];
+    const registeredView = host
+      .views()
+      .find((item) => item.id === 'v.localized');
+    const registeredAdaptedPanel = host
+      .views()
+      .find((item) => item.id === 'p.localized');
+    const registeredLegacyPanel = host.sidebarPanels()[0];
+
+    expect(registeredContainer?.title).toBe(containerTitle);
+    expect(registeredView?.title).toBe(viewTitle);
+    expect(registeredAdaptedPanel?.title).toBe(panelTitle);
+    expect(registeredLegacyPanel?.title).toBe(panelTitle);
+
+    expect(resolveLocalizedText(registeredContainer!.title)).toBe('Fixtures');
+    expect(resolveLocalizedText(registeredView!.title)).toBe('Datasets');
+    expect(resolveLocalizedText(registeredAdaptedPanel!.title)).toBe(
+      'Profiler',
+    );
+
+    lang = 'zh';
+    expect(resolveLocalizedText(registeredContainer!.title)).toBe('测试夹具');
+    expect(resolveLocalizedText(registeredView!.title)).toBe('数据集');
+    expect(resolveLocalizedText(registeredAdaptedPanel!.title)).toBe(
+      '性能分析',
+    );
+
+    mounted.dispose();
+    host.dispose();
+  });
+});
+
+describe('WorkbenchService optional commercial capabilities', () => {
+  it('supports OpenDocumentOptions, DynamicSchemaRegistration, and FrameMetricSample while keeping legacy services compatible', () => {
+    const { rootCtx } = createHost();
+    const storeSig = signal(new DocStore());
+    const revSig = signal(0);
+    const selSig = signal<SemanticSelection | null>(null);
+    const fileNameSig = signal('initial.json');
+    const activeCodecSig = signal('json');
+
+    // Backward compatibility: a minimal WorkbenchService without optional methods still satisfies the contract.
+    const minimalService: WorkbenchService = {
+      store: storeSig,
+      rev: revSig,
+      selection: selSig,
+      fileName: fileNameSig,
+      activeCodecId: activeCodecSig,
+      loadDocumentBytes() {},
+      exportDocumentBytes: () => new Uint8Array(),
+      jumpToNode() {},
+    };
+    expect(minimalService.openDocument).toBeUndefined();
+    expect(minimalService.registerSchema).toBeUndefined();
+    expect(minimalService.subscribeFrameMetrics).toBeUndefined();
+
+    const openedDocs: OpenDocumentOptions[] = [];
+    const activeSchemas = new Map<string, DynamicSchemaRegistration>();
+    const metricSubscribers = new Set<(sample: FrameMetricSample) => void>();
+
+    const commercialService: WorkbenchService = {
+      ...minimalService,
+      openDocument(opts: OpenDocumentOptions) {
+        openedDocs.push(opts);
+        fileNameSig.set(opts.fileName);
+        if (opts.codecId !== undefined) activeCodecSig.set(opts.codecId);
+      },
+      registerSchema(reg: DynamicSchemaRegistration): Disposer {
+        activeSchemas.set(reg.uri, reg);
+        return () => {
+          if (activeSchemas.get(reg.uri) === reg) {
+            activeSchemas.delete(reg.uri);
+          }
+        };
+      },
+      subscribeFrameMetrics(cb: (sample: FrameMetricSample) => void): Disposer {
+        metricSubscribers.add(cb);
+        return () => {
+          metricSubscribers.delete(cb);
+        };
+      },
+    };
+
+    rootCtx.provideService(WorkbenchServiceKey, commercialService);
+    const resolved = rootCtx.getService('typetree.workbench');
+    expect(resolved).toBe(commercialService);
+
+    const openOptsMinimal: OpenDocumentOptions = {
+      fileName: 'bench.json',
+      bytes: new Uint8Array([123, 125]),
+    };
+    const openOptsFull: OpenDocumentOptions = {
+      fileName: 'fixture.yaml',
+      bytes: new Uint8Array([97, 58, 32, 49]),
+      codecId: 'yaml',
+      schemaUri: 'typetree://schemas/fixture.json',
+      viewMode: 'tree',
+      openInNewTab: true,
+    };
+    const openOptsNoSchema: OpenDocumentOptions = {
+      fileName: 'raw.json',
+      bytes: new Uint8Array([91, 93]),
+      schemaUri: null,
+      openInNewTab: false,
+    };
+
+    resolved?.openDocument?.(openOptsMinimal);
+    resolved?.openDocument?.(openOptsFull);
+    resolved?.openDocument?.(openOptsNoSchema);
+    expect(openedDocs).toEqual([openOptsMinimal, openOptsFull, openOptsNoSchema]);
+    expect(fileNameSig()).toBe('raw.json');
+    expect(activeCodecSig()).toBe('yaml');
+
+    const schemaReg: DynamicSchemaRegistration = {
+      uri: 'typetree://schemas/orders.json',
+      name: 'Orders Schema',
+      schema: {
+        type: 'object',
+        properties: { orderId: { type: 'string' } },
+      },
+      fileMatch: ['*orders*.json'],
+    };
+    const schemaRegMinimal: DynamicSchemaRegistration = {
+      uri: 'typetree://schemas/minimal.json',
+      name: 'Minimal',
+      schema: { type: 'array' },
+    };
+    const disposeOrdersSchema = resolved?.registerSchema?.(schemaReg);
+    const disposeMinimalSchema = resolved?.registerSchema?.(schemaRegMinimal);
+    expect(activeSchemas.get(schemaReg.uri)).toBe(schemaReg);
+    expect(activeSchemas.get(schemaRegMinimal.uri)).toBe(schemaRegMinimal);
+    disposeOrdersSchema?.();
+    expect(activeSchemas.has(schemaReg.uri)).toBe(false);
+    expect(activeSchemas.has(schemaRegMinimal.uri)).toBe(true);
+    disposeMinimalSchema?.();
+    expect(activeSchemas.size).toBe(0);
+
+    const receivedSamples: FrameMetricSample[] = [];
+    const stopMetrics = resolved?.subscribeFrameMetrics?.((sample) => {
+      receivedSamples.push(sample);
+    });
+    for (const cb of metricSubscribers) {
+      cb({ frameMs: 4.2 });
+    }
+    expect(receivedSamples).toEqual([{ frameMs: 4.2 }]);
+    stopMetrics?.();
+    for (const cb of metricSubscribers) {
+      cb({ frameMs: 16.7 });
+    }
+    expect(receivedSamples).toEqual([{ frameMs: 4.2 }]);
   });
 });

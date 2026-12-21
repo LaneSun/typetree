@@ -52,6 +52,10 @@ export default defineConfig({
         repoRoot,
         'packages/plugin-json-stats/src/index.ts',
       ),
+      '@typetree/plugin-dev-fixtures': resolve(
+        repoRoot,
+        'packages/plugin-dev-fixtures/src/index.ts',
+      ),
     },
   },
   test: {

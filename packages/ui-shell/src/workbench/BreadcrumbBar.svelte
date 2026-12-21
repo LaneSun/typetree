@@ -11,6 +11,7 @@
     onExitDrill?: () => void;
     onCopyPath?: () => void;
     rightActions?: Snippet;
+    hideTreeControls?: boolean;
   }
 
   let {
@@ -21,6 +22,7 @@
     onExitDrill,
     onCopyPath,
     rightActions,
+    hideTreeControls = false,
   }: Props = $props();
 
   let copied = $state(false);
@@ -121,7 +123,7 @@
         title={`${drillTitle}: ${drillLabel}`}
         onclick={() => onExitDrill?.()}
       >
-        <span class="tt-bc-drill-text">← Focus: {drillLabel}</span>
+        <span class="tt-bc-drill-text">{isZh ? '← 返回：' + drillLabel : '← Focus: ' + drillLabel}</span>
       </button>
     {/if}
 
@@ -158,7 +160,7 @@
     {/if}
   </div>
 
-  {#if rightActions}
+  {#if rightActions && !hideTreeControls}
     <div class="tt-bc-right">
       {@render rightActions()}
     </div>
@@ -207,7 +209,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-amber-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-hue-amber-bg);
     color: var(--tt-hue-amber-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -269,7 +271,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -329,7 +331,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;

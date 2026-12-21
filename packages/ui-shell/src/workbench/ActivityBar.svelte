@@ -3,7 +3,7 @@
 
   export interface ActivityBarUtilityAction {
     readonly id: string;
-    readonly title: string;
+    readonly title: string | (() => string);
     readonly icon: string;
     readonly active?: boolean;
     readonly badge?: ViewBadgeState;
@@ -14,12 +14,14 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
   import type { ViewContainerDescriptor } from '@typetree/plugin-sdk';
+  import { resolveLocalizedText } from '@typetree/plugin-sdk';
   import { renderIconSvg } from '../tokens/icons.js';
 
   interface Props {
     containers: readonly ViewContainerDescriptor[];
     activeId: string | null;
     sidebarOpen: boolean;
+    locale?: string;
     onSelect?: (containerId: string) => void;
     onToggleSidebar?: () => void;
     bottomActions?: readonly ActivityBarUtilityAction[];
@@ -31,12 +33,20 @@
     containers,
     activeId,
     sidebarOpen,
+    locale,
     onSelect,
     onToggleSidebar,
     bottomActions,
     bottomSlot,
-    ariaLabel = 'Activity bar',
+    ariaLabel,
   }: Props = $props();
+
+  const isZh = $derived(
+    locale !== undefined && locale.toLowerCase().startsWith('zh'),
+  );
+  const resolvedAriaLabel = $derived(
+    ariaLabel ?? (isZh ? '活动栏' : 'Activity bar'),
+  );
 
   const sidebarContainers = $derived(
     [...containers]
@@ -44,13 +54,23 @@
       .sort((a, b) => (a.order ?? 0) - (b.order ?? 0)),
   );
 
-  const containerItems = $derived(
-    sidebarContainers.map((container) => ({
+  const containerItems = $derived.by(() => {
+    void locale;
+    return sidebarContainers.map((container) => ({
       container,
+      title: resolveLocalizedText(container.title),
       active: sidebarOpen && activeId === container.id,
       badge: container.badge?.(),
-    })),
-  );
+    }));
+  });
+
+  const utilityItems = $derived.by(() => {
+    void locale;
+    return (bottomActions ?? []).map((action) => ({
+      action,
+      title: resolveLocalizedText(action.title),
+    }));
+  });
 
   let stackEl: HTMLDivElement | undefined = $state();
 
@@ -135,12 +155,12 @@
   }
 </script>
 
-<aside class="tt-activity-bar" aria-label={ariaLabel}>
+<aside class="tt-activity-bar" aria-label={resolvedAriaLabel}>
   <div
     class="tt-ab-top"
     role="tablist"
     aria-orientation="vertical"
-    aria-label={ariaLabel}
+    aria-label={resolvedAriaLabel}
     bind:this={stackEl}
   >
     {#each containerItems as item (item.container.id)}
@@ -149,8 +169,8 @@
         class={`tt-ab-item${item.active ? ' tt-ab-item--active' : ''}`}
         role="tab"
         aria-selected={item.active}
-        aria-label={item.container.title}
-        title={item.container.title}
+        aria-label={item.title}
+        title={item.title}
         data-container-id={item.container.id}
         onclick={() => handleContainerClick(item.container)}
         onkeydown={(ev) => handleContainerKeyDown(ev, item.container.id)}
@@ -169,20 +189,20 @@
 
   {#if (bottomActions !== undefined && bottomActions.length > 0) || bottomSlot !== undefined}
     <div class="tt-ab-bottom">
-      {#each bottomActions ?? [] as action (action.id)}
+      {#each utilityItems as item (item.action.id)}
         <button
           type="button"
-          class={`tt-ab-item tt-ab-utility${action.active === true ? ' tt-ab-item--active' : ''}`}
-          aria-label={action.title}
-          title={action.title}
-          onclick={() => action.onClick()}
+          class={`tt-ab-item tt-ab-utility${item.action.active === true ? ' tt-ab-item--active' : ''}`}
+          aria-label={item.title}
+          title={item.title}
+          onclick={() => item.action.onClick()}
         >
           <span class="tt-ab-icon" aria-hidden="true">
-            {@html renderIconSvg(action.icon, 16, 1.5)}
+            {@html renderIconSvg(item.action.icon, 16, 1.5)}
           </span>
-          {#if badgeVisible(action.badge)}
-            <span class={`tt-ab-badge${badgeToneClass(action.badge?.tone)}`}>
-              {badgeLabel(action.badge)}
+          {#if badgeVisible(item.action.badge)}
+            <span class={`tt-ab-badge${badgeToneClass(item.action.badge?.tone)}`}>
+              {badgeLabel(item.action.badge)}
             </span>
           {/if}
         </button>
@@ -264,7 +284,7 @@
     bottom: 4px;
     width: 2px;
     background: var(--tt-cursor-accent);
-    border-radius: 0 var(--tt-radius, 2px) var(--tt-radius, 2px) 0;
+    border-radius: 0px;
   }
 
   .tt-ab-icon {
@@ -295,7 +315,7 @@
     padding: 0 2px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);

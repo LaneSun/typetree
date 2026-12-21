@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import { Context } from '@typetree/kernel';
 import {
   DocStore,
+  FacetRegistry,
   FLAG_IS_KEY,
+  I18nRegistry,
   KeyInternTable,
   NONE_ID,
   NodeKind,
@@ -14,6 +17,12 @@ import {
   type NodeSelection,
   type SemanticSelection,
 } from '@typetree/core';
+import {
+  DocStoreKey,
+  FacetRegistryKey,
+  I18nRegistryKey,
+  SchemaFacet,
+} from '@typetree/plugin-sdk';
 import { LayoutArena } from '@typetree/layout-renderer';
 import {
   VIEW_KEY_COLLAPSED as CONTRACT_VIEW_KEY_COLLAPSED,
@@ -49,6 +58,8 @@ import {
   buildReplaceMatchesTransaction,
   dryRunJsTransform,
 } from '../src/editing/index.js';
+import { parseJsoncWithMeta } from '../src/codec/index.js';
+import { createJsonPluginExtension } from '../src/index.js';
 
 // ---------------------------------------------------------------------------
 // Fixture helpers (TapeBuilder directly: fast, supports BigInt lexemes)
@@ -2169,5 +2180,107 @@ describe('5,000-row performance benchmark', () => {
     expect(footer['active']?.text).toBe('5000/5000');
     expect(footer['price']?.text).toBe('Σ 22500');
     expect(footer['tag']?.text).toBe('4500/5000');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Semantic DataTable cell hues + null default schema
+// ---------------------------------------------------------------------------
+
+describe('semantic DataTable cell hues', () => {
+  it('maps scalar, container, ghost, extra and homogeneous-map key cells', () => {
+    const store = createStoreFromValue([
+      {
+        num: 1,
+        big: 9007199254740993n,
+        str: 'alpha',
+        truth: true,
+        falsity: false,
+        nul: null,
+        obj: { a: 1 },
+        arr: [1, 2],
+      },
+      {
+        num: 2,
+        big: 2n,
+        str: 'beta',
+        truth: false,
+        falsity: true,
+        nul: null,
+        obj: { b: 2 },
+        arr: [3],
+      },
+    ]);
+    const reader = store.reader;
+    const meta = buildJsonDataTableMeta(reader, reader.rootId);
+    const row0 = must(meta.rowIds[0], 'row 0');
+
+    expect(meta.getCellHue(row0, 'num')).toBe('green');
+    expect(meta.getCellHue(row0, 'big')).toBe('green');
+    expect(meta.getCellHue(row0, 'str')).toBe('amber');
+    expect(meta.getCellHue(row0, 'truth')).toBe('blue');
+    expect(meta.getCellHue(row0, 'falsity')).toBe('blue');
+    expect(meta.getCellHue(row0, 'nul')).toBe('neutral');
+    expect(meta.getCellHue(row0, 'obj')).toBe('cyan');
+    expect(meta.getCellHue(row0, 'arr')).toBe('purple');
+    expect(meta.getCellHue(row0, 'ghost')).toBe('neutral');
+    expect(meta.getCellHue(row0, TABLE_EXTRA_COL)).toBe('neutral');
+
+    const mapStore = createStoreFromValue({
+      alpha: { x: 1, y: 2 },
+      beta: { x: 3, y: 4 },
+    });
+    const mapReader = mapStore.reader;
+    const mapMeta = buildJsonDataTableMeta(mapReader, mapReader.rootId);
+    const mapRow = must(mapMeta.rowIds[0], 'map row');
+    expect(mapMeta.getCellHue(mapRow, TABLE_MAP_KEY_COL)).toBe('cyan');
+    expect(mapMeta.getCellHue(mapRow, 'x')).toBe('green');
+  });
+
+  it('maps Error nodes to red', () => {
+    const parsed = parseJsoncWithMeta(
+      encoder.encode('[{ "a": 1, "b": 2 }, { "a": 3, "b": tru }]'),
+    );
+    expect(parsed.meta.errorNodeIds.length).toBeGreaterThanOrEqual(1);
+    const store = DocStore.fromTape(
+      parsed.tape,
+      parsed.rootId,
+      parsed.sourceBytes,
+      parsed.keys,
+    );
+    const meta = buildJsonDataTableMeta(store.reader, store.reader.rootId);
+    const row1 = must(meta.rowIds[1], 'row 1');
+    expect(meta.getCellHue(row1, 'b')).toBe('red');
+  });
+
+  it('defaults the schema provider to null when no getActiveSchema is supplied', () => {
+    const parsed = parseJsoncWithMeta(
+      encoder.encode(
+        '{"$schema":"typetree://schemas/services-workbench.schema.json","name":""}',
+      ),
+    );
+    const store = DocStore.fromTape(
+      parsed.tape,
+      parsed.rootId,
+      parsed.sourceBytes,
+      parsed.keys,
+    );
+    const rootCtx = new Context('app');
+    const facets = new FacetRegistry();
+    rootCtx.provideService(FacetRegistryKey, facets);
+    rootCtx.provideService(I18nRegistryKey, new I18nRegistry('en-US'));
+    rootCtx.provideService(DocStoreKey, store);
+
+    const mounted = createJsonPluginExtension().mount(rootCtx);
+    try {
+      const provider = facets.first(SchemaFacet);
+      expect(provider).toBeDefined();
+      expect(provider?.validate(store.reader)).toEqual([]);
+      expect(provider?.fieldsFor?.(store.reader, store.reader.rootId)).toEqual(
+        [],
+      );
+    } finally {
+      mounted.dispose();
+    }
   });
 });

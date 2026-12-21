@@ -125,7 +125,7 @@ const POPOVER_CSS = `
   background: var(--tt-bg-elevated);
   color: var(--tt-fg);
   border: 1px solid var(--tt-border-strong);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   box-sizing: border-box;
 }

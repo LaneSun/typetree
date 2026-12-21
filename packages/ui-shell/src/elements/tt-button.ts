@@ -32,7 +32,7 @@ button {
   color: var(--tt-fg);
   background: transparent;
   border: 1px solid transparent;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
 }

@@ -63,17 +63,19 @@
 
   const MODE_OPTIONS: readonly {
     readonly value: FindReplaceMode;
-    readonly label: string;
+    readonly labelEn: string;
+    readonly labelZh: string;
     readonly titleEn: string;
     readonly titleZh: string;
   }[] = [
-    { value: 'text', label: 'Aa', titleEn: 'Text mode', titleZh: '文本模式' },
-    { value: 'regex', label: '.*', titleEn: 'Regex mode', titleZh: '正则模式' },
+    { value: 'text', labelEn: 'Text', labelZh: '文本', titleEn: 'Text search', titleZh: '文本搜索' },
+    { value: 'regex', labelEn: '.*', labelZh: '.*', titleEn: 'Regular expression', titleZh: '正则表达式' },
     {
       value: 'jsonpath',
-      label: '$.',
-      titleEn: 'JSONPath mode',
-      titleZh: 'JSONPath 模式',
+      labelEn: '$.',
+      labelZh: '$.',
+      titleEn: 'JSONPath query',
+      titleZh: 'JSONPath 查询',
     },
   ];
 
@@ -81,7 +83,17 @@
   const hasError = $derived(error !== null && error.length > 0);
   const canReplace = $derived(matchCount > 0 && !hasError);
   const scopeLabel = $derived(
-    scope === 'all' ? 'All' : scope === 'keys' ? 'K' : 'V',
+    scope === 'all'
+      ? isEn
+        ? 'All'
+        : '全部'
+      : scope === 'keys'
+        ? isEn
+          ? 'Keys'
+          : '键'
+        : isEn
+          ? 'Values'
+          : '值',
   );
   const scopeTitle = $derived(
     scope === 'all'
@@ -99,7 +111,40 @@
 
   let barEl = $state<HTMLDivElement | null>(null);
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let replaceInputEl = $state<HTMLInputElement | null>(null);
   let barFocused = $state(false);
+
+  function focusAndSelectSearch(): void {
+    const el = searchInputEl;
+    if (el === null) return;
+    el.focus();
+    el.select();
+  }
+
+  function focusAndSelectReplace(): void {
+    const el = replaceInputEl;
+    if (el === null) return;
+    el.focus();
+    el.select();
+  }
+
+  function handleFindShortcut(): void {
+    if (replaceOpen) {
+      onToggleReplace();
+    }
+    queueMicrotask(() => {
+      focusAndSelectSearch();
+    });
+  }
+
+  function handleReplaceShortcut(): void {
+    if (!replaceOpen) {
+      onToggleReplace();
+    }
+    queueMicrotask(() => {
+      focusAndSelectReplace();
+    });
+  }
 
   function handleFocusIn(): void {
     barFocused = true;
@@ -118,6 +163,21 @@
   }
 
   function handleBarKeyDown(ev: KeyboardEvent): void {
+    if (ev.defaultPrevented) return;
+    const mod = ev.ctrlKey || ev.metaKey;
+    const lowerKey = ev.key.toLowerCase();
+    if (mod && !ev.shiftKey && !ev.altKey && lowerKey === 'h') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleReplaceShortcut();
+      return;
+    }
+    if (mod && !ev.shiftKey && !ev.altKey && lowerKey === 'f') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      handleFindShortcut();
+      return;
+    }
     if (ev.key === 'Escape' || ev.key === 'Esc') {
       if (focusStack === undefined) {
         ev.preventDefault();
@@ -190,6 +250,16 @@
       id: 'web:find-replace-bar',
       layer: FocusLayer.InlineEdit,
       onKey(ev) {
+        const mod = ev.ctrlKey || ev.metaKey;
+        const lowerKey = ev.key.toLowerCase();
+        if (mod && !ev.shiftKey && !ev.altKey && lowerKey === 'h') {
+          handleReplaceShortcut();
+          return true;
+        }
+        if (mod && !ev.shiftKey && !ev.altKey && lowerKey === 'f') {
+          handleFindShortcut();
+          return true;
+        }
         if (ev.key === 'Escape' || ev.key === 'Esc') {
           onClose();
           return true;
@@ -250,7 +320,7 @@
           aria-pressed={mode === option.value}
           title={isEn ? option.titleEn : option.titleZh}
           onclick={() => onModeChange(option.value)}
-        >{option.label}</button>
+        >{isEn ? option.labelEn : option.labelZh}</button>
       {/each}
 
       <button
@@ -266,9 +336,9 @@
         class={['fr-btn', 'fr-btn--case', caseSensitive && 'fr-btn--active']}
         aria-pressed={caseSensitive}
         aria-label={isEn ? 'Case sensitive' : '区分大小写'}
-        title={isEn ? 'Case sensitive' : '区分大小写'}
+        title={isEn ? 'Match case (Case-Sensitive)' : '区分大小写'}
         onclick={() => onCaseSensitiveChange(!caseSensitive)}
-      >Cc</button>
+      >Aa</button>
 
       {#if hasError}
         <span
@@ -332,6 +402,7 @@
           type="text"
           class="fr-input fr-input--replace"
           data-tt-text-input="true"
+          bind:this={replaceInputEl}
           value={replacement}
           placeholder={isEn ? 'Replace with...' : '替换为...'}
           aria-label={isEn ? 'Replacement' : '替换内容'}
@@ -348,7 +419,7 @@
           aria-label={isEn ? 'Preserve Type' : '保留类型'}
           title={isEn ? 'Preserve Type' : '保留类型'}
           onclick={() => onPreserveTypeChange(!preserveType)}
-        >T</button>
+        >{isEn ? 'Keep Type' : '保持类型'}</button>
 
         <button
           type="button"
@@ -374,21 +445,18 @@
 
 <style>
   .fr-bar {
-    position: absolute;
-    top: 6px;
-    right: 14px;
-    z-index: 420;
+    flex: 0 0 auto;
+    width: 100%;
     display: flex;
     flex-direction: column;
     gap: 2px;
-    max-width: calc(100% - 28px);
-    padding: 3px 4px;
+    padding: 3px 6px;
     box-sizing: border-box;
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
-    border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
-    box-shadow: none;
+    border: 0;
+    border-bottom: 1px solid var(--tt-border);
+    border-radius: 0px;
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
     font-size: 11px;
     line-height: 16px;
@@ -397,8 +465,9 @@
   .fr-row {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 3px;
-    height: 20px;
+    height: auto;
     min-height: 20px;
     min-width: 0;
   }
@@ -418,7 +487,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid transparent;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
@@ -427,7 +496,6 @@
     white-space: nowrap;
     cursor: pointer;
     outline: none;
-    box-shadow: none;
     user-select: none;
   }
 
@@ -549,14 +617,13 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 11px;
     line-height: 18px;
     outline: none;
-    box-shadow: none;
   }
 
   .fr-input:focus {
@@ -582,7 +649,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -590,7 +657,6 @@
     line-height: 14px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
-    box-shadow: none;
   }
 
   .fr-counter--error {
@@ -606,7 +672,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-red-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-red-bg);
     color: var(--tt-hue-red-fg);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -615,6 +681,5 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    box-shadow: none;
   }
 </style>

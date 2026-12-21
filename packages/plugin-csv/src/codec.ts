@@ -126,10 +126,24 @@ function detect(
   if (containsNulByte(sample)) return 0;
   let text = sharedDecoder.decode(sample);
   const trimmed = text.replace(/^\uFEFF/, '').trimStart();
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 0;
+  if (
+    trimmed.startsWith('{') ||
+    trimmed.startsWith('[') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('/*')
+  ) {
+    return 0;
+  }
 
   if (fileName !== undefined) {
     const lower = fileName.toLowerCase();
+    if (
+      lower.endsWith('.json') ||
+      lower.endsWith('.jsonc') ||
+      lower.endsWith('.json5')
+    ) {
+      return 0;
+    }
     if (lower.endsWith('.csv') || lower.endsWith('.tsv')) {
       return 1.0;
     }

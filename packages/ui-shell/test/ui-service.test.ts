@@ -9,6 +9,7 @@ import {
   ViewContainerFacet,
   ViewFacet,
   createWorkbenchExtensionHost,
+  resolveLocalizedText,
   type ExtensionMenuItemDescriptor,
   type ExtensionStatusBarItem,
   type ExtensionViewDescriptor,
@@ -16,7 +17,11 @@ import {
   type ViewLocation,
   type WorkbenchExtensionHost,
 } from '@typetree/plugin-sdk';
-import type { SidebarPanel, StatusBarItem } from '../src/contracts.js';
+import type {
+  InspectorTabDescriptor,
+  SidebarPanel,
+  StatusBarItem,
+} from '../src/contracts.js';
 import { createThemeService } from '../src/tokens/theme-service.js';
 import {
   BOTTOM_PANEL_DEFAULT_HEIGHT,
@@ -360,6 +365,96 @@ describe('registerSidebarPanel backward compatibility', () => {
     disposeUnrelated();
     expect(internal.sidebarPanels()).toEqual([]);
     expect(service.views()).toEqual([]);
+  });
+});
+
+describe('dynamic LocalizedText titles', () => {
+  it('resolves dynamic () => string titles across containers, views, sidebar panels, and inspector tabs without re-registration', () => {
+    const { service, internal } = createService();
+    let locale: 'en' | 'zh-CN' = 'en';
+
+    const containerTitle = () =>
+      locale === 'zh-CN' ? '资源管理器' : 'Explorer';
+    const viewTitle = () => (locale === 'zh-CN' ? '文件列表' : 'Files');
+    const panelTitle = () => (locale === 'zh-CN' ? '大纲' : 'Outline');
+    const inspectorTitle = () =>
+      locale === 'zh-CN' ? '检查器' : 'Inspector';
+
+    const container: ViewContainerDescriptor = {
+      id: 'localized.container',
+      title: containerTitle,
+      icon: 'files',
+      location: 'sidebar',
+      order: 1,
+    };
+    const view: ExtensionViewDescriptor = {
+      id: 'localized.view',
+      containerId: container.id,
+      title: viewTitle,
+      order: 1,
+      mount() {},
+    };
+    const panel: SidebarPanel = {
+      id: 'localized.panel',
+      title: panelTitle,
+      order: 2,
+    };
+    const tab: InspectorTabDescriptor = {
+      id: 'localized.tab',
+      title: inspectorTitle,
+      mount() {},
+    };
+
+    const disposeContainer = service.registerViewContainer(container);
+    const disposeView = service.registerView(view);
+    const disposePanel = service.registerSidebarPanel(panel);
+    const disposeTab = service.registerInspectorTab(tab);
+
+    try {
+      const initialContainer = service.viewContainers()[0];
+      const initialView = viewById(service.views(), 'localized.view');
+      const initialAdaptedPanel = viewById(service.views(), 'localized.panel');
+      const initialLegacyPanel = internal.sidebarPanels()[0];
+      const initialTab = internal.inspectorTabs()[0];
+      expect(initialContainer?.id).toBe('localized.container');
+      expect(initialView.id).toBe('localized.view');
+      expect(initialAdaptedPanel.containerId).toBe('explorer');
+      expect(initialAdaptedPanel.title).toBe(panelTitle);
+      expect(initialLegacyPanel?.title).toBe(panelTitle);
+      expect(initialTab?.id).toBe('localized.tab');
+      expect(initialContainer?.title).toBe(containerTitle);
+      expect(initialView.title).toBe(viewTitle);
+      expect(initialTab?.title).toBe(inspectorTitle);
+
+      expect(resolveLocalizedText(initialContainer!.title)).toBe('Explorer');
+      expect(resolveLocalizedText(initialView.title)).toBe('Files');
+      expect(resolveLocalizedText(initialAdaptedPanel.title)).toBe('Outline');
+      expect(resolveLocalizedText(initialTab!.title)).toBe('Inspector');
+
+      locale = 'zh-CN';
+      const zhContainer = service.viewContainers()[0];
+      const zhView = viewById(service.views(), 'localized.view');
+      const zhAdaptedPanel = viewById(service.views(), 'localized.panel');
+      const zhLegacyPanel = internal.sidebarPanels()[0];
+      const zhTab = internal.inspectorTabs()[0];
+      expect(zhContainer).toBe(initialContainer);
+      expect(zhView).toBe(initialView);
+      expect(zhAdaptedPanel).toBe(initialAdaptedPanel);
+      expect(zhLegacyPanel).toBe(initialLegacyPanel);
+      expect(zhTab).toBe(initialTab);
+      expect(zhAdaptedPanel.title).toBe(panelTitle);
+
+      expect(resolveLocalizedText(zhContainer!.title)).toBe('资源管理器');
+      expect(resolveLocalizedText(zhView.title)).toBe('文件列表');
+      expect(resolveLocalizedText(zhAdaptedPanel.title)).toBe('大纲');
+      expect(resolveLocalizedText(zhTab!.title)).toBe('检查器');
+    } finally {
+      disposeTab();
+      disposePanel();
+      disposeView();
+      disposeContainer();
+      internal.dispose();
+    }
   });
 });
 

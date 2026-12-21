@@ -113,6 +113,18 @@ export const INSPECTOR_EXTRAS_I18N_EN: Readonly<
   'inspectorExtras.ui.field.queryParams': 'Query Params',
   'inspectorExtras.ui.field.noQueryParams': 'No query parameters',
   'inspectorExtras.ui.badge.urlSafe': 'URL-safe',
+  'inspectorExtras.ui.jwtStatus.VALID': 'VALID',
+  'inspectorExtras.ui.jwtStatus.EXPIRED': 'EXPIRED',
+  'inspectorExtras.ui.jwtStatus.NO_EXP': 'NO_EXP',
+  'inspectorExtras.ui.timestampFormat.unix-s': 'unix-s',
+  'inspectorExtras.ui.timestampFormat.unix-ms': 'unix-ms',
+  'inspectorExtras.ui.timestampFormat.iso-8601': 'iso-8601',
+  'inspectorExtras.ui.colorFormat.hex': 'hex',
+  'inspectorExtras.ui.colorFormat.rgb': 'rgb',
+  'inspectorExtras.ui.colorFormat.oklch': 'oklch',
+  'inspectorExtras.ui.wcag.AAA': 'AAA',
+  'inspectorExtras.ui.wcag.AA': 'AA',
+  'inspectorExtras.ui.wcag.FAIL': 'FAIL',
   'inspectorExtras.ui.button.decodeInPlace': 'Decode in Place',
   'inspectorExtras.ui.button.encodeBase64': 'Encode Base64',
   'inspectorExtras.ui.button.convert': 'Convert',
@@ -180,6 +192,18 @@ export const INSPECTOR_EXTRAS_I18N_ZH: Readonly<
   'inspectorExtras.ui.field.queryParams': '查询参数',
   'inspectorExtras.ui.field.noQueryParams': '无查询参数',
   'inspectorExtras.ui.badge.urlSafe': 'URL 安全',
+  'inspectorExtras.ui.jwtStatus.VALID': '有效',
+  'inspectorExtras.ui.jwtStatus.EXPIRED': '已过期',
+  'inspectorExtras.ui.jwtStatus.NO_EXP': '无过期',
+  'inspectorExtras.ui.timestampFormat.unix-s': 'Unix 秒',
+  'inspectorExtras.ui.timestampFormat.unix-ms': 'Unix 毫秒',
+  'inspectorExtras.ui.timestampFormat.iso-8601': 'ISO-8601',
+  'inspectorExtras.ui.colorFormat.hex': '十六进制',
+  'inspectorExtras.ui.colorFormat.rgb': 'RGB',
+  'inspectorExtras.ui.colorFormat.oklch': 'OKLCH',
+  'inspectorExtras.ui.wcag.AAA': 'AAA',
+  'inspectorExtras.ui.wcag.AA': 'AA',
+  'inspectorExtras.ui.wcag.FAIL': '未通过',
   'inspectorExtras.ui.button.decodeInPlace': '原地解码',
   'inspectorExtras.ui.button.encodeBase64': '编码为 Base64',
   'inspectorExtras.ui.button.convert': '转换',
@@ -187,7 +211,6 @@ export const INSPECTOR_EXTRAS_I18N_ZH: Readonly<
 
 const PANEL_CSS = `
 .tt-pane-root.tt-ie {
-  --tt-radius: 2px;
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -275,7 +298,7 @@ const PANEL_CSS = `
   align-items: center;
   padding: 0 4px;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
   background: var(--tt-bg-surface, var(--tt-bg-sunken));
   font-size: 11px;
   line-height: 1.4;
@@ -324,7 +347,7 @@ const PANEL_CSS = `
   overflow: auto;
   background: var(--tt-bg-surface, var(--tt-bg-sunken));
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
   color: var(--tt-fg);
   font-family: var(--tt-font-mono, ui-monospace, monospace);
   font-size: 11px;
@@ -336,7 +359,7 @@ const PANEL_CSS = `
 .tt-ie-swatch {
   height: 20px;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
   box-shadow: none;
 }
 .tt-pane-btn.tt-ie-btn {
@@ -346,7 +369,7 @@ const PANEL_CSS = `
   height: 20px;
   padding: 0 6px;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
   background: var(--tt-bg-surface, var(--tt-bg-elevated));
   color: var(--tt-fg);
   font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -400,7 +423,7 @@ const PANEL_CSS = `
   color: var(--tt-hue-cyan-fg);
   background: var(--tt-hue-cyan-bg);
   border: 1px solid var(--tt-hue-cyan-stroke, var(--tt-border));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: 0;
   font-size: 11px;
 }
 .tt-ie-muted {
@@ -472,6 +495,94 @@ function ratingHue(rating: ColorInsight['ratingDark']): string {
   if (rating === 'AA') return 'cyan';
   return 'red';
 }
+
+function localizeJwtStatus(
+  status: JwtInsight['status'],
+  t: Translator,
+): string {
+  switch (status) {
+    case 'VALID':
+      return t('inspectorExtras.ui.jwtStatus.VALID', 'VALID');
+    case 'EXPIRED':
+      return t('inspectorExtras.ui.jwtStatus.EXPIRED', 'EXPIRED');
+    case 'NO_EXP':
+      return t('inspectorExtras.ui.jwtStatus.NO_EXP', 'NO_EXP');
+  }
+}
+
+function localizeTimestampFormat(
+  format: TimestampInsight['sourceFormat'],
+  t: Translator,
+): string {
+  switch (format) {
+    case 'unix-s':
+      return t('inspectorExtras.ui.timestampFormat.unix-s', 'unix-s');
+    case 'unix-ms':
+      return t('inspectorExtras.ui.timestampFormat.unix-ms', 'unix-ms');
+    case 'iso-8601':
+      return t('inspectorExtras.ui.timestampFormat.iso-8601', 'iso-8601');
+  }
+}
+
+function localizeColorFormat(
+  format: ColorInsight['format'],
+  t: Translator,
+): string {
+  switch (format) {
+    case 'hex':
+      return t('inspectorExtras.ui.colorFormat.hex', 'hex');
+    case 'rgb':
+      return t('inspectorExtras.ui.colorFormat.rgb', 'rgb');
+    case 'oklch':
+      return t('inspectorExtras.ui.colorFormat.oklch', 'oklch');
+  }
+}
+
+function localizeWcagRating(
+  rating: ColorInsight['ratingDark'],
+  t: Translator,
+): string {
+  switch (rating) {
+    case 'AAA':
+      return t('inspectorExtras.ui.wcag.AAA', 'AAA');
+    case 'AA':
+      return t('inspectorExtras.ui.wcag.AA', 'AA');
+    case 'FAIL':
+      return t('inspectorExtras.ui.wcag.FAIL', 'FAIL');
+  }
+}
+
+const EMPTY_FORMAT_CHIPS: readonly {
+  readonly format: 'JWT' | 'Base64' | 'Timestamp' | 'Color' | 'URL';
+  readonly key: string;
+  readonly fallback: string;
+}[] = [
+  {
+    format: 'JWT',
+    key: 'inspectorExtras.ui.section.jwt',
+    fallback: 'JWT',
+  },
+  {
+    format: 'Base64',
+    key: 'inspectorExtras.ui.section.base64',
+    fallback: 'Base64',
+  },
+  {
+    format: 'Timestamp',
+    key: 'inspectorExtras.ui.section.timestamp',
+    fallback: 'Timestamp',
+  },
+  {
+    format: 'Color',
+    key: 'inspectorExtras.ui.section.color',
+    fallback: 'Color',
+  },
+  {
+    format: 'URL',
+    key: 'inspectorExtras.ui.section.url',
+    fallback: 'URL',
+  },
+];
 
 function appendField(
   doc: Document,
@@ -545,7 +656,7 @@ function renderJwtCard(
     doc,
     'span',
     `tt-ie-pill tt-ie-pill--${statusHue(jwt.status)}`,
-    jwt.status,
+    localizeJwtStatus(jwt.status, t),
   );
   pill.setAttribute('data-status', jwt.status);
   head.appendChild(pill);
@@ -658,7 +769,7 @@ function renderTimestampCard(
     doc,
     'span',
     'tt-ie-pill tt-ie-pill--cyan',
-    timestamp.sourceFormat,
+    localizeTimestampFormat(timestamp.sourceFormat, t),
   );
   badge.setAttribute('data-field', 'source-format');
   head.appendChild(badge);
@@ -723,7 +834,7 @@ function renderColorCard(
     doc,
     'span',
     'tt-ie-pill tt-ie-pill--purple',
-    color.format,
+    localizeColorFormat(color.format, t),
   );
   badge.setAttribute('data-field', 'format');
   head.appendChild(badge);
@@ -766,7 +877,7 @@ function renderColorCard(
     doc,
     'span',
     `tt-ie-pill tt-ie-pill--${ratingHue(color.ratingDark)}`,
-    color.ratingDark,
+    localizeWcagRating(color.ratingDark, t),
   );
   darkPill.setAttribute('data-rating', color.ratingDark);
   darkPill.setAttribute('data-rating-dark', color.ratingDark);
@@ -783,7 +894,7 @@ function renderColorCard(
     doc,
     'span',
     `tt-ie-pill tt-ie-pill--${ratingHue(color.ratingLight)}`,
-    color.ratingLight,
+    localizeWcagRating(color.ratingLight, t),
   );
   lightPill.setAttribute('data-rating', color.ratingLight);
   lightPill.setAttribute('data-rating-light', color.ratingLight);
@@ -899,9 +1010,14 @@ function renderEmptyCard(
   );
   const formats = createEl(doc, 'div', 'tt-ie-formats');
   formats.setAttribute('data-field', 'supported-formats');
-  for (const name of ['JWT', 'Base64', 'Timestamp', 'Color', 'URL']) {
-    const chip = createEl(doc, 'span', 'tt-ie-format', name);
-    chip.setAttribute('data-format', name);
+  for (const chipSpec of EMPTY_FORMAT_CHIPS) {
+    const chip = createEl(
+      doc,
+      'span',
+      'tt-ie-format',
+      t(chipSpec.key, chipSpec.fallback),
+    );
+    chip.setAttribute('data-format', chipSpec.format);
     formats.appendChild(chip);
   }
   section.appendChild(formats);
@@ -970,12 +1086,19 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function rowHtml(label: string, value: string, field: string): string {
+function rowHtml(
+  label: string,
+  value: string,
+  field: string,
+  extras = '',
+): string {
   return `<div class="tt-pane-row tt-ie-row" data-field="${escapeHtml(
     field,
   )}"><span class="tt-ie-label">${escapeHtml(
     label,
-  )}</span><span class="tt-ie-value">${escapeHtml(value)}</span></div>`;
+  )}</span><span class="tt-ie-value">${escapeHtml(
+    value,
+  )}</span>${extras}</div>`;
 }
 
 function preBlockHtml(label: string, content: string, field: string): string {
@@ -1009,7 +1132,7 @@ function buildFallbackHtml(snapshot: PanelSnapshot, t: Translator): string {
         `<span class="tt-ie-pill tt-ie-pill--${statusHue(
           jwt.status,
         )}" data-status="${escapeHtml(jwt.status)}">${escapeHtml(
-          jwt.status,
+          localizeJwtStatus(jwt.status, t),
         )}</span>${alg}`,
       )}${
         jwt.expiresAtIso !== undefined
@@ -1068,7 +1191,7 @@ function buildFallbackHtml(snapshot: PanelSnapshot, t: Translator): string {
       `<div class="tt-pane-section tt-ie-section" data-card="timestamp">${sectionHeadHtml(
         t('inspectorExtras.ui.section.timestamp', 'Timestamp'),
         `<span class="tt-ie-pill tt-ie-pill--cyan" data-field="source-format">${escapeHtml(
-          ts.sourceFormat,
+          localizeTimestampFormat(ts.sourceFormat, t),
         )}</span>`,
       )}${rowHtml(
         t('inspectorExtras.ui.field.utc', 'UTC'),
@@ -1101,7 +1224,7 @@ function buildFallbackHtml(snapshot: PanelSnapshot, t: Translator): string {
       `<div class="tt-pane-section tt-ie-section" data-card="color">${sectionHeadHtml(
         t('inspectorExtras.ui.section.color', 'Color'),
         `<span class="tt-ie-pill tt-ie-pill--purple" data-field="format">${escapeHtml(
-          color.format,
+          localizeColorFormat(color.format, t),
         )}</span>`,
       )}<div class="tt-ie-swatch" data-field="swatch" style="background:${escapeHtml(
         color.cssColor,
@@ -1121,10 +1244,24 @@ function buildFallbackHtml(snapshot: PanelSnapshot, t: Translator): string {
         t('inspectorExtras.ui.field.darkContrast', 'Dark #141519'),
         `${color.contrastDark.toFixed(2)}:1`,
         'contrast-dark',
+        `<span class="tt-ie-pill tt-ie-pill--${ratingHue(
+          color.ratingDark,
+        )}" data-rating="${escapeHtml(
+          color.ratingDark,
+        )}" data-rating-dark="${escapeHtml(
+          color.ratingDark,
+        )}">${escapeHtml(localizeWcagRating(color.ratingDark, t))}</span>`,
       )}${rowHtml(
         t('inspectorExtras.ui.field.lightContrast', 'Light #f5f5f5'),
         `${color.contrastLight.toFixed(2)}:1`,
         'contrast-light',
+        `<span class="tt-ie-pill tt-ie-pill--${ratingHue(
+          color.ratingLight,
+        )}" data-rating="${escapeHtml(
+          color.ratingLight,
+        )}" data-rating-light="${escapeHtml(
+          color.ratingLight,
+        )}">${escapeHtml(localizeWcagRating(color.ratingLight, t))}</span>`,
       )}</div>`,
     );
   }
@@ -1193,18 +1330,12 @@ function buildFallbackHtml(snapshot: PanelSnapshot, t: Translator): string {
         t('inspectorExtras.ui.empty.title', 'Value Decoders'),
       )}<span class="tt-ie-muted">${escapeHtml(
         hint,
-      )}</span><div class="tt-ie-formats" data-field="supported-formats">${[
-        'JWT',
-        'Base64',
-        'Timestamp',
-        'Color',
-        'URL',
-      ]
-        .map(
-          (name) =>
-            `<span class="tt-ie-format" data-format="${name}">${name}</span>`,
-        )
-        .join('')}</div>${button}</div>`,
+      )}</span><div class="tt-ie-formats" data-field="supported-formats">${EMPTY_FORMAT_CHIPS.map(
+        (chip) =>
+          `<span class="tt-ie-format" data-format="${escapeHtml(
+            chip.format,
+          )}">${escapeHtml(t(chip.key, chip.fallback))}</span>`,
+      ).join('')}</div>${button}</div>`,
     );
   }
   return `<style>${PANEL_CSS}</style><div class="tt-pane-root tt-ie">${parts.join(
@@ -1503,7 +1634,7 @@ function mountInspectorExtrasPanel(
   let currentStore: DocStore | undefined;
   let currentSelection: SemanticSelection | null = null;
   let currentLocale =
-    api.ctx.getService(I18nRegistryKey)?.locale() ?? 'en-US';
+    api.ctx.getService(I18nRegistryKey)?.locale.peek() ?? 'en-US';
   let storeUnsub: Disposer | undefined;
   let lastStore: DocStore | undefined;
   let lastRev = -1;
@@ -1815,11 +1946,8 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
           executeCopyNodeJsonCommand(api, cmdCtx),
       });
 
-      const title = translate(
-        api,
-        'inspectorExtras.panel.title',
-        'Inspector Extras',
-      );
+      const title = (): string =>
+        translate(api, 'inspectorExtras.panel.title', 'Inspector Extras');
       const mount = (el: ExtensionHostElement): Disposer =>
         mountInspectorExtrasPanel(api, el);
       if (typeof api.registerView === 'function') {

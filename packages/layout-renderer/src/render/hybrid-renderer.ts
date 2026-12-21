@@ -131,7 +131,6 @@ export class HybridRenderer implements IRenderer {
   private palette: ThemePaletteSnapshot | null = null;
   private lastPaletteFontSig = '';
   private hoveredFoldNodeId: NodeId | null = null;
-  private hoverChangedCursor = false;
   private lastCommitted: {
     readonly renderCamera: FrameCamera;
     readonly packet: SceneIRPacket;
@@ -195,11 +194,6 @@ export class HybridRenderer implements IRenderer {
     this.physWidth = 0;
     this.physHeight = 0;
     this.lastPaletteFontSig = '';
-
-    if (typeof host.addEventListener === 'function') {
-      host.addEventListener('pointermove', this.onHoverPointerMove);
-      host.addEventListener('pointerleave', this.onHoverPointerLeave);
-    }
 
     if (this.palette !== null) {
       this.syncPaletteFontVars(host, this.palette);
@@ -421,15 +415,6 @@ export class HybridRenderer implements IRenderer {
 
   detach(): void {
     const layers = this.layers;
-    const host = layers?.host;
-    if (host !== undefined && typeof host.removeEventListener === 'function') {
-      host.removeEventListener('pointermove', this.onHoverPointerMove);
-      host.removeEventListener('pointerleave', this.onHoverPointerLeave);
-      if (this.hoverChangedCursor && host.style.cursor === 'pointer') {
-        host.style.cursor = 'default';
-      }
-    }
-    this.hoverChangedCursor = false;
     this.hoveredFoldNodeId = null;
     this.lastCommitted = null;
     this.physWidth = 0;
@@ -542,58 +527,9 @@ export class HybridRenderer implements IRenderer {
     }
   }
 
-  private hitTestHoverFold(worldX: number, worldY: number): NodeId | null {
-    const committed = this.lastCommitted;
-    if (committed === null) return null;
-    for (const frame of committed.packet.frames) {
-      if (frame.isCollapsedChip !== true) continue;
-      const r = frame.rect;
-      if (
-        worldX >= r.x &&
-        worldX <= r.x + r.width &&
-        worldY >= r.y &&
-        worldY <= r.y + r.height
-      ) {
-        return frame.nodeId;
-      }
-    }
-    for (const decor of committed.packet.decors) {
-      if (decor.kind !== 'fold-chevron') continue;
-      const r = decor.rect;
-      if (
-        worldX >= r.x &&
-        worldX <= r.x + r.width &&
-        worldY >= r.y &&
-        worldY <= r.y + r.height
-      ) {
-        return decor.nodeId;
-      }
-    }
-    return null;
-  }
-
   private updateHoveredFoldNodeId(next: NodeId | null): void {
     if (next === this.hoveredFoldNodeId) return;
     this.hoveredFoldNodeId = next;
-    const host = this.layers?.host;
-    if (host !== undefined) {
-      try {
-        if (next !== null) {
-          const currentCursor = host.style.cursor;
-          if (!currentCursor || currentCursor === 'default') {
-            host.style.cursor = 'pointer';
-            this.hoverChangedCursor = true;
-          }
-        } else if (this.hoverChangedCursor) {
-          if (host.style.cursor === 'pointer') {
-            host.style.cursor = 'default';
-          }
-          this.hoverChangedCursor = false;
-        }
-      } catch {
-        // Ignore cursor update failures on restricted hosts.
-      }
-    }
     this.repaintForHover();
   }
 
@@ -623,33 +559,6 @@ export class HybridRenderer implements IRenderer {
       );
     }
   }
-
-  private readonly onHoverPointerMove = (e: PointerEvent): void => {
-    const layers = this.layers;
-    const committed = this.lastCommitted;
-    if (layers === null || committed === null) return;
-    const host = layers.host;
-    let left = 0;
-    let top = 0;
-    if (typeof host.getBoundingClientRect === 'function') {
-      const rect = host.getBoundingClientRect();
-      left = rect.left;
-      top = rect.top;
-    }
-    const zoom =
-      committed.renderCamera.zoom > 0 &&
-      Number.isFinite(committed.renderCamera.zoom)
-        ? committed.renderCamera.zoom
-        : 1;
-    const worldX = committed.renderCamera.x + (e.clientX - left) / zoom;
-    const worldY = committed.renderCamera.y + (e.clientY - top) / zoom;
-    const next = this.hitTestHoverFold(worldX, worldY);
-    this.updateHoveredFoldNodeId(next);
-  };
-
-  private readonly onHoverPointerLeave = (): void => {
-    this.updateHoveredFoldNodeId(null);
-  };
 
   getDomPoolActiveCount(): number {
     return this.domPool?.getActiveCount() ?? 0;

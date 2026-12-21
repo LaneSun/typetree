@@ -42,7 +42,7 @@ export const ICON_PATHS = {
     'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1z M12 4v16 M14 12h6',
   brackets:
     'M8 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3 M16 3h3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-3',
-  dots: 'M5 12h.01 M12 12h.01 M19 12h.01',
+  dots: 'M4 11h2v2H4z M11 11h2v2h-2z M18 11h2v2h-2z',
   toggle:
     'M8 5h8a7 7 0 0 1 0 14H8a7 7 0 0 1 0-14z M16 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z',
   filter: 'M22 3H2l8 9.5V19l4 2v-8.5z',
@@ -92,8 +92,8 @@ export const ICON_PATHS = {
   'panel-bottom': 'M3 4h18v16H3z M3 15h18',
   'panel-left': 'M3 4h18v16H3z M9 4v16',
   'panel-right': 'M3 4h18v16H3z M15 4v16',
-  ellipsis: 'M5 12h.01 M12 12h.01 M19 12h.01',
-  'more-horizontal': 'M5 12h.01 M12 12h.01 M19 12h.01',
+  ellipsis: 'M4 11h2v2H4z M11 11h2v2h-2z M18 11h2v2h-2z',
+  'more-horizontal': 'M4 11h2v2H4z M11 11h2v2h-2z M18 11h2v2h-2z',
   'alert-triangle':
     'M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z M12 9v4 M12 17h.01',
   refresh: 'M21 12a9 9 0 1 1-2.6-6.4L21 8 M21 3v5h-5',
@@ -103,12 +103,40 @@ export const ICON_PATHS = {
   list: 'M8 6h13 M8 12h13 M8 18h13 M3 6h.01 M3 12h.01 M3 18h.01',
   keyboard:
     'M3 6h18a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z M6 10h.01 M10 10h.01 M14 10h.01 M18 10h.01 M8 14h8',
+  command: 'M9 3v18 M15 3v18 M3 9h18 M3 15h18 M9 3H3v6 M15 3h6v6 M9 21H3v-6 M15 21h6v-6',
+  outline: 'M8 6h13 M11 12h10 M11 18h10 M4 5v13h4 M4 12h4',
+  'list-tree': 'M8 6h13 M11 12h10 M11 18h10 M4 5v13h4 M4 12h4',
+  'clipboard-paste': 'M9 2h6v4H9z M9 4H5v16h14v-5 M15 4h4v5 M11 12h10 M18 9l3 3-3 3',
 } as const satisfies Record<string, string>;
 
 export type IconName = keyof typeof ICON_PATHS;
 
 export function isIconName(name: string): name is IconName {
   return Object.prototype.hasOwnProperty.call(ICON_PATHS, name);
+}
+
+export interface IconRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+const ELLIPSIS_RECTS: readonly IconRect[] = Object.freeze([
+  Object.freeze({ x: 4, y: 11, width: 2, height: 2 }),
+  Object.freeze({ x: 11, y: 11, width: 2, height: 2 }),
+  Object.freeze({ x: 18, y: 11, width: 2, height: 2 }),
+]);
+
+export const ICON_RECTS: Readonly<Partial<Record<IconName, readonly IconRect[]>>> = Object.freeze({
+  dots: ELLIPSIS_RECTS,
+  ellipsis: ELLIPSIS_RECTS,
+  'more-horizontal': ELLIPSIS_RECTS,
+});
+
+export function computeIconStrokeWidth(size: number): number {
+  const safeSize = Number.isFinite(size) && size > 0 ? size : 12;
+  return Number((24 / Math.max(8, safeSize)).toFixed(2));
 }
 
 export function renderIconSvg(
@@ -122,7 +150,20 @@ export function renderIconSvg(
     Number.isFinite(strokeWidth) &&
     strokeWidth > 0
       ? strokeWidth
-      : 2;
-  const d = isIconName(name) ? ICON_PATHS[name] : '';
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${safeSize}" height="${safeSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${safeStroke}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d ? `<path d="${d}"/>` : ''}</svg>`;
+      : computeIconStrokeWidth(safeSize);
+  let content = '';
+  if (isIconName(name)) {
+    const rects = ICON_RECTS[name];
+    if (rects !== undefined) {
+      content = rects
+        .map(
+          (rect) =>
+            `<rect x="${rect.x}" y="${rect.y}" width="${rect.width}" height="${rect.height}" fill="currentColor" stroke="none"/>`,
+        )
+        .join('');
+    } else {
+      content = `<path d="${ICON_PATHS[name]}"/>`;
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${safeSize}" height="${safeSize}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${safeStroke}" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">${content}</svg>`;
 }

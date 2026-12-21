@@ -15,6 +15,8 @@
     confirmLabel?: string;
     revertLabel?: string;
     cancelLabel?: string;
+    embedded?: boolean;
+    locale?: string;
     onSave?: () => void;
     onRevert?: () => void;
     onCancel?: () => void;
@@ -28,10 +30,14 @@
     confirmLabel,
     revertLabel,
     cancelLabel,
+    embedded = false,
+    locale,
     onSave,
     onRevert,
     onCancel,
   }: Props = $props();
+
+  const isZh = $derived(locale !== undefined && locale.toLowerCase().startsWith('zh'));
 
   type ViewMode = 'hunks' | 'full';
 
@@ -48,7 +54,7 @@
   const patch = $derived(
     formatUnifiedPatch(before, after, fileName ?? 'document', 3),
   );
-  const displayName = $derived(fileName ?? 'document');
+  const displayName = $derived(fileName ?? (isZh ? '文档' : 'document'));
 
   const viewRows = $derived.by((): ViewRow[] => {
     if (diff.equal) return [];
@@ -99,7 +105,7 @@
   });
 </script>
 
-<div class="tt-diff-modal">
+<div class={`tt-diff-modal${embedded ? ' tt-diff-modal--embedded' : ''}`}>
   <div class="tt-diff-summary">
     <span class="tt-diff-filename" title={displayName}>{displayName}</span>
     <span class="tt-diff-stat tt-diff-stat--add">+{diff.additions}</span>
@@ -111,7 +117,7 @@
         {/each}
       </span>
     {/if}
-    <span class="tt-diff-view-toggle" role="group" aria-label="Diff view mode">
+    <span class="tt-diff-view-toggle" role="group" aria-label={isZh ? '差异视图模式' : 'Diff view mode'}>
       <button
         type="button"
         class={`tt-diff-view-btn${viewMode === 'hunks' ? ' tt-diff-view-btn--active' : ''}`}
@@ -120,7 +126,7 @@
           viewMode = 'hunks';
         }}
       >
-        Hunks
+        {isZh ? '变更块' : 'Hunks'}
       </button>
       <button
         type="button"
@@ -130,15 +136,15 @@
           viewMode = 'full';
         }}
       >
-        Full
+        {isZh ? '全文' : 'Full'}
       </button>
     </span>
   </div>
 
   {#if diff.equal}
-    <div class="tt-diff-empty">No changes</div>
+    <div class="tt-diff-empty">{isZh ? '无变更' : 'No changes'}</div>
   {:else}
-    <div class="tt-diff-viewer tt-scrollbar" role="region" aria-label="Diff">
+    <div class="tt-diff-viewer tt-scrollbar" role="region" aria-label={isZh ? '差异内容' : 'Diff'}>
       {#each viewRows as row}
         {#if row.kind === 'hunk'}
           <div class="tt-diff-hunk">{row.header}</div>
@@ -179,7 +185,7 @@
       <span class="tt-diff-icon" aria-hidden="true">
         {@html renderIconSvg(copied ? 'check' : 'copy', 12)}
       </span>
-      {copied ? 'Copied' : 'Copy Patch'}
+      {copied ? (isZh ? '已复制' : 'Copied') : (isZh ? '复制补丁' : 'Copy Patch')}
     </button>
     <span class="tt-diff-spacer"></span>
     {#if onRevert}
@@ -188,7 +194,7 @@
         class="tt-diff-btn"
         onclick={() => onRevert?.()}
       >
-        {revertLabel ?? 'Revert'}
+        {revertLabel ?? (isZh ? '还原' : 'Revert')}
       </button>
     {/if}
     <button
@@ -196,7 +202,7 @@
       class="tt-diff-btn"
       onclick={() => onCancel?.()}
     >
-      {cancelLabel ?? 'Cancel'}
+      {cancelLabel ?? (isZh ? '取消' : 'Cancel')}
     </button>
     <button
       type="button"
@@ -204,7 +210,7 @@
       disabled={diff.equal}
       onclick={() => onSave?.()}
     >
-      {confirmLabel ?? 'Save'}
+      {confirmLabel ?? (isZh ? '保存' : 'Save')}
     </button>
   </div>
 </div>
@@ -217,11 +223,15 @@
     overflow: hidden;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
     box-shadow: none;
+  }
+
+  .tt-diff-modal--embedded {
+    border: 0;
   }
 
   .tt-diff-summary {
@@ -279,7 +289,7 @@
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
     font-size: 10px;
@@ -301,7 +311,7 @@
     padding: 0 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -411,7 +421,7 @@
   }
 
   .tt-diff-content .changed {
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
   }
 
   .tt-diff-content .changed-add {
@@ -446,7 +456,7 @@
     padding: 0 8px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);

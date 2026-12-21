@@ -20,7 +20,12 @@ import type {
   Size,
   ThemePaletteSnapshot,
 } from '../src/contracts.js';
-import { BUILTIN_HUE_SPECS, createThemePalette } from '../src/theme/palette.js';
+import {
+  BUILTIN_HUE_SPECS,
+  DARK_THEME_PALETTE,
+  LIGHT_THEME_PALETTE,
+  createThemePalette,
+} from '../src/theme/palette.js';
 import { ViewportLayoutController, type ComputedFrame } from '../src/viewport/clock.js';
 import {
   CIRCUIT_BREAKER_THRESHOLD,
@@ -159,6 +164,10 @@ class RecordingContext {
 
   fillRect(x: number, y: number, width: number, height: number): void {
     this.push('fillRect', [x, y, width, height]);
+  }
+
+  strokeRect(x: number, y: number, width: number, height: number): void {
+    this.push('strokeRect', [x, y, width, height]);
   }
 
   clearRect(x: number, y: number, width: number, height: number): void {
@@ -404,7 +413,7 @@ describe('OKLCH palette', () => {
     }
   });
 
-  it('uses exact dark and light OKLCH lightness ladders with radius 2', () => {
+  it('uses exact dark and light OKLCH lightness ladders with radius 0', () => {
     const dark = createThemePalette('dark');
     expect(Object.isFrozen(dark)).toBe(true);
     expect(dark.mode).toBe('dark');
@@ -412,16 +421,39 @@ describe('OKLCH palette', () => {
     expect(dark.bgSunken).toBe('oklch(0.19 0 0)');
     expect(dark.bgElevated).toBe('oklch(0.25 0 0)');
     expect(dark.fg).toBe('oklch(0.78 0 0)');
-    expect(dark.radius).toBe(2);
+    expect(dark.radius).toBe(0);
 
     const light = createThemePalette('light');
     expect(Object.isFrozen(light)).toBe(true);
     expect(light.mode).toBe('light');
-    expect(light.bg).toBe('oklch(0.97 0 0)');
-    expect(light.bgSunken).toBe('oklch(1 0 0)');
-    expect(light.bgElevated).toBe('oklch(0.95 0 0)');
-    expect(light.fg).toBe('oklch(0.32 0 0)');
-    expect(light.radius).toBe(2);
+    expect(light.bg).toBe('oklch(0.985 0 0)');
+    expect(light.bgSunken).toBe('oklch(0.945 0 0)');
+    expect(light.bgElevated).toBe('oklch(0.995 0 0)');
+    expect(light.fg).toBe('oklch(0.22 0 0)');
+    expect(light.fgBright).toBe('oklch(0.10 0 0)');
+    expect(light.fgMuted).toBe('oklch(0.45 0 0)');
+    expect(light.border).toBe('oklch(0.78 0 0)');
+    expect(light.borderStrong).toBe('oklch(0.58 0 0)');
+    expect(light.selection).toBe('oklch(0.48 0.17 250)');
+    expect(light.cursorAccent).toBe('oklch(0.46 0.19 250)');
+    expect(light.radius).toBe(0);
+
+    expect(DARK_THEME_PALETTE.mode).toBe('dark');
+    expect(DARK_THEME_PALETTE.radius).toBe(0);
+    expect(DARK_THEME_PALETTE.bg).toBe('oklch(0.22 0 0)');
+    expect(DARK_THEME_PALETTE.fg).toBe('oklch(0.78 0 0)');
+    expect(LIGHT_THEME_PALETTE.mode).toBe('light');
+    expect(LIGHT_THEME_PALETTE.radius).toBe(0);
+    expect(LIGHT_THEME_PALETTE.bg).toBe('oklch(0.985 0 0)');
+    expect(LIGHT_THEME_PALETTE.bgSunken).toBe('oklch(0.945 0 0)');
+    expect(LIGHT_THEME_PALETTE.bgElevated).toBe('oklch(0.995 0 0)');
+    expect(LIGHT_THEME_PALETTE.fg).toBe('oklch(0.22 0 0)');
+    expect(LIGHT_THEME_PALETTE.fgBright).toBe('oklch(0.10 0 0)');
+    expect(LIGHT_THEME_PALETTE.fgMuted).toBe('oklch(0.45 0 0)');
+    expect(LIGHT_THEME_PALETTE.border).toBe('oklch(0.78 0 0)');
+    expect(LIGHT_THEME_PALETTE.borderStrong).toBe('oklch(0.58 0 0)');
+    expect(LIGHT_THEME_PALETTE.selection).toBe('oklch(0.48 0.17 250)');
+    expect(LIGHT_THEME_PALETTE.cursorAccent).toBe('oklch(0.46 0.19 250)');
   });
 
   it('resolveHue returns valid memoized frozen OKLCH colors and keeps neutral chroma 0', () => {
@@ -949,10 +981,41 @@ describe('paintBackgroundCanvas', () => {
           call.args[1] === 0,
       ),
     ).toBe(true);
-    expect(rec.calls.filter((call) => call.op === 'fill').length).toBeGreaterThanOrEqual(
-      surfaces.length,
+    // radius: 0 means every sharp rect uses fillRect / strokeRect directly,
+    // never roundedRectPath + fill / stroke.
+    expect(rec.calls.filter((call) => call.op === 'fill')).toHaveLength(0);
+    expect(rec.calls.filter((call) => call.op === 'stroke')).toHaveLength(0);
+    // 7 surfaces + clear + header (2) + ghost = 11 fillRect calls.
+    expect(
+      rec.calls.filter((call) => call.op === 'fillRect').length,
+    ).toBeGreaterThanOrEqual(surfaces.length + 4);
+    const strokeRectCalls = rec.calls.filter(
+      (call) => call.op === 'strokeRect',
     );
-    expect(rec.calls.filter((call) => call.op === 'stroke').length).toBeGreaterThanOrEqual(5);
+    expect(strokeRectCalls.length).toBeGreaterThanOrEqual(4);
+
+    // Inline no longer paints an inner palette.bg border moat.
+    expect(
+      rec.calls.some(
+        (call) =>
+          call.op === 'strokeRect' &&
+          call.strokeStyle === defaultPalette.bg,
+      ),
+    ).toBe(false);
+    expect(
+      strokeRectCalls.some(
+        (call) => call.args[0] === 10.5 && call.args[1] === 10.5,
+      ),
+    ).toBe(false);
+
+    // Every strokeRect edge is snapped to a half pixel at dpr=1.
+    for (const call of strokeRectCalls) {
+      const [sx, sy, sw, sh] = call.args as [number, number, number, number];
+      expect(isHalfPixel(sx)).toBe(true);
+      expect(isHalfPixel(sy)).toBe(true);
+      expect(isHalfPixel(sx + sw)).toBe(true);
+      expect(isHalfPixel(sy + sh)).toBe(true);
+    }
 
     // Header uses flat elevated fillRect + bold borderStrong bottom divider
     // (no rounded-corner fill notch).
@@ -985,26 +1048,22 @@ describe('paintBackgroundCanvas', () => {
       ),
     ).toHaveLength(0);
 
-    // Ghost uses muted sunken fillRect with zero diagonal hatch strokes.
+    // Ghost uses crisp opaque sunken fillRect with zero dashed strokes.
     expect(
       rec.calls.some(
         (call) =>
           call.op === 'fillRect' &&
           call.fillStyle === defaultPalette.bgSunken &&
-          call.globalAlpha === 0.55 &&
+          call.globalAlpha === 1 &&
           call.args[0] === 10 &&
           call.args[1] === 440 &&
           call.args[2] === 160 &&
           call.args[3] === 30,
       ),
     ).toBe(true);
-    const hatchStroke = rec.calls.find(
-      (call) =>
-        call.op === 'stroke' &&
-        call.strokeStyle === defaultPalette.border &&
-        (call.path?.filter((cmd) => cmd.op === 'moveTo').length ?? 0) > 1,
-    );
-    expect(hatchStroke).toBeUndefined();
+    expect(
+      strokeRectCalls.some((call) => (call.args[1] as number) >= 440),
+    ).toBe(false);
 
     // Every stroked frame path is pixel-snapped by 0.5px.
     const strokeCalls = rec.calls.filter((call) => call.op === 'stroke');
@@ -1126,11 +1185,11 @@ describe('paintBackgroundCanvas', () => {
     expect(expectedBaselineOffset).toBeCloseTo(12.6, 10);
     const firstBaselineY = Math.round(10 + expectedBaselineOffset);
     expect(firstBaselineY).toBe(23);
-    expect(opening.args[1]).toBe(12);
+    expect(opening.args[1]).toBe(10 + 3);
     expect(opening.args[2]).toBe(firstBaselineY);
     expect(opening.globalAlpha).toBe(0.6);
 
-    expect(closing.args[1]).toBe(125 - 5);
+    expect(closing.args[1]).toBe(125 + 2 - 5);
     expect(closing.args[2]).toBe(85 - 10);
     expect(closing.globalAlpha).toBe(0.6);
   });
@@ -1250,8 +1309,9 @@ describe('paintBackgroundCanvas', () => {
         expect(
           rec.calls.some(
             (call) =>
-              call.op === 'fill' &&
-              call.fillStyle === defaultPalette.resolveHue('red').bg,
+              call.op === 'fillRect' &&
+              call.fillStyle === defaultPalette.resolveHue('red').bg &&
+              call.globalAlpha === 1,
           ),
         ).toBe(true);
         expect(

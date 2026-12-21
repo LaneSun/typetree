@@ -8,7 +8,7 @@ import {
 } from '@typetree/core';
 import { readJsonKey } from '@typetree/plugin-json';
 import { BUILTIN_OFFICIAL_INDEX_URL } from '@typetree/plugin-manager';
-import { ensureWorkbenchExtensionHost } from '@typetree/plugin-sdk';
+import { CommandFacet, ensureWorkbenchExtensionHost } from '@typetree/plugin-sdk';
 import {
   createThemeService,
   isIconName,
@@ -247,26 +247,26 @@ describe('ExtensionHost bridge and showcase plugin lifecycle', () => {
     const wb = await createWorkbench();
     const containerIds = wb.ui.viewContainers().map((entry) => entry.id);
     expect(containerIds).toEqual(
-      expect.arrayContaining([
-        'explorer',
-        'history',
-        'extensions',
-        'inspector',
-        'bottom',
-      ]),
+      expect.arrayContaining(['explorer', 'extensions', 'inspector', 'bottom']),
     );
+    expect(containerIds).toHaveLength(4);
+    expect(containerIds).not.toContain('history');
+
     const viewIds = wb.ui.views().map((entry) => entry.id);
     expect(viewIds).toEqual(
       expect.arrayContaining([
         'explorer.editors',
-        'explorer.samples',
-        'history.timeline',
+        'explorer.outline',
+        'explorer.recent',
+        'explorer.history',
         'extensions.list',
         'inspector.node',
-        'problems',
-        'output',
+        'bottom.problems',
+        'bottom.output',
       ]),
     );
+    expect(viewIds).toHaveLength(8);
+    expect(viewIds).not.toContain('explorer.samples');
   });
 
   it('installs, reveals, updates, disables and uninstalls @typetree/plugin-json-stats', async () => {
@@ -294,6 +294,15 @@ describe('ExtensionHost bridge and showcase plugin lifecycle', () => {
     expect(pluginMenuItem).toBeDefined();
     expect(pluginMenuItem?.label).toBe('JSON Analytics');
 
+    // Hidden cleanly on zero-tab StartSurface so stale 1n · d0 does not leak.
+    expect(
+      wb.ui.internal
+        .statusItems()
+        .find((item) => item.id === 'json-stats.summary'),
+    ).toBeUndefined();
+
+    // Opening a document registers the status item; editing updates it dynamically.
+    wb.loadJsoncText('{"a": 1}', 'initial.json');
     const statusBefore = wb.ui.internal
       .statusItems()
       .find((item) => item.id === 'json-stats.summary');
@@ -301,7 +310,6 @@ describe('ExtensionHost bridge and showcase plugin lifecycle', () => {
     expect(statusBefore?.text).toMatch(/^\d+n · d\d+$/);
     const summaryBefore = statusBefore?.text;
 
-    // Document changes update the right-aligned status item dynamically.
     wb.loadJsoncText('{"x": 1, "nested": {"deep": [1, 2, 3]}}', 'stats.json');
     const statusAfter = wb.ui.internal
       .statusItems()
@@ -434,15 +442,19 @@ describe('ExtensionHost bridge and showcase plugin lifecycle', () => {
       expect.arrayContaining(['csv.menu.file.import', 'csv.menu.file.export']),
     );
 
+    // CSV/TSV table export lives in TableToolbar, not in the table toolbar menu.
     const tableMenu = wb.ui.menuRegistry.resolve('table/toolbar');
     const tableIds = flattenResolvedItems(tableMenu).map((entry) => entry.id);
-    expect(tableIds).toContain('csv.menu.table.exportCsv');
+    expect(tableIds).not.toContain('csv.menu.table.exportCsv');
 
     await wb.pluginManager.uninstall('@typetree/plugin-csv');
+    const afterUninstallFileIds = flattenResolvedItems(
+      wb.ui.menuRegistry.resolve('menubar/file'),
+    ).map((entry) => entry.id);
+    expect(afterUninstallFileIds).not.toContain('csv.menu.file.import');
+    expect(afterUninstallFileIds).not.toContain('csv.menu.file.export');
     expect(
-      flattenResolvedItems(wb.ui.menuRegistry.resolve('menubar/file')).some(
-        (entry) => entry.id.startsWith('csv.menu.'),
-      ),
+      afterUninstallFileIds.some((id) => id.startsWith('csv.menu.')),
     ).toBe(false);
     expect(
       flattenResolvedItems(wb.ui.menuRegistry.resolve('table/toolbar')).some(
@@ -671,19 +683,27 @@ describe('Context-aware canvas context menu filtering', () => {
   });
 
   it('exposes _extra properties and removes them after promotion', async () => {
-    const { wb, services, firstRow } = await setupContextWorkbench();
+    const wb = await createWorkbench();
+    await installBuiltinPlugin(wb, '@typetree/plugin-dev-fixtures');
+    wb.loadJsoncText(CONTEXT_JSON_TEXT, 'services-workbench.jsonc');
+    const nodes = indexJsonDocument(wb.store.peek().reader);
+    const services = nodes.get('services');
+    const firstRow = nodes.get('services[0]');
+    expect(services).toBeDefined();
+    expect(firstRow).toBeDefined();
+
     const extrasBefore = wb.getExtraRowProperties(
-      services.valueId,
-      firstRow.valueId,
+      services!.valueId,
+      firstRow!.valueId,
     );
     const extraNote = extrasBefore.find((entry) => entry.key === 'extraNote');
     expect(extraNote).toBeDefined();
     expect(extraNote?.rawValue).toBe('"debug"');
 
-    wb.promoteExtraProperty(services.valueId, 'extraNote');
+    wb.promoteExtraProperty(services!.valueId, 'extraNote');
     const extrasAfter = wb.getExtraRowProperties(
-      services.valueId,
-      firstRow.valueId,
+      services!.valueId,
+      firstRow!.valueId,
     );
     expect(extrasAfter.some((entry) => entry.key === 'extraNote')).toBe(false);
   });
@@ -744,33 +764,26 @@ describe('Workbench dock, modals, menus, diagnostics, tabs and layout', () => {
   it('manages the bottom panel and reveals output/problems views', async () => {
     const wb = await createWorkbench('en-US');
     expect(wb.ui.bottomPanelOpen()).toBe(false);
-    expect(wb.ui.activeBottomViewId()).toBe('problems');
+    expect(wb.ui.activeBottomViewId()).toBe('bottom.problems');
 
     wb.ui.toggleBottomPanel();
     expect(wb.ui.bottomPanelOpen()).toBe(true);
     wb.ui.toggleBottomPanel();
     expect(wb.ui.bottomPanelOpen()).toBe(false);
 
-    revealView(wb, 'output');
+    revealView(wb, 'bottom.output');
     expect(wb.ui.bottomPanelOpen()).toBe(true);
-    expect(wb.ui.activeBottomViewId()).toBe('output');
+    expect(wb.ui.activeBottomViewId()).toBe('bottom.output');
 
-    revealView(wb, 'problems');
+    revealView(wb, 'bottom.problems');
     expect(wb.ui.bottomPanelOpen()).toBe(true);
-    expect(wb.ui.activeBottomViewId()).toBe('problems');
+    expect(wb.ui.activeBottomViewId()).toBe('bottom.problems');
   });
 
   it('captures output log entries for documents, plugins and manual appends', async () => {
     const wb = await createWorkbench('en-US');
     const initialEntries = wb.outputLog();
-    expect(initialEntries.length).toBeGreaterThan(0);
-    expect(
-      initialEntries.some(
-        (entry) =>
-          entry.source === 'document' &&
-          entry.message.includes('services-workbench.jsonc'),
-      ),
-    ).toBe(true);
+    expect(initialEntries).toHaveLength(0);
 
     const documentCountBefore = initialEntries.filter(
       (entry) => entry.source === 'document',
@@ -838,9 +851,16 @@ describe('Workbench dock, modals, menus, diagnostics, tabs and layout', () => {
 
   it('opens and closes the Dirty-Span diff modal through ModalHost state', async () => {
     const wb = await createWorkbench('en-US');
+    expect(wb.hasOpenDocument()).toBe(false);
     expect(wb.diffModalOpen()).toBe(false);
     expect(wb.ui.internal.modal()).toBeNull();
 
+    // With no open document there is no diff to review.
+    wb.openDiffModal();
+    expect(wb.diffModalOpen()).toBe(false);
+    expect(wb.ui.internal.modal()).toBeNull();
+
+    wb.newDocument();
     wb.openDiffModal();
     expect(wb.diffModalOpen()).toBe(true);
     expect(wb.ui.internal.modal()?.kind).toBe('diff');
@@ -904,7 +924,10 @@ describe('Workbench dock, modals, menus, diagnostics, tabs and layout', () => {
       return tabs.some((tab) => tab.id === wb.activeTabId());
     };
 
-    expect(wb.tabs()).toHaveLength(1);
+    expect(wb.tabs()).toHaveLength(0);
+    expect(wb.hasOpenDocument()).toBe(false);
+
+    wb.newDocument();
     wb.newTab();
     wb.newTab();
     expect(wb.tabs()).toHaveLength(3);
@@ -926,9 +949,8 @@ describe('Workbench dock, modals, menus, diagnostics, tabs and layout', () => {
     wb.newTab();
     expect(wb.tabs()).toHaveLength(2);
     wb.closeAllTabs();
-    expect(wb.tabs()).toHaveLength(1);
-    expect(wb.tabs()[0]?.id).toBe(wb.activeTabId());
-    expect(hasValidActiveTab()).toBe(true);
+    expect(wb.tabs()).toHaveLength(0);
+    expect(wb.hasOpenDocument()).toBe(false);
   });
 
   it('round-trips, clamps, sanitizes and safely parses persisted workbench layouts', () => {
@@ -940,7 +962,7 @@ describe('Workbench dock, modals, menus, diagnostics, tabs and layout', () => {
       inspectorWidth: 301,
       bottomPanelOpen: true,
       bottomPanelHeight: 250,
-      activeBottomViewId: 'output',
+      activeBottomViewId: 'bottom.output',
       collapsedPanes: {
         'json-stats.overview': true,
         'explorer.editors': false,
@@ -949,6 +971,40 @@ describe('Workbench dock, modals, menus, diagnostics, tabs and layout', () => {
 
     saveWorkbenchLayout(validLayout);
     expect(loadWorkbenchLayout()).toEqual(validLayout);
+
+    // Legacy activity/bottom-view ids migrate to the clean Explorer/bottom.* ids.
+    const legacyBase = {
+      sidebarOpen: true,
+      sidebarWidth: 220,
+      inspectorOpen: true,
+      inspectorWidth: 264,
+      bottomPanelOpen: false,
+      bottomPanelHeight: 180,
+      collapsedPanes: {},
+    };
+    memoryStorage.setItem(
+      WORKBENCH_LAYOUT_STORAGE_KEY,
+      JSON.stringify({
+        ...legacyBase,
+        activeActivityId: 'history',
+        activeBottomViewId: 'problems',
+      }),
+    );
+    const migratedLegacy = loadWorkbenchLayout();
+    expect(migratedLegacy.activeActivityId).toBe('explorer');
+    expect(migratedLegacy.activeBottomViewId).toBe('bottom.problems');
+
+    memoryStorage.setItem(
+      WORKBENCH_LAYOUT_STORAGE_KEY,
+      JSON.stringify({
+        ...legacyBase,
+        activeActivityId: 'history',
+        activeBottomViewId: 'output',
+      }),
+    );
+    const migratedOutput = loadWorkbenchLayout();
+    expect(migratedOutput.activeActivityId).toBe('explorer');
+    expect(migratedOutput.activeBottomViewId).toBe('bottom.output');
 
     saveWorkbenchLayout({
       ...validLayout,
@@ -1024,5 +1080,256 @@ describe('Workbench dock, modals, menus, diagnostics, tabs and layout', () => {
     expect(loadWorkbenchLayout()).toEqual(getDefaultWorkbenchLayout());
     memoryStorage.setItem(WORKBENCH_LAYOUT_STORAGE_KEY, '[]');
     expect(loadWorkbenchLayout()).toEqual(getDefaultWorkbenchLayout());
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Clean zero-tab startup, lifecycle, theme sync, replace and column rename
+// ---------------------------------------------------------------------------
+
+describe('Clean workbench startup, lifecycle, theme sync, replace and column rename', () => {
+  it('starts with zero tabs and guards dirty tab closes through pendingCloseConfirm', async () => {
+    const wb = await createWorkbench('en-US');
+    expect(wb.hasOpenDocument()).toBe(false);
+    expect(wb.tabs()).toHaveLength(0);
+    expect(wb.documentOutline()).toHaveLength(0);
+    expect(wb.recentFiles()).toHaveLength(0);
+
+    wb.newDocument();
+    expect(wb.hasOpenDocument()).toBe(true);
+    expect(wb.tabs()).toHaveLength(1);
+    expect(wb.fileName()).toBe('untitled.json');
+    expect(wb.formatLabel()).toBe('JSON');
+
+    const configText =
+      '{"service":{"host":"localhost","port":8080},"tags":["a","b"]}';
+    const configBytes = new TextEncoder().encode(configText);
+    wb.openDroppedFiles([
+      { name: 'config.json', text: configText, bytes: configBytes },
+    ]);
+
+    const outline = wb.documentOutline();
+    const serviceOutline = outline.find((item) => item.label === 'service');
+    expect(serviceOutline).toBeDefined();
+    expect(serviceOutline?.kind).toBe('object');
+    expect(serviceOutline?.childCount).toBe(2);
+    const tagsOutline = outline.find((item) => item.label === 'tags');
+    expect(tagsOutline).toBeDefined();
+    expect(tagsOutline?.kind).toBe('array');
+    expect(tagsOutline?.childCount).toBe(2);
+
+    const recorded = wb
+      .recentFiles()
+      .find((entry) => entry.fileName === 'config.json');
+    expect(recorded).toBeDefined();
+    wb.closeAllTabs();
+    expect(wb.hasOpenDocument()).toBe(false);
+    expect(await wb.openRecentFile(recorded!.id)).toBe(true);
+    expect(wb.hasOpenDocument()).toBe(true);
+    expect(wb.fileName()).toBe('config.json');
+
+    wb.removeRecentFile(recorded!.id);
+    expect(
+      wb.recentFiles().some((entry) => entry.id === recorded!.id),
+    ).toBe(false);
+    expect(wb.recentFiles()).toHaveLength(0);
+
+    wb.openDroppedFiles([
+      { name: 'config.json', text: configText, bytes: configBytes },
+    ]);
+    expect(
+      wb.recentFiles().some((entry) => entry.fileName === 'config.json'),
+    ).toBe(true);
+    wb.clearRecentFiles();
+    expect(wb.recentFiles()).toHaveLength(0);
+
+    const nodes = indexJsonDocument(wb.store.peek().reader);
+    const host = nodes.get('service.host');
+    expect(host).toBeDefined();
+    expect(wb.editScalar(host!.valueId, '127.0.0.1')).toBeNull();
+    expect(wb.dirty()).toBe(true);
+
+    const activeTabId = wb.activeTabId();
+    expect(wb.tabs().some((tab) => tab.id === activeTabId)).toBe(true);
+    wb.requestCloseTab(activeTabId);
+    expect(wb.tabs().length).toBeGreaterThan(0);
+    const pending = wb.pendingCloseConfirm();
+    expect(pending).not.toBeNull();
+    expect(pending?.tabIds).toContain(activeTabId);
+    expect(pending?.titles).toContain('config.json');
+
+    wb.cancelCloseConfirm();
+    expect(wb.pendingCloseConfirm()).toBeNull();
+    expect(wb.tabs().some((tab) => tab.id === activeTabId)).toBe(true);
+
+    wb.requestCloseTab(activeTabId);
+    expect(wb.pendingCloseConfirm()).not.toBeNull();
+    wb.confirmCloseDiscard();
+    expect(wb.pendingCloseConfirm()).toBeNull();
+    expect(wb.tabs().some((tab) => tab.id === activeTabId)).toBe(false);
+  });
+
+  it('manages @typetree/plugin-dev-fixtures lifecycle, dynamic schema and frame HUD', async () => {
+    const wb = await createWorkbench('en-US');
+    const schemaUri = 'typetree://schemas/services-workbench.schema.json';
+    const containerIds = (): string[] =>
+      wb.ui.viewContainers().map((entry) => entry.id);
+    const viewIds = (): string[] => wb.ui.views().map((entry) => entry.id);
+    const hasFrameHud = (): boolean =>
+      wb.ui.internal
+        .statusItems()
+        .some((item) => item.id === 'dev-fixtures.frameHud');
+
+    expect(
+      wb.schemaCatalog().some((entry) => entry.uri === schemaUri),
+    ).toBe(false);
+    expect(containerIds()).not.toContain('dev-fixtures');
+    expect(viewIds()).not.toContain('dev-fixtures.panel');
+
+    await installBuiltinPlugin(wb, '@typetree/plugin-dev-fixtures');
+    expect(containerIds()).toContain('dev-fixtures');
+    expect(viewIds()).toContain('dev-fixtures.panel');
+    expect(
+      wb.schemaCatalog().some((entry) => entry.uri === schemaUri),
+    ).toBe(true);
+
+    const command = wb.facets
+      .query(CommandFacet, NodeKind.Mapping)
+      .find((entry) => entry.id === 'dev.toggleFrameHud');
+    expect(command).toBeDefined();
+
+    await command!.execute({ ctx: wb.kernelCtx });
+    expect(hasFrameHud()).toBe(true);
+    await command!.execute({ ctx: wb.kernelCtx });
+    expect(hasFrameHud()).toBe(false);
+
+    // Turn the HUD back on so disable is proven to tear down a live status item.
+    await command!.execute({ ctx: wb.kernelCtx });
+    expect(hasFrameHud()).toBe(true);
+
+    await wb.pluginManager.disable('@typetree/plugin-dev-fixtures');
+    expect(containerIds()).not.toContain('dev-fixtures');
+    expect(viewIds()).not.toContain('dev-fixtures.panel');
+    expect(
+      wb.schemaCatalog().some((entry) => entry.uri === schemaUri),
+    ).toBe(false);
+    expect(hasFrameHud()).toBe(false);
+
+    await wb.pluginManager.enable('@typetree/plugin-dev-fixtures');
+    expect(containerIds()).toContain('dev-fixtures');
+    expect(viewIds()).toContain('dev-fixtures.panel');
+    expect(
+      wb.schemaCatalog().some((entry) => entry.uri === schemaUri),
+    ).toBe(true);
+
+    await wb.pluginManager.uninstall('@typetree/plugin-dev-fixtures');
+    expect(containerIds()).not.toContain('dev-fixtures');
+    expect(viewIds()).not.toContain('dev-fixtures.panel');
+    expect(
+      wb.schemaCatalog().some((entry) => entry.uri === schemaUri),
+    ).toBe(false);
+    expect(hasFrameHud()).toBe(false);
+  });
+
+  it('keeps theme.mode and settings.themeMode synchronized through toggleTheme and theme.toggleMode', async () => {
+    const wb = await createWorkbench('en-US');
+    expect(wb.theme.mode()).toBe('dark');
+    expect(wb.settings().themeMode).toBe('dark');
+
+    wb.toggleTheme();
+    expect(wb.theme.mode()).toBe('light');
+    expect(wb.settings().themeMode).toBe('light');
+
+    wb.toggleTheme();
+    expect(wb.theme.mode()).toBe('dark');
+    expect(wb.settings().themeMode).toBe('dark');
+
+    wb.theme.toggleMode();
+    expect(wb.theme.mode()).toBe('light');
+    expect(wb.settings().themeMode).toBe('light');
+  });
+
+  it('switches an already-open Find bar into Replace mode via openReplace', async () => {
+    const wb = await createWorkbench('en-US');
+    wb.loadJsoncText('{"text":"hello"}', 'find.json');
+    wb.openSearch('text');
+    expect(wb.searchOpen()).toBe(true);
+    expect(wb.replaceOpen()).toBe(false);
+
+    wb.openReplace();
+    expect(wb.searchOpen()).toBe(true);
+    expect(wb.replaceOpen()).toBe(true);
+  });
+
+  it('resolves Rename Column context menu entries for table headers and cells without crashing', async () => {
+    const wb = await createWorkbench('en-US');
+    wb.loadJsoncText(CONTEXT_JSON_TEXT);
+    const nodes = indexJsonDocument(wb.store.peek().reader);
+    const services = nodes.get('services');
+    const firstRow = nodes.get('services[0]');
+    const cell = nodes.get('services[0].name');
+    expect(services).toBeDefined();
+    expect(firstRow).toBeDefined();
+    expect(cell).toBeDefined();
+
+    const header = wb.resolveEditorContextMenu(services!.valueId, {
+      tableId: services!.valueId,
+      colKey: 'name',
+      isTableHeader: true,
+    });
+    const headerRename = flattenResolvedItems(header.entries).find(
+      (item) => item.id === 'editor.ctx.tableRenameCol',
+    );
+    expect(headerRename).toBeDefined();
+    expect(headerRename?.label).toContain('name');
+    expect(() => headerRename!.run?.(header.context)).not.toThrow();
+    expect(wb.renameColumnModalState()).toEqual({
+      tableId: services!.valueId,
+      oldKey: 'name',
+    });
+    wb.closeRenameColumnModal();
+    expect(wb.renameColumnModalState()).toBeNull();
+
+    const cellMenu = wb.resolveEditorContextMenu(cell!.valueId, {
+      tableId: services!.valueId,
+      rowId: firstRow!.valueId,
+      colKey: 'name',
+      isTableCell: true,
+    });
+    const cellRename = flattenResolvedItems(cellMenu.entries).find(
+      (item) => item.id === 'editor.ctx.tableRenameCol',
+    );
+    expect(cellRename).toBeDefined();
+    expect(cellRename?.label).toContain('name');
+    expect(() => cellRename!.run?.(cellMenu.context)).not.toThrow();
+    expect(wb.renameColumnModalState()).toEqual({
+      tableId: services!.valueId,
+      oldKey: 'name',
+    });
+    wb.closeRenameColumnModal();
+    expect(wb.renameColumnModalState()).toBeNull();
+
+    const extraHeader = wb.resolveEditorContextMenu(services!.valueId, {
+      tableId: services!.valueId,
+      colKey: '_extra',
+      isTableHeader: true,
+    });
+    expect(
+      flattenResolvedItems(extraHeader.entries).some(
+        (item) => item.id === 'editor.ctx.tableRenameCol',
+      ),
+    ).toBe(false);
+
+    const extraCell = wb.resolveEditorContextMenu(cell!.valueId, {
+      tableId: services!.valueId,
+      rowId: firstRow!.valueId,
+      colKey: '_extra',
+      isTableCell: true,
+    });
+    expect(
+      flattenResolvedItems(extraCell.entries).some(
+        (item) => item.id === 'editor.ctx.tableRenameCol',
+      ),
+    ).toBe(false);
   });
 });

@@ -44,6 +44,7 @@ import {
   ViewFacet,
   WorkbenchExtensionHostKey,
   mergeStatusBarItem,
+  resolveLocalizedText,
   sidebarPanelToViewDescriptor,
   type ExtensionMenuItemDescriptor,
   type ExtensionNotifyOptions,
@@ -64,6 +65,26 @@ export * from './schema.js';
 export * from './transform.js';
 export * from './workbench.js';
 
+export interface OpenDocumentOptions {
+  readonly fileName: string;
+  readonly bytes: Uint8Array;
+  readonly codecId?: string;
+  readonly schemaUri?: string | null;
+  readonly viewMode?: string;
+  readonly openInNewTab?: boolean;
+}
+
+export interface DynamicSchemaRegistration {
+  readonly uri: string;
+  readonly name: string;
+  readonly schema: Record<string, unknown>;
+  readonly fileMatch?: readonly string[];
+}
+
+export interface FrameMetricSample {
+  readonly frameMs: number;
+}
+
 export interface WorkbenchService {
   readonly store: ReadonlySignal<DocStore>;
   readonly rev: ReadonlySignal<number>;
@@ -74,6 +95,9 @@ export interface WorkbenchService {
   exportDocumentBytes(codecId?: string): Uint8Array;
   jumpToNode(nodeId: NodeId): void;
   setViewMode?(mode: string): void;
+  openDocument?(opts: OpenDocumentOptions): void;
+  registerSchema?(reg: DynamicSchemaRegistration): Disposer;
+  subscribeFrameMetrics?(cb: (sample: FrameMetricSample) => void): Disposer;
 }
 
 export const FacetRegistryKey = createServiceKey<FacetRegistryValue>(
@@ -176,6 +200,7 @@ export interface ExtensionSdkHelpers {
   readonly UiShellHostKey: typeof UiShellHostKey;
   readonly WorkbenchExtensionHostKey: typeof WorkbenchExtensionHostKey;
   readonly LEGACY_SIDEBAR_CONTAINER_ID: typeof LEGACY_SIDEBAR_CONTAINER_ID;
+  readonly resolveLocalizedText: typeof resolveLocalizedText;
   readonly sidebarPanelToViewDescriptor: typeof sidebarPanelToViewDescriptor;
 }
 
@@ -215,6 +240,7 @@ export const extensionSdkHelpers: ExtensionSdkHelpers = Object.freeze({
   UiShellHostKey,
   WorkbenchExtensionHostKey,
   LEGACY_SIDEBAR_CONTAINER_ID,
+  resolveLocalizedText,
   sidebarPanelToViewDescriptor,
 });
 

@@ -25,6 +25,8 @@ import { LayoutArena } from '@typetree/layout-renderer';
 import {
   BUILTIN_SCHEMA_CATALOG,
   JsonViewStateKey,
+  SERVICES_WORKBENCH_SCHEMA,
+  SERVICES_WORKBENCH_SCHEMA_URI,
   VIEW_KEY_MATRIX_COLS,
   buildDiscreteRowDeleteTransaction,
   buildEditScalarTransaction,
@@ -41,6 +43,7 @@ import {
   createJsonPluginExtension,
   detectColumnRenameConflicts,
   detectDocumentSchemaUri,
+  getSchemaCatalog,
   jsonCodecPlugin,
   mappingPairsOf,
   materializeJsonValue,
@@ -49,6 +52,7 @@ import {
   queryJsonPath,
   readJsonNumberRaw,
   readJsonString,
+  registerRuntimeSchema,
   searchJsonDocument,
 } from '../src/index.js';
 
@@ -157,167 +161,183 @@ describe('@typetree/plugin-json end-to-end integration', () => {
     rootCtx.provideService(I18nRegistryKey, i18n);
     rootCtx.provideService(DocStoreKey, store);
 
-    const schemaBinding = BUILTIN_SCHEMA_CATALOG.find(
-      (b) => b.uri === detectDocumentSchemaUri(store.reader),
-    );
-    expect(schemaBinding).toBeDefined();
+    expect(
+      BUILTIN_SCHEMA_CATALOG.some(
+        (binding) => binding.uri === SERVICES_WORKBENCH_SCHEMA_URI,
+      ),
+    ).toBe(false);
 
-    const mounted = createJsonPluginExtension({
-      getActiveSchema: () => schemaBinding?.schema ?? null,
-    }).mount(rootCtx);
-    const viewState = mounted.context.getService(JsonViewStateKey)!;
-    const schemaProvider = facets.first(SchemaFacet)!;
+    const unregister = registerRuntimeSchema({
+      uri: SERVICES_WORKBENCH_SCHEMA_URI,
+      name: 'Services Workbench',
+      schema: SERVICES_WORKBENCH_SCHEMA,
+    });
 
-    // 1. Exact BigInt preserved
-    const bigIdNode = findKey(store, store.reader.rootId, 'bigId');
-    expect(store.reader.subKind(bigIdNode)).toBe(ScalarSubKind.BigInt);
-    expect(readJsonNumberRaw(store.reader, bigIdNode)).toBe('9007199254740993');
+    try {
+      const schemaBinding = getSchemaCatalog().find(
+        (b) => b.uri === detectDocumentSchemaUri(store.reader),
+      );
+      expect(schemaBinding).toBeDefined();
 
-    // 2. Dirty-Span 1-line diff on single scalar edit (preserves comments, trailing commas, BigInt, dup keys)
-    const nameNode = findKey(store, store.reader.rootId, 'name');
-    const editRes = buildEditScalarTransaction(store, nameNode, 'TypeTree vNext');
-    expect(editRes.error).toBeUndefined();
-    store.dispatch(editRes.tx!);
+      const mounted = createJsonPluginExtension({
+        getActiveSchema: () => schemaBinding?.schema ?? null,
+      }).mount(rootCtx);
+      const viewState = mounted.context.getService(JsonViewStateKey)!;
+      const schemaProvider = facets.first(SchemaFacet)!;
 
-    const patchedText = decoder.decode(patchJsonDocument(store.reader, parsed.meta.style));
-    expect(patchedText).toContain('// TypeTree vNext E2E JSONC fixture');
-    expect(patchedText).toContain('/* Preserve BigInt precision and trailing commas */');
-    expect(patchedText).toContain('"name": "TypeTree vNext"');
-    expect(patchedText).toContain('9007199254740993');
-    expect(patchedText).toContain('"alias": "Gson"');
-    expect(patchedText).toContain('"alias": "TypeTree",');
+      // 1. Exact BigInt preserved
+      const bigIdNode = findKey(store, store.reader.rootId, 'bigId');
+      expect(store.reader.subKind(bigIdNode)).toBe(ScalarSubKind.BigInt);
+      expect(readJsonNumberRaw(store.reader, bigIdNode)).toBe('9007199254740993');
 
-    // Verify invalid number edit is strictly blocked
-    const invalidNum = buildEditScalarTransaction(store, bigIdNode, '429a0');
-    expect(invalidNum.tx).toBeNull();
-    expect(invalidNum.error).toBeTruthy();
+      // 2. Dirty-Span 1-line diff on single scalar edit (preserves comments, trailing commas, BigInt, dup keys)
+      const nameNode = findKey(store, store.reader.rootId, 'name');
+      const editRes = buildEditScalarTransaction(store, nameNode, 'TypeTree vNext');
+      expect(editRes.error).toBeUndefined();
+      store.dispatch(editRes.tx!);
 
-    // 3. LayoutArena renders entire document cleanly with zero throws
-    const describer = createJsonNodeDescriber({ viewState });
-    const arena = new LayoutArena();
-    arena.compute(store.reader, describer, { store });
-    expect(arena.contentSize.width).toBeGreaterThan(200);
-    expect(arena.contentSize.height).toBeGreaterThan(150);
+      const patchedText = decoder.decode(patchJsonDocument(store.reader, parsed.meta.style));
+      expect(patchedText).toContain('// TypeTree vNext E2E JSONC fixture');
+      expect(patchedText).toContain('/* Preserve BigInt precision and trailing commas */');
+      expect(patchedText).toContain('"name": "TypeTree vNext"');
+      expect(patchedText).toContain('9007199254740993');
+      expect(patchedText).toContain('"alias": "Gson"');
+      expect(patchedText).toContain('"alias": "TypeTree",');
 
-    // 4. Inline ErrorNode repair + Undo (parser preserved `[1, 2, <ErrorNode>]`!)
-    const brokenId = parsed.meta.errorNodeIds[0]!;
-    const repairTx = buildRepairErrorNodeTransaction(store, brokenId, '3');
-    expect(repairTx).not.toBeNull();
-    store.dispatch(repairTx!);
-    const repairedVal = findKey(store, store.reader.rootId, 'broken');
-    expect(materializeJsonValue(store.reader, repairedVal)).toEqual([1, 2, 3]);
-    expect(store.history.undo()).toBe(true);
-    expect(store.reader.kind(brokenId)).toBe(NodeKind.Error);
+      // Verify invalid number edit is strictly blocked
+      const invalidNum = buildEditScalarTransaction(store, bigIdNode, '429a0');
+      expect(invalidNum.tx).toBeNull();
+      expect(invalidNum.error).toBeTruthy();
 
-    // 5. Schema validation catches missing required `tier` on services[1]
-    const issues = schemaProvider.validate(store.reader);
-    expect(issues.some((i) => i.message.includes('tier'))).toBe(true);
+      // 3. LayoutArena renders entire document cleanly with zero throws
+      const describer = createJsonNodeDescriber({ viewState });
+      const arena = new LayoutArena();
+      arena.compute(store.reader, describer, { store });
+      expect(arena.contentSize.width).toBeGreaterThan(200);
+      expect(arena.contentSize.height).toBeGreaterThan(150);
 
-    // 6. Tabular ghost cell insert fixes missing `tier`, Undo returns to ghost
-    const servicesId = findKey(store, store.reader.rootId, 'services');
-    const row1 = childIdsOf(store.reader, servicesId)[1]!;
-    const ghostTx = buildGhostCellInsertTransaction(store, row1, 'tier', 'core');
-    expect(ghostTx).not.toBeNull();
-    store.dispatch(ghostTx!);
-    const tableMetaAfterGhost = buildJsonDataTableMeta(store.reader, servicesId, { viewState });
-    expect(tableMetaAfterGhost.isGhostCell?.(row1, 'tier')).toBe(false);
-    expect(store.history.undo()).toBe(true);
-    const tableMetaReverted = buildJsonDataTableMeta(store.reader, servicesId, { viewState });
-    expect(tableMetaReverted.isGhostCell?.(row1, 'tier')).toBe(true);
+      // 4. Inline ErrorNode repair + Undo (parser preserved `[1, 2, <ErrorNode>]`!)
+      const brokenId = parsed.meta.errorNodeIds[0]!;
+      const repairTx = buildRepairErrorNodeTransaction(store, brokenId, '3');
+      expect(repairTx).not.toBeNull();
+      store.dispatch(repairTx!);
+      const repairedVal = findKey(store, store.reader.rootId, 'broken');
+      expect(materializeJsonValue(store.reader, repairedVal)).toEqual([1, 2, 3]);
+      expect(store.history.undo()).toBe(true);
+      expect(store.reader.kind(brokenId)).toBe(NodeKind.Error);
 
-    // 7. JSONPath query & IR search
-    const jp = queryJsonPath(store.reader, '$.services[?(@.latencyMs > 20)]');
-    expect(jp.error).toBeUndefined();
-    expect(jp.matches).toHaveLength(2);
-    const searchHits = searchJsonDocument(store.reader, 'gateway');
-    expect(searchHits.length).toBeGreaterThanOrEqual(1);
+      // 5. Schema validation catches missing required `tier` on services[1]
+      const issues = schemaProvider.validate(store.reader);
+      expect(issues.some((i) => i.message.includes('tier'))).toBe(true);
 
-    // 8. Single-step atomic `(` Restruct + Undo on matrix rows
-    const matrixId = findKey(store, store.reader.rootId, 'matrix');
-    const matrixRows = childIdsOf(store.reader, matrixId);
-    const scaleTx = buildMatrixScaleTransaction(store, viewState, matrixRows, 2);
-    store.dispatch(scaleTx!);
-    expect(viewState.getMatrixColumns(matrixRows[0]!)).toBe(2);
-    expect(viewState.getMatrixColumns(matrixRows[1]!)).toBe(2);
-    const rrTx = buildRestructRowsTransaction(store, matrixId, 2, 3);
-    expect(rrTx).not.toBeNull();
-    store.dispatch(rrTx!);
-    expect(store.reader.childCount(matrixId)).toBe(3);
-    expect(viewState.getMatrixColumns(matrixId)).toBe(2);
-    expect(store.history.undo()).toBe(true);
-    expect(store.reader.childCount(matrixId)).toBe(2);
-    expect(store.getViewState(matrixId, VIEW_KEY_MATRIX_COLS)).toBe(3);
+      // 6. Tabular ghost cell insert fixes missing `tier`, Undo returns to ghost
+      const servicesId = findKey(store, store.reader.rootId, 'services');
+      const row1 = childIdsOf(store.reader, servicesId)[1]!;
+      const ghostTx = buildGhostCellInsertTransaction(store, row1, 'tier', 'core');
+      expect(ghostTx).not.toBeNull();
+      store.dispatch(ghostTx!);
+      const tableMetaAfterGhost = buildJsonDataTableMeta(store.reader, servicesId, { viewState });
+      expect(tableMetaAfterGhost.isGhostCell?.(row1, 'tier')).toBe(false);
+      expect(store.history.undo()).toBe(true);
+      const tableMetaReverted = buildJsonDataTableMeta(store.reader, servicesId, { viewState });
+      expect(tableMetaReverted.isGhostCell?.(row1, 'tier')).toBe(true);
 
-    const row0Cells = childIdsOf(store.reader, matrixRows[0]!);
-    const restructTx = buildRestructTransaction(
-      store,
-      {
-        type: 'nodes',
-        anchorId: row0Cells[0]!,
-        focusId: row0Cells[1]!,
-        nodeIds: [row0Cells[0]!, row0Cells[1]!],
-      },
-      'array',
-    );
-    store.dispatch(restructTx!);
-    expect(store.reader.childCount(matrixRows[0]!)).toBe(2);
-    expect(store.history.undo()).toBe(true);
-    expect(store.reader.childCount(matrixRows[0]!)).toBe(3);
+      // 7. JSONPath query & IR search
+      const jp = queryJsonPath(store.reader, '$.services[?(@.latencyMs > 20)]');
+      expect(jp.error).toBeUndefined();
+      expect(jp.matches).toHaveLength(2);
+      const searchHits = searchJsonDocument(store.reader, 'gateway');
+      expect(searchHits.length).toBeGreaterThanOrEqual(1);
 
-    // 9. JS Transform on selected cells + 1-step Undo
-    const row0 = childIdsOf(store.reader, servicesId)[0]!;
-    const row2 = childIdsOf(store.reader, servicesId)[2]!;
-    const row0Lat = findKey(store, row0, 'latencyMs');
-    const row2Lat = findKey(store, row2, 'latencyMs');
-    const jsRes = buildJsTransformTransaction(
-      store,
-      {
-        type: 'nodes',
-        anchorId: row0Lat,
-        focusId: row2Lat,
-        nodeIds: [row0Lat, row2Lat],
-      },
-      'v * 2',
-    );
-    expect(jsRes.error).toBeUndefined();
-    expect(jsRes.transformedCount).toBe(2);
-    store.dispatch(jsRes.tx!);
-    expect(readJsonNumberRaw(store.reader, row0Lat)).toBe('24');
-    expect(readJsonNumberRaw(store.reader, row2Lat)).toBe('62');
-    expect(store.history.undo()).toBe(true);
-    expect(readJsonNumberRaw(store.reader, row0Lat)).toBe('12');
-    expect(readJsonNumberRaw(store.reader, row2Lat)).toBe('31');
+      // 8. Single-step atomic `(` Restruct + Undo on matrix rows
+      const matrixId = findKey(store, store.reader.rootId, 'matrix');
+      const matrixRows = childIdsOf(store.reader, matrixId);
+      const scaleTx = buildMatrixScaleTransaction(store, viewState, matrixRows, 2);
+      store.dispatch(scaleTx!);
+      expect(viewState.getMatrixColumns(matrixRows[0]!)).toBe(2);
+      expect(viewState.getMatrixColumns(matrixRows[1]!)).toBe(2);
+      const rrTx = buildRestructRowsTransaction(store, matrixId, 2, 3);
+      expect(rrTx).not.toBeNull();
+      store.dispatch(rrTx!);
+      expect(store.reader.childCount(matrixId)).toBe(3);
+      expect(viewState.getMatrixColumns(matrixId)).toBe(2);
+      expect(store.history.undo()).toBe(true);
+      expect(store.reader.childCount(matrixId)).toBe(2);
+      expect(store.getViewState(matrixId, VIEW_KEY_MATRIX_COLS)).toBe(3);
 
-    // 10. Sorted discrete row delete + 1-step Undo exact positions
-    const delTx = buildDiscreteRowDeleteTransaction(store, servicesId, [row2, row0]);
-    store.dispatch(delTx!);
-    expect(store.reader.childCount(servicesId)).toBe(1);
-    expect(store.history.undo()).toBe(true);
-    expect(childIdsOf(store.reader, servicesId)).toEqual([row0, row1, row2]);
+      const row0Cells = childIdsOf(store.reader, matrixRows[0]!);
+      const restructTx = buildRestructTransaction(
+        store,
+        {
+          type: 'nodes',
+          anchorId: row0Cells[0]!,
+          focusId: row0Cells[1]!,
+          nodeIds: [row0Cells[0]!, row0Cells[1]!],
+        },
+        'array',
+      );
+      store.dispatch(restructTx!);
+      expect(store.reader.childCount(matrixRows[0]!)).toBe(2);
+      expect(store.history.undo()).toBe(true);
+      expect(store.reader.childCount(matrixRows[0]!)).toBe(3);
 
-    // 11. Column rename conflict detection + overwrite + Undo
-    expect(detectColumnRenameConflicts(store.reader, servicesId, 'service', 'tier')).toEqual([
-      row0,
-      row2,
-    ]);
-    const renameTx = buildRenameColumnTransaction(
-      store,
-      servicesId,
-      'service',
-      'tier',
-      'overwrite',
-    );
-    store.dispatch(renameTx!);
-    expect(readJsonString(store.reader, findKey(store, row0, 'tier'))).toBe('gateway');
-    expect(store.history.undo()).toBe(true);
-    expect(readJsonString(store.reader, findKey(store, row0, 'service'))).toBe('gateway');
+      // 9. JS Transform on selected cells + 1-step Undo
+      const row0 = childIdsOf(store.reader, servicesId)[0]!;
+      const row2 = childIdsOf(store.reader, servicesId)[2]!;
+      const row0Lat = findKey(store, row0, 'latencyMs');
+      const row2Lat = findKey(store, row2, 'latencyMs');
+      const jsRes = buildJsTransformTransaction(
+        store,
+        {
+          type: 'nodes',
+          anchorId: row0Lat,
+          focusId: row2Lat,
+          nodeIds: [row0Lat, row2Lat],
+        },
+        'v * 2',
+      );
+      expect(jsRes.error).toBeUndefined();
+      expect(jsRes.transformedCount).toBe(2);
+      store.dispatch(jsRes.tx!);
+      expect(readJsonNumberRaw(store.reader, row0Lat)).toBe('24');
+      expect(readJsonNumberRaw(store.reader, row2Lat)).toBe('62');
+      expect(store.history.undo()).toBe(true);
+      expect(readJsonNumberRaw(store.reader, row0Lat)).toBe('12');
+      expect(readJsonNumberRaw(store.reader, row2Lat)).toBe('31');
 
-    // 12. Codec plugin detect & format
-    expect(jsonCodecPlugin.detect?.(encoder.encode(SAMPLE_JSONC), 'config.jsonc')).toBeGreaterThan(
-      0.5,
-    );
-    expect(store.reader.rootId).not.toBe(NONE_ID);
+      // 10. Sorted discrete row delete + 1-step Undo exact positions
+      const delTx = buildDiscreteRowDeleteTransaction(store, servicesId, [row2, row0]);
+      store.dispatch(delTx!);
+      expect(store.reader.childCount(servicesId)).toBe(1);
+      expect(store.history.undo()).toBe(true);
+      expect(childIdsOf(store.reader, servicesId)).toEqual([row0, row1, row2]);
 
-    mounted.dispose();
+      // 11. Column rename conflict detection + overwrite + Undo
+      expect(detectColumnRenameConflicts(store.reader, servicesId, 'service', 'tier')).toEqual([
+        row0,
+        row2,
+      ]);
+      const renameTx = buildRenameColumnTransaction(
+        store,
+        servicesId,
+        'service',
+        'tier',
+        'overwrite',
+      );
+      store.dispatch(renameTx!);
+      expect(readJsonString(store.reader, findKey(store, row0, 'tier'))).toBe('gateway');
+      expect(store.history.undo()).toBe(true);
+      expect(readJsonString(store.reader, findKey(store, row0, 'service'))).toBe('gateway');
+
+      // 12. Codec plugin detect & format
+      expect(jsonCodecPlugin.detect?.(encoder.encode(SAMPLE_JSONC), 'config.jsonc')).toBeGreaterThan(
+        0.5,
+      );
+      expect(store.reader.rootId).not.toBe(NONE_ID);
+
+      mounted.dispose();
+    } finally {
+      unregister();
+    }
   });
 });

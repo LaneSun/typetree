@@ -80,12 +80,11 @@ export function getDefaultWorkbenchLayout(): PersistedWorkbenchLayout {
     activeActivityId: 'explorer',
     sidebarOpen: true,
     sidebarWidth: 220,
-    inspectorOpen:
-      typeof window !== 'undefined' ? window.innerWidth >= 1120 : true,
+    inspectorOpen: true,
     inspectorWidth: 264,
     bottomPanelOpen: false,
     bottomPanelHeight: 180,
-    activeBottomViewId: 'problems',
+    activeBottomViewId: 'bottom.problems',
     collapsedPanes: {},
   };
 }
@@ -102,12 +101,24 @@ function getStorage(): Storage | null {
 function parseLayout(value: unknown): PersistedWorkbenchLayout {
   const defaults = getDefaultWorkbenchLayout();
   if (!isPlainRecord(value)) return defaults;
+  const rawActivityId = value['activeActivityId'];
+  const activeActivityId =
+    typeof rawActivityId === 'string' && rawActivityId.trim().length > 0
+      ? rawActivityId === 'history'
+        ? 'explorer'
+        : rawActivityId
+      : defaults.activeActivityId;
+  const rawBottomViewId = value['activeBottomViewId'];
+  const activeBottomViewId =
+    typeof rawBottomViewId === 'string' && rawBottomViewId.trim().length > 0
+      ? rawBottomViewId === 'problems'
+        ? 'bottom.problems'
+        : rawBottomViewId === 'output'
+          ? 'bottom.output'
+          : rawBottomViewId
+      : defaults.activeBottomViewId;
   return {
-    activeActivityId:
-      typeof value['activeActivityId'] === 'string' &&
-      value['activeActivityId'].trim().length > 0
-        ? value['activeActivityId']
-        : defaults.activeActivityId,
+    activeActivityId,
     sidebarOpen:
       typeof value['sidebarOpen'] === 'boolean'
         ? value['sidebarOpen']
@@ -138,11 +149,7 @@ function parseLayout(value: unknown): PersistedWorkbenchLayout {
       600,
       defaults.bottomPanelHeight,
     ),
-    activeBottomViewId:
-      typeof value['activeBottomViewId'] === 'string' &&
-      value['activeBottomViewId'].trim().length > 0
-        ? value['activeBottomViewId']
-        : defaults.activeBottomViewId,
+    activeBottomViewId,
     collapsedPanes: parseCollapsedPanes(value['collapsedPanes']),
   };
 }

@@ -64,6 +64,7 @@
     onSelectSchema: (uri: string | null) => void;
     onInsertMissingKey: (key: string) => void;
     onSwitchVariant: (variant: SchemaVariantInfo) => void;
+    onLoadSchema?: () => void;
   }
 
   let {
@@ -81,6 +82,7 @@
     onSelectSchema,
     onInsertMissingKey,
     onSwitchVariant,
+    onLoadSchema,
   }: Props = $props();
 
   const isEn = $derived(
@@ -89,6 +91,7 @@
 
   let schemaPopoverOpen = $state(false);
   let schemaTriggerEl = $state<HTMLButtonElement | null>(null);
+  let techOpen = $state(false);
   let popoverHandle: PortalHandle | null = null;
   let lazyPortal: OverlayPortalManager | null = null;
 
@@ -124,15 +127,38 @@
     return 'neutral';
   });
 
+  function displayKindLabel(current: NodeInspectorSummary): string {
+    switch (current.kindLabel.trim().toLowerCase()) {
+      case 'object':
+        return isEn ? 'Object' : '对象';
+      case 'array':
+        return isEn ? 'Array' : '数组';
+      case 'string':
+        return isEn ? 'String' : '字符串';
+      case 'number':
+        return isEn ? 'Number' : '数字';
+      case 'boolean':
+        return isEn ? 'Boolean' : '布尔';
+      case 'null':
+        return isEn ? 'Null' : '空';
+      case 'key':
+        return isEn ? 'Key' : '键';
+      case 'error':
+        return isEn ? 'Error' : '错误';
+      default:
+        return current.kindLabel;
+    }
+  }
+
   const typeSwitchTargets = $derived.by(
     (): readonly {
       readonly target: NodeSwitchTargetType;
       readonly label: string;
     }[] => [
-      { target: 'string', label: 'Str' },
-      { target: 'number', label: 'Num' },
-      { target: 'boolean', label: 'Bool' },
-      { target: 'null', label: 'Null' },
+      { target: 'string', label: isEn ? 'String' : '字符串' },
+      { target: 'number', label: isEn ? 'Number' : '数字' },
+      { target: 'boolean', label: isEn ? 'Boolean' : '布尔' },
+      { target: 'null', label: isEn ? 'Null' : '空' },
       { target: 'object', label: '{}' },
       { target: 'array', label: '[]' },
     ],
@@ -274,7 +300,14 @@
   <!-- Schema Selector Section -->
   <section class="tt-section">
     <div class="tt-section-head">
-      <span class="tt-section-title">SCHEMA</span>
+      <span class="tt-section-title">{isEn ? 'Schema' : '模式'}</span>
+      {#if onLoadSchema !== undefined}
+        <button
+          type="button"
+          class="tt-load-schema-btn"
+          onclick={onLoadSchema}
+        >{isEn ? 'Load Schema…' : '加载 Schema…'}</button>
+      {/if}
     </div>
     <button
       bind:this={schemaTriggerEl}
@@ -314,19 +347,18 @@
     <section class="tt-section">
       <div class="tt-node-head">
         <span class="tt-kind-badge" data-hue={kindHue}>
-          {node.kindLabel}
+          {displayKindLabel(node)}
         </span>
-        {#if node.scalarSubKind !== undefined && node.scalarSubKind.length > 0}
+        {#if node.scalarSubKind !== undefined && node.scalarSubKind.length > 0 && node.scalarSubKind.toLowerCase() !== node.kindLabel.toLowerCase()}
           <span class="tt-subkind-badge">{node.scalarSubKind}</span>
         {/if}
         {#if node.isKey}
-          <span class="tt-key-badge">KEY</span>
+          <span class="tt-key-badge">{isEn ? 'KEY' : '键'}</span>
         {/if}
-        <span class="tt-node-id">#{node.nodeId}</span>
       </div>
 
       <div class="tt-address-row">
-        <span class="tt-address-label">Path</span>
+        <span class="tt-address-label">{isEn ? 'Path' : '路径'}</span>
         <span class="tt-address-value" title={node.path}>{node.path}</span>
         <button
           type="button"
@@ -346,7 +378,7 @@
       </div>
 
       <div class="tt-address-row">
-        <span class="tt-address-label">Pointer</span>
+        <span class="tt-address-label">{isEn ? 'Pointer' : '指针'}</span>
         <span class="tt-address-value" title={node.pointer || '/'}>
           {node.pointer || '/'}
         </span>
@@ -367,26 +399,17 @@
         </button>
       </div>
 
-      {#if node.byteSpan !== undefined || node.childCount !== undefined || node.subtreeNodes !== undefined}
+      {#if node.childCount !== undefined || node.subtreeNodes !== undefined}
         <div class="tt-stats-row">
-          {#if node.byteSpan !== undefined}
-            <span class="tt-stat-chip">
-              <span class="tt-stat-key">Span</span>
-              <span class="tt-stat-value">
-                {node.byteSpan.start}..{node.byteSpan.end}
-                ({node.byteSpan.end - node.byteSpan.start}B)
-              </span>
-            </span>
-          {/if}
           {#if node.childCount !== undefined}
             <span class="tt-stat-chip">
-              <span class="tt-stat-key">Children</span>
+              <span class="tt-stat-key">{isEn ? 'Children' : '子项'}</span>
               <span class="tt-stat-value">{node.childCount}</span>
             </span>
           {/if}
           {#if node.subtreeNodes !== undefined}
             <span class="tt-stat-chip">
-              <span class="tt-stat-key">Subtree</span>
+              <span class="tt-stat-key">{isEn ? 'Subtree' : '子树节点'}</span>
               <span class="tt-stat-value">{node.subtreeNodes}</span>
             </span>
           {/if}
@@ -396,13 +419,45 @@
       {#if node.rawPreview !== undefined && node.rawPreview.length > 0}
         <pre class="tt-raw-preview tt-scrollbar">{node.rawPreview}</pre>
       {/if}
+
+      <div class="tt-tech">
+        <button
+          type="button"
+          class="tt-tech-toggle"
+          aria-expanded={techOpen}
+          aria-controls="tt-technical-details"
+          onclick={() => (techOpen = !techOpen)}
+        >
+          <span class="tt-tech-chevron" aria-hidden="true">
+            {@html renderIconSvg(techOpen ? 'chevron-down' : 'chevron-right', 10)}
+          </span>
+          <span>{isEn ? 'Technical Details' : '技术详情'}</span>
+        </button>
+        {#if techOpen}
+          <div id="tt-technical-details" class="tt-tech-panel">
+            <div class="tt-tech-row">
+              <span class="tt-tech-key">{isEn ? 'Node ID' : '节点 ID'}</span>
+              <span class="tt-tech-val">#{node.nodeId}</span>
+            </div>
+            {#if node.byteSpan !== undefined}
+              <div class="tt-tech-row">
+                <span class="tt-tech-key">{isEn ? 'Byte Span' : '字节范围'}</span>
+                <span class="tt-tech-val">
+                  {node.byteSpan.start}..{node.byteSpan.end}
+                  ({node.byteSpan.end - node.byteSpan.start}B)
+                </span>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
     </section>
 
     {#if node.canSwitchType}
       <!-- Quick Type Switcher Section -->
       <section class="tt-section">
         <div class="tt-section-head">
-          <span class="tt-section-title">{isEn ? 'TYPE' : '类型转换'}</span>
+          <span class="tt-section-title">{isEn ? 'Convert Type' : '类型转换'}</span>
         </div>
         <div class="tt-type-bar" role="group" aria-label={isEn ? 'Switch node type' : '转换节点类型'}>
           {#each typeSwitchTargets as entry (entry.target)}
@@ -424,26 +479,26 @@
       <section class="tt-section">
         <div class="tt-section-head">
           <span class="tt-section-title">
-            {isEn ? 'SCHEMA INFO' : 'Schema 约束'}
+            {isEn ? 'Schema Info' : '模式约束'}
           </span>
         </div>
 
         {#if evaluatedSchema !== null}
           {#if evaluatedSchema.title !== undefined && evaluatedSchema.title.length > 0}
             <div class="tt-info-row">
-              <span class="tt-info-key">Title</span>
+              <span class="tt-info-key">{isEn ? 'Title' : '标题'}</span>
               <span class="tt-info-val tt-info-title">{evaluatedSchema.title}</span>
             </div>
           {/if}
           {#if evaluatedSchema.description !== undefined && evaluatedSchema.description.length > 0}
             <div class="tt-info-row">
-              <span class="tt-info-key">Desc</span>
+              <span class="tt-info-key">{isEn ? 'Description' : '说明'}</span>
               <span class="tt-info-val tt-info-desc">{evaluatedSchema.description}</span>
             </div>
           {/if}
           {#if evaluatedSchema.types.length > 0}
             <div class="tt-info-row">
-              <span class="tt-info-key">Types</span>
+              <span class="tt-info-key">{isEn ? 'Types' : '类型'}</span>
               <span class="tt-info-val tt-chip-wrap">
                 {#each evaluatedSchema.types as typeName, index (`${typeName}:${index}`)}
                   <span class="tt-pill">{typeName}</span>
@@ -453,7 +508,7 @@
           {/if}
           {#if evaluatedSchema.format !== undefined && evaluatedSchema.format.length > 0}
             <div class="tt-info-row">
-              <span class="tt-info-key">Format</span>
+              <span class="tt-info-key">{isEn ? 'Format' : '格式'}</span>
               <span class="tt-info-val">
                 <span class="tt-cyan-badge">{evaluatedSchema.format}</span>
               </span>
@@ -461,7 +516,7 @@
           {/if}
           {#if evaluatedSchema.pattern !== undefined && evaluatedSchema.pattern.length > 0}
             <div class="tt-info-row">
-              <span class="tt-info-key">Pattern</span>
+              <span class="tt-info-key">{isEn ? 'Pattern' : '正则'}</span>
               <span class="tt-info-val">
                 <code class="tt-code-chip">{evaluatedSchema.pattern}</code>
               </span>
@@ -469,16 +524,16 @@
           {/if}
           {#if evaluatedSchema.minimum !== undefined || evaluatedSchema.maximum !== undefined}
             <div class="tt-info-row">
-              <span class="tt-info-key">Range</span>
+              <span class="tt-info-key">{isEn ? 'Range' : '范围'}</span>
               <span class="tt-info-val tt-chip-wrap">
                 {#if evaluatedSchema.minimum !== undefined}
                   <span class="tt-pill">
-                    min {formatNumber(evaluatedSchema.minimum)}
+                    {isEn ? 'min' : '最小'} {formatNumber(evaluatedSchema.minimum)}
                   </span>
                 {/if}
                 {#if evaluatedSchema.maximum !== undefined}
                   <span class="tt-pill">
-                    max {formatNumber(evaluatedSchema.maximum)}
+                    {isEn ? 'max' : '最大'} {formatNumber(evaluatedSchema.maximum)}
                   </span>
                 {/if}
               </span>
@@ -486,7 +541,7 @@
           {/if}
           {#if evaluatedSchema.constValue !== undefined}
             <div class="tt-info-row">
-              <span class="tt-info-key">Const</span>
+              <span class="tt-info-key">{isEn ? 'Const' : '常量'}</span>
               <span class="tt-info-val">
                 <code class="tt-code-chip">{formatValue(evaluatedSchema.constValue)}</code>
               </span>
@@ -494,7 +549,7 @@
           {/if}
           {#if evaluatedSchema.enumValues !== undefined && evaluatedSchema.enumValues.length > 0}
             <div class="tt-info-row">
-              <span class="tt-info-key">Enum</span>
+              <span class="tt-info-key">{isEn ? 'Enum' : '枚举'}</span>
               <span class="tt-info-val tt-chip-wrap">
                 {#each evaluatedSchema.enumValues.slice(0, 8) as value, index (`enum:${index}`)}
                   <span class="tt-pill">{formatValue(value)}</span>
@@ -509,7 +564,7 @@
           {/if}
           {#if evaluatedSchema.defaultValue !== undefined}
             <div class="tt-info-row">
-              <span class="tt-info-key">Default</span>
+              <span class="tt-info-key">{isEn ? 'Default' : '默认值'}</span>
               <span class="tt-info-val">
                 <code class="tt-code-chip">{formatValue(evaluatedSchema.defaultValue)}</code>
               </span>
@@ -517,7 +572,7 @@
           {/if}
           {#if evaluatedSchema.uiHint?.widget !== undefined || evaluatedSchema.uiHint?.view !== undefined}
             <div class="tt-info-row">
-              <span class="tt-info-key">UI</span>
+              <span class="tt-info-key">{isEn ? 'UI' : '界面'}</span>
               <span class="tt-info-val tt-chip-wrap">
                 {#if evaluatedSchema.uiHint?.widget !== undefined}
                   <span class="tt-pill">widget: {evaluatedSchema.uiHint.widget}</span>
@@ -556,7 +611,7 @@
       <section class="tt-section">
         <div class="tt-section-head">
           <span class="tt-section-title">
-            {isEn ? 'VARIANTS' : 'Schema 变体'}
+            {isEn ? 'Variants' : '模式变体'}
           </span>
           {#if variants[0] !== undefined}
             <span class="tt-variant-kind-badge">{variants[0].kind}</span>
@@ -621,6 +676,10 @@
     box-sizing: border-box;
   }
 
+  .tt-section:last-child {
+    border-bottom: 0;
+  }
+
   .tt-section-head {
     display: flex;
     align-items: center;
@@ -649,10 +708,10 @@
     margin: 0;
     padding: 0 4px 0 5px;
     box-sizing: border-box;
-    border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
-    background: var(--tt-bg-elevated);
-    color: var(--tt-fg);
+    border: 1px solid var(--tt-border-strong);
+    border-radius: 0px;
+    background: var(--tt-bg);
+    color: var(--tt-fg-bright);
     font-family: inherit;
     font-size: 11px;
     line-height: 18px;
@@ -662,7 +721,8 @@
   }
 
   .tt-schema-trigger:hover {
-    border-color: var(--tt-border-strong);
+    border-color: var(--tt-selection);
+    background: var(--tt-bg-hover);
     color: var(--tt-fg-bright);
   }
 
@@ -695,6 +755,39 @@
   .tt-schema-chevron {
     width: 10px;
     height: 10px;
+    color: var(--tt-fg);
+  }
+
+  .tt-load-schema-btn {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 16px;
+    margin: 0;
+    padding: 0 5px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: 0px;
+    background: var(--tt-bg);
+    color: var(--tt-fg);
+    font-family: inherit;
+    font-size: 10px;
+    line-height: 14px;
+    white-space: nowrap;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .tt-load-schema-btn:hover {
+    border-color: var(--tt-selection);
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-load-schema-btn:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
   }
 
   .tt-schema-icon :global(svg),
@@ -755,7 +848,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-size: 10px;
@@ -812,13 +905,96 @@
     letter-spacing: 0.04em;
   }
 
-  .tt-node-id {
-    margin-left: auto;
-    flex: 0 0 auto;
+  /* Technical details disclosure */
+  .tt-tech {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-top: 1px;
+  }
+
+  .tt-tech-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    align-self: flex-start;
+    height: 16px;
+    margin: 0;
+    padding: 0 3px;
+    box-sizing: border-box;
+    border: 1px solid transparent;
+    border-radius: 0px;
+    background: transparent;
     color: var(--tt-fg-muted);
-    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-family: inherit;
     font-size: 10px;
     line-height: 14px;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .tt-tech-toggle:hover {
+    border-color: var(--tt-border);
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-tech-toggle:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
+  }
+
+  .tt-tech-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 10px;
+    width: 10px;
+    height: 10px;
+  }
+
+  .tt-tech-chevron :global(svg) {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+
+  .tt-tech-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 3px 5px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: 0px;
+    background: var(--tt-bg-sunken);
+  }
+
+  .tt-tech-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .tt-tech-key {
+    flex: 0 0 52px;
+    color: var(--tt-fg-muted);
+    font-size: 10px;
+    line-height: 16px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+
+  .tt-tech-val {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--tt-fg-bright);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    line-height: 16px;
+    overflow-wrap: break-word;
+    word-break: normal;
   }
 
   /* Addressing rows */
@@ -862,7 +1038,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 1px solid transparent;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;
@@ -896,7 +1072,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     font-size: 10px;
     line-height: 14px;
@@ -921,7 +1097,7 @@
     max-height: 54px;
     overflow: auto;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -935,7 +1111,7 @@
   /* Type switcher */
   .tt-type-bar {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 2px;
     width: 100%;
   }
@@ -950,7 +1126,7 @@
     padding: 0 2px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -1043,7 +1219,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -1081,7 +1257,7 @@
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-amber-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-amber-bg);
     color: var(--tt-hue-amber-fg);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -1125,7 +1301,7 @@
     padding: 4px 5px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg);
     font-family: inherit;
@@ -1196,7 +1372,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);

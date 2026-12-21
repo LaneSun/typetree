@@ -18,7 +18,10 @@ import {
   parseCssColor,
   parseIsoDateTime,
   renderIconSvg,
+  type ColorPickerPopoverOptions,
   type ComboboxOption,
+  type ComboboxPopoverOptions,
+  type DateTimePickerPopoverOptions,
   type NumberScrubberHandle,
   type OverlayPortalManager,
   type PortalHandle,
@@ -44,7 +47,6 @@ export const JSON_WIDGET_MULTILINE = 'json.widget.multiline' as const;
 
 export const JSON_WIDGET_STYLE_CSS: string = `
 .tt-json-widget {
-  --tt-radius: 2px;
   box-sizing: border-box;
   display: flex;
   align-items: center;
@@ -54,7 +56,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   margin: 0;
   padding: 0 4px;
   border: 1px solid var(--tt-border, oklch(0.30 0 0));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background-color: var(--tt-bg-elevated, oklch(0.25 0 0));
   color: var(--tt-fg-bright, oklch(0.92 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
@@ -68,7 +70,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   -webkit-appearance: none;
 }
 .tt-json-widget[aria-expanded="true"] {
-  border-color: var(--tt-focus-ring, oklch(0.66 0.12 148));
+  border-color: var(--tt-focus-ring, var(--tt-selection));
 }
 .tt-json-widget [data-icon] {
   display: inline-flex;
@@ -81,6 +83,8 @@ export const JSON_WIDGET_STYLE_CSS: string = `
 .tt-json-widget svg {
   display: block;
   flex: none;
+  stroke-linecap: square;
+  stroke-linejoin: miter;
   box-shadow: none;
 }
 .tt-json-widget-enum {
@@ -89,9 +93,9 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   width: 100%;
   height: 100%;
   margin: 0;
-  padding: 0 2px;
+  padding: 0 2px 0 4px;
   border: 1px solid var(--tt-border, oklch(0.30 0 0));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background-color: var(--tt-bg-sunken, oklch(0.19 0 0));
   color: var(--tt-fg-bright, oklch(0.92 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
@@ -140,7 +144,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background-color: transparent;
   color: inherit;
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
@@ -158,7 +162,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   flex: 0 0 12px;
   box-sizing: border-box;
   border: 1px solid var(--tt-border-strong, oklch(0.38 0 0));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: repeating-conic-gradient(var(--tt-bg-sunken, oklch(0.19 0 0)) 0% 25%, var(--tt-border, oklch(0.30 0 0)) 0% 50%) 50% / 6px 6px;
   overflow: hidden;
   box-shadow: none;
@@ -167,7 +171,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   position: absolute;
   inset: 0;
   display: block;
-  border-radius: calc(var(--tt-radius, 2px) - 1px);
+  border-radius: 0px;
   box-shadow: none;
 }
 .tt-json-color-label {
@@ -188,7 +192,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   margin: 0;
   padding: 0 4px;
   border: 1px solid var(--tt-border, oklch(0.30 0 0));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background-color: var(--tt-bg-elevated, oklch(0.25 0 0));
   color: var(--tt-fg-bright, oklch(0.92 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
@@ -220,7 +224,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   gap: 0;
   padding: 0;
   border: 0;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: transparent;
   overflow: hidden;
   box-shadow: none;
@@ -228,8 +232,12 @@ export const JSON_WIDGET_STYLE_CSS: string = `
 .tt-json-widget-slider .tt-num {
   width: 100%;
   height: 100%;
+  border-radius: var(--tt-radius, 0px);
   font-size: inherit;
   line-height: 1;
+}
+.tt-json-widget-slider .tt-num-readout {
+  padding: 0 4px;
 }
 .tt-json-widget-slider .tt-num-edit {
   height: 100%;
@@ -279,7 +287,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   height: 14px;
   padding: 0 3px;
   border: 1px solid var(--tt-border, oklch(0.30 0 0));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background-color: var(--tt-bg-sunken, oklch(0.19 0 0));
   color: var(--tt-fg-muted, oklch(0.56 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
@@ -304,7 +312,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   margin: 0;
   padding: 0;
   border: 0;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background-color: transparent;
   color: var(--tt-fg-muted, oklch(0.56 0 0));
   font-family: var(--tt-font-mono, 'JetBrains Mono', ui-monospace, monospace);
@@ -321,7 +329,7 @@ export const JSON_WIDGET_STYLE_CSS: string = `
   color: var(--tt-fg-bright, oklch(0.92 0 0));
 }
 .tt-json-widget :focus-visible {
-  outline: 1px solid var(--tt-fg-muted, oklch(0.56 0 0));
+  outline: 1px solid var(--tt-focus-ring, var(--tt-selection));
   outline-offset: -1px;
 }
 `;
@@ -344,8 +352,11 @@ export function createSharedWidgetStyleSheet(): CSSStyleSheet | undefined {
 export interface JsonWidgetCallbacks {
   readonly onCommitScalar: (nodeId: NodeId, nextValue: unknown) => void;
   readonly onSelectNode?: (nodeId: NodeId) => void;
+  readonly onEditNode?: (nodeId: NodeId) => void;
   readonly onOpenMultiline?: (nodeId: NodeId) => void;
   readonly onOpenUrl?: (url: string, nodeId: NodeId) => void;
+  readonly isNodeArmed?: (nodeId: NodeId) => boolean;
+  readonly restoreFocusEl?: () => HTMLElement | null;
   readonly getEvaluatedType?: (
     reader: DocReader,
     nodeId: NodeId,
@@ -353,6 +364,13 @@ export interface JsonWidgetCallbacks {
   readonly portal?: OverlayPortalManager;
   readonly getDocumentColors?: () => readonly string[];
   readonly subscribeCamera?: (cb: () => void) => () => void;
+}
+
+export type JsonAtomicWidgetSlotsOptions = JsonWidgetCallbacks;
+
+export interface JsonAtomicWidgetSlotMap
+  extends ReadonlyMap<string, DomSlotDescriptor> {
+  activateWidget(nodeId: NodeId): boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -452,7 +470,7 @@ function getPortal(
   return portal;
 }
 
-const RADIUS_TOKEN = 'var(--tt-radius, 2px)';
+const RADIUS_TOKEN = 'var(--tt-radius, 0px)';
 const BORDER_TOKEN = '1px solid var(--tt-border, oklch(0.30 0 0))';
 const BORDER_STRONG_TOKEN = '1px solid var(--tt-border-strong, oklch(0.38 0 0))';
 const MONO_TOKEN =
@@ -460,12 +478,163 @@ const MONO_TOKEN =
 const CHECKERBOARD_BACKDROP =
   'repeating-conic-gradient(var(--tt-bg-sunken, oklch(0.19 0 0)) 0% 25%, var(--tt-border, oklch(0.30 0 0)) 0% 50%) 50% / 6px 6px';
 
+type WithOutsideClick<T> = T & {
+  readonly outsideClick?: 'swallow' | 'passthrough' | 'none';
+};
+
+interface SelectionModifierEvent extends Event {
+  readonly shiftKey?: boolean;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+}
+
+interface KeyedEvent extends Event {
+  readonly key?: string;
+}
+
+function hasSelectionModifier(event: Event): boolean {
+  const modified: SelectionModifierEvent = event;
+  return Boolean(modified.shiftKey || modified.ctrlKey || modified.metaKey);
+}
+
+function readEventKey(event: Event): string | undefined {
+  const keyed: KeyedEvent = event;
+  return keyed.key;
+}
+
+function isNodeArmed(
+  callbacks: JsonWidgetCallbacks,
+  nodeId: NodeId,
+): boolean {
+  return callbacks.isNodeArmed === undefined
+    ? true
+    : Boolean(callbacks.isNodeArmed(nodeId));
+}
+
+function resolveRestoreFocusEl(
+  callbacks: JsonWidgetCallbacks,
+  fallbackEl: HTMLElement | null,
+): HTMLElement | null {
+  return callbacks.restoreFocusEl !== undefined
+    ? callbacks.restoreFocusEl()
+    : fallbackEl;
+}
+
+function targetElement(event: Event): Element | null {
+  const target = event.target;
+  if (target === null || target === undefined) return null;
+  if (typeof Element !== 'undefined' && target instanceof Element) {
+    return target;
+  }
+  return null;
+}
+
+function eventTargetMatches(event: Event, selector: string): boolean {
+  const el = targetElement(event);
+  return (
+    el !== null &&
+    typeof el.matches === 'function' &&
+    el.matches(selector)
+  );
+}
+
+function eventTargetClosest(event: Event, selector: string): Element | null {
+  const el = targetElement(event);
+  if (el === null || typeof el.closest !== 'function') return null;
+  return el.closest(selector);
+}
+
+function elementHasClass(el: HTMLElement, className: string): boolean {
+  const withList = el as unknown as {
+    classList?: { contains?: (token: string) => boolean };
+    className?: unknown;
+  };
+  if (typeof withList.classList?.contains === 'function') {
+    return withList.classList.contains(className);
+  }
+  if (typeof withList.className === 'string') {
+    return withList.className.split(/\s+/).includes(className);
+  }
+  return false;
+}
+
+function findDescendantByClass(
+  root: HTMLElement,
+  className: string,
+): HTMLElement | null {
+  if (typeof root.querySelector === 'function') {
+    return root.querySelector<HTMLElement>(`.${className}`);
+  }
+  const stack: HTMLElement[] = [];
+  const pushChildren = (parent: HTMLElement): void => {
+    const children = (parent as unknown as { children?: ArrayLike<HTMLElement> })
+      .children;
+    if (children === undefined) return;
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      const child = children[i];
+      if (child !== undefined) stack.push(child);
+    }
+  };
+  pushChildren(root);
+  while (stack.length > 0) {
+    const next = stack.pop();
+    if (next === undefined) continue;
+    if (elementHasClass(next, className)) return next;
+    pushChildren(next);
+  }
+  return null;
+}
+
+function createSyntheticEnterKeyEvent(target: HTMLElement): Event {
+  const isDomElement =
+    typeof Element !== 'undefined' && target instanceof Element;
+  if (isDomElement && typeof KeyboardEvent === 'function') {
+    try {
+      return new KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: false,
+        cancelable: true,
+      });
+    } catch {
+      // Fall through to generic Event construction.
+    }
+  }
+  if (isDomElement && typeof Event === 'function') {
+    const event = new Event('keydown', {
+      bubbles: false,
+      cancelable: true,
+    });
+    Object.defineProperty(event, 'key', {
+      value: 'Enter',
+      enumerable: true,
+      configurable: true,
+    });
+    return event;
+  }
+  const fallback = {
+    type: 'keydown',
+    key: 'Enter',
+    bubbles: false,
+    cancelable: true,
+    defaultPrevented: false,
+    target: null as EventTarget | null,
+    currentTarget: null as EventTarget | null,
+    preventDefault() {
+      fallback.defaultPrevented = true;
+    },
+    stopPropagation() {},
+  };
+  return fallback as unknown as Event;
+}
+
 interface BaseWidgetState {
   readonly kind: string;
   nodeId: NodeId;
   lastRev: number;
   readonly doc: Document;
   readonly cleanups: Array<() => void>;
+  readonly callbacks: JsonWidgetCallbacks;
+  readonly registry: WidgetRegistry;
   activePortal: PortalHandle | null;
 }
 
@@ -478,6 +647,7 @@ interface EnumWidgetState extends BaseWidgetState {
   currentValue: unknown;
   lastOptionSignature: string | null;
   lastEncodedValue: string | null;
+  armedAtDown: boolean | null;
 }
 
 interface ColorWidgetState extends BaseWidgetState {
@@ -490,6 +660,7 @@ interface ColorWidgetState extends BaseWidgetState {
   readonly copyIcon: HTMLSpanElement;
   raw: string;
   lastRaw: string | null;
+  armedAtDown: boolean | null;
 }
 
 interface DateTimeWidgetState extends BaseWidgetState {
@@ -501,6 +672,7 @@ interface DateTimeWidgetState extends BaseWidgetState {
   lastMode: 'date' | 'datetime' | null;
   raw: string;
   lastRaw: string | null;
+  armedAtDown: boolean | null;
 }
 
 interface SliderWidgetState extends BaseWidgetState {
@@ -513,6 +685,9 @@ interface SliderWidgetState extends BaseWidgetState {
   max: number | undefined;
   step: number;
   integer: boolean;
+  armedAtDown: boolean | null;
+  selectedInDown: boolean;
+  modifierBypass: boolean;
 }
 
 interface UrlWidgetState extends BaseWidgetState {
@@ -544,7 +719,89 @@ type JsonWidgetState =
   | UrlWidgetState
   | MultilineWidgetState;
 
+interface WidgetRegistry {
+  readonly liveByNode: Map<NodeId, JsonWidgetState[]>;
+}
+
 const mountedWidgetStates = new WeakMap<HTMLElement, JsonWidgetState>();
+const globalWidgetRegistry: WidgetRegistry = { liveByNode: new Map() };
+
+function createWidgetRegistry(): WidgetRegistry {
+  return { liveByNode: new Map() };
+}
+
+function primaryElementOfState(state: JsonWidgetState): HTMLElement {
+  switch (state.kind) {
+    case 'enum':
+    case 'color':
+    case 'datetime':
+      return state.trigger;
+    case 'slider':
+    case 'url':
+    case 'multiline':
+      return state.root;
+  }
+}
+
+function addStateToRegistry(
+  registry: WidgetRegistry,
+  state: JsonWidgetState,
+): void {
+  let list = registry.liveByNode.get(state.nodeId);
+  if (list === undefined) {
+    list = [];
+    registry.liveByNode.set(state.nodeId, list);
+  }
+  const existingIndex = list.indexOf(state);
+  if (existingIndex >= 0) list.splice(existingIndex, 1);
+  list.push(state);
+}
+
+function removeStateFromRegistry(
+  registry: WidgetRegistry,
+  state: JsonWidgetState,
+): void {
+  const list = registry.liveByNode.get(state.nodeId);
+  if (list === undefined) return;
+  const index = list.indexOf(state);
+  if (index >= 0) list.splice(index, 1);
+  if (list.length === 0) registry.liveByNode.delete(state.nodeId);
+}
+
+function registerMountedState(state: JsonWidgetState): void {
+  addStateToRegistry(globalWidgetRegistry, state);
+  addStateToRegistry(state.registry, state);
+}
+
+function unregisterMountedState(state: JsonWidgetState): void {
+  removeStateFromRegistry(globalWidgetRegistry, state);
+  removeStateFromRegistry(state.registry, state);
+}
+
+function reindexMountedState(state: JsonWidgetState, nextNodeId: NodeId): void {
+  if (state.nodeId === nextNodeId) return;
+  unregisterMountedState(state);
+  state.nodeId = nextNodeId;
+  registerMountedState(state);
+}
+
+function findLiveState(
+  registry: WidgetRegistry,
+  nodeId: NodeId,
+): JsonWidgetState | undefined {
+  const list = registry.liveByNode.get(nodeId);
+  if (list === undefined || list.length === 0) return undefined;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const candidate = list[i];
+    if (
+      candidate !== undefined &&
+      primaryElementOfState(candidate).isConnected !== false
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
 
 function stopEvent(event: Event): void {
   if (typeof event.stopPropagation === 'function') {
@@ -557,27 +814,99 @@ function addListener(
   type: string,
   listener: (event: Event) => void,
   cleanups: Array<() => void>,
+  capture = false,
 ): void {
-  target.addEventListener(type, listener);
+  target.addEventListener(type, listener, capture);
   cleanups.push(() => {
-    target.removeEventListener(type, listener);
+    target.removeEventListener(type, listener, capture);
   });
 }
 
-function addPropagationStops(
+interface ControlPropagationOptions {
+  readonly includeClick?: boolean;
+  readonly preventMouseDownDefault?: boolean;
+}
+
+function addControlPropagationStops(
   target: EventTarget,
   cleanups: Array<() => void>,
-  includeClick = true,
+  options: ControlPropagationOptions = {},
 ): void {
-  const stop = (event: Event): void => {
-    stopEvent(event);
-  };
-  addListener(target, 'pointerdown', stop, cleanups);
-  addListener(target, 'mousedown', stop, cleanups);
-  if (includeClick) {
-    addListener(target, 'click', stop, cleanups);
+  addListener(
+    target,
+    'pointerdown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+    },
+    cleanups,
+  );
+  addListener(
+    target,
+    'mousedown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      if (options.preventMouseDownDefault === true) event.preventDefault();
+      stopEvent(event);
+    },
+    cleanups,
+  );
+  if (options.includeClick === true) {
+    addListener(
+      target,
+      'click',
+      (event: Event): void => {
+        if (hasSelectionModifier(event)) return;
+        stopEvent(event);
+      },
+      cleanups,
+    );
   }
-  addListener(target, 'dblclick', stop, cleanups);
+  addListener(
+    target,
+    'dblclick',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+    },
+    cleanups,
+  );
+}
+
+function activateJsonWidgetState(state: JsonWidgetState): boolean {
+  const callbacks = state.callbacks;
+  switch (state.kind) {
+    case 'enum':
+      if (state.activePortal === null || !state.activePortal.isOpen) {
+        openEnumPopover(state, callbacks);
+      }
+      return true;
+    case 'color':
+      if (state.activePortal === null || !state.activePortal.isOpen) {
+        openColorPopover(state, callbacks);
+      }
+      return true;
+    case 'datetime':
+      if (state.activePortal === null || !state.activePortal.isOpen) {
+        openDatetimePopover(state, callbacks);
+      }
+      return true;
+    case 'slider':
+      return enterSliderEdit(state);
+    case 'url':
+      if (callbacks.onEditNode !== undefined) {
+        callbacks.onEditNode(state.nodeId);
+        return true;
+      }
+      return false;
+    case 'multiline':
+      callbacks.onSelectNode?.(state.nodeId);
+      if (callbacks.onOpenMultiline !== undefined) {
+        callbacks.onOpenMultiline(state.nodeId);
+        return true;
+      }
+      return false;
+  }
 }
 
 function clearElement(el: HTMLElement): void {
@@ -648,6 +977,7 @@ function unmountWidget(el: HTMLElement): void {
       }
     }
     state.cleanups.length = 0;
+    unregisterMountedState(state);
     mountedWidgetStates.delete(el);
   }
   clearElement(el);
@@ -655,6 +985,16 @@ function unmountWidget(el: HTMLElement): void {
 
 const WIDGET_ICON_SIZE = 12;
 const WIDGET_FONT_SIZE_TOKEN = 'var(--tt-slot-font, 11px)';
+
+function renderCrispWidgetIconSvg(
+  iconName: string,
+  size = WIDGET_ICON_SIZE,
+): string {
+  const strokeWidth = Math.round((24 / size) * 100) / 100;
+  return renderIconSvg(iconName, size, strokeWidth)
+    .replace(/stroke-linecap="[^"]*"/g, 'stroke-linecap="square"')
+    .replace(/stroke-linejoin="[^"]*"/g, 'stroke-linejoin="miter"');
+}
 
 function applyWidgetRootStyle(
   el: HTMLElement,
@@ -738,7 +1078,7 @@ function createIconSpan(
   span.className = className;
   span.setAttribute('aria-hidden', 'true');
   span.setAttribute('data-icon', iconName);
-  span.innerHTML = renderIconSvg(iconName, size);
+  span.innerHTML = renderCrispWidgetIconSvg(iconName, size);
   applyIconSpanStyle(span);
   return span;
 }
@@ -748,6 +1088,7 @@ function attachCopyButtonBehavior(
   icon: HTMLSpanElement,
   getText: () => string,
   cleanups: Array<() => void>,
+  onActivated?: () => void,
 ): void {
   let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
   const clearFeedbackTimer = (): void => {
@@ -761,6 +1102,7 @@ function attachCopyButtonBehavior(
     button,
     'click',
     (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
       stopEvent(event);
       const text = getText();
       try {
@@ -783,12 +1125,13 @@ function attachCopyButtonBehavior(
       }
       clearFeedbackTimer();
       icon.setAttribute('data-icon', 'check');
-      icon.innerHTML = renderIconSvg('check', WIDGET_ICON_SIZE);
+      icon.innerHTML = renderCrispWidgetIconSvg('check', WIDGET_ICON_SIZE);
       feedbackTimer = setTimeout(() => {
         feedbackTimer = null;
         icon.setAttribute('data-icon', 'copy');
-        icon.innerHTML = renderIconSvg('copy', WIDGET_ICON_SIZE);
+        icon.innerHTML = renderCrispWidgetIconSvg('copy', WIDGET_ICON_SIZE);
       }, 1000);
+      onActivated?.();
     },
     cleanups,
   );
@@ -1007,7 +1350,7 @@ function openEnumPopover(
   }
   const trigger = state.trigger;
   const portal = getPortal(callbacks, state.doc);
-  const handle = openComboboxPopover<unknown>(portal, {
+  const options: WithOutsideClick<ComboboxPopoverOptions<unknown>> = {
     anchor: { kind: 'dom', el: trigger },
     options: state.options,
     value: state.currentValue,
@@ -1016,7 +1359,7 @@ function openEnumPopover(
     searchable: state.options.length > 6,
     scrollBehavior: 'dismiss',
     outsideClick: 'swallow',
-    restoreFocusEl: trigger,
+    restoreFocusEl: resolveRestoreFocusEl(callbacks, trigger),
     subscribeCamera: callbacks.subscribeCamera,
     onSelect(opt) {
       state.activePortal = null;
@@ -1027,7 +1370,8 @@ function openEnumPopover(
       state.activePortal = null;
       trigger.setAttribute('aria-expanded', 'false');
     },
-  });
+  };
+  const handle = openComboboxPopover<unknown>(portal, options);
   if (handle.isOpen) {
     state.activePortal = handle;
     trigger.setAttribute('aria-expanded', 'true');
@@ -1077,6 +1421,7 @@ function mountEnumWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const doc = el.ownerDocument ?? globalThis.document;
   if (mountedWidgetStates.has(el)) unmountWidget(el);
@@ -1088,10 +1433,11 @@ function mountEnumWidget(
   trigger.setAttribute('role', 'combobox');
   trigger.setAttribute('aria-haspopup', 'listbox');
   trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('data-tt-widget-control', 'true');
   applyWidgetRootStyle(trigger, 'var(--tt-bg-sunken, oklch(0.19 0 0))');
   trigger.style.justifyContent = 'space-between';
   trigger.style.gap = '2px';
-  trigger.style.padding = '0 2px';
+  trigger.style.padding = '0 2px 0 4px';
   trigger.style.cursor = 'pointer';
   trigger.style.textAlign = 'left';
 
@@ -1116,6 +1462,8 @@ function mountEnumWidget(
     lastRev: -1,
     doc,
     cleanups,
+    callbacks,
+    registry,
     activePortal: null,
     trigger,
     label,
@@ -1124,16 +1472,50 @@ function mountEnumWidget(
     currentValue: undefined,
     lastOptionSignature: null,
     lastEncodedValue: null,
+    armedAtDown: null,
   };
+
+  addListener(
+    trigger,
+    'pointerdown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      state.armedAtDown = isNodeArmed(callbacks, state.nodeId);
+    },
+    cleanups,
+  );
+
+  addListener(
+    trigger,
+    'mousedown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      event.preventDefault();
+      stopEvent(event);
+    },
+    cleanups,
+  );
 
   addListener(
     trigger,
     'click',
     (event: Event): void => {
+      if (hasSelectionModifier(event)) {
+        state.armedAtDown = null;
+        return;
+      }
       stopEvent(event);
+      const wasArmed =
+        state.armedAtDown ?? isNodeArmed(callbacks, state.nodeId);
+      state.armedAtDown = null;
       if (state.activePortal !== null && state.activePortal.isOpen) {
         closePortalForState(state);
         trigger.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      if (!wasArmed) {
+        callbacks.onSelectNode?.(state.nodeId);
         return;
       }
       openEnumPopover(state, callbacks);
@@ -1143,9 +1525,24 @@ function mountEnumWidget(
 
   addListener(
     trigger,
+    'dblclick',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      state.armedAtDown = null;
+      callbacks.onSelectNode?.(state.nodeId);
+      if (state.activePortal === null || !state.activePortal.isOpen) {
+        openEnumPopover(state, callbacks);
+      }
+    },
+    cleanups,
+  );
+
+  addListener(
+    trigger,
     'keydown',
     (event: Event): void => {
-      const key = (event as KeyboardEvent).key;
+      const key = readEventKey(event);
       if (key === 'Escape' || key === 'Esc') {
         if (state.activePortal !== null) {
           event.preventDefault();
@@ -1177,8 +1574,6 @@ function mountEnumWidget(
     cleanups,
   );
 
-  addPropagationStops(trigger, cleanups, false);
-
   cleanups.push(() => {
     state.activePortal?.close('programmatic');
     state.activePortal = null;
@@ -1186,6 +1581,7 @@ function mountEnumWidget(
 
   el.appendChild(trigger);
   mountedWidgetStates.set(el, state);
+  registerMountedState(state);
   syncEnumWidget(state, reader, callbacks);
 }
 
@@ -1194,22 +1590,24 @@ function updateEnumWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const existing = mountedWidgetStates.get(el);
   if (existing === undefined || existing.kind !== 'enum') {
     if (existing !== undefined) unmountWidget(el);
-    mountEnumWidget(el, nodeId, reader, callbacks);
+    mountEnumWidget(el, nodeId, reader, callbacks, registry);
     return;
   }
   if (existing.nodeId !== nodeId) {
     closePortalForState(existing);
     existing.trigger.setAttribute('aria-expanded', 'false');
-    existing.nodeId = nodeId;
+    reindexMountedState(existing, nodeId);
     existing.lastRev = -1;
     existing.lastOptionSignature = null;
     existing.lastEncodedValue = null;
     existing.options = [];
     existing.currentValue = undefined;
+    existing.armedAtDown = null;
   }
   syncEnumWidget(existing, reader, callbacks);
 }
@@ -1259,12 +1657,13 @@ function openColorPopover(
   const trigger = state.trigger;
   const originalRaw = state.raw;
   const portal = getPortal(callbacks, state.doc);
-  const handle = openColorPickerPopover(portal, {
+  const options: WithOutsideClick<ColorPickerPopoverOptions> = {
     anchor: { kind: 'dom', el: trigger },
     value: originalRaw,
     documentColors: callbacks.getDocumentColors?.(),
     showAlpha: true,
-    restoreFocusEl: trigger,
+    outsideClick: 'swallow',
+    restoreFocusEl: resolveRestoreFocusEl(callbacks, trigger),
     subscribeCamera: callbacks.subscribeCamera,
     onPreview(previewVal: string) {
       renderColorVisual(state, previewVal);
@@ -1280,7 +1679,8 @@ function openColorPopover(
       trigger.setAttribute('aria-expanded', 'false');
       renderColorVisual(state, originalRaw);
     },
-  });
+  };
+  const handle = openColorPickerPopover(portal, options);
   if (handle.isOpen) {
     state.activePortal = handle;
     trigger.setAttribute('aria-expanded', 'true');
@@ -1303,6 +1703,7 @@ function mountColorWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const doc = el.ownerDocument ?? globalThis.document;
   if (mountedWidgetStates.has(el)) unmountWidget(el);
@@ -1320,6 +1721,7 @@ function mountColorWidget(
   trigger.setAttribute('type', 'button');
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('data-tt-widget-control', 'true');
   trigger.style.display = 'flex';
   trigger.style.alignItems = 'center';
   trigger.style.gap = '3px';
@@ -1359,7 +1761,7 @@ function mountColorWidget(
   swatch.style.inset = '0';
   swatch.style.display = 'block';
   swatch.style.backgroundColor = 'transparent';
-  swatch.style.borderRadius = RADIUS_TOKEN;
+  swatch.style.borderRadius = '0px';
   swatch.style.boxShadow = 'none';
   frame.appendChild(swatch);
 
@@ -1384,6 +1786,7 @@ function mountColorWidget(
   copyButton.setAttribute('type', 'button');
   copyButton.setAttribute('aria-label', 'Copy color');
   copyButton.setAttribute('title', 'Copy color');
+  copyButton.setAttribute('data-tt-widget-control', 'true');
   applyIconButtonStyle(copyButton);
   const copyIcon = createIconSpan(
     doc,
@@ -1403,6 +1806,8 @@ function mountColorWidget(
     lastRev: -1,
     doc,
     cleanups,
+    callbacks,
+    registry,
     activePortal: null,
     root,
     trigger,
@@ -1412,16 +1817,50 @@ function mountColorWidget(
     copyIcon,
     raw: '',
     lastRaw: null,
+    armedAtDown: null,
   };
+
+  addListener(
+    trigger,
+    'pointerdown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      state.armedAtDown = isNodeArmed(callbacks, state.nodeId);
+    },
+    cleanups,
+  );
+
+  addListener(
+    trigger,
+    'mousedown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      event.preventDefault();
+      stopEvent(event);
+    },
+    cleanups,
+  );
 
   addListener(
     trigger,
     'click',
     (event: Event): void => {
+      if (hasSelectionModifier(event)) {
+        state.armedAtDown = null;
+        return;
+      }
       stopEvent(event);
+      const wasArmed =
+        state.armedAtDown ?? isNodeArmed(callbacks, state.nodeId);
+      state.armedAtDown = null;
       if (state.activePortal !== null && state.activePortal.isOpen) {
         closePortalForState(state);
         trigger.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      if (!wasArmed) {
+        callbacks.onSelectNode?.(state.nodeId);
         return;
       }
       openColorPopover(state, callbacks);
@@ -1431,9 +1870,24 @@ function mountColorWidget(
 
   addListener(
     trigger,
+    'dblclick',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      state.armedAtDown = null;
+      callbacks.onSelectNode?.(state.nodeId);
+      if (state.activePortal === null || !state.activePortal.isOpen) {
+        openColorPopover(state, callbacks);
+      }
+    },
+    cleanups,
+  );
+
+  addListener(
+    trigger,
     'keydown',
     (event: Event): void => {
-      const key = (event as KeyboardEvent).key;
+      const key = readEventKey(event);
       if (key === 'Escape' || key === 'Esc') {
         if (state.activePortal !== null) {
           event.preventDefault();
@@ -1462,16 +1916,61 @@ function mountColorWidget(
     cleanups,
   );
 
-  addPropagationStops(trigger, cleanups, false);
-
   attachCopyButtonBehavior(
     copyButton,
     copyIcon,
     () => state.raw,
     cleanups,
+    () => {
+      callbacks.onSelectNode?.(state.nodeId);
+    },
   );
-  addPropagationStops(copyButton, cleanups, false);
-  addPropagationStops(root, cleanups, true);
+  addControlPropagationStops(copyButton, cleanups, {
+    preventMouseDownDefault: true,
+  });
+
+  addListener(
+    root,
+    'pointerdown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+    },
+    cleanups,
+  );
+  addListener(
+    root,
+    'mousedown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      event.preventDefault();
+      stopEvent(event);
+    },
+    cleanups,
+  );
+  addListener(
+    root,
+    'click',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      callbacks.onSelectNode?.(state.nodeId);
+    },
+    cleanups,
+  );
+  addListener(
+    root,
+    'dblclick',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      callbacks.onSelectNode?.(state.nodeId);
+      if (state.activePortal === null || !state.activePortal.isOpen) {
+        openColorPopover(state, callbacks);
+      }
+    },
+    cleanups,
+  );
 
   cleanups.push(() => {
     state.activePortal?.close('programmatic');
@@ -1480,6 +1979,7 @@ function mountColorWidget(
 
   el.appendChild(root);
   mountedWidgetStates.set(el, state);
+  registerMountedState(state);
   syncColorWidget(state, reader);
 }
 
@@ -1488,20 +1988,22 @@ function updateColorWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const existing = mountedWidgetStates.get(el);
   if (existing === undefined || existing.kind !== 'color') {
     if (existing !== undefined) unmountWidget(el);
-    mountColorWidget(el, nodeId, reader, callbacks);
+    mountColorWidget(el, nodeId, reader, callbacks, registry);
     return;
   }
   if (existing.nodeId !== nodeId) {
     closePortalForState(existing);
     existing.trigger.setAttribute('aria-expanded', 'false');
-    existing.nodeId = nodeId;
+    reindexMountedState(existing, nodeId);
     existing.lastRev = -1;
     existing.lastRaw = null;
     existing.raw = '';
+    existing.armedAtDown = null;
   }
   syncColorWidget(existing, reader);
 }
@@ -1520,11 +2022,12 @@ function openDatetimePopover(
   const trigger = state.trigger;
   const originalRaw = state.raw;
   const portal = getPortal(callbacks, state.doc);
-  const handle = openDateTimePickerPopover(portal, {
+  const options: WithOutsideClick<DateTimePickerPopoverOptions> = {
     anchor: { kind: 'dom', el: trigger },
     value: originalRaw,
     mode: state.mode,
-    restoreFocusEl: trigger,
+    outsideClick: 'swallow',
+    restoreFocusEl: resolveRestoreFocusEl(callbacks, trigger),
     subscribeCamera: callbacks.subscribeCamera,
     onPreview(iso: string) {
       state.label.textContent = formatDateTimeChipLabel(iso, state.mode);
@@ -1542,7 +2045,8 @@ function openDatetimePopover(
       trigger.setAttribute('aria-expanded', 'false');
       state.label.textContent = formatDateTimeChipLabel(originalRaw, state.mode);
     },
-  });
+  };
+  const handle = openDateTimePickerPopover(portal, options);
   if (handle.isOpen) {
     state.activePortal = handle;
     trigger.setAttribute('aria-expanded', 'true');
@@ -1584,6 +2088,7 @@ function mountDatetimeWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const doc = el.ownerDocument ?? globalThis.document;
   if (mountedWidgetStates.has(el)) unmountWidget(el);
@@ -1594,6 +2099,7 @@ function mountDatetimeWidget(
   trigger.setAttribute('type', 'button');
   trigger.setAttribute('aria-haspopup', 'dialog');
   trigger.setAttribute('aria-expanded', 'false');
+  trigger.setAttribute('data-tt-widget-control', 'true');
   applyWidgetRootStyle(trigger, 'var(--tt-bg-elevated, oklch(0.25 0 0))');
   trigger.style.justifyContent = 'flex-start';
   trigger.style.gap = '3px';
@@ -1624,6 +2130,8 @@ function mountDatetimeWidget(
     lastRev: -1,
     doc,
     cleanups,
+    callbacks,
+    registry,
     activePortal: null,
     trigger,
     icon,
@@ -1632,16 +2140,50 @@ function mountDatetimeWidget(
     lastMode: null,
     raw: '',
     lastRaw: null,
+    armedAtDown: null,
   };
+
+  addListener(
+    trigger,
+    'pointerdown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      state.armedAtDown = isNodeArmed(callbacks, state.nodeId);
+    },
+    cleanups,
+  );
+
+  addListener(
+    trigger,
+    'mousedown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      event.preventDefault();
+      stopEvent(event);
+    },
+    cleanups,
+  );
 
   addListener(
     trigger,
     'click',
     (event: Event): void => {
+      if (hasSelectionModifier(event)) {
+        state.armedAtDown = null;
+        return;
+      }
       stopEvent(event);
+      const wasArmed =
+        state.armedAtDown ?? isNodeArmed(callbacks, state.nodeId);
+      state.armedAtDown = null;
       if (state.activePortal !== null && state.activePortal.isOpen) {
         closePortalForState(state);
         trigger.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      if (!wasArmed) {
+        callbacks.onSelectNode?.(state.nodeId);
         return;
       }
       openDatetimePopover(state, callbacks);
@@ -1651,9 +2193,24 @@ function mountDatetimeWidget(
 
   addListener(
     trigger,
+    'dblclick',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      state.armedAtDown = null;
+      callbacks.onSelectNode?.(state.nodeId);
+      if (state.activePortal === null || !state.activePortal.isOpen) {
+        openDatetimePopover(state, callbacks);
+      }
+    },
+    cleanups,
+  );
+
+  addListener(
+    trigger,
     'keydown',
     (event: Event): void => {
-      const key = (event as KeyboardEvent).key;
+      const key = readEventKey(event);
       if (key === 'Escape' || key === 'Esc') {
         if (state.activePortal !== null) {
           event.preventDefault();
@@ -1682,8 +2239,6 @@ function mountDatetimeWidget(
     cleanups,
   );
 
-  addPropagationStops(trigger, cleanups, false);
-
   cleanups.push(() => {
     state.activePortal?.close('programmatic');
     state.activePortal = null;
@@ -1691,6 +2246,7 @@ function mountDatetimeWidget(
 
   el.appendChild(trigger);
   mountedWidgetStates.set(el, state);
+  registerMountedState(state);
   syncDatetimeWidget(state, reader, callbacks);
 }
 
@@ -1699,20 +2255,22 @@ function updateDatetimeWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const existing = mountedWidgetStates.get(el);
   if (existing === undefined || existing.kind !== 'datetime') {
     if (existing !== undefined) unmountWidget(el);
-    mountDatetimeWidget(el, nodeId, reader, callbacks);
+    mountDatetimeWidget(el, nodeId, reader, callbacks, registry);
     return;
   }
   if (existing.nodeId !== nodeId) {
     closePortalForState(existing);
     existing.trigger.setAttribute('aria-expanded', 'false');
-    existing.nodeId = nodeId;
+    reindexMountedState(existing, nodeId);
     existing.lastRev = -1;
     existing.lastRaw = null;
     existing.lastMode = null;
+    existing.armedAtDown = null;
   }
   syncDatetimeWidget(existing, reader, callbacks);
 }
@@ -1763,6 +2321,38 @@ function withDocumentGlobal<T>(doc: Document, fn: () => T): T {
   }
 }
 
+function enterSliderEdit(state: SliderWidgetState): boolean {
+  const scrubber = state.scrubber;
+  if (scrubber === null) return false;
+  if (elementHasClass(scrubber.el, 'editing')) return true;
+  const readout = findDescendantByClass(scrubber.el, 'tt-num-readout');
+  if (readout === null) return false;
+  readout.dispatchEvent(createSyntheticEnterKeyEvent(readout));
+  return true;
+}
+
+function restoreFocusAfterSliderMutation(
+  state: SliderWidgetState,
+  callbacks: JsonWidgetCallbacks,
+): void {
+  const provider = callbacks.restoreFocusEl;
+  if (provider === undefined) return;
+  const doc = state.doc;
+  const active = doc.activeElement;
+  if (
+    active !== null &&
+    active !== undefined &&
+    active !== doc.body &&
+    !(typeof state.root.contains === 'function' && state.root.contains(active))
+  ) {
+    return;
+  }
+  const target = provider();
+  if (target !== null && typeof target.focus === 'function') {
+    target.focus();
+  }
+}
+
 function createScrubberForState(
   state: SliderWidgetState,
   raw: string,
@@ -1786,6 +2376,9 @@ function createScrubberForState(
         step: state.step,
         integer: state.integer,
         ariaLabel: 'Numeric slider',
+        onSelect() {
+          // Selection is coordinated by the slider root capture handlers.
+        },
         onCommit(nextRaw: string) {
           const trimmed = nextRaw.trim();
           if (trimmed.length === 0) return;
@@ -1794,6 +2387,10 @@ function createScrubberForState(
           const nextValue = state.integer ? Math.round(parsed) : parsed;
           state.lastRaw = String(nextValue);
           callbacks.onCommitScalar(state.nodeId, nextValue);
+          restoreFocusAfterSliderMutation(state, callbacks);
+        },
+        onCancel() {
+          restoreFocusAfterSliderMutation(state, callbacks);
         },
       },
       true,
@@ -1801,8 +2398,22 @@ function createScrubberForState(
   );
   scrubber.el.style.width = '100%';
   scrubber.el.style.height = '100%';
+  scrubber.el.style.borderRadius = RADIUS_TOKEN;
   scrubber.el.style.fontSize = 'inherit';
   scrubber.el.style.lineHeight = '1';
+  const handleEl = findDescendantByClass(scrubber.el, 'tt-num-handle');
+  if (handleEl !== null) {
+    handleEl.setAttribute('data-tt-widget-control', 'true');
+  }
+  const readout = findDescendantByClass(scrubber.el, 'tt-num-readout');
+  if (readout !== null) {
+    readout.setAttribute('data-tt-widget-control', 'true');
+    readout.style.padding = '0 4px';
+  }
+  const editEl = findDescendantByClass(scrubber.el, 'tt-num-edit');
+  if (editEl !== null) {
+    editEl.setAttribute('data-tt-widget-control', 'true');
+  }
   state.root.appendChild(scrubber.el);
   state.scrubber = scrubber;
 }
@@ -1844,6 +2455,7 @@ function mountSliderWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const doc = el.ownerDocument ?? globalThis.document;
   if (mountedWidgetStates.has(el)) unmountWidget(el);
@@ -1866,6 +2478,8 @@ function mountSliderWidget(
     lastRev: -1,
     doc,
     cleanups,
+    callbacks,
+    registry,
     activePortal: null,
     root,
     scrubber: null,
@@ -1875,9 +2489,150 @@ function mountSliderWidget(
     max: undefined,
     step: 1,
     integer: false,
+    armedAtDown: null,
+    selectedInDown: false,
+    modifierBypass: false,
   };
 
-  addPropagationStops(root, cleanups);
+  addListener(
+    root,
+    'pointerdown',
+    (event: Event): void => {
+      if (eventTargetMatches(event, '.tt-num-edit')) return;
+      if (hasSelectionModifier(event)) {
+        if (
+          state.scrubber !== null &&
+          !elementHasClass(state.scrubber.el, 'editing') &&
+          typeof state.scrubber.setArmed === 'function'
+        ) {
+          state.modifierBypass = true;
+          state.scrubber.setArmed(false);
+        }
+        return;
+      }
+      if (!isNodeArmed(callbacks, state.nodeId)) {
+        stopEvent(event);
+        event.preventDefault();
+        state.armedAtDown = false;
+        state.selectedInDown = true;
+        callbacks.onSelectNode?.(state.nodeId);
+        return;
+      }
+      state.armedAtDown = true;
+      state.selectedInDown = false;
+      if (eventTargetClosest(event, '.tt-num-handle') === null) {
+        stopEvent(event);
+      }
+    },
+    cleanups,
+    true,
+  );
+
+  addListener(
+    root,
+    'pointerdown',
+    (event: Event): void => {
+      if (state.modifierBypass) {
+        state.modifierBypass = false;
+        state.scrubber?.setArmed?.(true);
+      }
+      if (!hasSelectionModifier(event)) {
+        stopEvent(event);
+      }
+    },
+    cleanups,
+  );
+
+  addListener(
+    root,
+    'click',
+    (event: Event): void => {
+      if (eventTargetMatches(event, '.tt-num-edit')) return;
+      if (hasSelectionModifier(event)) {
+        state.armedAtDown = null;
+        state.selectedInDown = false;
+        if (
+          state.scrubber !== null &&
+          !elementHasClass(state.scrubber.el, 'editing') &&
+          typeof state.scrubber.setArmed === 'function'
+        ) {
+          state.modifierBypass = true;
+          state.scrubber.setArmed(false);
+        }
+        return;
+      }
+      const wasArmed =
+        state.armedAtDown ?? isNodeArmed(callbacks, state.nodeId);
+      const alreadySelected = state.selectedInDown;
+      state.armedAtDown = null;
+      state.selectedInDown = false;
+      if (!wasArmed) {
+        stopEvent(event);
+        event.preventDefault();
+        if (!alreadySelected) {
+          callbacks.onSelectNode?.(state.nodeId);
+        }
+      }
+    },
+    cleanups,
+    true,
+  );
+
+  addListener(
+    root,
+    'click',
+    (event: Event): void => {
+      if (state.modifierBypass) {
+        state.modifierBypass = false;
+        state.scrubber?.setArmed?.(true);
+      }
+      if (!hasSelectionModifier(event)) {
+        stopEvent(event);
+      }
+    },
+    cleanups,
+  );
+
+  addListener(
+    root,
+    'mousedown',
+    (event: Event): void => {
+      if (!hasSelectionModifier(event)) {
+        if (!eventTargetMatches(event, '.tt-num-edit')) {
+          event.preventDefault();
+        }
+        stopEvent(event);
+      }
+    },
+    cleanups,
+  );
+
+  addListener(
+    root,
+    'dblclick',
+    (event: Event): void => {
+      if (eventTargetMatches(event, '.tt-num-edit')) return;
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      state.armedAtDown = null;
+      state.selectedInDown = false;
+      callbacks.onSelectNode?.(state.nodeId);
+      enterSliderEdit(state);
+    },
+    cleanups,
+    true,
+  );
+
+  addListener(
+    root,
+    'dblclick',
+    (event: Event): void => {
+      if (!hasSelectionModifier(event)) {
+        stopEvent(event);
+      }
+    },
+    cleanups,
+  );
 
   cleanups.push(() => {
     state.scrubber?.dispose();
@@ -1886,6 +2641,7 @@ function mountSliderWidget(
 
   el.appendChild(root);
   mountedWidgetStates.set(el, state);
+  registerMountedState(state);
   syncSliderWidget(state, reader, callbacks);
 }
 
@@ -1894,18 +2650,22 @@ function updateSliderWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const existing = mountedWidgetStates.get(el);
   if (existing === undefined || existing.kind !== 'slider') {
     if (existing !== undefined) unmountWidget(el);
-    mountSliderWidget(el, nodeId, reader, callbacks);
+    mountSliderWidget(el, nodeId, reader, callbacks, registry);
     return;
   }
   if (existing.nodeId !== nodeId) {
     closePortalForState(existing);
-    existing.nodeId = nodeId;
+    reindexMountedState(existing, nodeId);
     existing.lastRev = -1;
     existing.lastRaw = null;
+    existing.armedAtDown = null;
+    existing.selectedInDown = false;
+    existing.modifierBypass = false;
   }
   syncSliderWidget(existing, reader, callbacks);
 }
@@ -1934,6 +2694,7 @@ function mountUrlWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const doc = el.ownerDocument ?? globalThis.document;
   if (mountedWidgetStates.has(el)) unmountWidget(el);
@@ -1967,6 +2728,7 @@ function mountUrlWidget(
   copyButton.setAttribute('type', 'button');
   copyButton.setAttribute('aria-label', 'Copy URL');
   copyButton.setAttribute('title', 'Copy URL');
+  copyButton.setAttribute('data-tt-widget-control', 'true');
   applyIconButtonStyle(copyButton);
   const copyIcon = createIconSpan(
     doc,
@@ -1982,6 +2744,7 @@ function mountUrlWidget(
   openButton.setAttribute('type', 'button');
   openButton.setAttribute('aria-label', 'Open URL');
   openButton.setAttribute('title', 'Open URL');
+  openButton.setAttribute('data-tt-widget-control', 'true');
   applyIconButtonStyle(openButton);
   const openIcon = createIconSpan(
     doc,
@@ -2003,6 +2766,8 @@ function mountUrlWidget(
     lastRev: -1,
     doc,
     cleanups,
+    callbacks,
+    registry,
     activePortal: null,
     root,
     dot,
@@ -2018,7 +2783,9 @@ function mountUrlWidget(
     openButton,
     'click',
     (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
       stopEvent(event);
+      callbacks.onSelectNode?.(state.nodeId);
       if (!isSafeOpenUrl(state.url)) return;
       if (callbacks.onOpenUrl !== undefined) {
         callbacks.onOpenUrl(state.url, state.nodeId);
@@ -2028,29 +2795,67 @@ function mountUrlWidget(
     },
     cleanups,
   );
-  addPropagationStops(openButton, cleanups, false);
+  addControlPropagationStops(openButton, cleanups, {
+    preventMouseDownDefault: true,
+  });
 
   attachCopyButtonBehavior(
     copyButton,
     copyIcon,
     () => state.url,
     cleanups,
+    () => {
+      callbacks.onSelectNode?.(state.nodeId);
+    },
   );
-  addPropagationStops(copyButton, cleanups, false);
+  addControlPropagationStops(copyButton, cleanups, {
+    preventMouseDownDefault: true,
+  });
 
+  addListener(
+    root,
+    'pointerdown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+    },
+    cleanups,
+  );
+  addListener(
+    root,
+    'mousedown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      event.preventDefault();
+      stopEvent(event);
+    },
+    cleanups,
+  );
   addListener(
     root,
     'click',
     (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
       stopEvent(event);
       callbacks.onSelectNode?.(state.nodeId);
     },
     cleanups,
   );
-  addPropagationStops(root, cleanups, false);
+  addListener(
+    root,
+    'dblclick',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      callbacks.onSelectNode?.(state.nodeId);
+      callbacks.onEditNode?.(state.nodeId);
+    },
+    cleanups,
+  );
 
   el.appendChild(root);
   mountedWidgetStates.set(el, state);
+  registerMountedState(state);
   syncUrlWidget(state, reader);
 }
 
@@ -2059,16 +2864,17 @@ function updateUrlWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const existing = mountedWidgetStates.get(el);
   if (existing === undefined || existing.kind !== 'url') {
     if (existing !== undefined) unmountWidget(el);
-    mountUrlWidget(el, nodeId, reader, callbacks);
+    mountUrlWidget(el, nodeId, reader, callbacks, registry);
     return;
   }
   if (existing.nodeId !== nodeId) {
     closePortalForState(existing);
-    existing.nodeId = nodeId;
+    reindexMountedState(existing, nodeId);
     existing.lastRev = -1;
     existing.lastRenderedUrl = null;
     existing.url = '';
@@ -2101,6 +2907,7 @@ function mountMultilineWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const doc = el.ownerDocument ?? globalThis.document;
   if (mountedWidgetStates.has(el)) unmountWidget(el);
@@ -2140,6 +2947,7 @@ function mountMultilineWidget(
   expandButton.setAttribute('type', 'button');
   expandButton.setAttribute('aria-label', 'Expand multiline editor');
   expandButton.setAttribute('title', 'Expand editor');
+  expandButton.setAttribute('data-tt-widget-control', 'true');
   applyIconButtonStyle(expandButton);
   const expandIcon = createIconSpan(
     doc,
@@ -2160,6 +2968,8 @@ function mountMultilineWidget(
     lastRev: -1,
     doc,
     cleanups,
+    callbacks,
+    registry,
     activePortal: null,
     root,
     badge,
@@ -2172,16 +2982,61 @@ function mountMultilineWidget(
     expandButton,
     'click',
     (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
       stopEvent(event);
+      callbacks.onSelectNode?.(state.nodeId);
       callbacks.onOpenMultiline?.(state.nodeId);
     },
     cleanups,
   );
-  addPropagationStops(expandButton, cleanups, false);
-  addPropagationStops(root, cleanups, true);
+  addControlPropagationStops(expandButton, cleanups, {
+    preventMouseDownDefault: true,
+  });
+
+  addListener(
+    root,
+    'pointerdown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+    },
+    cleanups,
+  );
+  addListener(
+    root,
+    'mousedown',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      event.preventDefault();
+      stopEvent(event);
+    },
+    cleanups,
+  );
+  addListener(
+    root,
+    'click',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      callbacks.onSelectNode?.(state.nodeId);
+    },
+    cleanups,
+  );
+  addListener(
+    root,
+    'dblclick',
+    (event: Event): void => {
+      if (hasSelectionModifier(event)) return;
+      stopEvent(event);
+      callbacks.onSelectNode?.(state.nodeId);
+      callbacks.onOpenMultiline?.(state.nodeId);
+    },
+    cleanups,
+  );
 
   el.appendChild(root);
   mountedWidgetStates.set(el, state);
+  registerMountedState(state);
   syncMultilineWidget(state, reader);
 }
 
@@ -2190,16 +3045,17 @@ function updateMultilineWidget(
   nodeId: NodeId,
   reader: DocReader,
   callbacks: JsonWidgetCallbacks,
+  registry: WidgetRegistry,
 ): void {
   const existing = mountedWidgetStates.get(el);
   if (existing === undefined || existing.kind !== 'multiline') {
     if (existing !== undefined) unmountWidget(el);
-    mountMultilineWidget(el, nodeId, reader, callbacks);
+    mountMultilineWidget(el, nodeId, reader, callbacks, registry);
     return;
   }
   if (existing.nodeId !== nodeId) {
     closePortalForState(existing);
-    existing.nodeId = nodeId;
+    reindexMountedState(existing, nodeId);
     existing.lastRev = -1;
     existing.lastRaw = null;
   }
@@ -2210,10 +3066,42 @@ function updateMultilineWidget(
 // Descriptor Factory
 // ---------------------------------------------------------------------------
 
+class JsonAtomicWidgetSlotMapImpl
+  extends Map<string, DomSlotDescriptor>
+  implements JsonAtomicWidgetSlotMap
+{
+  readonly #registry: WidgetRegistry;
+
+  constructor(
+    registry: WidgetRegistry,
+    entries: ReadonlyArray<readonly [string, DomSlotDescriptor]>,
+  ) {
+    super(entries);
+    this.#registry = registry;
+  }
+
+  activateWidget(nodeId: NodeId): boolean {
+    const state = findLiveState(this.#registry, nodeId);
+    if (state === undefined) return false;
+    return activateJsonWidgetState(state);
+  }
+}
+
+export function activateWidget(
+  nodeId: NodeId,
+  slots?: JsonAtomicWidgetSlotMap,
+): boolean {
+  if (slots !== undefined) return slots.activateWidget(nodeId);
+  const state = findLiveState(globalWidgetRegistry, nodeId);
+  if (state === undefined) return false;
+  return activateJsonWidgetState(state);
+}
+
 export function createJsonAtomicWidgetSlots(
-  callbacks: JsonWidgetCallbacks,
-): ReadonlyMap<string, DomSlotDescriptor> {
+  callbacks: JsonAtomicWidgetSlotsOptions,
+): JsonAtomicWidgetSlotMap {
   const styleSheet = createSharedWidgetStyleSheet();
+  const registry = createWidgetRegistry();
 
   const enumDescriptor: DomSlotDescriptor = {
     poolKey: JSON_WIDGET_ENUM,
@@ -2234,10 +3122,10 @@ export function createJsonAtomicWidgetSlots(
       };
     },
     mount(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      mountEnumWidget(el, nodeId, reader, callbacks);
+      mountEnumWidget(el, nodeId, reader, callbacks, registry);
     },
     update(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      updateEnumWidget(el, nodeId, reader, callbacks);
+      updateEnumWidget(el, nodeId, reader, callbacks, registry);
     },
     unmount(el: HTMLElement): void {
       unmountWidget(el);
@@ -2256,10 +3144,10 @@ export function createJsonAtomicWidgetSlots(
       };
     },
     mount(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      mountColorWidget(el, nodeId, reader, callbacks);
+      mountColorWidget(el, nodeId, reader, callbacks, registry);
     },
     update(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      updateColorWidget(el, nodeId, reader, callbacks);
+      updateColorWidget(el, nodeId, reader, callbacks, registry);
     },
     unmount(el: HTMLElement): void {
       unmountWidget(el);
@@ -2285,10 +3173,10 @@ export function createJsonAtomicWidgetSlots(
       };
     },
     mount(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      mountDatetimeWidget(el, nodeId, reader, callbacks);
+      mountDatetimeWidget(el, nodeId, reader, callbacks, registry);
     },
     update(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      updateDatetimeWidget(el, nodeId, reader, callbacks);
+      updateDatetimeWidget(el, nodeId, reader, callbacks, registry);
     },
     unmount(el: HTMLElement): void {
       unmountWidget(el);
@@ -2306,10 +3194,10 @@ export function createJsonAtomicWidgetSlots(
       };
     },
     mount(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      mountSliderWidget(el, nodeId, reader, callbacks);
+      mountSliderWidget(el, nodeId, reader, callbacks, registry);
     },
     update(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      updateSliderWidget(el, nodeId, reader, callbacks);
+      updateSliderWidget(el, nodeId, reader, callbacks, registry);
     },
     unmount(el: HTMLElement): void {
       unmountWidget(el);
@@ -2328,10 +3216,10 @@ export function createJsonAtomicWidgetSlots(
       };
     },
     mount(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      mountUrlWidget(el, nodeId, reader, callbacks);
+      mountUrlWidget(el, nodeId, reader, callbacks, registry);
     },
     update(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      updateUrlWidget(el, nodeId, reader, callbacks);
+      updateUrlWidget(el, nodeId, reader, callbacks, registry);
     },
     unmount(el: HTMLElement): void {
       unmountWidget(el);
@@ -2352,17 +3240,17 @@ export function createJsonAtomicWidgetSlots(
       };
     },
     mount(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      mountMultilineWidget(el, nodeId, reader, callbacks);
+      mountMultilineWidget(el, nodeId, reader, callbacks, registry);
     },
     update(el: HTMLElement, nodeId: NodeId, reader: DocReader): void {
-      updateMultilineWidget(el, nodeId, reader, callbacks);
+      updateMultilineWidget(el, nodeId, reader, callbacks, registry);
     },
     unmount(el: HTMLElement): void {
       unmountWidget(el);
     },
   };
 
-  return new Map<string, DomSlotDescriptor>([
+  return new JsonAtomicWidgetSlotMapImpl(registry, [
     [JSON_WIDGET_ENUM, enumDescriptor],
     [JSON_WIDGET_COLOR, colorDescriptor],
     [JSON_WIDGET_DATETIME, datetimeDescriptor],

@@ -233,7 +233,7 @@
               </span>
               <span>
                 {isEn
-                  ? `${conflictCount} row(s) already contain this key`
+                  ? `${conflictCount} ${conflictCount === 1 ? 'row already contains' : 'rows already contain'} this key`
                   : `${conflictCount} 行已存在同名键`}
               </span>
             </div>
@@ -278,7 +278,7 @@
       </div>
 
       <div class="tt-rename-footer">
-        <span class="tt-kbd-hint">Enter / Esc</span>
+        <kbd class="tt-kbd-hint">Enter / Esc</kbd>
         <div class="tt-rename-footer-right">
           <button type="button" class="tt-btn" onclick={onClose}>
             {isEn ? 'Cancel' : '取消'}
@@ -301,13 +301,13 @@
   .tt-rename-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 960;
+    z-index: var(--tt-z-modal, 960);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 12px;
     box-sizing: border-box;
-    background: oklch(0 0 0 / 0.36);
+    background: var(--tt-backdrop-dim);
   }
 
   .tt-rename-dialog {
@@ -317,10 +317,9 @@
     overflow: hidden;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
-    box-shadow: none;
     font-family: var(--tt-font-sans);
     font-size: 11px;
   }
@@ -373,11 +372,10 @@
     height: 22px;
     padding: 0;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-rename-close:hover {
@@ -429,7 +427,7 @@
     padding: 1px 5px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-mono);
@@ -444,14 +442,13 @@
     padding: 0 8px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-mono);
     font-size: 12px;
     line-height: 22px;
     outline: none;
-    box-shadow: none;
   }
 
   .tt-rename-input::placeholder {
@@ -473,7 +470,6 @@
     font-family: var(--tt-font-mono);
     font-size: 10px;
     line-height: 14px;
-    box-shadow: none;
   }
 
   .tt-conflict {
@@ -483,7 +479,7 @@
     padding: 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-amber-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-amber-bg);
   }
 
@@ -517,7 +513,7 @@
     height: 20px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     overflow: hidden;
   }
@@ -538,7 +534,6 @@
     line-height: 1;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-strategy-btn:last-child {
@@ -586,14 +581,13 @@
   }
 
   .tt-kbd-hint {
+    border: 0;
+    background: transparent;
+    padding: 0;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
     font-size: 10px;
     line-height: 1;
-    padding: 2px 4px;
-    border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
-    background: var(--tt-bg-sunken);
   }
 
   .tt-btn {
@@ -604,7 +598,7 @@
     padding: 0 9px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
@@ -612,7 +606,6 @@
     line-height: 1;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-btn:hover {

@@ -15,6 +15,7 @@
     "@typetree/kernel": "workspace:*",
     "@typetree/layout-renderer": "workspace:*",
     "@typetree/plugin-csv": "workspace:*",
+    "@typetree/plugin-dev-fixtures": "workspace:*",
     "@typetree/plugin-inspector-extras": "workspace:*",
     "@typetree/plugin-json": "workspace:*",
     "@typetree/plugin-json-stats": "workspace:*",

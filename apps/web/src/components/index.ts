@@ -41,6 +41,12 @@ export { default as ExtensionsSidebarView } from './ExtensionsSidebarView.svelte
 
 export { default as ExplorerEditorsView } from './ExplorerEditorsView.svelte';
 
-export { default as ExplorerSamplesView } from './ExplorerSamplesView.svelte';
+export { default as StartSurface } from './StartSurface.svelte';
+
+export { default as OutlineView } from './OutlineView.svelte';
+
+export { default as RecentFilesView } from './RecentFilesView.svelte';
+
+export { default as CloseConfirmModal } from './CloseConfirmModal.svelte';
 
 export { default as OutputPanel } from './OutputPanel.svelte';

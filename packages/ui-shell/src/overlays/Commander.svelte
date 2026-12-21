@@ -73,13 +73,16 @@
     items: readonly CommanderItem[];
     options?: CommanderOptions;
     focusStack: FocusStack;
+    locale?: string;
     onResolve?: (item: CommanderItem | null) => void;
     onSelect?: (item: CommanderItem) => void;
     onCancel?: () => void;
   }
 
-  let { open, items, options, focusStack, onResolve, onSelect, onCancel }: Props =
+  let { open, items, options, focusStack, locale, onResolve, onSelect, onCancel }: Props =
     $props();
+
+  const isZh = $derived(locale !== undefined && locale.toLowerCase().startsWith('zh'));
 
   let query = $state('');
   let activeIndex = $state(-1);
@@ -410,7 +413,7 @@
       role="dialog"
       tabindex="-1"
       aria-modal={anchored ? undefined : 'true'}
-      aria-label="Command palette"
+      aria-label={isZh ? '命令面板' : 'Command palette'}
       onclick={(ev) => ev.stopPropagation()}
     >
       <div class="tt-commander-input-wrap">
@@ -424,8 +427,8 @@
           type="text"
           spellcheck="false"
           autocomplete="off"
-          placeholder={options?.placeholder ?? 'Type a command…'}
-          aria-label={options?.placeholder ?? 'Command palette'}
+          placeholder={options?.placeholder ?? (isZh ? '输入命令…' : 'Type a command…')}
+          aria-label={options?.placeholder ?? (isZh ? '命令面板' : 'Command palette')}
         />
       </div>
 
@@ -434,11 +437,11 @@
         style={listStyle}
         bind:this={listEl}
         role="listbox"
-        aria-label="Commands"
+        aria-label={isZh ? '命令列表' : 'Commands'}
       >
         {#if results.length === 0}
           <div class="tt-commander-empty">
-            {options?.emptyText ?? 'No matching commands'}
+            {options?.emptyText ?? (isZh ? '没有匹配的命令' : 'No matching commands')}
           </div>
         {:else}
           {#each results as result, index (result.item.id)}
@@ -506,7 +509,7 @@
     overflow: hidden;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     box-shadow: none;
@@ -520,6 +523,10 @@
     max-width: calc(100vw - 12px);
     max-height: calc(100vh - 16px);
     z-index: 971;
+  }
+
+  .tt-commander-panel--anchored .tt-commander-row {
+    grid-template-columns: 14px minmax(0, 1fr) auto auto;
   }
 
   .tt-commander-input-wrap {
@@ -557,7 +564,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-sans);
@@ -594,7 +601,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
@@ -647,7 +654,7 @@
   .tt-commander-hl {
     margin: 0;
     padding: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-search-highlight);
     color: var(--tt-fg-bright);
     font-weight: 600;
@@ -658,7 +665,7 @@
     line-height: 14px;
     padding: 0 4px;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     font-size: 10px;
     color: var(--tt-fg-muted);
     box-sizing: border-box;

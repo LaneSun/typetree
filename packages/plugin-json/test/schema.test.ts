@@ -43,6 +43,7 @@ import {
   buildDefaultSkeletonFromSchema,
   buildSwitchVariantTransaction,
   buildVariantSwitchTransaction,
+  clearRuntimeSchemas,
   createCachedJsonSchemaProvider,
   createJsonAtomicWidgetSlots,
   createJsonDomSlotDescriptors,
@@ -52,14 +53,20 @@ import {
   describeSchemaVariants,
   detectDocumentSchemaUri,
   detectJsonSchemaDraft,
+  findCatalogSchemaByUri,
   getMissingRequiredKeys,
+  getRuntimeSchemas,
+  getSchemaCatalog,
   inferTableColumnsFromSchema,
   matchCatalogSchemaByFilename,
+  onSchemaCatalogChange,
+  registerRuntimeSchema,
   resolveJsonPointerInSchema,
   resolveNodeByJsonPointer,
   resolveSchemaAtNode,
   schemaHasWidgets,
   selectWidgetForSchemaType,
+  unregisterRuntimeSchema,
   validateBuiltinFormat,
   type JsonWidgetCallbacks,
 } from '../src/schema/index.js';
@@ -3812,55 +3819,24 @@ describe('createJsonSchemaProvider — validate, fieldsFor, complete, inferType'
 // ---------------------------------------------------------------------------
 
 describe('Offline catalog and SchemaRegistryCache (SWR)', () => {
-  it('validates sample documents against all 4 BUILTIN_SCHEMA_CATALOG schemas', () => {
-    expect(BUILTIN_SCHEMA_CATALOG).toHaveLength(4);
+  it('validates sample documents against all 3 production BUILTIN_SCHEMA_CATALOG schemas and excludes services-workbench', () => {
+    expect(BUILTIN_SCHEMA_CATALOG).toHaveLength(3);
     expect(BUILTIN_SCHEMA_CATALOG.map((binding) => binding.uri)).toEqual([
-      SERVICES_WORKBENCH_SCHEMA_URI,
       PACKAGE_JSON_SCHEMA_URI,
       TSCONFIG_JSON_SCHEMA_URI,
       ESLINTRC_JSON_SCHEMA_URI,
     ]);
+    expect(
+      BUILTIN_SCHEMA_CATALOG.some(
+        (binding) => binding.uri === SERVICES_WORKBENCH_SCHEMA_URI,
+      ),
+    ).toBe(false);
 
     const samples: ReadonlyArray<{
       readonly uri: string;
       readonly valid: unknown;
       readonly invalid: unknown;
     }> = [
-      {
-        uri: SERVICES_WORKBENCH_SCHEMA_URI,
-        valid: {
-          name: 'Workbench',
-          version: '2.0.0',
-          theme: 'light',
-          accentColor: '#4f9cf9',
-          updatedAt: '2024-02-29T12:34:56Z',
-          homepage: 'https://example.com',
-          services: [
-            {
-              id: 'svc-1',
-              service: 'api',
-              status: 'healthy',
-              latencyMs: 12,
-              tier: 'core',
-              endpoint: 'https://api.example.com',
-              owner: 'ops@example.com',
-            },
-          ],
-        },
-        invalid: {
-          name: '',
-          version: 'bad',
-          services: [
-            {
-              id: 'svc-1',
-              service: 'api',
-              status: 'unknown',
-              latencyMs: -1,
-              tier: 'bad',
-            },
-          ],
-        },
-      },
       {
         uri: PACKAGE_JSON_SCHEMA_URI,
         valid: {
@@ -4102,7 +4078,7 @@ describe('Offline catalog and SchemaRegistryCache (SWR)', () => {
     ).toBe(true);
   });
 
-  it('matchCatalogSchemaByFilename matches POSIX and Windows paths and common config names', () => {
+  it('matchCatalogSchemaByFilename matches POSIX and Windows paths for production configs and excludes services-workbench unless registered at runtime', () => {
     const cases: ReadonlyArray<readonly [string, string | undefined]> = [
       ['package.json', PACKAGE_JSON_SCHEMA_URI],
       ['/repo/apps/web/package.json', PACKAGE_JSON_SCHEMA_URI],
@@ -4116,13 +4092,10 @@ describe('Offline catalog and SchemaRegistryCache (SWR)', () => {
       ['.eslintrc.json', ESLINTRC_JSON_SCHEMA_URI],
       ['/repo/eslintrc.json', ESLINTRC_JSON_SCHEMA_URI],
       ['.ESLINTRC.JSONC', ESLINTRC_JSON_SCHEMA_URI],
-      [
-        'C:\\work\\services-workbench.json',
-        SERVICES_WORKBENCH_SCHEMA_URI,
-      ],
-      ['prod.services.json', SERVICES_WORKBENCH_SCHEMA_URI],
-      ['services.json', SERVICES_WORKBENCH_SCHEMA_URI],
-      ['workbench-services.json', SERVICES_WORKBENCH_SCHEMA_URI],
+      ['C:\\work\\services-workbench.json', undefined],
+      ['prod.services.json', undefined],
+      ['services.json', undefined],
+      ['workbench-services.json', undefined],
       ['unknown.json', undefined],
       ['my-package.json', undefined],
       ['tsconfig.txt', undefined],
@@ -4136,6 +4109,126 @@ describe('Offline catalog and SchemaRegistryCache (SWR)', () => {
         expect(binding?.uri, filename).toBe(expectedUri);
         expect(binding?.schema, filename).toBeDefined();
       }
+    }
+  });
+
+  it('registerRuntimeSchema / unregisterRuntimeSchema / getSchemaCatalog / SchemaRegistryCache support runtime schemas cleanly', async () => {
+    clearRuntimeSchemas();
+    let changeCount = 0;
+    const unsub = onSchemaCatalogChange(() => {
+      changeCount += 1;
+    });
+    try {
+      expect(getRuntimeSchemas()).toEqual([]);
+      expect(getSchemaCatalog().map((b) => b.uri)).toEqual([
+        PACKAGE_JSON_SCHEMA_URI,
+        TSCONFIG_JSON_SCHEMA_URI,
+        ESLINTRC_JSON_SCHEMA_URI,
+      ]);
+      expect(findCatalogSchemaByUri(SERVICES_WORKBENCH_SCHEMA_URI)).toBeUndefined();
+
+      const disposeServices = registerRuntimeSchema({
+        uri: SERVICES_WORKBENCH_SCHEMA_URI,
+        name: 'Services Workbench',
+        schema: SERVICES_WORKBENCH_SCHEMA,
+        fileMatch: [
+          'services-workbench.json',
+          'services.json',
+          '*.services.json',
+          /^workbench-services\.json$/,
+        ],
+      });
+      expect(changeCount).toBe(1);
+      expect(getRuntimeSchemas()).toHaveLength(1);
+      expect(getSchemaCatalog().map((b) => b.uri)).toEqual([
+        PACKAGE_JSON_SCHEMA_URI,
+        TSCONFIG_JSON_SCHEMA_URI,
+        ESLINTRC_JSON_SCHEMA_URI,
+        SERVICES_WORKBENCH_SCHEMA_URI,
+      ]);
+      expect(findCatalogSchemaByUri(SERVICES_WORKBENCH_SCHEMA_URI)?.schema).toBe(
+        SERVICES_WORKBENCH_SCHEMA,
+      );
+      expect(
+        matchCatalogSchemaByFilename('C:\\work\\services-workbench.json')?.uri,
+      ).toBe(SERVICES_WORKBENCH_SCHEMA_URI);
+      expect(matchCatalogSchemaByFilename('prod.services.json')?.uri).toBe(
+        SERVICES_WORKBENCH_SCHEMA_URI,
+      );
+      expect(matchCatalogSchemaByFilename('.services.json')).toBeUndefined();
+      expect(matchCatalogSchemaByFilename('workbench-services.json')?.uri).toBe(
+        SERVICES_WORKBENCH_SCHEMA_URI,
+      );
+
+      // Default SchemaRegistryCache dynamically resolves runtime schemas,
+      // while caches with explicit `builtins` remain isolated.
+      const defaultCache = new SchemaRegistryCache();
+      const isolatedCache = new SchemaRegistryCache({ builtins: [] });
+      expect(defaultCache.has(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(true);
+      expect(defaultCache.getSync(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(
+        SERVICES_WORKBENCH_SCHEMA,
+      );
+      expect(await defaultCache.resolve(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(
+        SERVICES_WORKBENCH_SCHEMA,
+      );
+      expect(isolatedCache.has(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(false);
+      expect(isolatedCache.getSync(SERVICES_WORKBENCH_SCHEMA_URI)).toBeUndefined();
+
+      // Re-registering same URI replaces cleanly and old disposer does not clobber newer registration.
+      const replacedSchema: Record<string, unknown> = { type: 'object', title: 'v2' };
+      const disposeReplacement = registerRuntimeSchema({
+        uri: SERVICES_WORKBENCH_SCHEMA_URI,
+        name: 'Services Workbench v2',
+        schema: replacedSchema,
+      });
+      disposeServices();
+      expect(findCatalogSchemaByUri(SERVICES_WORKBENCH_SCHEMA_URI)?.schema).toBe(
+        replacedSchema,
+      );
+      expect(defaultCache.getSync(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(
+        replacedSchema,
+      );
+
+      // Runtime override of a builtin URI deduplicates in getSchemaCatalog() and wins in defaultCache.
+      const customPkgSchema: Record<string, unknown> = {
+        type: 'object',
+        title: 'Custom package.json',
+      };
+      registerRuntimeSchema({
+        uri: PACKAGE_JSON_SCHEMA_URI,
+        name: 'Custom package.json',
+        schema: customPkgSchema,
+      });
+      expect(
+        getSchemaCatalog().filter((b) => b.uri === PACKAGE_JSON_SCHEMA_URI),
+      ).toHaveLength(1);
+      expect(defaultCache.getSync(PACKAGE_JSON_SCHEMA_URI)).toBe(customPkgSchema);
+      expect(unregisterRuntimeSchema(PACKAGE_JSON_SCHEMA_URI)).toBe(true);
+      expect(unregisterRuntimeSchema(PACKAGE_JSON_SCHEMA_URI)).toBe(false);
+      expect(defaultCache.getSync(PACKAGE_JSON_SCHEMA_URI)).toBe(
+        PACKAGE_JSON_SCHEMA,
+      );
+
+      disposeReplacement();
+      expect(getRuntimeSchemas()).toEqual([]);
+      expect(findCatalogSchemaByUri(SERVICES_WORKBENCH_SCHEMA_URI)).toBeUndefined();
+      expect(
+        matchCatalogSchemaByFilename('services-workbench.json'),
+      ).toBeUndefined();
+      expect(defaultCache.has(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(false);
+
+      // Blank URI is ignored without notifying listeners.
+      const beforeBlank = changeCount;
+      const noop = registerRuntimeSchema({
+        uri: '   ',
+        name: 'Blank',
+        schema: {},
+      });
+      noop();
+      expect(changeCount).toBe(beforeBlank);
+    } finally {
+      unsub();
+      clearRuntimeSchemas();
     }
   });
 
@@ -4190,24 +4283,12 @@ describe('Offline catalog and SchemaRegistryCache (SWR)', () => {
 
   it('SchemaRegistryCache serves builtin catalog schemas and fragments offline via getSync and resolve', async () => {
     const cache = new SchemaRegistryCache();
-    expect(cache.getSync(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(
-      SERVICES_WORKBENCH_SCHEMA,
-    );
+    expect(cache.getSync(SERVICES_WORKBENCH_SCHEMA_URI)).toBeUndefined();
+    expect(cache.has(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(false);
     expect(cache.getSync(PACKAGE_JSON_SCHEMA_URI)).toBe(PACKAGE_JSON_SCHEMA);
     expect(cache.getSync(TSCONFIG_JSON_SCHEMA_URI)).toBe(TSCONFIG_JSON_SCHEMA);
     expect(cache.getSync(ESLINTRC_JSON_SCHEMA_URI)).toBe(ESLINTRC_JSON_SCHEMA);
 
-    const serviceDefs = requireRecord(
-      SERVICES_WORKBENCH_SCHEMA['$defs'],
-      '$defs',
-    );
-    const serviceEntry = serviceDefs['ServiceEntry'];
-    expect(isRecord(serviceEntry)).toBe(true);
-    expect(
-      cache.getSync(
-        `${SERVICES_WORKBENCH_SCHEMA_URI}#/$defs/ServiceEntry`,
-      ),
-    ).toBe(serviceEntry);
     const packageProps = requireRecord(
       PACKAGE_JSON_SCHEMA['properties'],
       'package properties',
@@ -4216,40 +4297,64 @@ describe('Offline catalog and SchemaRegistryCache (SWR)', () => {
       cache.getSync(`${PACKAGE_JSON_SCHEMA_URI}#/properties/name`),
     ).toBe(packageProps['name']);
     expect(
-      cache.getSync(`${SERVICES_WORKBENCH_SCHEMA_URI}#/$defs/Missing`),
+      cache.getSync(`${PACKAGE_JSON_SCHEMA_URI}#/properties/Missing`),
     ).toBeUndefined();
     expect(
-      cache.getSync(`${SERVICES_WORKBENCH_SCHEMA_URI}#/__proto__`),
+      cache.getSync(`${PACKAGE_JSON_SCHEMA_URI}#/__proto__`),
     ).toBeUndefined();
     expect(
       cache.getSync('https://example.com/missing.json'),
     ).toBeUndefined();
 
-    expect(cache.has(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(true);
+    expect(cache.has(PACKAGE_JSON_SCHEMA_URI)).toBe(true);
     expect(
-      cache.has(`${SERVICES_WORKBENCH_SCHEMA_URI}#/$defs/ServiceEntry`),
+      cache.has(`${PACKAGE_JSON_SCHEMA_URI}#/properties/name`),
     ).toBe(true);
     expect(cache.has('https://example.com/missing.json')).toBe(false);
 
     expect(
-      await cache.resolve(
-        `${SERVICES_WORKBENCH_SCHEMA_URI}#/$defs/ServiceEntry`,
-      ),
-    ).toBe(serviceEntry);
-    expect(await cache.resolve(SERVICES_WORKBENCH_SCHEMA_URI)).toBe(
-      SERVICES_WORKBENCH_SCHEMA,
-    );
+      await cache.resolve(`${PACKAGE_JSON_SCHEMA_URI}#/properties/name`),
+    ).toBe(packageProps['name']);
     expect(await cache.resolve(PACKAGE_JSON_SCHEMA_URI)).toBe(
       PACKAGE_JSON_SCHEMA,
+    );
+    expect(await cache.resolve(TSCONFIG_JSON_SCHEMA_URI)).toBe(
+      TSCONFIG_JSON_SCHEMA,
     );
     expect(
       await cache.resolve('https://example.com/missing.json'),
     ).toBeUndefined();
     expect(
-      await cache.resolve(
-        `${SERVICES_WORKBENCH_SCHEMA_URI}#/$defs/Missing`,
-      ),
+      await cache.resolve(`${PACKAGE_JSON_SCHEMA_URI}#/properties/Missing`),
     ).toBeUndefined();
+
+    // Runtime-registered schemas also resolve fragments cleanly.
+    const unregister = registerRuntimeSchema({
+      uri: SERVICES_WORKBENCH_SCHEMA_URI,
+      name: 'Services Workbench',
+      schema: SERVICES_WORKBENCH_SCHEMA,
+    });
+    try {
+      const serviceDefs = requireRecord(
+        SERVICES_WORKBENCH_SCHEMA['$defs'],
+        '$defs',
+      );
+      const serviceEntry = serviceDefs['ServiceEntry'];
+      expect(isRecord(serviceEntry)).toBe(true);
+      expect(
+        cache.getSync(`${SERVICES_WORKBENCH_SCHEMA_URI}#/$defs/ServiceEntry`),
+      ).toBe(serviceEntry);
+      expect(
+        await cache.resolve(
+          `${SERVICES_WORKBENCH_SCHEMA_URI}#/$defs/ServiceEntry`,
+        ),
+      ).toBe(serviceEntry);
+      expect(
+        cache.getSync(`${SERVICES_WORKBENCH_SCHEMA_URI}#/$defs/Missing`),
+      ).toBeUndefined();
+    } finally {
+      unregister();
+    }
 
     const customUri = 'https://example.com/custom.json';
     const customSchema: Record<string, unknown> = { type: 'string' };
@@ -4681,8 +4786,10 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     ).toBeUndefined();
   });
 
-  it('keeps the crisp visual constitution in JSON_WIDGET_STYLE_CSS with zoom-responsive sizing and no shadows', () => {
-    expect(JSON_WIDGET_STYLE_CSS).toContain('--tt-radius: 2px;');
+  it('keeps the sharp 0px visual constitution in JSON_WIDGET_STYLE_CSS with zoom-responsive sizing and no shadows', () => {
+    expect(JSON_WIDGET_STYLE_CSS).not.toContain('--tt-radius: 2px');
+    expect(JSON_WIDGET_STYLE_CSS).not.toContain('var(--tt-radius, 2px)');
+    expect(JSON_WIDGET_STYLE_CSS).not.toContain('calc(var(--tt-radius');
     expect(JSON_WIDGET_STYLE_CSS).toContain('width: 100%;');
     expect(JSON_WIDGET_STYLE_CSS).toContain('height: 100%;');
     expect(JSON_WIDGET_STYLE_CSS).toContain('box-sizing: border-box;');
@@ -4697,8 +4804,14 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     expect(JSON_WIDGET_STYLE_CSS).toContain('line-height: 12px;');
     expect(JSON_WIDGET_STYLE_CSS).toContain('box-shadow: none;');
     expect(JSON_WIDGET_STYLE_CSS).toContain(
-      'border-radius: var(--tt-radius, 2px);',
+      'border-radius: var(--tt-radius, 0px);',
     );
+    expect(JSON_WIDGET_STYLE_CSS).toContain('border-radius: 0px;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain(
+      'border-color: var(--tt-focus-ring, var(--tt-selection));',
+    );
+    expect(JSON_WIDGET_STYLE_CSS).toContain('stroke-linecap: square;');
+    expect(JSON_WIDGET_STYLE_CSS).toContain('stroke-linejoin: miter;');
     expect(JSON_WIDGET_STYLE_CSS).not.toMatch(/drop-shadow/i);
     expect(JSON_WIDGET_STYLE_CSS).not.toMatch(/\bblur\(/i);
     expect(JSON_WIDGET_STYLE_CSS).not.toMatch(/text-shadow/i);
@@ -5538,7 +5651,11 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     expect(badgeSingle.textContent).toBe('1L');
     expect(previewSingle.textContent).toBe('just one line');
     dispatchAndVerifyStopped(expandSingle, 'click', elSingle);
-    expect(harness.openMultiline).toEqual([notesNodeId, singleNodeId]);
+    expect(harness.openMultiline).toEqual([
+      notesNodeId,
+      notesNodeId,
+      singleNodeId,
+    ]);
     expectNoNativeFormControls(elSingle);
 
     expect(expand.listenerCount()).toBe(4);
@@ -5564,7 +5681,7 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
 
     const afterUnmount = new MockEvent('click', { bubbles: true });
     expand.dispatchEvent(afterUnmount);
-    expect(harness.openMultiline).toHaveLength(2);
+    expect(harness.openMultiline).toHaveLength(3);
     expect(afterUnmount.propagationStopped).toBe(false);
   });
 
@@ -5639,7 +5756,7 @@ describe('Atomic JSON widgets and DomSlotDescriptor lifecycle', () => {
     expect(scrubber.listenerCount()).toBe(1);
     expect(readout.listenerCount()).toBe(2);
     expect(input.listenerCount()).toBe(4);
-    expect(root.listenerCount()).toBe(4);
+    expect(root.listenerCount()).toBe(7);
 
     setScalar(store, valueNodeId, '40', ScalarSubKind.Number);
     descriptor.update(asWidgetElement(el), valueNodeId, reader);

@@ -1152,12 +1152,18 @@ interface WidgetHarness {
   readonly commits: Array<{ readonly nodeId: NodeId; readonly value: unknown }>;
   readonly openUrls: Array<{ readonly url: string; readonly nodeId: NodeId }>;
   readonly openMultiline: NodeId[];
+  readonly selectedNodes: NodeId[];
+  readonly editedNodes: NodeId[];
 }
 
 interface WidgetHarnessOptions {
   readonly portal?: OverlayPortalManager;
   readonly getDocumentColors?: () => readonly string[];
   readonly subscribeCamera?: (cb: () => void) => () => void;
+  readonly isNodeArmed?: (nodeId: NodeId) => boolean;
+  readonly restoreFocusEl?: () => HTMLElement | null;
+  readonly onEditNode?: (nodeId: NodeId) => void;
+  readonly onSelectNode?: (nodeId: NodeId) => void;
 }
 
 function createWidgetHarness(
@@ -1169,9 +1175,19 @@ function createWidgetHarness(
   const openUrls: Array<{ readonly url: string; readonly nodeId: NodeId }> =
     [];
   const openMultiline: NodeId[] = [];
+  const selectedNodes: NodeId[] = [];
+  const editedNodes: NodeId[] = [];
   const callbacks: JsonWidgetCallbacks = {
     onCommitScalar(nodeId, nextValue) {
       commits.push({ nodeId, value: nextValue });
+    },
+    onSelectNode(nodeId) {
+      selectedNodes.push(nodeId);
+      options.onSelectNode?.(nodeId);
+    },
+    onEditNode(nodeId) {
+      editedNodes.push(nodeId);
+      options.onEditNode?.(nodeId);
     },
     onOpenUrl(url, nodeId) {
       openUrls.push({ url, nodeId });
@@ -1189,9 +1205,23 @@ function createWidgetHarness(
     ...(options.subscribeCamera !== undefined
       ? { subscribeCamera: options.subscribeCamera }
       : {}),
+    ...(options.isNodeArmed !== undefined
+      ? { isNodeArmed: options.isNodeArmed }
+      : {}),
+    ...(options.restoreFocusEl !== undefined
+      ? { restoreFocusEl: options.restoreFocusEl }
+      : {}),
   };
   const slots = widgetsMod.createJsonAtomicWidgetSlots(callbacks);
-  return { callbacks, slots, commits, openUrls, openMultiline };
+  return {
+    callbacks,
+    slots,
+    commits,
+    openUrls,
+    openMultiline,
+    selectedNodes,
+    editedNodes,
+  };
 }
 
 function asWidgetElement(el: MockElement): WidgetElement {
@@ -1528,17 +1558,17 @@ describe('JSON widgets zero native controls audit', () => {
       stampId,
       reader,
     );
-    mountWidget(
+    const sliderSlot = mountWidget(
       requireSlot(slots, widgetsMod.JSON_WIDGET_SLIDER),
       countId,
       reader,
     );
-    mountWidget(
+    const urlSlot = mountWidget(
       requireSlot(slots, widgetsMod.JSON_WIDGET_URL),
       urlId,
       reader,
     );
-    mountWidget(
+    const multilineSlot = mountWidget(
       requireSlot(slots, widgetsMod.JSON_WIDGET_MULTILINE),
       notesId,
       reader,
@@ -1578,6 +1608,12 @@ describe('JSON widgets zero native controls audit', () => {
     unmountWidget(
       requireSlot(slots, widgetsMod.JSON_WIDGET_DATETIME),
       datetimeSlot,
+    );
+    unmountWidget(requireSlot(slots, widgetsMod.JSON_WIDGET_SLIDER), sliderSlot);
+    unmountWidget(requireSlot(slots, widgetsMod.JSON_WIDGET_URL), urlSlot);
+    unmountWidget(
+      requireSlot(slots, widgetsMod.JSON_WIDGET_MULTILINE),
+      multilineSlot,
     );
     portal.dispose();
     stack.clear();
@@ -3125,7 +3161,7 @@ describe('multiline chip (JSON_WIDGET_MULTILINE)', () => {
       assertStopsPropagation(root, type);
       assertStopsPropagation(expand, type);
     }
-    expect(harness.openMultiline).toEqual([nodeId]);
+    expect(harness.openMultiline).toEqual([nodeId, nodeId]);
 
     unmountWidget(descriptor, slot);
     expect(slot.children).toHaveLength(0);
@@ -3384,5 +3420,1011 @@ describe('lazy per-document default portal', () => {
 
       unmountWidget(descriptor, slot);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Sharp 0px Constitution + Two-Stage Focus-Before-Mutate Contract
+// ---------------------------------------------------------------------------
+
+function buildAllSixEvaluatedMap(
+  reader: DocReader,
+): {
+  readonly themeId: NodeId;
+  readonly colorId: NodeId;
+  readonly dtId: NodeId;
+  readonly sliderId: NodeId;
+  readonly urlId: NodeId;
+  readonly multiId: NodeId;
+  readonly evaluatedByNode: Map<NodeId, EvaluatedJsonType>;
+} {
+  const themeId = findNodeAt(reader, '/theme');
+  const colorId = findNodeAt(reader, '/accentColor');
+  const dtId = findNodeAt(reader, '/updatedAt');
+  const sliderId = findNodeAt(reader, '/trafficPercent');
+  const urlId = findNodeAt(reader, '/homepage');
+  const multiId = findNodeAt(reader, '/notes');
+  const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+    [
+      themeId,
+      makeEvaluated('/theme', {
+        types: ['string'],
+        enumValues: ['dark', 'light'],
+      }),
+    ],
+    [colorId, makeEvaluated('/accentColor', { format: 'color' })],
+    [dtId, makeEvaluated('/updatedAt', { format: 'date-time' })],
+    [
+      sliderId,
+      makeEvaluated('/trafficPercent', {
+        types: ['integer'],
+        minimum: 0,
+        maximum: 100,
+      }),
+    ],
+    [urlId, makeEvaluated('/homepage', { format: 'uri' })],
+    [
+      multiId,
+      makeEvaluated('/notes', { uiHint: { widget: 'multiline' } }),
+    ],
+  ]);
+  return {
+    themeId,
+    colorId,
+    dtId,
+    sliderId,
+    urlId,
+    multiId,
+    evaluatedByNode,
+  };
+}
+
+type RestoreFocusElCallback = NonNullable<
+  JsonWidgetCallbacks['restoreFocusEl']
+>;
+type RestoreFocusTarget = Exclude<
+  ReturnType<RestoreFocusElCallback>,
+  null
+>;
+
+function asRestoreFocusTarget(el: MockElement): RestoreFocusTarget {
+  return el as unknown as RestoreFocusTarget;
+}
+
+function createAllSixStore(): DocStore {
+  return createJsonDocStore({
+    theme: 'dark',
+    accentColor: '#4f9cf9',
+    updatedAt: '2026-12-20T18:00:00Z',
+    trafficPercent: 25,
+    homepage: 'https://typetree.dev',
+    notes: 'line one\nline two',
+  });
+}
+
+describe('sharp 0px constitution and two-stage focus-before-mutate contract', () => {
+  it('enforces zero 2px radius, blue focus-ring fallback, unified 4px left padding, and crisp SVG stroke in source and CSS', () => {
+    const source = readFileSync(
+      new URL('../src/schema/widgets.ts', import.meta.url),
+      'utf8',
+    );
+    const css = widgetsMod.JSON_WIDGET_STYLE_CSS;
+
+    expect(source).not.toMatch(/radius\s*[:=][^;\n]*2px/i);
+    expect(css).not.toMatch(/radius\s*:\s*[^;\n]*2px/i);
+    expect(source).not.toContain('var(--tt-radius, 2px)');
+    expect(css).not.toContain('var(--tt-radius, 2px)');
+    expect(css).not.toContain('--tt-radius: 2px');
+    expect(source).not.toContain('calc(var(--tt-radius');
+    expect(source).toContain("const RADIUS_TOKEN = 'var(--tt-radius, 0px)';");
+    expect(css).toContain('var(--tt-radius, 0px)');
+    expect(css).toContain('border-radius: 0px;');
+
+    expect(css).toContain(
+      '.tt-json-widget[aria-expanded="true"] {\n  border-color: var(--tt-focus-ring, var(--tt-selection));\n}',
+    );
+    expect(css).toContain(
+      'outline: 1px solid var(--tt-focus-ring, var(--tt-selection));',
+    );
+    expect(css).not.toMatch(
+      /(?:border-color|outline)\s*:[^;\n]*var\(--tt-focus-ring,\s*oklch\(0\.66 0\.12 148\)\)/,
+    );
+
+    expect(css).toContain('stroke-linecap: square;');
+    expect(css).toContain('stroke-linejoin: miter;');
+
+    expect(css).toMatch(
+      /\.tt-json-widget-enum\s*\{[^}]*padding:\s*0 2px 0 4px;/,
+    );
+    expect(css).toMatch(
+      /\.tt-json-widget-color\s*\{[^}]*padding:\s*0 2px 0 4px;/,
+    );
+    expect(css).toMatch(
+      /\.tt-json-widget-datetime\s*\{[^}]*padding:\s*0 4px;/,
+    );
+    expect(css).toMatch(
+      /\.tt-json-widget-slider \.tt-num\s*\{[^}]*border-radius:\s*var\(--tt-radius, 0px\);/,
+    );
+    expect(css).toMatch(
+      /\.tt-json-widget-slider \.tt-num-readout\s*\{\s*padding:\s*0 4px;\s*\}/,
+    );
+    expect(css).toMatch(
+      /\.tt-json-widget-url\s*\{[^}]*padding:\s*0 2px 0 4px;/,
+    );
+    expect(css).toMatch(
+      /\.tt-json-widget-multiline\s*\{[^}]*padding:\s*0 2px 0 4px;/,
+    );
+  });
+
+  it('renders crisp 12px miter/square SVG icons, 0px radii, and 4px left padding across all 6 widgets', () => {
+    const store = createAllSixStore();
+    const reader = store.reader;
+    const ids = buildAllSixEvaluatedMap(reader);
+    const harness = createWidgetHarness(ids.evaluatedByNode);
+    const entries: Array<{
+      readonly slotKey: string;
+      readonly nodeId: NodeId;
+      readonly padding: string;
+    }> = [
+      {
+        slotKey: widgetsMod.JSON_WIDGET_ENUM,
+        nodeId: ids.themeId,
+        padding: '0 2px 0 4px',
+      },
+      {
+        slotKey: widgetsMod.JSON_WIDGET_COLOR,
+        nodeId: ids.colorId,
+        padding: '0 2px 0 4px',
+      },
+      {
+        slotKey: widgetsMod.JSON_WIDGET_DATETIME,
+        nodeId: ids.dtId,
+        padding: '0 4px',
+      },
+      {
+        slotKey: widgetsMod.JSON_WIDGET_SLIDER,
+        nodeId: ids.sliderId,
+        padding: '0',
+      },
+      {
+        slotKey: widgetsMod.JSON_WIDGET_URL,
+        nodeId: ids.urlId,
+        padding: '0 2px 0 4px',
+      },
+      {
+        slotKey: widgetsMod.JSON_WIDGET_MULTILINE,
+        nodeId: ids.multiId,
+        padding: '0 2px 0 4px',
+      },
+    ];
+
+    for (const entry of entries) {
+      const descriptor = requireSlot(harness.slots, entry.slotKey);
+      const slot = mountWidget(descriptor, entry.nodeId, reader);
+      const root = find(slot, '.tt-json-widget');
+      const iconSpans = findAll(root, '[data-icon]');
+      if (entry.slotKey === widgetsMod.JSON_WIDGET_SLIDER) {
+        expect(iconSpans).toHaveLength(0);
+      } else {
+        expect(iconSpans.length).toBeGreaterThan(0);
+      }
+      for (const iconSpan of iconSpans) {
+        const html = String(iconSpan.innerHTML ?? '');
+        expect(html).toContain('width="12"');
+        expect(html).toContain('height="12"');
+        expect(html).toContain('stroke-width="2"');
+        expect(html).toContain('stroke-linecap="square"');
+        expect(html).toContain('stroke-linejoin="miter"');
+        expect(html).not.toContain('stroke-linecap="round"');
+        expect(html).not.toContain('stroke-linejoin="round"');
+      }
+
+      if (entry.slotKey === widgetsMod.JSON_WIDGET_SLIDER) {
+        expect(root.style.padding).toBe('0');
+        const num = find(root, '.tt-num');
+        expect(num.style.borderRadius).toBe('var(--tt-radius, 0px)');
+        const readout = find(root, '.tt-num-readout');
+        expect(readout.style.padding).toBe('0 4px');
+      } else {
+        expect(root.style.padding).toBe(entry.padding);
+      }
+
+      if (entry.slotKey === widgetsMod.JSON_WIDGET_COLOR) {
+        expect(find(root, '.tt-json-color-swatch').style.borderRadius).toBe(
+          '0px',
+        );
+        expect(
+          find(root, '.tt-json-color-swatch-frame').style.borderRadius,
+        ).toBe('var(--tt-radius, 0px)');
+      }
+
+      unmountWidget(descriptor, slot);
+    }
+  });
+
+  it('marks data-tt-widget-control only on interactive triggers and controls', () => {
+    const store = createAllSixStore();
+    const reader = store.reader;
+    const ids = buildAllSixEvaluatedMap(reader);
+    const harness = createWidgetHarness(ids.evaluatedByNode);
+
+    // Enum: trigger itself is the only control.
+    {
+      const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_ENUM);
+      const slot = mountWidget(descriptor, ids.themeId, reader);
+      const root = find(slot, '.tt-json-widget-enum');
+      expect(root.getAttribute('data-tt-widget-control')).toBe('true');
+      expect(findAll(root, '[data-tt-widget-control="true"]')).toHaveLength(0);
+      expect(findAll(slot, '[data-tt-widget-control="true"]')).toHaveLength(1);
+      unmountWidget(descriptor, slot);
+    }
+
+    // Color: trigger + copy button, not root.
+    {
+      const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_COLOR);
+      const slot = mountWidget(descriptor, ids.colorId, reader);
+      const root = find(slot, '.tt-json-widget-color');
+      expect(root.getAttribute('data-tt-widget-control')).toBeNull();
+      const controls = findAll(slot, '[data-tt-widget-control="true"]');
+      expect(controls).toHaveLength(2);
+      expect(find(root, '.tt-json-color-trigger').getAttribute('data-tt-widget-control')).toBe('true');
+      expect(find(root, '.tt-json-color-copy').getAttribute('data-tt-widget-control')).toBe('true');
+      expect(find(root, '.tt-json-color-label').getAttribute('data-tt-widget-control')).toBeNull();
+      expect(find(root, '.tt-json-color-swatch').getAttribute('data-tt-widget-control')).toBeNull();
+      unmountWidget(descriptor, slot);
+    }
+
+    // Datetime: trigger itself is the only control.
+    {
+      const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_DATETIME);
+      const slot = mountWidget(descriptor, ids.dtId, reader);
+      const root = find(slot, '.tt-json-widget-datetime');
+      expect(root.getAttribute('data-tt-widget-control')).toBe('true');
+      expect(findAll(slot, '[data-tt-widget-control="true"]')).toHaveLength(1);
+      unmountWidget(descriptor, slot);
+    }
+
+    // Slider: handle + readout + edit input, not root.
+    {
+      const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_SLIDER);
+      const slot = mountWidget(descriptor, ids.sliderId, reader);
+      const root = find(slot, '.tt-json-widget-slider');
+      expect(root.getAttribute('data-tt-widget-control')).toBeNull();
+      expect(find(root, '.tt-num').getAttribute('data-tt-widget-control')).toBeNull();
+      expect(find(root, '.tt-num-bar').getAttribute('data-tt-widget-control')).toBeNull();
+      expect(find(root, '.tt-num-value').getAttribute('data-tt-widget-control')).toBeNull();
+      const controls = findAll(slot, '[data-tt-widget-control="true"]');
+      expect(controls).toHaveLength(3);
+      expect(find(root, '.tt-num-handle').getAttribute('data-tt-widget-control')).toBe('true');
+      expect(find(root, '.tt-num-readout').getAttribute('data-tt-widget-control')).toBe('true');
+      expect(find(root, '.tt-num-edit').getAttribute('data-tt-widget-control')).toBe('true');
+      unmountWidget(descriptor, slot);
+    }
+
+    // URL: copy + open buttons, not root/dot/text.
+    {
+      const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_URL);
+      const slot = mountWidget(descriptor, ids.urlId, reader);
+      const root = find(slot, '.tt-json-widget-url');
+      expect(root.getAttribute('data-tt-widget-control')).toBeNull();
+      expect(find(root, '.tt-json-url-dot').getAttribute('data-tt-widget-control')).toBeNull();
+      expect(find(root, '.tt-json-url-text').getAttribute('data-tt-widget-control')).toBeNull();
+      const controls = findAll(slot, '[data-tt-widget-control="true"]');
+      expect(controls).toHaveLength(2);
+      expect(find(root, '.tt-json-url-copy').getAttribute('data-tt-widget-control')).toBe('true');
+      expect(find(root, '.tt-json-url-open').getAttribute('data-tt-widget-control')).toBe('true');
+      unmountWidget(descriptor, slot);
+    }
+
+    // Multiline: expand button only, not root/badge/preview.
+    {
+      const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_MULTILINE);
+      const slot = mountWidget(descriptor, ids.multiId, reader);
+      const root = find(slot, '.tt-json-widget-multiline');
+      expect(root.getAttribute('data-tt-widget-control')).toBeNull();
+      expect(find(root, '.tt-json-multiline-badge').getAttribute('data-tt-widget-control')).toBeNull();
+      expect(find(root, '.tt-json-multiline-preview').getAttribute('data-tt-widget-control')).toBeNull();
+      const controls = findAll(slot, '[data-tt-widget-control="true"]');
+      expect(controls).toHaveLength(1);
+      expect(find(root, '.tt-json-multiline-expand').getAttribute('data-tt-widget-control')).toBe('true');
+      unmountWidget(descriptor, slot);
+    }
+  });
+
+  it('lets Shift/Ctrl/Meta modified pointer events bubble cleanly without opening popovers or mutating across all 6 widgets', () => {
+    const store = createAllSixStore();
+    const reader = store.reader;
+    const ids = buildAllSixEvaluatedMap(reader);
+    const harness = createWidgetHarness(ids.evaluatedByNode);
+    const modifiers: Array<Record<string, boolean>> = [
+      { shiftKey: true },
+      { ctrlKey: true },
+      { metaKey: true },
+    ];
+
+    const targetsBySlot: Record<string, readonly string[]> = {
+      [widgetsMod.JSON_WIDGET_ENUM]: ['.tt-json-widget-enum'],
+      [widgetsMod.JSON_WIDGET_COLOR]: [
+        '.tt-json-color-trigger',
+        '.tt-json-color-copy',
+      ],
+      [widgetsMod.JSON_WIDGET_DATETIME]: ['.tt-json-widget-datetime'],
+      [widgetsMod.JSON_WIDGET_SLIDER]: [
+        '.tt-num',
+        '.tt-num-handle',
+        '.tt-num-readout',
+      ],
+      [widgetsMod.JSON_WIDGET_URL]: [
+        '.tt-json-widget-url',
+        '.tt-json-url-text',
+        '.tt-json-url-copy',
+        '.tt-json-url-open',
+      ],
+      [widgetsMod.JSON_WIDGET_MULTILINE]: [
+        '.tt-json-widget-multiline',
+        '.tt-json-multiline-preview',
+        '.tt-json-multiline-expand',
+      ],
+    };
+    const nodeBySlot: Record<string, NodeId> = {
+      [widgetsMod.JSON_WIDGET_ENUM]: ids.themeId,
+      [widgetsMod.JSON_WIDGET_COLOR]: ids.colorId,
+      [widgetsMod.JSON_WIDGET_DATETIME]: ids.dtId,
+      [widgetsMod.JSON_WIDGET_SLIDER]: ids.sliderId,
+      [widgetsMod.JSON_WIDGET_URL]: ids.urlId,
+      [widgetsMod.JSON_WIDGET_MULTILINE]: ids.multiId,
+    };
+
+    for (const slotKey of Object.keys(targetsBySlot)) {
+      const descriptor = requireSlot(harness.slots, slotKey);
+      const nodeId = nodeBySlot[slotKey];
+      if (nodeId === undefined) continue;
+      const slot = mountWidget(descriptor, nodeId, reader);
+      const selectors = targetsBySlot[slotKey];
+      const targets = selectors ?? [];
+      for (const selector of targets) {
+        const target = find(slot, selector);
+        for (const modifier of modifiers) {
+          for (const type of PROPAGATION_TYPES) {
+            let ancestorSeen = 0;
+            const listener = (): void => {
+              ancestorSeen += 1;
+            };
+            slot.addEventListener(type, listener);
+            const event = fire(target, type, {
+              ...modifier,
+              button: 0,
+              pointerId: 1,
+              clientX: 100,
+            });
+            slot.removeEventListener(type, listener);
+            expect(
+              ancestorSeen,
+              `${slotKey} ${selector} ${type} should bubble with modifier`,
+            ).toBe(1);
+            expect(event.propagationStopped).toBe(false);
+          }
+        }
+      }
+      if (slotKey === widgetsMod.JSON_WIDGET_SLIDER) {
+        const num = find(slot, '.tt-num');
+        expect(num.classList.contains('editing')).toBe(false);
+        expect(win.listenerCount('pointermove')).toBe(0);
+        expect(win.listenerCount('pointerup')).toBe(0);
+      }
+      unmountWidget(descriptor, slot);
+    }
+
+    expect(harness.selectedNodes).toEqual([]);
+    expect(harness.editedNodes).toEqual([]);
+    expect(harness.commits).toEqual([]);
+    expect(harness.openMultiline).toEqual([]);
+    expect(harness.openUrls).toEqual([]);
+    expect(findAll(doc.body, '.tt-portal-panel')).toHaveLength(0);
+  });
+
+  it('enum chip: unfocused click selects only, armed click/double-click/activateWidget open, and close restores custom focus', () => {
+    const store = createJsonDocStore({ choice: 'a' });
+    const reader = store.reader;
+    const nodeId = findNodeAt(reader, '/choice');
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [
+        nodeId,
+        makeEvaluated('/choice', {
+          types: ['string'],
+          enumValues: ['a', 'b'],
+        }),
+      ],
+    ]);
+    let armed = false;
+    const { stack, portal } = createPortalHarness();
+    const restoreCanvas = doc.createElement('div');
+    doc.body.appendChild(restoreCanvas);
+    const harness = createWidgetHarness(evaluatedByNode, {
+      portal,
+      isNodeArmed: () => armed,
+      restoreFocusEl: () => asRestoreFocusTarget(restoreCanvas),
+    });
+    const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_ENUM);
+    const slot = mountWidget(descriptor, nodeId, reader);
+    const trigger = find(slot, '.tt-json-widget-enum');
+    const panels = () => findAll(doc.body, '.tt-portal-panel');
+
+    fire(trigger, 'pointerdown', { button: 0 });
+    fire(trigger, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    expect(panels()).toHaveLength(0);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    armed = true;
+    fire(trigger, 'pointerdown', { button: 0 });
+    fire(trigger, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    expect(panels()).toHaveLength(1);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    trigger.focus();
+    expect(doc.activeElement).toBe(trigger);
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+    expect(panels()).toHaveLength(0);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(doc.activeElement).toBe(restoreCanvas);
+
+    armed = false;
+    fire(trigger, 'dblclick');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId]);
+    expect(panels()).toHaveLength(1);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+    expect(panels()).toHaveLength(0);
+
+    expect(harness.slots.activateWidget(nodeId)).toBe(true);
+    expect(panels()).toHaveLength(1);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+
+    unmountWidget(descriptor, slot);
+    portal.dispose();
+    stack.clear();
+  });
+
+  it('color chip: unfocused click selects only, armed click/double-click/activateWidget open, copy selects + copies, and close restores custom focus', () => {
+    const store = createJsonDocStore({ color: '#4f9cf9cc' });
+    const reader = store.reader;
+    const nodeId = findNodeAt(reader, '/color');
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [nodeId, makeEvaluated('/color', { format: 'color' })],
+    ]);
+    let armed = false;
+    const { stack, portal } = createPortalHarness();
+    const restoreCanvas = doc.createElement('div');
+    doc.body.appendChild(restoreCanvas);
+    const harness = createWidgetHarness(evaluatedByNode, {
+      portal,
+      isNodeArmed: () => armed,
+      restoreFocusEl: () => asRestoreFocusTarget(restoreCanvas),
+    });
+    const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_COLOR);
+    const slot = mountWidget(descriptor, nodeId, reader);
+    const trigger = find(slot, '.tt-json-color-trigger');
+    const copyButton = find(slot, '.tt-json-color-copy');
+    const copyIcon = find(copyButton, '.tt-json-widget-copy-icon');
+    const panels = () => findAll(doc.body, '.tt-portal-panel');
+
+    fire(trigger, 'pointerdown', { button: 0 });
+    fire(trigger, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    expect(panels()).toHaveLength(0);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    armed = true;
+    fire(trigger, 'pointerdown', { button: 0 });
+    fire(trigger, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    expect(panels()).toHaveLength(1);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    trigger.focus();
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+    expect(panels()).toHaveLength(0);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(doc.activeElement).toBe(restoreCanvas);
+
+    armed = false;
+    fire(trigger, 'dblclick');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId]);
+    expect(panels()).toHaveLength(1);
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+    expect(panels()).toHaveLength(0);
+
+    fire(copyButton, 'click');
+    expect(clipboardWriteText).toHaveBeenCalledWith('#4f9cf9cc');
+    expect(copyIcon.getAttribute('data-icon')).toBe('check');
+    expect(copyIcon.innerHTML).toContain('stroke-linecap="square"');
+    expect(copyIcon.innerHTML).toContain('stroke-linejoin="miter"');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId, nodeId]);
+    expect(panels()).toHaveLength(0);
+
+    expect(harness.slots.activateWidget(nodeId)).toBe(true);
+    expect(panels()).toHaveLength(1);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+
+    unmountWidget(descriptor, slot);
+    portal.dispose();
+    stack.clear();
+  });
+
+  it('datetime chip: unfocused click selects only, armed click/double-click/activateWidget open, and close restores custom focus', () => {
+    const store = createJsonDocStore({ stamp: '2026-12-20T14:32:08Z' });
+    const reader = store.reader;
+    const nodeId = findNodeAt(reader, '/stamp');
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [nodeId, makeEvaluated('/stamp', { format: 'date-time' })],
+    ]);
+    let armed = false;
+    const { stack, portal } = createPortalHarness();
+    const restoreCanvas = doc.createElement('div');
+    doc.body.appendChild(restoreCanvas);
+    const harness = createWidgetHarness(evaluatedByNode, {
+      portal,
+      isNodeArmed: () => armed,
+      restoreFocusEl: () => asRestoreFocusTarget(restoreCanvas),
+    });
+    const descriptor = requireSlot(
+      harness.slots,
+      widgetsMod.JSON_WIDGET_DATETIME,
+    );
+    const slot = mountWidget(descriptor, nodeId, reader);
+    const trigger = find(slot, '.tt-json-widget-datetime');
+    const panels = () => findAll(doc.body, '.tt-portal-panel');
+
+    fire(trigger, 'pointerdown', { button: 0 });
+    fire(trigger, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    expect(panels()).toHaveLength(0);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    armed = true;
+    fire(trigger, 'pointerdown', { button: 0 });
+    fire(trigger, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    expect(panels()).toHaveLength(1);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+
+    trigger.focus();
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+    expect(panels()).toHaveLength(0);
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(doc.activeElement).toBe(restoreCanvas);
+
+    armed = false;
+    fire(trigger, 'dblclick');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId]);
+    expect(panels()).toHaveLength(1);
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+    expect(panels()).toHaveLength(0);
+
+    expect(harness.slots.activateWidget(nodeId)).toBe(true);
+    expect(panels()).toHaveLength(1);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+
+    unmountWidget(descriptor, slot);
+    portal.dispose();
+    stack.clear();
+  });
+});
+
+describe('two-stage focus-before-mutate slider, url, and multiline widgets', () => {
+  function setupSlider(
+    armedProvider: () => boolean,
+    restoreFocusEl?: RestoreFocusElCallback,
+  ) {
+    const store = createJsonDocStore({ pct: 25 });
+    const reader = store.reader;
+    const nodeId = findNodeAt(reader, '/pct');
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [
+        nodeId,
+        makeEvaluated('/pct', {
+          types: ['number'],
+          minimum: 0,
+          maximum: 100,
+        }),
+      ],
+    ]);
+    const harness = createWidgetHarness(evaluatedByNode, {
+      isNodeArmed: armedProvider,
+      ...(restoreFocusEl !== undefined ? { restoreFocusEl } : {}),
+    });
+    const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_SLIDER);
+    const slot = mountWidget(descriptor, nodeId, reader);
+    const root = find(slot, '.tt-json-widget-slider');
+    const num = find(root, '.tt-num');
+    const bar = find(num, '.tt-num-bar');
+    const valueSpan = find(num, '.tt-num-value');
+    const handle = find(num, '.tt-num-handle');
+    const readout = find(num, '.tt-num-readout');
+    const input = find(num, '.tt-num-edit');
+    return {
+      store,
+      reader,
+      nodeId,
+      harness,
+      descriptor,
+      slot,
+      root,
+      num,
+      bar,
+      valueSpan,
+      handle,
+      readout,
+      input,
+    };
+  }
+
+  it('unfocused click/drag on slider handle or readout only selects with zero scrub, edit, or commit', () => {
+    const setup = setupSlider(() => false);
+    const { harness, descriptor, slot, nodeId, handle, readout, valueSpan, bar, num } = setup;
+
+    fire(handle, 'pointerdown', { button: 0, pointerId: 1, clientX: 100 });
+    fire(win, 'pointermove', { pointerId: 1, clientX: 140 });
+    fire(win, 'pointerup', { pointerId: 1, clientX: 140 });
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    expect(harness.commits).toEqual([]);
+    expect(valueSpan.textContent).toBe('25');
+    expect(bar.style.width).toBe('25%');
+    expect(num.classList.contains('editing')).toBe(false);
+    expect(win.listenerCount('pointermove')).toBe(0);
+
+    fire(readout, 'pointerdown', { button: 0, pointerId: 2, clientX: 100 });
+    fire(readout, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId]);
+    expect(harness.commits).toEqual([]);
+    expect(num.classList.contains('editing')).toBe(false);
+    expect(valueSpan.textContent).toBe('25');
+
+    fire(handle, 'pointerdown', { button: 0, pointerId: 3, clientX: 100 });
+    fire(handle, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId, nodeId]);
+    expect(harness.commits).toEqual([]);
+    expect(num.classList.contains('editing')).toBe(false);
+
+    unmountWidget(descriptor, slot);
+  });
+
+  it('armed handle drag scrubs and commits, while armed readout drag never scrubs', () => {
+    const handleSetup = setupSlider(() => true);
+    fire(handleSetup.handle, 'pointerdown', {
+      button: 0,
+      pointerId: 1,
+      clientX: 100,
+    });
+    fire(win, 'pointermove', { pointerId: 1, clientX: 108 });
+    expect(handleSetup.valueSpan.textContent).toBe('27');
+    fire(win, 'pointerup', { pointerId: 1, clientX: 108 });
+    expect(handleSetup.harness.commits).toEqual([
+      { nodeId: handleSetup.nodeId, value: 27 },
+    ]);
+    expect(handleSetup.harness.selectedNodes).toEqual([]);
+    unmountWidget(handleSetup.descriptor, handleSetup.slot);
+
+    const readoutSetup = setupSlider(() => true);
+    fire(readoutSetup.readout, 'pointerdown', {
+      button: 0,
+      pointerId: 2,
+      clientX: 100,
+    });
+    fire(win, 'pointermove', { pointerId: 2, clientX: 140 });
+    fire(win, 'pointerup', { pointerId: 2, clientX: 140 });
+    expect(readoutSetup.harness.commits).toEqual([]);
+    expect(readoutSetup.harness.selectedNodes).toEqual([]);
+    expect(readoutSetup.valueSpan.textContent).toBe('25');
+    expect(readoutSetup.bar.style.width).toBe('25%');
+    expect(readoutSetup.num.classList.contains('editing')).toBe(false);
+    expect(win.listenerCount('pointermove')).toBe(0);
+    unmountWidget(readoutSetup.descriptor, readoutSetup.slot);
+  });
+
+  it('armed readout click, double-click, and activateWidget enter edit mode', () => {
+    const setup = setupSlider(() => true);
+    const { harness, descriptor, slot, nodeId, readout, input, num } = setup;
+
+    fire(readout, 'pointerdown', { button: 0, pointerId: 1 });
+    fire(readout, 'click');
+    expect(num.classList.contains('editing')).toBe(true);
+    expect(input.value).toBe('25');
+    expect(harness.selectedNodes).toEqual([]);
+    expect(harness.commits).toEqual([]);
+
+    fire(input, 'keydown', keyEventInit('Escape'), { bubbles: false });
+    expect(num.classList.contains('editing')).toBe(false);
+
+    fire(readout, 'dblclick');
+    expect(num.classList.contains('editing')).toBe(true);
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    fire(input, 'keydown', keyEventInit('Escape'), { bubbles: false });
+    expect(num.classList.contains('editing')).toBe(false);
+
+    expect(harness.slots.activateWidget(nodeId)).toBe(true);
+    expect(num.classList.contains('editing')).toBe(true);
+    fire(input, 'keydown', keyEventInit('Escape'), { bubbles: false });
+    expect(num.classList.contains('editing')).toBe(false);
+
+    unmountWidget(descriptor, slot);
+  });
+
+  it('slider commit/cancel restores focus only when activeElement is body/null/inside root', () => {
+    const restoreCanvas = doc.createElement('div');
+    const otherEl = doc.createElement('div');
+    doc.body.appendChild(restoreCanvas);
+    doc.body.appendChild(otherEl);
+    const setup = setupSlider(() => true, () =>
+      asRestoreFocusTarget(restoreCanvas),
+    );
+    const { descriptor, slot, handle, readout, input, num } = setup;
+
+    doc.activeElement = null;
+    fire(handle, 'pointerdown', { button: 0, pointerId: 1, clientX: 100 });
+    fire(win, 'pointermove', { pointerId: 1, clientX: 108 });
+    fire(win, 'pointerup', { pointerId: 1, clientX: 108 });
+    expect(doc.activeElement).toBe(restoreCanvas);
+
+    doc.activeElement = otherEl;
+    fire(handle, 'pointerdown', { button: 0, pointerId: 2, clientX: 100 });
+    fire(win, 'pointermove', { pointerId: 2, clientX: 108 });
+    fire(win, 'pointerup', { pointerId: 2, clientX: 108 });
+    expect(doc.activeElement).toBe(otherEl);
+
+    fire(readout, 'pointerdown', { button: 0, pointerId: 3 });
+    fire(readout, 'click');
+    expect(num.classList.contains('editing')).toBe(true);
+    expect(doc.activeElement).toBe(input);
+    fire(input, 'keydown', keyEventInit('Escape'), { bubbles: false });
+    expect(num.classList.contains('editing')).toBe(false);
+    expect(doc.activeElement).toBe(restoreCanvas);
+
+    unmountWidget(descriptor, slot);
+  });
+
+  it('url chip: click/text selects, double-click/copy/open/activateWidget select and edit as specified', () => {
+    const store = createJsonDocStore({ url: 'https://example.com/docs' });
+    const reader = store.reader;
+    const nodeId = findNodeAt(reader, '/url');
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [nodeId, makeEvaluated('/url', { format: 'uri' })],
+    ]);
+    const harness = createWidgetHarness(evaluatedByNode);
+    const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_URL);
+    const slot = mountWidget(descriptor, nodeId, reader);
+    const root = find(slot, '.tt-json-widget-url');
+    const text = find(root, '.tt-json-url-text');
+    const copy = find(root, '.tt-json-url-copy');
+    const open = find(root, '.tt-json-url-open');
+
+    fire(text, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    expect(harness.editedNodes).toEqual([]);
+
+    fire(text, 'dblclick');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId]);
+    expect(harness.editedNodes).toEqual([nodeId]);
+
+    fire(copy, 'click');
+    expect(clipboardWriteText).toHaveBeenCalledWith('https://example.com/docs');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId, nodeId]);
+    expect(harness.openUrls).toEqual([]);
+
+    fire(open, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId, nodeId, nodeId]);
+    expect(harness.openUrls).toEqual([
+      { url: 'https://example.com/docs', nodeId },
+    ]);
+
+    expect(harness.slots.activateWidget(nodeId)).toBe(true);
+    expect(harness.editedNodes).toEqual([nodeId, nodeId]);
+
+    fire(root, 'click');
+    expect(harness.selectedNodes).toHaveLength(5);
+
+    unmountWidget(descriptor, slot);
+
+    // activateWidget returns false when onEditNode is omitted.
+    const rawSlots = widgetsMod.createJsonAtomicWidgetSlots({
+      onCommitScalar() {},
+    });
+    const rawDescriptor = requireSlot(rawSlots, widgetsMod.JSON_WIDGET_URL);
+    const rawSlot = mountWidget(rawDescriptor, nodeId, reader);
+    expect(rawSlots.activateWidget(nodeId)).toBe(false);
+    expect(widgetsMod.activateWidget(nodeId)).toBe(false);
+    unmountWidget(rawDescriptor, rawSlot);
+  });
+
+  it('multiline chip: click selects, double-click/expand/activateWidget select and open editor', () => {
+    const store = createJsonDocStore({ notes: 'line one\nline two' });
+    const reader = store.reader;
+    const nodeId = findNodeAt(reader, '/notes');
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [nodeId, makeEvaluated('/notes', { uiHint: { widget: 'multiline' } })],
+    ]);
+    const harness = createWidgetHarness(evaluatedByNode);
+    const descriptor = requireSlot(
+      harness.slots,
+      widgetsMod.JSON_WIDGET_MULTILINE,
+    );
+    const slot = mountWidget(descriptor, nodeId, reader);
+    const root = find(slot, '.tt-json-widget-multiline');
+    const preview = find(root, '.tt-json-multiline-preview');
+    const expand = find(root, '.tt-json-multiline-expand');
+
+    fire(preview, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId]);
+    expect(harness.openMultiline).toEqual([]);
+
+    fire(preview, 'dblclick');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId]);
+    expect(harness.openMultiline).toEqual([nodeId]);
+
+    fire(expand, 'click');
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId, nodeId]);
+    expect(harness.openMultiline).toEqual([nodeId, nodeId]);
+
+    expect(harness.slots.activateWidget(nodeId)).toBe(true);
+    expect(harness.selectedNodes).toEqual([nodeId, nodeId, nodeId, nodeId]);
+    expect(harness.openMultiline).toEqual([nodeId, nodeId, nodeId]);
+
+    unmountWidget(descriptor, slot);
+
+    // activateWidget selects and returns false when onOpenMultiline is omitted.
+    const rawSelected: NodeId[] = [];
+    const rawSlots = widgetsMod.createJsonAtomicWidgetSlots({
+      onCommitScalar() {},
+      onSelectNode(id) {
+        rawSelected.push(id);
+      },
+    });
+    const rawDescriptor = requireSlot(
+      rawSlots,
+      widgetsMod.JSON_WIDGET_MULTILINE,
+    );
+    const rawSlot = mountWidget(rawDescriptor, nodeId, reader);
+    expect(rawSlots.activateWidget(nodeId)).toBe(false);
+    expect(rawSelected).toEqual([nodeId]);
+    expect(widgetsMod.activateWidget(nodeId)).toBe(false);
+    expect(rawSelected).toEqual([nodeId, nodeId]);
+    unmountWidget(rawDescriptor, rawSlot);
+  });
+});
+
+describe('activateWidget registry lifecycle and cleanup', () => {
+  it('reindexes on slot recycling and returns false for old/unmounted nodeIds', () => {
+    const store = createJsonDocStore({ first: 'a', second: 'b' });
+    const reader = store.reader;
+    const firstId = findNodeAt(reader, '/first');
+    const secondId = findNodeAt(reader, '/second');
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [
+        firstId,
+        makeEvaluated('/first', {
+          types: ['string'],
+          enumValues: ['a', 'b'],
+        }),
+      ],
+      [
+        secondId,
+        makeEvaluated('/second', {
+          types: ['string'],
+          enumValues: ['a', 'b'],
+        }),
+      ],
+    ]);
+    const { stack, portal } = createPortalHarness();
+    const harness = createWidgetHarness(evaluatedByNode, { portal });
+    const descriptor = requireSlot(harness.slots, widgetsMod.JSON_WIDGET_ENUM);
+    const slot = mountWidget(descriptor, firstId, reader);
+    const trigger = find(slot, '.tt-json-widget-enum');
+
+    expect(harness.slots.activateWidget(firstId)).toBe(true);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(widgetsMod.activateWidget(firstId)).toBe(true);
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+
+    descriptor.update(asWidgetElement(slot), secondId, reader);
+    expect(harness.slots.activateWidget(firstId)).toBe(false);
+    expect(widgetsMod.activateWidget(firstId)).toBe(false);
+    expect(harness.slots.activateWidget(secondId)).toBe(true);
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    fire(trigger, 'keydown', keyEventInit('Escape'));
+
+    unmountWidget(descriptor, slot);
+    expect(harness.slots.activateWidget(secondId)).toBe(false);
+    expect(widgetsMod.activateWidget(secondId)).toBe(false);
+    portal.dispose();
+    stack.clear();
+  });
+
+  it('prefers the most recent connected live widget and isolates per-factory slot maps', () => {
+    const store = createJsonDocStore({ choice: 'a' });
+    const reader = store.reader;
+    const nodeId = findNodeAt(reader, '/choice');
+    const evaluatedByNode = new Map<NodeId, EvaluatedJsonType>([
+      [
+        nodeId,
+        makeEvaluated('/choice', {
+          types: ['string'],
+          enumValues: ['a', 'b'],
+        }),
+      ],
+    ]);
+    const { stack, portal } = createPortalHarness();
+    const harnessA = createWidgetHarness(evaluatedByNode, { portal });
+    const harnessB = createWidgetHarness(evaluatedByNode, { portal });
+    const descriptorA = requireSlot(harnessA.slots, widgetsMod.JSON_WIDGET_ENUM);
+    const descriptorB = requireSlot(harnessB.slots, widgetsMod.JSON_WIDGET_ENUM);
+    const slotA1 = mountWidget(descriptorA, nodeId, reader);
+    const slotA2 = mountWidget(descriptorA, nodeId, reader);
+    const slotB = mountWidget(descriptorB, nodeId, reader);
+    const triggerA1 = find(slotA1, '.tt-json-widget-enum');
+    const triggerA2 = find(slotA2, '.tt-json-widget-enum');
+    const triggerB = find(slotB, '.tt-json-widget-enum');
+
+    expect(harnessB.slots.activateWidget(nodeId)).toBe(true);
+    expect(triggerB.getAttribute('aria-expanded')).toBe('true');
+    expect(triggerA1.getAttribute('aria-expanded')).toBe('false');
+    expect(triggerA2.getAttribute('aria-expanded')).toBe('false');
+    fire(triggerB, 'keydown', keyEventInit('Escape'));
+
+    // Most recently mounted connected widget in A is slotA2.
+    expect(harnessA.slots.activateWidget(nodeId)).toBe(true);
+    expect(triggerA2.getAttribute('aria-expanded')).toBe('true');
+    expect(triggerA1.getAttribute('aria-expanded')).toBe('false');
+
+    // Standalone registry picks the most recently mounted live widget overall.
+    unmountWidget(descriptorA, slotA2);
+    unmountWidget(descriptorB, slotB);
+    fire(triggerA2, 'keydown', keyEventInit('Escape'));
+    expect(harnessA.slots.activateWidget(nodeId)).toBe(true);
+    expect(triggerA1.getAttribute('aria-expanded')).toBe('true');
+    expect(harnessA.slots.activateWidget(nodeId)).toBe(true);
+    expect(findAll(doc.body, '.tt-portal-panel')).toHaveLength(1);
+    // Re-open via standalone after unmounting everything else should target A1.
+    expect(widgetsMod.activateWidget(nodeId)).toBe(true);
+    expect(triggerA1.getAttribute('aria-expanded')).toBe('true');
+
+    unmountWidget(descriptorA, slotA1);
+    expect(widgetsMod.activateWidget(nodeId)).toBe(false);
+    portal.dispose();
+    stack.clear();
+  });
+
+  it('returns false after each of the 6 widgets is unmounted', () => {
+    const store = createAllSixStore();
+    const reader = store.reader;
+    const ids = buildAllSixEvaluatedMap(reader);
+    const { stack, portal } = createPortalHarness();
+    const harness = createWidgetHarness(ids.evaluatedByNode, { portal });
+    const entries: Array<readonly [string, NodeId]> = [
+      [widgetsMod.JSON_WIDGET_ENUM, ids.themeId],
+      [widgetsMod.JSON_WIDGET_COLOR, ids.colorId],
+      [widgetsMod.JSON_WIDGET_DATETIME, ids.dtId],
+      [widgetsMod.JSON_WIDGET_SLIDER, ids.sliderId],
+      [widgetsMod.JSON_WIDGET_URL, ids.urlId],
+      [widgetsMod.JSON_WIDGET_MULTILINE, ids.multiId],
+    ];
+
+    for (const [slotKey, nodeId] of entries) {
+      const descriptor = requireSlot(harness.slots, slotKey);
+      const slot = mountWidget(descriptor, nodeId, reader);
+      expect(harness.slots.activateWidget(nodeId)).toBe(true);
+      expect(widgetsMod.activateWidget(nodeId)).toBe(true);
+      unmountWidget(descriptor, slot);
+      expect(harness.slots.activateWidget(nodeId)).toBe(false);
+      expect(widgetsMod.activateWidget(nodeId)).toBe(false);
+    }
+
+    portal.dispose();
+    stack.clear();
   });
 });

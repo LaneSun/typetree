@@ -44,30 +44,36 @@
   }
 
   interface TransformPreset {
-    readonly label: string;
+    readonly labelEn: string;
+    readonly labelZh: string;
     readonly expr: string;
   }
 
   const PRESETS: readonly TransformPreset[] = [
     {
-      label: 'Upper',
+      labelEn: 'Upper',
+      labelZh: '转大写',
       expr: "typeof v === 'string' ? v.toUpperCase() : v",
     },
     {
-      label: '×2',
+      labelEn: '×2',
+      labelZh: '×2',
       expr: "typeof v === 'number' ? v * 2 : v",
     },
     {
-      label: 'Trim',
+      labelEn: 'Trim',
+      labelZh: '去空白',
       expr: "typeof v === 'string' ? v.trim() : v",
     },
     {
-      label: 'Sort Keys',
+      labelEn: 'Sort Keys',
+      labelZh: '键排序',
       expr:
         "v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => a.localeCompare(b))) : v",
     },
     {
-      label: 'Extract IDs',
+      labelEn: 'Extract IDs',
+      labelZh: '提取 ID',
       expr:
         "Array.isArray(v) ? v.map((item) => item && typeof item === 'object' && 'id' in item ? item.id : item) : v && typeof v === 'object' && 'id' in v ? v.id : v",
     },
@@ -85,8 +91,15 @@
     );
   });
 
+  const hasError = $derived(
+    previewError !== null || (preview !== null && !preview.ok),
+  );
+  const changedCount = $derived(preview?.changedCount ?? 0);
   const canApply = $derived(
-    expression.trim().length > 0 && (preview === null || preview.ok),
+    expression.trim().length > 0 &&
+      preview !== null &&
+      !hasError &&
+      changedCount > 0,
   );
 
   const sampleRows = $derived(preview?.samples.slice(0, 5) ?? []);
@@ -260,14 +273,14 @@
         </div>
 
         <div class="tt-js-presets">
-          {#each PRESETS as preset (preset.label)}
+          {#each PRESETS as preset (preset.expr)}
             <button
               type="button"
               class="tt-js-preset"
               title={preset.expr}
               onclick={() => applyPreset(preset)}
             >
-              {preset.label}
+              {isEn ? preset.labelEn : preset.labelZh}
             </button>
           {/each}
         </div>
@@ -346,7 +359,7 @@
                       role="cell"
                       title={sample.error}
                     >
-                      ERR: {sample.error}
+                      {isEn ? 'ERR' : '错误'}: {sample.error}
                     </span>
                   {:else if sample.changed}
                     <span
@@ -379,7 +392,6 @@
       </div>
 
       <footer class="tt-js-footer">
-        <span class="tt-js-footer-hint">Ctrl/⌘ + Enter</span>
         <span class="tt-js-spacer"></span>
         <button type="button" class="tt-js-btn" onclick={onClose}>
           {isEn ? 'Cancel' : '取消'}
@@ -401,13 +413,13 @@
   .tt-js-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 960;
+    z-index: var(--tt-z-modal, 960);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 12px;
     box-sizing: border-box;
-    background: oklch(0 0 0 / 0.36);
+    background: var(--tt-backdrop-dim);
   }
 
   .tt-js-modal {
@@ -418,13 +430,12 @@
     overflow: hidden;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
     font-size: 11px;
     line-height: 15px;
-    box-shadow: none;
   }
 
   .tt-js-header {
@@ -468,7 +479,7 @@
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-cyan-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-cyan-bg);
     color: var(--tt-hue-cyan-fg);
     font-family: var(--tt-font-mono);
@@ -490,11 +501,10 @@
     height: 22px;
     padding: 0;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-js-close:hover {
@@ -554,7 +564,7 @@
     padding: 0 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
@@ -562,7 +572,6 @@
     line-height: 16px;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-js-preset:hover {
@@ -588,13 +597,12 @@
     padding: 4px 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-red-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-red-bg);
     color: var(--tt-hue-red-fg);
     font-family: var(--tt-font-mono);
     font-size: 10px;
     line-height: 14px;
-    box-shadow: none;
   }
 
   .tt-js-error-icon {
@@ -655,24 +663,22 @@
     padding: 8px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
     font-size: 11px;
     line-height: 16px;
     text-align: center;
-    box-shadow: none;
   }
 
   .tt-js-table {
     display: flex;
     flex-direction: column;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     overflow: hidden;
-    box-shadow: none;
   }
 
   .tt-js-table-row {
@@ -749,15 +755,6 @@
     box-sizing: border-box;
     border-top: 1px solid var(--tt-border);
     background: var(--tt-bg-panel, var(--tt-bg-sunken));
-    box-shadow: none;
-  }
-
-  .tt-js-footer-hint {
-    color: var(--tt-fg-muted);
-    font-family: var(--tt-font-mono);
-    font-size: 10px;
-    line-height: 14px;
-    white-space: nowrap;
   }
 
   .tt-js-btn {
@@ -768,7 +765,7 @@
     padding: 0 8px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
@@ -776,7 +773,6 @@
     line-height: 18px;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-js-btn:hover:not(:disabled) {

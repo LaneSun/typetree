@@ -16,7 +16,12 @@ import {
   type FuzzyMatchResult,
 } from '../overlays/fuzzy.js';
 import { createOverlayPortalManager } from '../portal/overlay-portal.js';
-import { ICON_PATHS, isIconName } from '../tokens/icons.js';
+import {
+  ICON_PATHS,
+  ICON_RECTS,
+  computeIconStrokeWidth,
+  isIconName,
+} from '../tokens/icons.js';
 import type { PopoverPlacement } from './tt-popover.js';
 
 export interface ComboboxPopoverOptions<T = string> {
@@ -67,7 +72,7 @@ const BASE_COMBOBOX_CSS = `
   background: var(--tt-bg-elevated);
   color: var(--tt-fg);
   border: 1px solid var(--tt-border-strong);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
   font-size: 12px;
@@ -112,7 +117,7 @@ const BASE_COMBOBOX_CSS = `
   padding: 0;
   box-sizing: border-box;
   border: 0;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: transparent;
   color: var(--tt-fg-bright);
   font-family: inherit;
@@ -157,7 +162,7 @@ const BASE_COMBOBOX_CSS = `
   padding: 0 6px;
   box-sizing: border-box;
   border: 0;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: transparent;
   color: var(--tt-fg);
   font-family: inherit;
@@ -233,7 +238,7 @@ const BASE_COMBOBOX_CSS = `
 .tt-combo-hl {
   margin: 0;
   padding: 0;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: var(--tt-search-highlight);
   color: var(--tt-fg-bright);
   font-weight: 600;
@@ -257,7 +262,7 @@ const BASE_COMBOBOX_CSS = `
   box-sizing: border-box;
   flex: 0 0 auto;
   border: 1px solid var(--tt-hue-neutral-stroke);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: var(--tt-hue-neutral-bg);
   color: var(--tt-hue-neutral-fg);
   font-size: 10px;
@@ -314,7 +319,7 @@ const COMBOBOX_ELEMENT_CSS = `
   padding: 0 4px 0 6px;
   box-sizing: border-box;
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: var(--tt-bg-elevated);
   color: var(--tt-fg);
   font-family: inherit;
@@ -482,15 +487,29 @@ function createSvgIcon(
   svg.setAttribute('viewBox', '0 0 24 24');
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', '2');
-  svg.setAttribute('stroke-linecap', 'round');
-  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('stroke-width', String(computeIconStrokeWidth(safeSize)));
+  svg.setAttribute('stroke-linecap', 'square');
+  svg.setAttribute('stroke-linejoin', 'miter');
   svg.setAttribute('aria-hidden', 'true');
   if (className !== undefined) svg.setAttribute('class', className);
   if (isIconName(name)) {
-    const path = doc.createElementNS(ns, 'path') as SVGPathElement;
-    path.setAttribute('d', ICON_PATHS[name]);
-    svg.appendChild(path);
+    const rects = ICON_RECTS[name];
+    if (rects !== undefined) {
+      for (const rect of rects) {
+        const rectEl = doc.createElementNS(ns, 'rect') as SVGRectElement;
+        rectEl.setAttribute('x', String(rect.x));
+        rectEl.setAttribute('y', String(rect.y));
+        rectEl.setAttribute('width', String(rect.width));
+        rectEl.setAttribute('height', String(rect.height));
+        rectEl.setAttribute('fill', 'currentColor');
+        rectEl.setAttribute('stroke', 'none');
+        svg.appendChild(rectEl);
+      }
+    } else {
+      const path = doc.createElementNS(ns, 'path') as SVGPathElement;
+      path.setAttribute('d', ICON_PATHS[name]);
+      svg.appendChild(path);
+    }
   }
   return svg;
 }

@@ -609,8 +609,9 @@
         <button
           type="button"
           class="tt-toolbar-sort-commit"
+          title={isEn ? 'Commit current sort order to document' : '将当前排序结果写入文档'}
           onclick={() => onCommitSort?.()}
-        >{isEn ? 'Write-back' : '写回'}</button>
+        >{isEn ? 'Apply Sort' : '应用排序'}</button>
       {/if}
       {#if onClearSort !== undefined}
         <button
@@ -635,7 +636,7 @@
       <span class="tt-toolbar-icon" aria-hidden="true">
         {@html renderIconSvg('plus', 12)}
       </span>
-      <span>{isEn ? 'Row' : '行'}</span>
+      <span class="tt-toolbar-btn-text">{isEn ? 'Row' : '行'}</span>
     </button>
 
     <button
@@ -651,7 +652,7 @@
       <span class="tt-toolbar-icon" aria-hidden="true">
         {@html renderIconSvg('sliders', 12)}
       </span>
-      <span>{isEn ? 'Cols' : '列'}</span>
+      <span class="tt-toolbar-btn-text">{isEn ? 'Cols' : '列'}</span>
       {#if hiddenCount > 0}
         <span
           class="tt-toolbar-hidden-count"
@@ -665,7 +666,7 @@
       class={`tt-toolbar-btn${showSummaryRow ? ' tt-toolbar-btn--active' : ''}`}
       aria-pressed={showSummaryRow}
       aria-label={isEn ? 'Summary row' : '汇总行'}
-      title={isEn ? 'Summary row' : '汇总行'}
+      title={isEn ? 'Toggle summary row (Sum / Avg / Count)' : '切换汇总行（求和 / 均值 / 计数）'}
       onclick={onToggleSummaryRow}
     >Σ</button>
 
@@ -682,7 +683,7 @@
       <span class="tt-toolbar-icon" aria-hidden="true">
         {@html renderIconSvg('download', 12)}
       </span>
-      <span>{isEn ? 'Export' : '导出'}</span>
+      <span class="tt-toolbar-btn-text">{isEn ? 'Export' : '导出'}</span>
       <span class="tt-toolbar-chevron" aria-hidden="true">
         {@html renderIconSvg('chevron-down', 12)}
       </span>
@@ -798,7 +799,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-neutral-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-neutral-bg);
     color: var(--tt-hue-neutral-fg);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -818,14 +819,14 @@
     display: inline-flex;
     align-items: center;
     flex: 1 1 88px;
-    min-width: 56px;
+    min-width: 90px;
     max-width: 148px;
     width: auto;
     height: 18px;
     min-height: 18px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     overflow: hidden;
   }
@@ -854,14 +855,14 @@
 
   .tt-toolbar-filter-input {
     flex: 1 1 auto;
-    min-width: 0;
+    min-width: 72px;
     width: 100%;
     height: 100%;
     margin: 0;
     padding: 0 4px;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
@@ -884,7 +885,7 @@
     margin: 0;
     padding: 0;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
@@ -917,7 +918,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg);
     font-size: 10px;
@@ -953,7 +954,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid transparent;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
@@ -1002,7 +1003,7 @@
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid transparent;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
@@ -1056,7 +1057,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-hue-cyan-stroke);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-hue-cyan-bg);
     color: var(--tt-hue-cyan-fg);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -1072,7 +1073,7 @@
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
     font-size: 11px;
     line-height: 16px;
@@ -1126,7 +1127,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
@@ -1169,7 +1170,7 @@
     min-height: 20px;
     padding: 0 2px;
     box-sizing: border-box;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
   }
 
   :global(.tt-tbl-col-row:hover) {
@@ -1202,7 +1203,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-bright);
     cursor: pointer;
@@ -1255,7 +1256,7 @@
     padding: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -1279,5 +1280,15 @@
     color: var(--tt-fg-disabled);
     opacity: 0.28;
     cursor: not-allowed;
+  }
+
+  @media (max-width: 1080px) {
+    .tt-toolbar-btn-text {
+      display: none;
+    }
+
+    .tt-toolbar-label {
+      max-width: 96px;
+    }
   }
 </style>

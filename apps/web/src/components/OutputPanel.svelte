@@ -21,6 +21,10 @@
     return entries.filter((entry) => entry.level !== 'info');
   });
 
+  const issueCount = $derived(
+    entries.filter((entry) => entry.level !== 'info').length,
+  );
+
   function levelLabel(level: WorkbenchOutputEntry['level']): string {
     switch (level) {
       case 'info':
@@ -65,7 +69,7 @@
           filterMode = 'all';
         }}
       >
-        {isEn ? 'All' : '全部'}
+        {isEn ? 'All' : '全部'} ({entries.length})
       </button>
       <button
         type="button"
@@ -75,13 +79,13 @@
           filterMode = 'issues';
         }}
       >
-        {isEn ? 'Warn & Err' : '警告与错误'}
+        {isEn ? 'Warn & Err' : '警告与错误'} ({issueCount})
       </button>
     </div>
     <span
       class="tt-output-count"
       title={`${filteredEntries.length} / ${entries.length}`}
-    >{filteredEntries.length}</span>
+    >{filterMode === 'all' ? filteredEntries.length : `${filteredEntries.length}/${entries.length}`}</span>
     <span class="tt-output-spacer"></span>
     <button type="button" class="tt-output-clear" onclick={onClear}>
       <span class="tt-output-clear-icon" aria-hidden="true">
@@ -165,7 +169,7 @@
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid transparent;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: inherit;
@@ -202,7 +206,7 @@
     padding: 0 4px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
@@ -229,7 +233,7 @@
     padding: 0 5px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: inherit;
@@ -314,7 +318,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);

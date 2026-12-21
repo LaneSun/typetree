@@ -1,4 +1,4 @@
-import { ICON_PATHS } from '../tokens/icons.js';
+import { ICON_PATHS, computeIconStrokeWidth } from '../tokens/icons.js';
 
 const BaseHTMLElement: typeof HTMLElement =
   typeof HTMLElement !== 'undefined'
@@ -50,7 +50,7 @@ input {
   background: var(--tt-bg-sunken);
   color: var(--tt-fg-bright);
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
 }
@@ -101,7 +101,7 @@ input.invalid:hover:not(:disabled):focus-visible {
   color: var(--tt-fg-muted);
   background: transparent;
   border: none;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -425,9 +425,9 @@ export class TtInputElement extends BaseHTMLElement {
         svg.setAttribute('viewBox', '0 0 24 24');
         svg.setAttribute('fill', 'none');
         svg.setAttribute('stroke', 'currentColor');
-        svg.setAttribute('stroke-width', '2');
-        svg.setAttribute('stroke-linecap', 'round');
-        svg.setAttribute('stroke-linejoin', 'round');
+        svg.setAttribute('stroke-width', String(computeIconStrokeWidth(10)));
+        svg.setAttribute('stroke-linecap', 'square');
+        svg.setAttribute('stroke-linejoin', 'miter');
         svg.setAttribute('aria-hidden', 'true');
 
         const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');

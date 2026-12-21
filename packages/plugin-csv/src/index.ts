@@ -1,12 +1,10 @@
 import {
   FLAG_IS_KEY,
-  NONE_ID,
   NodeKind,
   ScalarSubKind,
-  type DocReader,
+  effect,
+  signal,
   type DocStore,
-  type NodeId,
-  type SemanticSelection,
   type SerializedSubtree,
 } from '@typetree/core';
 import {
@@ -16,6 +14,7 @@ import {
   defineExtension,
   type CommandContext,
   type CommandDefinition,
+  type Disposer,
   type ExtensionAPI,
   type ExtensionDefinition,
   type ExtensionStatusBarItem,
@@ -24,7 +23,6 @@ import {
   inferCsvCellValue,
   parseCsvRows,
   serializeCsv,
-  serializeNodeToCsv,
   type CsvParseRowsResult,
 } from './csv-parser.js';
 import { csvCodecPlugin } from './codec.js';
@@ -32,34 +30,17 @@ import { csvCodecPlugin } from './codec.js';
 export * from './csv-parser.js';
 export * from './codec.js';
 
-export const SAMPLE_CSV_DATA: string = [
-  'service,region,requests,p95_ms,error_rate,billable,zip_code,recorded_at,notes',
-  'gateway,us-east-1,18420,42.5,0.0012,true,02138,2026-12-01T00:00:00Z,"Primary edge ingress, healthy"',
-  'auth,us-west-2,9321,18.75,0.0004,true,07030,2026-12-01T00:01:00Z,"Token exchange ""fast path"" under 20ms"',
-  'billing,eu-west-1,4120,128.4,0.0041,true,00142,2026-12-01T00:02:00Z,"Invoice settlement, retries enabled"',
-  'search,us-east-1,27504,63.2,0.0020,false,01001,2026-12-01T00:03:00Z,"Full-text index ""hot"" shard, ranked"',
-  'ledger,eu-central-1,2870,211.9,0.0085,true,08030,2026-12-01T00:04:00Z,"Double-entry commits, fsync on"',
-  'notify,ap-southeast-1,15600,37.4,0.0018,true,04107,2026-12-01T00:05:00Z,"Push fanout, batching enabled"',
-  'analytics,us-west-2,1240,640.25,0.012,false,03031,2026-12-01T00:06:00Z,"Columnar rollups, cold tier"',
-  'ml-ranking,eu-west-1,7892,89.6,0.0034,true,02139,2026-12-01T00:07:00Z,"Embedding lookup, ""v2"" model, shaded"',
-  'support,ap-northeast-1,3390,55.1,0.0022,true,06103,2026-12-01T00:08:00Z,"Ticket routing, SLA guarded"',
-  'audit,us-east-1,890,310.0,0.0009,true,02001,2026-12-01T00:09:00Z,"Compliance trail, immutable"',
-  'export,eu-central-1,640,415.7,0.0064,false,00142,2026-12-01T00:10:00Z,"CSV batch export, compressed"',
-  'health-check,global,52000,12.5,0.0001,true,07030,2026-12-01T00:11:00Z,"Synthetic probes, ""global"" anycast"',
-].join('\n');
-
-export const CSV_I18N_EN: Readonly<Record<string, string>> = {
+export const CSV_I18N_EN: Readonly<Record<string, string>> = Object.freeze({
   'csv.category': 'CSV',
-  'csv.command.loadSample': 'Load Sample Metrics Table',
   'csv.command.exportCsv': 'Export Document as CSV',
   'csv.command.exportTsv': 'Export Document as TSV',
   'csv.command.importCsv': 'Import CSV…',
   'csv.menu.importCsv': 'Import CSV…',
   'csv.menu.exportCsv': 'Export as CSV…',
-  'csv.menu.tableExportCsv': 'CSV · Plugin (.csv)',
-  'csv.menu.tableExportDetail': 'RFC 4180 · plugin',
-  'csv.status.ready': 'CSV · Ready',
-  'csv.status.title': 'CSV: Load Sample Metrics Table',
+  'csv.delimiter.comma': 'Comma',
+  'csv.delimiter.tab': 'Tab',
+  'csv.delimiter.semicolon': 'Semicolon',
+  'csv.status.delimiterTitle': 'CSV Delimiter: {delimiter} — Click to cycle',
   'csv.label.table': 'Table',
   'csv.label.rows': 'Rows',
   'csv.label.columns': 'Columns',
@@ -67,20 +48,23 @@ export const CSV_I18N_EN: Readonly<Record<string, string>> = {
   'csv.notify.loaded': 'Loaded {rows} rows × {cols} columns from CSV',
   'csv.notify.exportedCsv': 'Exported {rows} rows ({bytes} bytes) as CSV',
   'csv.notify.exportedTsv': 'Exported {rows} rows ({bytes} bytes) as TSV',
-};
+  'csv.notify.delimiterChanged': 'CSV delimiter changed to {delimiter}',
+  'csv.notify.pickerUnavailable':
+    'CSV file picker is unavailable in this environment',
+  'csv.notify.importFailed': 'CSV import failed',
+});
 
-export const CSV_I18N_ZH: Readonly<Record<string, string>> = {
+export const CSV_I18N_ZH: Readonly<Record<string, string>> = Object.freeze({
   'csv.category': 'CSV',
-  'csv.command.loadSample': '加载示例指标表',
   'csv.command.exportCsv': '导出为 CSV',
   'csv.command.exportTsv': '导出为 TSV',
   'csv.command.importCsv': '导入 CSV…',
   'csv.menu.importCsv': '导入 CSV…',
   'csv.menu.exportCsv': '导出为 CSV…',
-  'csv.menu.tableExportCsv': 'CSV · 插件 (.csv)',
-  'csv.menu.tableExportDetail': 'RFC 4180 · 插件',
-  'csv.status.ready': 'CSV · 就绪',
-  'csv.status.title': 'CSV：加载示例指标表',
+  'csv.delimiter.comma': '逗号',
+  'csv.delimiter.tab': '制表符',
+  'csv.delimiter.semicolon': '分号',
+  'csv.status.delimiterTitle': 'CSV 分隔符：{delimiter} — 点击切换',
   'csv.label.table': '表格',
   'csv.label.rows': '行',
   'csv.label.columns': '列',
@@ -88,10 +72,82 @@ export const CSV_I18N_ZH: Readonly<Record<string, string>> = {
   'csv.notify.loaded': '已从 CSV 加载 {rows} 行 × {cols} 列',
   'csv.notify.exportedCsv': '已导出 {rows} 行（{bytes} 字节）为 CSV',
   'csv.notify.exportedTsv': '已导出 {rows} 行（{bytes} 字节）为 TSV',
-};
+  'csv.notify.delimiterChanged': 'CSV 分隔符已切换为 {delimiter}',
+  'csv.notify.pickerUnavailable': '当前环境无法打开 CSV 文件选择器',
+  'csv.notify.importFailed': 'CSV 导入失败',
+});
 
 const sharedEncoder = new TextEncoder();
 const sharedDecoder = new TextDecoder('utf-8');
+
+type CsvDelimiter = ',' | '\t' | ';';
+type TranslateParams = Readonly<Record<string, string | number>>;
+type SyncImportedDelimiter = (
+  fileName: string,
+  delimiter: CsvDelimiter,
+) => void;
+
+function interpolate(template: string, params: TranslateParams): string {
+  return template.replace(/\{(\w+)\}/g, (match, token: string) =>
+    Object.prototype.hasOwnProperty.call(params, token)
+      ? String(params[token])
+      : match,
+  );
+}
+
+function translate(
+  api: ExtensionAPI,
+  key: string,
+  fallback: string,
+  params?: TranslateParams,
+): string {
+  const registry = api.ctx.getService(I18nRegistryKey);
+  let template = fallback;
+  if (registry !== undefined) {
+    const value = registry.t(key);
+    if (value !== key && value.length > 0) {
+      template = value;
+    }
+  }
+  return params === undefined ? template : interpolate(template, params);
+}
+
+function normalizeDelimiter(value: string): CsvDelimiter {
+  return value === '\t' || value === ';' ? value : ',';
+}
+
+function delimiterLabel(api: ExtensionAPI, delimiter: CsvDelimiter): string {
+  switch (delimiter) {
+    case ',':
+      return translate(api, 'csv.delimiter.comma', 'Comma');
+    case '\t':
+      return translate(api, 'csv.delimiter.tab', 'Tab');
+    case ';':
+      return translate(api, 'csv.delimiter.semicolon', 'Semicolon');
+  }
+}
+
+function statusTextForDelimiter(delimiter: CsvDelimiter): string {
+  switch (delimiter) {
+    case ',':
+      return 'CSV (,)';
+    case '\t':
+      return 'TSV (\\t)';
+    case ';':
+      return 'CSV (;)';
+  }
+}
+
+function nextDelimiter(delimiter: CsvDelimiter): CsvDelimiter {
+  switch (delimiter) {
+    case ',':
+      return '\t';
+    case '\t':
+      return ';';
+    case ';':
+      return ',';
+  }
+}
 
 function allocCsvKeySubtree(store: DocStore, key: string): SerializedSubtree {
   return {
@@ -200,62 +256,30 @@ function spliceParsedCsvRows(
   return true;
 }
 
-function executeLoadSample(api: ExtensionAPI, cmdCtx?: CommandContext): void {
-  const parsed = parseCsvRows(SAMPLE_CSV_DATA);
-  const rowCount = parsed.rows.length;
-  const colCount = parsed.headers.length;
-  const workbench = api.ctx.getService(WorkbenchServiceKey);
-
-  if (workbench !== undefined) {
-    workbench.loadDocumentBytes(
-      sharedEncoder.encode(SAMPLE_CSV_DATA),
-      'api-metrics-sample.csv',
-      csvCodecPlugin.id,
-    );
-    workbench.setViewMode?.('table');
-    api.notify(
-      `Loaded CSV sample: ${rowCount} rows × ${colCount} columns`,
-    );
-    return;
-  }
-
-  const store = cmdCtx?.store ?? api.ctx.getService(DocStoreKey);
-  if (store === undefined) return;
-  if (!spliceParsedCsvRows(store, parsed, 'Load CSV sample')) return;
-
-  api.notify(
-    `Loaded CSV sample: ${rowCount} rows × ${colCount} columns`,
-  );
-}
-
-function translate(
-  api: ExtensionAPI,
-  key: string,
-  fallback: string,
-): string {
-  const registry = api.ctx.getService(I18nRegistryKey);
-  if (registry === undefined) return fallback;
-  const value = registry.t(key);
-  return value === key || value.length === 0 ? fallback : value;
-}
-
 function loadCsvBytes(
   api: ExtensionAPI,
   cmdCtx: CommandContext | undefined,
   bytes: Uint8Array,
   fileName: string,
-  delimiter?: ',' | '\t' | ';',
+  delimiter?: CsvDelimiter,
+  syncImportedDelimiter?: SyncImportedDelimiter,
 ): void {
   const text = sharedDecoder.decode(bytes);
   const parsed = parseCsvRows(text, delimiter);
   const rowCount = parsed.rows.length;
   const colCount = parsed.headers.length;
-  const message = `Loaded CSV: ${rowCount} rows × ${colCount} columns`;
+  const message = translate(
+    api,
+    'csv.notify.loaded',
+    'Loaded {rows} rows × {cols} columns from CSV',
+    { rows: rowCount, cols: colCount },
+  );
 
   const workbench = api.ctx.getService(WorkbenchServiceKey);
   if (workbench !== undefined) {
     workbench.loadDocumentBytes(bytes, fileName, csvCodecPlugin.id);
     workbench.setViewMode?.('table');
+    syncImportedDelimiter?.(fileName, normalizeDelimiter(parsed.delimiter));
     api.notify(message);
     return;
   }
@@ -263,10 +287,9 @@ function loadCsvBytes(
   const store = cmdCtx?.store ?? api.ctx.getService(DocStoreKey);
   if (store === undefined) return;
   if (!spliceParsedCsvRows(store, parsed, 'Import CSV')) return;
+  syncImportedDelimiter?.(fileName, normalizeDelimiter(parsed.delimiter));
   api.notify(message);
 }
-
-type CsvDelimiter = ',' | '\t' | ';';
 
 interface ParsedImportRequest {
   readonly bytes: Uint8Array;
@@ -367,6 +390,7 @@ function browserFileName(
 function executeInputImport(
   api: ExtensionAPI,
   cmdCtx: CommandContext | undefined,
+  syncImportedDelimiter: SyncImportedDelimiter,
 ): Promise<void> | void {
   const input = document.createElement('input');
   input.type = 'file';
@@ -418,10 +442,20 @@ function executeInputImport(
     if (file === undefined) return;
     pending = readBrowserFileBytes(file)
       .then((bytes) => {
-        loadCsvBytes(api, cmdCtx, bytes, browserFileName(file));
+        loadCsvBytes(
+          api,
+          cmdCtx,
+          bytes,
+          browserFileName(file),
+          undefined,
+          syncImportedDelimiter,
+        );
       })
       .catch(() => {
-        // File read failures leave the current document unchanged.
+        api.notify(
+          translate(api, 'csv.notify.importFailed', 'CSV import failed'),
+          { hue: 'red' },
+        );
       });
   }
 
@@ -456,22 +490,27 @@ async function handlePickerFailure(
   api: ExtensionAPI,
   cmdCtx: CommandContext | undefined,
   error: unknown,
+  syncImportedDelimiter: SyncImportedDelimiter,
 ): Promise<void> {
   if (isAbortError(error)) return;
   if (
     typeof document !== 'undefined' &&
     typeof document.createElement === 'function'
   ) {
-    await executeInputImport(api, cmdCtx);
+    await executeInputImport(api, cmdCtx, syncImportedDelimiter);
     return;
   }
-  executeLoadSample(api, cmdCtx);
+  api.notify(
+    translate(api, 'csv.notify.importFailed', 'CSV import failed'),
+    { hue: 'red' },
+  );
 }
 
 async function executePickerImport(
   api: ExtensionAPI,
   cmdCtx: CommandContext | undefined,
   pickerWindow: PickerWindowLike,
+  syncImportedDelimiter: SyncImportedDelimiter,
 ): Promise<void> {
   let handles: readonly BrowserFileHandleLike[];
   try {
@@ -492,7 +531,7 @@ async function executePickerImport(
       }),
     );
   } catch (error) {
-    await handlePickerFailure(api, cmdCtx, error);
+    await handlePickerFailure(api, cmdCtx, error, syncImportedDelimiter);
     return;
   }
   if (!Array.isArray(handles) || handles.length === 0) return;
@@ -501,16 +540,24 @@ async function executePickerImport(
   try {
     const file = await Promise.resolve(handle.getFile());
     const bytes = await readBrowserFileBytes(file);
-    loadCsvBytes(api, cmdCtx, bytes, browserFileName(file, handle));
+    loadCsvBytes(
+      api,
+      cmdCtx,
+      bytes,
+      browserFileName(file, handle),
+      undefined,
+      syncImportedDelimiter,
+    );
   } catch (error) {
     if (isAbortError(error)) return;
-    await handlePickerFailure(api, cmdCtx, error);
+    await handlePickerFailure(api, cmdCtx, error, syncImportedDelimiter);
   }
 }
 
 function executeImportCsv(
   api: ExtensionAPI,
   cmdCtx: CommandContext | undefined,
+  syncImportedDelimiter: SyncImportedDelimiter,
 ): void | Promise<void> {
   const request = parseImportRequest(cmdCtx?.args);
   if (request !== undefined) {
@@ -520,6 +567,7 @@ function executeImportCsv(
       request.bytes,
       request.fileName,
       request.delimiter,
+      syncImportedDelimiter,
     );
     return;
   }
@@ -532,17 +580,29 @@ function executeImportCsv(
     pickerWindow !== undefined &&
     typeof pickerWindow.showOpenFilePicker === 'function'
   ) {
-    return executePickerImport(api, cmdCtx, pickerWindow);
+    return executePickerImport(
+      api,
+      cmdCtx,
+      pickerWindow,
+      syncImportedDelimiter,
+    );
   }
 
   if (
     typeof document !== 'undefined' &&
     typeof document.createElement === 'function'
   ) {
-    return executeInputImport(api, cmdCtx);
+    return executeInputImport(api, cmdCtx, syncImportedDelimiter);
   }
 
-  executeLoadSample(api, cmdCtx);
+  api.notify(
+    translate(
+      api,
+      'csv.notify.pickerUnavailable',
+      'CSV file picker is unavailable in this environment',
+    ),
+    { hue: 'amber' },
+  );
 }
 
 function copyToClipboard(text: string): void {
@@ -641,7 +701,6 @@ function triggerDownload(
 }
 
 interface ExecuteExportOptions {
-  readonly nodeId?: NodeId;
   readonly download?: boolean;
 }
 
@@ -658,13 +717,7 @@ function executeExport(
     api.ctx.getService(DocStoreKey);
   if (store === undefined) return;
 
-  const nodeId = options?.nodeId;
-  const csvText =
-    nodeId !== undefined &&
-    nodeId !== NONE_ID &&
-    store.reader.exists(nodeId)
-      ? serializeNodeToCsv(store.reader, nodeId, { delimiter })
-      : serializeCsv(store.reader, { delimiter });
+  const csvText = serializeCsv(store.reader, { delimiter });
   const byteCount = sharedEncoder.encode(csvText).byteLength;
   const parsed = parseCsvRows(csvText, delimiter);
   const rowCount = parsed.rows.length;
@@ -672,14 +725,21 @@ function executeExport(
   if (options?.download === true) {
     triggerDownload(csvText, delimiter, workbench?.fileName.peek() ?? '');
   }
-  const formatLabel = delimiter === '\t' ? 'TSV' : 'CSV';
-  api.notify(
-    `Exported ${rowCount} rows (${byteCount} bytes) as ${formatLabel}`,
-  );
-}
-
-function isNodeIdValue(value: unknown): value is NodeId {
-  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+  const message =
+    delimiter === '\t'
+      ? translate(
+          api,
+          'csv.notify.exportedTsv',
+          'Exported {rows} rows ({bytes} bytes) as TSV',
+          { rows: rowCount, bytes: byteCount },
+        )
+      : translate(
+          api,
+          'csv.notify.exportedCsv',
+          'Exported {rows} rows ({bytes} bytes) as CSV',
+          { rows: rowCount, bytes: byteCount },
+        );
+  api.notify(message);
 }
 
 function isDocStore(value: unknown): value is DocStore {
@@ -728,146 +788,6 @@ function menuCtxToCommandContext(
   };
 }
 
-function resolveExplicitTableNodeId(
-  reader: DocReader,
-  menuCtx: unknown,
-): NodeId | undefined {
-  if (isNodeIdValue(menuCtx)) {
-    return reader.exists(menuCtx) ? menuCtx : undefined;
-  }
-  if (typeof menuCtx !== 'object' || menuCtx === null) return undefined;
-  const record = menuCtx as Record<string, unknown>;
-  const candidates: readonly unknown[] = [
-    record.tableId,
-    record.containerId,
-    record.nodeId,
-  ];
-  for (const candidate of candidates) {
-    if (isNodeIdValue(candidate) && reader.exists(candidate)) {
-      return candidate;
-    }
-  }
-  return undefined;
-}
-
-function isContainerKind(kind: NodeKind): boolean {
-  return kind === NodeKind.Sequence || kind === NodeKind.Mapping;
-}
-
-function allMappingValuesAreMappings(
-  reader: DocReader,
-  mappingId: NodeId,
-): boolean {
-  let valueCount = 0;
-  for (const childId of reader.childrenOf(mappingId)) {
-    if ((reader.flags(childId) & FLAG_IS_KEY) !== 0) continue;
-    valueCount += 1;
-    if (reader.kind(childId) !== NodeKind.Mapping) return false;
-  }
-  return valueCount > 0;
-}
-
-function resolveTableNodeFromNode(
-  reader: DocReader,
-  nodeId: NodeId,
-): NodeId | undefined {
-  if (nodeId === NONE_ID || !reader.exists(nodeId)) return undefined;
-  const kind = reader.kind(nodeId);
-  if (kind === NodeKind.Sequence) return nodeId;
-  if (kind === NodeKind.Mapping) {
-    const parent = reader.parent(nodeId);
-    if (
-      parent !== NONE_ID &&
-      reader.exists(parent) &&
-      reader.kind(parent) === NodeKind.Sequence
-    ) {
-      return parent;
-    }
-    return nodeId;
-  }
-  if (kind !== NodeKind.Scalar) return undefined;
-
-  const parent = reader.parent(nodeId);
-  if (parent === NONE_ID || !reader.exists(parent)) return undefined;
-  const grandparent = reader.parent(parent);
-  if (grandparent !== NONE_ID && reader.exists(grandparent)) {
-    if (reader.kind(grandparent) === NodeKind.Sequence) return grandparent;
-    if (
-      reader.kind(parent) === NodeKind.Mapping &&
-      reader.kind(grandparent) === NodeKind.Mapping &&
-      allMappingValuesAreMappings(reader, grandparent)
-    ) {
-      return grandparent;
-    }
-  }
-  return isContainerKind(reader.kind(parent)) ? parent : undefined;
-}
-
-function resolveSelectionTableNodeId(
-  reader: DocReader,
-  selection: SemanticSelection | null,
-): NodeId | undefined {
-  if (selection === null) return undefined;
-  switch (selection.type) {
-    case 'cells':
-      return selection.containerId !== NONE_ID &&
-        reader.exists(selection.containerId)
-        ? selection.containerId
-        : undefined;
-    case 'nodes': {
-      const focusId =
-        selection.focusId !== NONE_ID
-          ? selection.focusId
-          : (selection.nodeIds[0] ?? NONE_ID);
-      return resolveTableNodeFromNode(reader, focusId);
-    }
-    case 'text':
-      return resolveTableNodeFromNode(reader, selection.nodeId);
-    case 'slot': {
-      const parentId = selection.parentId;
-      if (parentId === NONE_ID || !reader.exists(parentId)) return undefined;
-      return isContainerKind(reader.kind(parentId)) ? parentId : undefined;
-    }
-  }
-}
-
-function resolveActiveTableNodeId(
-  api: ExtensionAPI,
-  store: DocStore,
-  menuCtx: unknown,
-): NodeId {
-  const explicit = resolveExplicitTableNodeId(store.reader, menuCtx);
-  if (explicit !== undefined) return explicit;
-
-  const workbench = api.ctx.getService(WorkbenchServiceKey);
-  const wbStore = workbench?.store.peek();
-  const selection =
-    workbench !== undefined && store === wbStore
-      ? workbench.selection.peek()
-      : store.selection.peek();
-  const fromSelection = resolveSelectionTableNodeId(
-    store.reader,
-    selection,
-  );
-  if (fromSelection !== undefined) return fromSelection;
-  return store.reader.rootId;
-}
-
-function executeTableExportCsv(
-  api: ExtensionAPI,
-  menuCtx: unknown,
-): void {
-  const cmdCtx = menuCtxToCommandContext(api, menuCtx);
-  const workbench = api.ctx.getService(WorkbenchServiceKey);
-  const store =
-    cmdCtx.store ??
-    workbench?.store.peek() ??
-    api.ctx.getService(DocStoreKey);
-  if (store === undefined) return;
-  const nodeId = resolveActiveTableNodeId(api, store, menuCtx);
-  executeExport(api, cmdCtx, ',', { nodeId, download: true });
-}
-
 export function createCsvPluginExtension(): ExtensionDefinition {
   return defineExtension({
     id: '@typetree/plugin-csv',
@@ -880,18 +800,47 @@ export function createCsvPluginExtension(): ExtensionDefinition {
         api.registerI18n('zh-CN', CSV_I18N_ZH);
       }
 
-      const loadSampleCommand: CommandDefinition = {
-        id: 'csv.loadSample',
-        titleKey: 'csv.command.loadSample',
-        category: 'CSV',
-        execute(cmdCtx: CommandContext): void {
-          executeLoadSample(api, cmdCtx);
-        },
+      const delimiterSignal = signal<CsvDelimiter>(',');
+      let lastFileName: string | undefined;
+      let pendingImport:
+        | { readonly fileName: string; readonly delimiter: CsvDelimiter }
+        | undefined;
+
+      const syncImportedDelimiter: SyncImportedDelimiter = (
+        importedFileName,
+        delimiter,
+      ) => {
+        const workbench = api.ctx.getService(WorkbenchServiceKey);
+        if (workbench !== undefined) {
+          const currentName = workbench.fileName.peek();
+          lastFileName = currentName;
+          pendingImport =
+            currentName === importedFileName
+              ? undefined
+              : { fileName: importedFileName, delimiter };
+        } else {
+          pendingImport = { fileName: importedFileName, delimiter };
+        }
+        delimiterSignal.set(delimiter);
       };
+
+      const cycleDelimiter = (): void => {
+        const next = nextDelimiter(delimiterSignal.peek());
+        delimiterSignal.set(next);
+        api.notify(
+          translate(
+            api,
+            'csv.notify.delimiterChanged',
+            'CSV delimiter changed to {delimiter}',
+            { delimiter: delimiterLabel(api, next) },
+          ),
+        );
+      };
+
       const exportCsvCommand: CommandDefinition = {
         id: 'csv.exportCsv',
         titleKey: 'csv.command.exportCsv',
-        category: 'CSV',
+        category: translate(api, 'csv.category', 'CSV'),
         execute(cmdCtx: CommandContext): void {
           executeExport(api, cmdCtx, ',');
         },
@@ -899,7 +848,7 @@ export function createCsvPluginExtension(): ExtensionDefinition {
       const exportTsvCommand: CommandDefinition = {
         id: 'csv.exportTsv',
         titleKey: 'csv.command.exportTsv',
-        category: 'CSV',
+        category: translate(api, 'csv.category', 'CSV'),
         execute(cmdCtx: CommandContext): void {
           executeExport(api, cmdCtx, '\t');
         },
@@ -907,13 +856,12 @@ export function createCsvPluginExtension(): ExtensionDefinition {
       const importCsvCommand: CommandDefinition = {
         id: 'csv.importCsv',
         titleKey: 'csv.command.importCsv',
-        category: 'CSV',
+        category: translate(api, 'csv.category', 'CSV'),
         execute(cmdCtx: CommandContext): void | Promise<void> {
-          return executeImportCsv(api, cmdCtx);
+          return executeImportCsv(api, cmdCtx, syncImportedDelimiter);
         },
       };
 
-      api.registerCommand(loadSampleCommand);
       api.registerCommand(exportCsvCommand);
       api.registerCommand(exportTsvCommand);
       api.registerCommand(importCsvCommand);
@@ -927,7 +875,11 @@ export function createCsvPluginExtension(): ExtensionDefinition {
           icon: 'upload',
           label: () => translate(api, 'csv.menu.importCsv', 'Import CSV…'),
           run: (menuCtx) =>
-            executeImportCsv(api, menuCtxToCommandContext(api, menuCtx)),
+            executeImportCsv(
+              api,
+              menuCtxToCommandContext(api, menuCtx),
+              syncImportedDelimiter,
+            ),
         });
         api.registerMenuItem({
           id: 'csv.menu.file.export',
@@ -941,37 +893,124 @@ export function createCsvPluginExtension(): ExtensionDefinition {
               download: true,
             }),
         });
-        api.registerMenuItem({
-          id: 'csv.menu.table.exportCsv',
-          location: 'table/toolbar',
-          group: '2_plugin_export',
-          order: 10,
-          icon: 'table',
-          label: () =>
-            translate(api, 'csv.menu.tableExportCsv', 'CSV · Plugin (.csv)'),
-          detail: () =>
-            translate(
-              api,
-              'csv.menu.tableExportDetail',
-              'RFC 4180 · plugin',
-            ),
-          run: (menuCtx) => executeTableExportCsv(api, menuCtx),
-        });
       }
 
-      const statusItem: ExtensionStatusBarItem = {
-        id: 'csv.delimiter',
-        align: 'right',
-        order: 35,
-        icon: 'table',
-        text: 'CSV · Ready',
-        title: 'CSV: Load Sample Metrics Table',
-        hue: 'cyan',
-        onClick(): void {
-          executeLoadSample(api);
-        },
+      const serviceTick = signal(0);
+      let statusDisposer: Disposer | undefined;
+      let statusRegistered = false;
+      let lastRenderedText: string | undefined;
+      let lastRenderedTitle: string | undefined;
+
+      const disposeStatusItem = (): void => {
+        statusRegistered = false;
+        lastRenderedText = undefined;
+        lastRenderedTitle = undefined;
+        const disposer = statusDisposer;
+        statusDisposer = undefined;
+        disposer?.();
       };
-      api.registerStatusItem(statusItem);
+
+      const offWorkbench = api.ctx.onServiceChange(
+        WorkbenchServiceKey,
+        () => {
+          serviceTick.set(serviceTick.peek() + 1);
+        },
+      );
+      const offI18n = api.ctx.onServiceChange(I18nRegistryKey, () => {
+        serviceTick.set(serviceTick.peek() + 1);
+      });
+
+      const stopReactive = effect(() => {
+        serviceTick();
+        const i18n = api.ctx.getService(I18nRegistryKey);
+        i18n?.locale();
+        const workbench = api.ctx.getService(WorkbenchServiceKey);
+        delimiterSignal();
+
+        let isCsv = false;
+        if (workbench !== undefined) {
+          const activeCodecId = workbench.activeCodecId();
+          const fileName = workbench.fileName();
+          const lower = fileName.toLowerCase();
+          const isTsv = lower.endsWith('.tsv');
+          isCsv =
+            activeCodecId === csvCodecPlugin.id ||
+            lower.endsWith('.csv') ||
+            isTsv;
+          if (isCsv) {
+            if (fileName !== lastFileName) {
+              lastFileName = fileName;
+              const pending =
+                pendingImport !== undefined &&
+                pendingImport.fileName === fileName
+                  ? pendingImport
+                  : undefined;
+              pendingImport = undefined;
+              if (pending !== undefined) {
+                if (delimiterSignal.peek() !== pending.delimiter) {
+                  delimiterSignal.set(pending.delimiter);
+                }
+              } else if (isTsv) {
+                if (delimiterSignal.peek() !== '\t') {
+                  delimiterSignal.set('\t');
+                }
+              } else if (
+                lower.endsWith('.csv') &&
+                delimiterSignal.peek() !== ','
+              ) {
+                delimiterSignal.set(',');
+              }
+            }
+          } else {
+            lastFileName = undefined;
+            pendingImport = undefined;
+          }
+        } else {
+          lastFileName = undefined;
+          pendingImport = undefined;
+        }
+
+        if (!isCsv) {
+          disposeStatusItem();
+          return;
+        }
+
+        const delimiter = delimiterSignal.peek();
+        const text = statusTextForDelimiter(delimiter);
+        const title = translate(
+          api,
+          'csv.status.delimiterTitle',
+          'CSV Delimiter: {delimiter} — Click to cycle',
+          { delimiter: delimiterLabel(api, delimiter) },
+        );
+        if (!statusRegistered) {
+          const statusItem: ExtensionStatusBarItem = {
+            id: 'csv.delimiter',
+            align: 'right',
+            order: 35,
+            icon: 'table',
+            text,
+            title,
+            hue: 'cyan',
+            onClick: cycleDelimiter,
+          };
+          statusDisposer = api.registerStatusItem(statusItem);
+          statusRegistered = true;
+          lastRenderedText = text;
+          lastRenderedTitle = title;
+        } else if (text !== lastRenderedText || title !== lastRenderedTitle) {
+          lastRenderedText = text;
+          lastRenderedTitle = title;
+          api.updateStatusItem('csv.delimiter', { text, title });
+        }
+      });
+
+      api.effect(() => {
+        stopReactive();
+        disposeStatusItem();
+        offWorkbench();
+        offI18n();
+      });
     },
   });
 }

@@ -19,6 +19,7 @@ import {
   UiShellHostKey,
   WorkbenchServiceKey,
   ensureWorkbenchExtensionHost,
+  resolveLocalizedText,
   signal,
   type ExtensionHostElement,
   type ExtensionMenuItemDescriptor,
@@ -970,6 +971,21 @@ describe('json-stats extension', () => {
       'jsonStats.empty.noSubtrees': 'No nested containers',
       'jsonStats.empty.noDuplicates': 'No duplicate keys',
       'jsonStats.empty.noEmptyContainers': 'No empty containers',
+      'jsonStats.type.object': 'Obj',
+      'jsonStats.type.array': 'Arr',
+      'jsonStats.type.string': 'Str',
+      'jsonStats.type.number': 'Num',
+      'jsonStats.type.boolean': 'Bool',
+      'jsonStats.type.null': 'Null',
+      'jsonStats.type.error': 'Err',
+      'jsonStats.audit.more': '+{count} more',
+      'jsonStats.status.text': '{nodes}n · d{depth}',
+      'jsonStats.status.tooltip':
+        '{title}: {nodes} nodes, max depth {depth}, {size}',
+      'jsonStats.notify.summary':
+        'Doc Stats: {nodes} nodes · max depth {depth} · {size} · {dups} duplicate keys · {empty} empty containers',
+      'jsonStats.fallback.summary':
+        '{nodes} nodes · max depth {depth} · {size}',
     });
     expect(JSON_STATS_I18N_ZH).toMatchObject({
       'jsonStats.command.showSummary': '显示文档统计',
@@ -979,7 +995,7 @@ describe('json-stats extension', () => {
       'jsonStats.menu.analytics': 'JSON 分析',
       'jsonStats.panel.nodes': '节点',
       'jsonStats.panel.maxDepth': '最大深度',
-      'jsonStats.panel.estimatedSize': '估算大小',
+      'jsonStats.panel.estimatedSize': '预估大小',
       'jsonStats.audit.title': '审计',
       'jsonStats.status.title': '文档统计',
       'jsonStats.section.types': '类型分布',
@@ -991,6 +1007,21 @@ describe('json-stats extension', () => {
       'jsonStats.empty.noSubtrees': '无嵌套容器',
       'jsonStats.empty.noDuplicates': '无重复键',
       'jsonStats.empty.noEmptyContainers': '无空容器',
+      'jsonStats.type.object': '对象',
+      'jsonStats.type.array': '数组',
+      'jsonStats.type.string': '字符串',
+      'jsonStats.type.number': '数字',
+      'jsonStats.type.boolean': '布尔',
+      'jsonStats.type.null': '空',
+      'jsonStats.type.error': '错误',
+      'jsonStats.audit.more': '另有 {count} 项',
+      'jsonStats.status.text': '{nodes} 节点 · 深度 {depth}',
+      'jsonStats.status.tooltip':
+        '{title}：{nodes} 个节点，最大深度 {depth}，{size}',
+      'jsonStats.notify.summary':
+        '文档统计：{nodes} 个节点 · 最大深度 {depth} · {size} · {dups} 个重复键 · {empty} 个空容器',
+      'jsonStats.fallback.summary':
+        '{nodes} 个节点 · 最大深度 {depth} · {size}',
     });
   });
 
@@ -1010,13 +1041,14 @@ describe('json-stats extension', () => {
 
     // View container contract
     const containerDesc = host.viewContainers.get('analytics');
-    expect(containerDesc).toEqual({
-      id: 'analytics',
-      title: 'JSON Analytics',
-      icon: 'bar-chart',
-      location: 'sidebar',
-      order: 30,
-    });
+    expect(containerDesc).toBeDefined();
+    if (containerDesc === undefined) throw new Error('container missing');
+    expect(containerDesc.id).toBe('analytics');
+    expect(typeof containerDesc.title).toBe('function');
+    expect(resolveLocalizedText(containerDesc.title)).toBe('JSON Analytics');
+    expect(containerDesc.icon).toBe('bar-chart');
+    expect(containerDesc.location).toBe('sidebar');
+    expect(containerDesc.order).toBe(30);
     expect(
       host.workbenchHost.viewContainers().map((container) => container.id),
     ).toContain('analytics');
@@ -1024,8 +1056,10 @@ describe('json-stats extension', () => {
     // View contract
     const viewDesc = host.views.get('json-stats.overview');
     expect(viewDesc).toBeDefined();
-    expect(viewDesc?.containerId).toBe('analytics');
-    expect(viewDesc?.title).toBe('Document Statistics');
+    if (viewDesc === undefined) throw new Error('view missing');
+    expect(viewDesc.containerId).toBe('analytics');
+    expect(typeof viewDesc.title).toBe('function');
+    expect(resolveLocalizedText(viewDesc.title)).toBe('Document Statistics');
     expect(viewDesc?.icon).toBe('bar-chart');
     expect(viewDesc?.order).toBe(10);
     expect(viewDesc?.collapsible).toBe(true);
@@ -1105,7 +1139,10 @@ describe('json-stats extension', () => {
     expect(css).toContain('var(--tt-bg-hover)');
     expect(css).toContain('var(--tt-fg-bright)');
     expect(css).toContain('var(--tt-fg-muted)');
-    expect(css).toContain('border-radius: var(--tt-radius, 2px)');
+    expect(css).not.toContain('--tt-radius: 2px');
+    expect(css).not.toContain('var(--tt-radius, 2px)');
+    expect(css).not.toContain('--tt-radius');
+    expect(css).toContain('border-radius: 0');
     expect(css).toContain(
       '1px solid var(--tt-accent, var(--tt-focus-ring, var(--tt-cursor-accent)))',
     );
@@ -1340,15 +1377,46 @@ describe('json-stats extension', () => {
         ?.textContent ?? '';
     expect(zhMetricText('nodes')).toContain('节点');
     expect(zhMetricText('maxDepth')).toContain('最大深度');
-    expect(zhMetricText('estimatedBytes')).toContain('估算大小');
+    expect(zhMetricText('estimatedBytes')).toContain('预估大小');
     expect(byClass(root, 'tt-js-audit')[0]?.textContent).toContain('重复键');
     expect(byClass(root, 'tt-js-audit')[0]?.textContent).toContain('空容器');
-    expect(host.statusItems.get('json-stats.summary')?.title).toContain(
-      '文档统计',
+    expect(
+      byClass(root, 'tt-js-legend-label').map((node) => node.textContent),
+    ).toEqual(['对象', '数组', '字符串', '数字', '布尔', '空', '错误']);
+    expect(
+      byClass(root, 'tt-js-seg')
+        .find((node) => node.getAttribute('data-type') === 'number')
+        ?.getAttribute('title'),
+    ).toContain('数字');
+    expect(resolveLocalizedText(containerDesc.title)).toBe('JSON 分析');
+    expect(resolveLocalizedText(viewDesc.title)).toBe('文档统计');
+    const zhStatus = host.statusItems.get('json-stats.summary');
+    expect(zhStatus?.text).toBe(
+      `${stats.totalNodes} 节点 · 深度 ${stats.maxDepth}`,
+    );
+    expect(zhStatus?.title).toBe(
+      `文档统计：${stats.totalNodes} 个节点，最大深度 ${
+        stats.maxDepth
+      }，${formatBytesCompact(stats.estimatedBytes)}`,
+    );
+    const zhShowCmd = host.facets
+      .query(CommandFacet, NodeKind.None)
+      .find((cmd) => cmd.id === 'jsonStats.showSummary');
+    const zhNotifyBefore = host.notifications.length;
+    zhShowCmd?.execute({ ctx: mounted.context, store: fixture.store });
+    expect(host.notifications.length).toBe(zhNotifyBefore + 1);
+    expect(host.notifications.at(-1)?.message).toBe(
+      `文档统计：${stats.totalNodes} 个节点 · 最大深度 ${
+        stats.maxDepth
+      } · ${formatBytesCompact(stats.estimatedBytes)} · ${
+        stats.duplicateKeys.length
+      } 个重复键 · ${stats.emptyContainers.length} 个空容器`,
     );
     expect(host.statusRegisterCalls).toEqual(['json-stats.summary']);
     host.i18n.setLocale('en-US');
     expect(resolveMenuLabel(menu)).toBe('JSON Analytics');
+    expect(resolveLocalizedText(containerDesc.title)).toBe('JSON Analytics');
+    expect(resolveLocalizedText(viewDesc.title)).toBe('Document Statistics');
     expect(
       byClass(root, 'tt-js-section-title').map((node) => node.textContent),
     ).toEqual(['Type Distribution', 'Depth', 'Top Subtrees', 'Audit']);
@@ -1625,6 +1693,13 @@ describe('json-stats extension', () => {
     expect(expectedEmptyId).toBe(emptyIds[19]);
     expect(host.jumped.at(-1)).toBe(expectedEmptyId);
 
+    host.i18n.setLocale('zh-CN');
+    const zhMoreNotes = byClass(root, 'tt-js-more').map(
+      (node) => node.textContent,
+    );
+    expect(zhMoreNotes).toEqual(['另有 5 项', '另有 2 项']);
+    host.i18n.setLocale('en-US');
+
     mounted.dispose();
   });
 
@@ -1664,8 +1739,12 @@ describe('json-stats extension', () => {
 
     const host = createHost(store, { locale: 'zh-CN' });
     const mounted = createJsonStatsExtension().mount(host.rootCtx);
-    expect(host.viewContainers.get('analytics')?.title).toBe('JSON 分析');
-    expect(host.views.get('json-stats.overview')?.title).toBe('文档统计');
+    const zhContainer = host.viewContainers.get('analytics');
+    const zhView = host.views.get('json-stats.overview');
+    expect(typeof zhContainer?.title).toBe('function');
+    expect(typeof zhView?.title).toBe('function');
+    expect(resolveLocalizedText(zhContainer?.title ?? '')).toBe('JSON 分析');
+    expect(resolveLocalizedText(zhView?.title ?? '')).toBe('文档统计');
     expect(
       resolveMenuLabel(host.menuItems.get('json-stats.view.analytics')),
     ).toBe('JSON 分析');
@@ -1740,8 +1819,14 @@ describe('json-stats extension', () => {
     );
     expect(statusRegisterCalls).toEqual(['json-stats.summary']);
     expect(facets.query(CommandFacet, NodeKind.None)).toHaveLength(2);
-    expect(viewContainers.get('analytics')?.title).toBe('JSON Analytics');
-    expect(views.get('json-stats.overview')?.title).toBe(
+    const headlessContainer = viewContainers.get('analytics');
+    const headlessView = views.get('json-stats.overview');
+    expect(typeof headlessContainer?.title).toBe('function');
+    expect(typeof headlessView?.title).toBe('function');
+    expect(resolveLocalizedText(headlessContainer?.title ?? '')).toBe(
+      'JSON Analytics',
+    );
+    expect(resolveLocalizedText(headlessView?.title ?? '')).toBe(
       'Document Statistics',
     );
     expect(

@@ -145,176 +145,218 @@
       </div>
 
       <div class="tt-settings-body">
-        <div class="tt-field">
-          <span class="tt-field-label">{isEn ? 'Theme' : '主题'}</span>
-          <div class="tt-seg" role="group" aria-label={isEn ? 'Theme' : '主题'}>
-            {#each themeModes as mode (mode)}
-              <button
-                type="button"
-                class={['tt-seg-btn', settings.themeMode === mode && 'is-active']}
-                aria-pressed={settings.themeMode === mode}
-                onclick={() => patch({ themeMode: mode })}
+        <section class="tt-settings-section">
+          <h3 class="tt-settings-section-title">
+            {isEn ? 'Appearance' : '外观'}
+          </h3>
+          <div class="tt-settings-grid">
+            <div class="tt-field">
+              <span class="tt-field-label">{isEn ? 'Theme' : '主题'}</span>
+              <div class="tt-seg" role="group" aria-label={isEn ? 'Theme' : '主题'}>
+                {#each themeModes as mode (mode)}
+                  <button
+                    type="button"
+                    class={['tt-seg-btn', settings.themeMode === mode && 'is-active']}
+                    aria-pressed={settings.themeMode === mode}
+                    onclick={() => patch({ themeMode: mode })}
+                  >
+                    {themeModeLabel(mode)}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <div class="tt-field">
+              <span class="tt-field-label">{isEn ? 'Language' : '语言'}</span>
+              <div
+                class="tt-seg"
+                role="group"
+                aria-label={isEn ? 'Language' : '语言'}
               >
-                {themeModeLabel(mode)}
-              </button>
-            {/each}
-          </div>
-        </div>
+                <button
+                  type="button"
+                  class={['tt-seg-btn', settings.locale === 'zh-CN' && 'is-active']}
+                  aria-pressed={settings.locale === 'zh-CN'}
+                  onclick={() => patch({ locale: 'zh-CN' })}
+                >
+                  中文
+                </button>
+                <button
+                  type="button"
+                  class={['tt-seg-btn', settings.locale === 'en-US' && 'is-active']}
+                  aria-pressed={settings.locale === 'en-US'}
+                  onclick={() => patch({ locale: 'en-US' })}
+                >
+                  EN
+                </button>
+              </div>
+            </div>
 
-        <div class="tt-field">
-          <span class="tt-field-label">{isEn ? 'Language' : '语言'}</span>
-          <div
-            class="tt-seg"
-            role="group"
-            aria-label={isEn ? 'Language' : '语言'}
-          >
-            <button
-              type="button"
-              class={['tt-seg-btn', settings.locale === 'zh-CN' && 'is-active']}
-              aria-pressed={settings.locale === 'zh-CN'}
-              onclick={() => patch({ locale: 'zh-CN' })}
-            >
-              中文
-            </button>
-            <button
-              type="button"
-              class={['tt-seg-btn', settings.locale === 'en-US' && 'is-active']}
-              aria-pressed={settings.locale === 'en-US'}
-              onclick={() => patch({ locale: 'en-US' })}
-            >
-              EN
-            </button>
-          </div>
-        </div>
-
-        <div class="tt-field">
-          <span class="tt-field-label">{isEn ? 'Font Size' : '字号'}</span>
-          <div
-            class="tt-seg"
-            role="group"
-            aria-label={isEn ? 'Font Size' : '字号'}
-          >
-            {#each fontSizes as size (size)}
-              <button
-                type="button"
-                class={['tt-seg-btn', 'tt-seg-btn--mono', settings.fontSizePx === size && 'is-active']}
-                aria-pressed={settings.fontSizePx === size}
-                onclick={() => patch({ fontSizePx: size })}
+            <div class="tt-field">
+              <span class="tt-field-label">{isEn ? 'Density' : '界面密度'}</span>
+              <div
+                class="tt-seg"
+                role="group"
+                aria-label={isEn ? 'Density' : '界面密度'}
               >
-                {size}
-              </button>
-            {/each}
+                {#each densities as density (density)}
+                  <button
+                    type="button"
+                    class={['tt-seg-btn', settings.density === density && 'is-active']}
+                    aria-pressed={settings.density === density}
+                    onclick={() => patch({ density })}
+                  >
+                    {densityLabel(density)}
+                  </button>
+                {/each}
+              </div>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <div class="tt-field">
-          <span class="tt-field-label">{isEn ? 'Density' : '界面密度'}</span>
-          <div
-            class="tt-seg"
-            role="group"
-            aria-label={isEn ? 'Density' : '界面密度'}
-          >
-            {#each densities as density (density)}
-              <button
-                type="button"
-                class={['tt-seg-btn', settings.density === density && 'is-active']}
-                aria-pressed={settings.density === density}
-                onclick={() => patch({ density })}
+        <section class="tt-settings-section">
+          <h3 class="tt-settings-section-title">
+            {isEn ? 'Editor' : '编辑器'}
+          </h3>
+          <div class="tt-settings-grid">
+            <div class="tt-field">
+              <span class="tt-field-label">{isEn ? 'Font Size' : '字号'}</span>
+              <div
+                class="tt-seg"
+                role="group"
+                aria-label={isEn ? 'Font Size' : '字号'}
               >
-                {densityLabel(density)}
-              </button>
-            {/each}
-          </div>
-        </div>
+                {#each fontSizes as size (size)}
+                  <button
+                    type="button"
+                    class={['tt-seg-btn', 'tt-seg-btn--mono', settings.fontSizePx === size && 'is-active']}
+                    aria-pressed={settings.fontSizePx === size}
+                    onclick={() => patch({ fontSizePx: size })}
+                  >
+                    {size}
+                  </button>
+                {/each}
+              </div>
+            </div>
 
-        <div class="tt-field">
-          <span class="tt-field-label">{isEn ? 'Default Indent' : '默认缩进'}</span>
-          <div
-            class="tt-seg"
-            role="group"
-            aria-label={isEn ? 'Default Indent' : '默认缩进'}
-          >
-            {#each indents as indent (indent)}
-              <button
-                type="button"
-                class={['tt-seg-btn', 'tt-seg-btn--mono', settings.defaultIndent === indent && 'is-active']}
-                aria-pressed={settings.defaultIndent === indent}
-                onclick={() => patch({ defaultIndent: indent })}
+            <div class="tt-field">
+              <span class="tt-field-label">{isEn ? 'Default Indent' : '默认缩进'}</span>
+              <div
+                class="tt-seg"
+                role="group"
+                aria-label={isEn ? 'Default Indent' : '默认缩进'}
               >
-                {indent === 'tab' ? 'Tab' : `${indent}sp`}
-              </button>
-            {/each}
+                {#each indents as indent (indent)}
+                  <button
+                    type="button"
+                    class={['tt-seg-btn', 'tt-seg-btn--mono', settings.defaultIndent === indent && 'is-active']}
+                    aria-pressed={settings.defaultIndent === indent}
+                    onclick={() => patch({ defaultIndent: indent })}
+                  >
+                    {indent === 'tab' ? 'Tab' : `${indent}sp`}
+                  </button>
+                {/each}
+              </div>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <div class="tt-field">
-          <span class="tt-field-label">{isEn ? 'Preview Rows' : '表格预览行数'}</span>
-          <div
-            class="tt-seg"
-            role="group"
-            aria-label={isEn ? 'Preview Rows' : '表格预览行数'}
-          >
-            {#each previewRows as rows (rows)}
-              <button
-                type="button"
-                class={['tt-seg-btn', 'tt-seg-btn--mono', settings.maxInlinePreviewRows === rows && 'is-active']}
-                aria-pressed={settings.maxInlinePreviewRows === rows}
-                onclick={() => patch({ maxInlinePreviewRows: rows })}
+        <section class="tt-settings-section">
+          <h3 class="tt-settings-section-title">
+            {isEn ? 'Table' : '表格'}
+          </h3>
+          <div class="tt-settings-grid">
+            <div class="tt-field">
+              <span class="tt-field-label">{isEn ? 'Preview Rows' : '表格预览行数'}</span>
+              <div
+                class="tt-seg"
+                role="group"
+                aria-label={isEn ? 'Preview Rows' : '表格预览行数'}
               >
-                {rows}
-              </button>
-            {/each}
+                {#each previewRows as rows (rows)}
+                  <button
+                    type="button"
+                    class={['tt-seg-btn', 'tt-seg-btn--mono', settings.maxInlinePreviewRows === rows && 'is-active']}
+                    aria-pressed={settings.maxInlinePreviewRows === rows}
+                    onclick={() => patch({ maxInlinePreviewRows: rows })}
+                  >
+                    {rows}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <div class="tt-field">
+              <span class="tt-field-label">
+                {isEn ? 'Table Summary Row Σ' : '表格汇总行 Σ'}
+              </span>
+              <div
+                class="tt-seg"
+                role="group"
+                aria-label={isEn ? 'Table Summary Row Σ' : '表格汇总行 Σ'}
+              >
+                <button
+                  type="button"
+                  class={['tt-seg-btn', settings.showTableSummaryRow && 'is-active']}
+                  aria-pressed={settings.showTableSummaryRow}
+                  onclick={() => patch({ showTableSummaryRow: true })}
+                >
+                  {isEn ? 'On' : '开启'}
+                </button>
+                <button
+                  type="button"
+                  class={['tt-seg-btn', !settings.showTableSummaryRow && 'is-active']}
+                  aria-pressed={!settings.showTableSummaryRow}
+                  onclick={() => patch({ showTableSummaryRow: false })}
+                >
+                  {isEn ? 'Off' : '关闭'}
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
+        </section>
 
-        <div class="tt-field">
-          <span class="tt-field-label">{isEn ? 'Auto-Save' : '自动保存 IndexedDB'}</span>
-          <button
-            type="button"
-            class="tt-switch"
-            role="switch"
-            aria-checked={settings.autoSaveEnabled}
-            onclick={() => patch({ autoSaveEnabled: !settings.autoSaveEnabled })}
-          >
-            <span
-              class={['tt-switch-indicator', settings.autoSaveEnabled && 'is-on']}
-            ></span>
-            <span class="tt-switch-text">
-              {settings.autoSaveEnabled
-                ? isEn
-                  ? 'On'
-                  : '开启'
-                : isEn
-                  ? 'Off'
-                  : '关闭'}
-            </span>
-          </button>
-        </div>
-
-        <div class="tt-field">
-          <span class="tt-field-label">{isEn ? 'Table Summary Row Σ' : '表格汇总行 Σ'}</span>
-          <button
-            type="button"
-            class="tt-switch"
-            role="switch"
-            aria-checked={settings.showTableSummaryRow}
-            onclick={() =>
-              patch({ showTableSummaryRow: !settings.showTableSummaryRow })}
-          >
-            <span
-              class={['tt-switch-indicator', settings.showTableSummaryRow && 'is-on']}
-            ></span>
-            <span class="tt-switch-text">
-              {settings.showTableSummaryRow
-                ? isEn
-                  ? 'On'
-                  : '开启'
-                : isEn
-                  ? 'Off'
-                  : '关闭'}
-            </span>
-          </button>
-        </div>
+        <section class="tt-settings-section">
+          <h3 class="tt-settings-section-title">
+            {isEn ? 'Session' : '会话'}
+          </h3>
+          <div class="tt-settings-grid">
+            <div class="tt-field tt-field--wide">
+              <div class="tt-field-row">
+                <div class="tt-field-text">
+                  <span class="tt-field-label">
+                    {isEn ? 'Session Auto-Restore' : '自动保存工作区会话'}
+                  </span>
+                  <span class="tt-field-subtitle">
+                    {isEn
+                      ? 'Restore open tabs locally across reloads'
+                      : '在本地自动保留已打开标签页以便下次恢复'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="tt-switch"
+                  role="switch"
+                  aria-checked={settings.autoSaveEnabled}
+                  onclick={() => patch({ autoSaveEnabled: !settings.autoSaveEnabled })}
+                >
+                  <span
+                    class={['tt-switch-indicator', settings.autoSaveEnabled && 'is-on']}
+                  ></span>
+                  <span class="tt-switch-text">
+                    {settings.autoSaveEnabled
+                      ? isEn
+                        ? 'On'
+                        : '开启'
+                      : isEn
+                        ? 'Off'
+                        : '关闭'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
       </div>
 
       <div class="tt-settings-footer">
@@ -326,7 +368,7 @@
           {isEn ? 'Reset Defaults' : '恢复默认'}
         </button>
         <div class="tt-settings-footer-right">
-          <span class="tt-kbd-hint">Esc</span>
+          <kbd class="tt-kbd-hint">Esc</kbd>
           <button type="button" class="tt-btn tt-btn--primary" onclick={onClose}>
             {isEn ? 'Done' : '完成'}
           </button>
@@ -340,27 +382,26 @@
   .tt-settings-backdrop {
     position: fixed;
     inset: 0;
-    z-index: 960;
+    z-index: var(--tt-z-modal, 960);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 12px;
     box-sizing: border-box;
-    background: oklch(0 0 0 / 0.36);
+    background: var(--tt-backdrop-dim);
   }
 
   .tt-settings-dialog {
     display: flex;
     flex-direction: column;
     width: min(520px, calc(100vw - 24px));
-    max-height: min(86vh, 560px);
+    max-height: min(86vh, 600px);
     overflow: hidden;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
-    box-shadow: none;
     font-family: var(--tt-font-sans);
     font-size: 11px;
   }
@@ -413,11 +454,10 @@
     height: 22px;
     padding: 0;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-settings-close:hover {
@@ -442,11 +482,44 @@
     flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px;
+    box-sizing: border-box;
+  }
+
+  .tt-settings-section {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .tt-settings-section-title {
+    margin: 0;
+    padding-bottom: 3px;
+    border-bottom: 1px solid var(--tt-border);
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-sans);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 14px;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .tt-settings-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px 12px;
-    padding: 10px;
-    box-sizing: border-box;
+    min-width: 0;
+  }
+
+  @media (max-width: 540px) {
+    .tt-settings-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
   }
 
   .tt-field {
@@ -454,6 +527,26 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 4px;
+    min-width: 0;
+  }
+
+  .tt-field--wide {
+    grid-column: 1 / -1;
+  }
+
+  .tt-field-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .tt-field-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
     min-width: 0;
   }
 
@@ -467,6 +560,17 @@
     max-width: 100%;
   }
 
+  .tt-field-subtitle {
+    color: var(--tt-fg-muted);
+    opacity: 0.78;
+    font-size: 10px;
+    line-height: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
   .tt-seg {
     display: inline-flex;
     align-items: stretch;
@@ -474,7 +578,7 @@
     height: 20px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     overflow: hidden;
   }
@@ -488,7 +592,7 @@
     padding: 0 7px;
     border: 0;
     border-right: 1px solid var(--tt-border);
-    border-radius: 0;
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans);
@@ -496,7 +600,6 @@
     line-height: 1;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-seg-btn:last-child {
@@ -522,18 +625,18 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    flex: 0 0 auto;
     height: 20px;
     padding: 0 8px 0 6px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
     font-size: 11px;
     line-height: 1;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-switch:hover {
@@ -548,7 +651,7 @@
     flex: 0 0 auto;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: var(--tt-bg-sunken);
   }
 
@@ -586,14 +689,13 @@
   }
 
   .tt-kbd-hint {
+    border: 0;
+    background: transparent;
+    padding: 0;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
     font-size: 10px;
     line-height: 1;
-    padding: 2px 4px;
-    border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
-    background: var(--tt-bg-sunken);
   }
 
   .tt-btn {
@@ -604,7 +706,7 @@
     padding: 0 8px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: 0px;
     background: transparent;
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);
@@ -612,7 +714,6 @@
     line-height: 1;
     white-space: nowrap;
     cursor: pointer;
-    box-shadow: none;
   }
 
   .tt-btn:hover {

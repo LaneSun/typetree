@@ -63,6 +63,22 @@ function listSvelteFiles(dir: string): string[] {
   return files;
 }
 
+function listSourceFiles(dir: string): string[] {
+  const files: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...listSourceFiles(fullPath));
+    } else if (
+      entry.isFile() &&
+      /\.(?:svelte|ts|css)$/.test(entry.name)
+    ) {
+      files.push(fullPath);
+    }
+  }
+  return files;
+}
+
 describe('createEffectiveViewportPalette', () => {
   it('computes lineHeightPx as Math.round(fontSizePx * 1.5)', () => {
     const base = makeBasePalette({ fontSizePx: 12, lineHeightPx: 18 });
@@ -149,10 +165,9 @@ describe('static vNext UI regression invariants', () => {
     expect(source).not.toContain('tt-diff-backdrop');
     expect(source).not.toContain('z-index: 640');
     expect(source).not.toContain('renderView');
-    expect(source).toContain('.tt-hdr-theme');
-    expect(
-      /\.tt-hdr-theme\)?\s*\{[^}]*display:\s*none/s.test(source),
-    ).toBe(true);
+    expect(source).not.toContain('.tt-hdr-theme');
+    expect(source).not.toContain('headerOverflow');
+    expect(source).not.toContain('ExplorerSamplesView');
   });
 
   it('app.css positions the extra-properties popover on the menu layer without a shadow', () => {
@@ -177,5 +192,42 @@ describe('static vNext UI regression invariants', () => {
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it('static source audit finds zero legacy radius, samples view, autosave copy, dirty-span labels or native controls', () => {
+    const files = listSourceFiles(SRC_DIR);
+    expect(files.length).toBeGreaterThan(0);
+
+    const violations: string[] = [];
+    for (const file of files) {
+      const source = readFileSync(file, 'utf8');
+      if (source.includes('var(--tt-radius, 2px)')) {
+        violations.push(`${file}: var(--tt-radius, 2px)`);
+      }
+      if (source.includes('ExplorerSamplesView')) {
+        violations.push(`${file}: ExplorerSamplesView`);
+      }
+      if (source.includes('自动保存 IndexedDB')) {
+        violations.push(`${file}: 自动保存 IndexedDB`);
+      }
+      if (source.includes('Dirty-Span')) {
+        violations.push(`${file}: Dirty-Span`);
+      }
+    }
+    expect(violations).toEqual([]);
+
+    const controlViolations: string[] = [];
+    for (const file of listSvelteFiles(SRC_DIR)) {
+      const source = readFileSync(file, 'utf8');
+      if (/<select\b/i.test(source)) {
+        controlViolations.push(`${file}: native <select>`);
+      }
+      if (
+        /<input\b[^>]*\btype\s*=\s*["']?(?:color|date|range)\b/i.test(source)
+      ) {
+        controlViolations.push(`${file}: native color/date/range <input>`);
+      }
+    }
+    expect(controlViolations).toEqual([]);
   });
 });

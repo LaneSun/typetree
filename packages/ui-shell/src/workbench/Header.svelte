@@ -2,7 +2,6 @@
   import type { FocusStack } from '@typetree/core';
   import type { Snippet } from 'svelte';
   import type { AnchorRect } from '../contracts.js';
-  import MenuSurface from '../menus/MenuSurface.svelte';
   import type {
     ResolvedMenuEntry,
     ResolvedMenuItem,
@@ -25,27 +24,35 @@
     overflowActions?: readonly ResolvedMenuEntry[];
     actionContext?: unknown;
     focusStack?: FocusStack;
+    locale?: string;
+    bottomPanelOpen?: boolean;
+    inspectorOpen?: boolean;
+    showPanelToggles?: boolean;
+    onToggleBottomPanel?: () => void;
+    onToggleInspector?: () => void;
   }
 
   let {
-    fileName,
-    dirty = false,
     sidebarOpen = false,
-    resolvedTheme = 'dark',
     onToggleSidebar,
-    onToggleTheme,
     onOpenCommander,
     menubar,
     leftActions,
     centerExtra,
     rightActions,
     editorTitleActions,
-    overflowActions,
     actionContext,
-    focusStack,
+    locale,
+    bottomPanelOpen = false,
+    inspectorOpen = false,
+    showPanelToggles = false,
+    onToggleBottomPanel,
+    onToggleInspector,
   }: Props = $props();
 
-  const isDark = $derived(resolvedTheme === 'dark');
+  const isZh = $derived(
+    locale !== undefined && locale.toLowerCase().startsWith('zh'),
+  );
 
   const editorTitleItems = $derived.by((): readonly ResolvedMenuItem[] => {
     const entries = editorTitleActions ?? [];
@@ -56,51 +63,19 @@
     return items;
   });
 
-  const hasOverflow = $derived(
-    overflowActions !== undefined && overflowActions.length > 0,
+  const hasLeadingRight = $derived(
+    rightActions !== undefined || editorTitleItems.length > 0,
   );
-  const overflowEntries = $derived.by(
-    (): readonly ResolvedMenuEntry[] => overflowActions ?? [],
+  const showLayoutGroup = $derived(
+    showPanelToggles === true &&
+      (onToggleSidebar !== undefined ||
+        onToggleBottomPanel !== undefined ||
+        onToggleInspector !== undefined),
   );
-
-  let overflowOpen = $state(false);
-  let overflowAnchor = $state<AnchorRect | null>(null);
-  let overflowBtnEl: HTMLButtonElement | undefined = $state();
-
-  function toggleOverflow(): void {
-    if (overflowOpen) {
-      overflowOpen = false;
-      return;
-    }
-    const btn = overflowBtnEl;
-    if (btn === undefined) return;
-    const rect = btn.getBoundingClientRect();
-    overflowAnchor = {
-      x: rect.left,
-      y: rect.top,
-      width: rect.width,
-      height: rect.height,
-    };
-    overflowOpen = true;
-  }
-
-  function closeOverflow(): void {
-    overflowOpen = false;
-  }
 </script>
 
 <header class="tt-header">
   <div class="tt-hdr-left">
-    <button
-      type="button"
-      class="tt-hdr-btn"
-      aria-label="Toggle sidebar"
-      aria-pressed={sidebarOpen}
-      title="Toggle sidebar (Ctrl+B)"
-      onclick={() => onToggleSidebar?.()}
-    >
-      {@html renderIconSvg('panel-left', 12)}
-    </button>
     {#if menubar}
       {@render menubar()}
     {/if}
@@ -110,17 +85,17 @@
   </div>
 
   <div class="tt-hdr-center">
-    {#if fileName !== undefined && fileName !== ''}
-      <span class="tt-hdr-file" title={fileName}>{fileName}</span>
-    {/if}
-    {#if dirty}
-      <span
-        class="tt-hdr-dirty"
-        role="img"
-        aria-label="Unsaved changes"
-        title="Unsaved changes"
-      ></span>
-    {/if}
+    <button
+      type="button"
+      class="tt-hdr-btn tt-hdr-cmd"
+      aria-label={isZh ? '打开命令面板 (Ctrl+K)' : 'Open command palette (Ctrl+K)'}
+      title={isZh ? '打开命令面板 (Ctrl+K)' : 'Open command palette (Ctrl+K)'}
+      onclick={() => onOpenCommander?.(null)}
+    >
+      {@html renderIconSvg('command', 12)}
+      <span class="tt-hdr-cmd-text">{isZh ? '搜索命令…' : 'Search commands…'}</span>
+      <kbd class="tt-hdr-kbd">Ctrl+K</kbd>
+    </button>
     {#if centerExtra}
       {@render centerExtra()}
     {/if}
@@ -145,56 +120,63 @@
         <span class="tt-hdr-action-label">{item.label}</span>
       </button>
     {/each}
-    {#if hasOverflow}
-      <button
-        type="button"
-        class="tt-hdr-btn"
-        aria-label="More actions"
-        aria-haspopup="menu"
-        aria-expanded={overflowOpen}
-        title="More actions"
-        bind:this={overflowBtnEl}
-        onclick={toggleOverflow}
+    {#if showLayoutGroup}
+      {#if hasLeadingRight}
+        <span class="tt-hdr-sep" aria-hidden="true"></span>
+      {/if}
+      <div
+        class="tt-hdr-layout-group"
+        role="group"
+        aria-label={isZh ? '面板布局' : 'Panel layout'}
       >
-        {@html renderIconSvg('ellipsis', 12)}
-      </button>
+        {#if onToggleSidebar !== undefined}
+          <button
+            type="button"
+            class={`tt-hdr-btn${sidebarOpen ? ' tt-hdr-btn--active' : ''}`}
+            aria-label={isZh ? '切换侧边栏 (Ctrl+B)' : 'Toggle sidebar (Ctrl+B)'}
+            aria-pressed={sidebarOpen}
+            title={isZh ? '切换侧边栏 (Ctrl+B)' : 'Toggle sidebar (Ctrl+B)'}
+            onclick={() => onToggleSidebar?.()}
+          >
+            {@html renderIconSvg('panel-left', 12)}
+          </button>
+        {/if}
+        {#if onToggleBottomPanel !== undefined}
+          <button
+            type="button"
+            class={`tt-hdr-btn${bottomPanelOpen ? ' tt-hdr-btn--active' : ''}`}
+            aria-label={isZh
+              ? '切换底部面板 (Ctrl+J)'
+              : 'Toggle bottom panel (Ctrl+J)'}
+            aria-pressed={bottomPanelOpen}
+            title={isZh
+              ? '切换底部面板 (Ctrl+J)'
+              : 'Toggle bottom panel (Ctrl+J)'}
+            onclick={() => onToggleBottomPanel?.()}
+          >
+            {@html renderIconSvg('panel-bottom', 12)}
+          </button>
+        {/if}
+        {#if onToggleInspector !== undefined}
+          <button
+            type="button"
+            class={`tt-hdr-btn${inspectorOpen ? ' tt-hdr-btn--active' : ''}`}
+            aria-label={isZh
+              ? '切换检查器 (Ctrl+I)'
+              : 'Toggle inspector (Ctrl+I)'}
+            aria-pressed={inspectorOpen}
+            title={isZh
+              ? '切换检查器 (Ctrl+I)'
+              : 'Toggle inspector (Ctrl+I)'}
+            onclick={() => onToggleInspector?.()}
+          >
+            {@html renderIconSvg('panel-right', 12)}
+          </button>
+        {/if}
+      </div>
     {/if}
-    <button
-      type="button"
-      class="tt-hdr-btn tt-hdr-cmd"
-      aria-label="Open command palette"
-      title="Open command palette (Ctrl+K)"
-      onclick={() => onOpenCommander?.(null)}
-    >
-      {@html renderIconSvg('search', 12)}
-      <kbd class="tt-hdr-kbd">Ctrl+K</kbd>
-    </button>
-    <button
-      type="button"
-      class="tt-hdr-btn tt-hdr-theme"
-      aria-label="Toggle theme"
-      title="Toggle theme"
-      onclick={() => onToggleTheme?.()}
-    >
-      {@html renderIconSvg(isDark ? 'sun' : 'moon', 12)}
-    </button>
   </div>
 </header>
-
-{#if hasOverflow}
-  <MenuSurface
-    open={overflowOpen}
-    entries={overflowEntries}
-    anchor={overflowAnchor}
-    placement="bottom-end"
-    context={actionContext}
-    {focusStack}
-    ignoreElements={[overflowBtnEl]}
-    ariaLabel="More actions"
-    onClose={closeOverflow}
-    onCloseAll={closeOverflow}
-  />
-{/if}
 
 <style>
   .tt-header {
@@ -207,7 +189,7 @@
     min-height: var(--tt-header-h, 27px);
     padding: 0 4px;
     box-sizing: border-box;
-    background: var(--tt-bg-elevated);
+    background: var(--tt-bg-chrome, var(--tt-bg-elevated));
     border-bottom: 1px solid var(--tt-border);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -243,28 +225,6 @@
     height: 100%;
   }
 
-  .tt-hdr-file {
-    min-width: 0;
-    max-width: 280px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--tt-fg);
-    font-family: var(--tt-font-mono, ui-monospace, monospace);
-    font-size: var(--tt-font-size-xs, 11px);
-    line-height: 20px;
-  }
-
-  .tt-hdr-dirty {
-    display: inline-block;
-    flex: 0 0 6px;
-    width: 6px;
-    height: 6px;
-    border-radius: var(--tt-radius, 2px);
-    background: var(--tt-hue-amber-fg);
-    box-shadow: none;
-  }
-
   .tt-hdr-btn {
     display: inline-flex;
     align-items: center;
@@ -276,7 +236,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -288,6 +248,11 @@
   }
 
   .tt-hdr-btn:hover {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-hdr-btn--active {
     background: var(--tt-selection-fill);
     color: var(--tt-fg-bright);
   }
@@ -318,18 +283,32 @@
   }
 
   .tt-hdr-cmd {
+    flex: 0 1 320px;
+    min-width: 120px;
     height: 20px;
     line-height: 18px;
     padding: 0 6px;
+    justify-content: flex-start;
     border: 1px solid var(--tt-border);
+    background: var(--tt-bg-sunken);
   }
 
   .tt-hdr-cmd:hover {
     border-color: var(--tt-border-strong);
   }
 
+  .tt-hdr-cmd-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: left;
+  }
+
   .tt-hdr-kbd {
-    margin: 0;
+    flex: 0 0 auto;
+    margin: 0 0 0 auto;
     padding: 0;
     border: 0;
     background: transparent;
@@ -338,5 +317,20 @@
     font-size: 10px;
     line-height: 18px;
     white-space: nowrap;
+  }
+
+  .tt-hdr-sep {
+    flex: 0 0 auto;
+    width: 1px;
+    height: 14px;
+    margin: 0 2px;
+    background: var(--tt-border);
+  }
+
+  .tt-hdr-layout-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    flex: 0 0 auto;
   }
 </style>

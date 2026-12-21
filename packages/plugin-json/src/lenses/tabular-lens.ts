@@ -1,4 +1,5 @@
 import {
+  FLAG_IS_KEY,
   NONE_ID,
   NodeKind,
   ScalarSubKind,
@@ -6,12 +7,14 @@ import {
   type NodeId,
 } from '@typetree/core';
 import type {
+  BuiltinHueName,
   DataTableMeta,
   TableColumnDef,
 } from '@typetree/layout-renderer';
 import {
   MAX_AUTO_TABLE_COLS,
   isJsonArray,
+  isJsonError,
   isJsonObject,
   mappingPairsOf,
   materializeJsonValue,
@@ -28,6 +31,39 @@ export const TABLE_MAP_KEY_COL = '$key' as const;
 export const TABLE_EXTRA_COL = '_extra' as const;
 
 export type TabularKind = 'object-array' | 'homogeneous-map';
+
+export interface JsonDataTableMeta extends DataTableMeta {
+  readonly getCellHue: (rowId: NodeId, colKey: string) => BuiltinHueName;
+}
+
+export function resolveJsonCellHue(
+  reader: DocReader,
+  nodeId: NodeId,
+): BuiltinHueName {
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return 'neutral';
+  if (isJsonError(reader, nodeId)) return 'red';
+  if ((reader.flags(nodeId) & FLAG_IS_KEY) !== 0) return 'cyan';
+
+  if (reader.kind(nodeId) === NodeKind.Scalar) {
+    switch (reader.subKind(nodeId)) {
+      case ScalarSubKind.Null:
+        return 'neutral';
+      case ScalarSubKind.BoolTrue:
+      case ScalarSubKind.BoolFalse:
+        return 'blue';
+      case ScalarSubKind.Number:
+      case ScalarSubKind.BigInt:
+        return 'green';
+      case ScalarSubKind.String:
+      default:
+        return 'amber';
+    }
+  }
+
+  if (isJsonObject(reader, nodeId)) return 'cyan';
+  if (isJsonArray(reader, nodeId)) return 'purple';
+  return 'neutral';
+}
 
 const SAMPLE_LIMIT = 8;
 const AUTO_DISCOVERY_ROW_LIMIT = 512;
@@ -257,15 +293,25 @@ export function buildJsonDataTableMeta(
   reader: DocReader,
   containerId: NodeId,
   options?: BuildJsonDataTableOptions,
-): DataTableMeta {
+): JsonDataTableMeta {
   if (containerId === NONE_ID || !reader.exists(containerId)) {
-    return { columns: [], rowIds: [], totalRows: 0 };
+    return {
+      columns: [],
+      rowIds: [],
+      totalRows: 0,
+      getCellHue: () => 'neutral',
+    };
   }
 
   const isMap = isJsonObject(reader, containerId);
   const isArr = isJsonArray(reader, containerId);
   if (!isMap && !isArr) {
-    return { columns: [], rowIds: [], totalRows: 0 };
+    return {
+      columns: [],
+      rowIds: [],
+      totalRows: 0,
+      getCellHue: () => 'neutral',
+    };
   }
 
   const rawRowIds: NodeId[] = [];
@@ -719,7 +765,22 @@ export function buildJsonDataTableMeta(
     return formatCompactCellValue(reader, cellId);
   };
 
-  const baseMeta: DataTableMeta = {
+  const getCellHue = (
+    rowId: NodeId,
+    colKey: string,
+  ): BuiltinHueName => {
+    if (colKey === TABLE_EXTRA_COL) return 'neutral';
+    if (isMap && colKey === TABLE_MAP_KEY_COL) {
+      const keyId = rowKeyIdMap.get(rowId);
+      return keyId !== undefined ? resolveJsonCellHue(reader, keyId) : 'neutral';
+    }
+    const cellId = resolveCellNode(rowId, colKey);
+    return cellId !== undefined
+      ? resolveJsonCellHue(reader, cellId)
+      : 'neutral';
+  };
+
+  const baseMeta: JsonDataTableMeta = {
     columns,
     rowIds: viewRowOrder,
     totalRows: viewRowOrder.length,
@@ -734,6 +795,7 @@ export function buildJsonDataTableMeta(
     getCellNodeId,
     isGhostCell,
     getCellText,
+    getCellHue,
   };
   const shouldIncludeSummary =
     config?.showSummaryRow !== undefined

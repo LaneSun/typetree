@@ -357,7 +357,7 @@ const DATETIME_POPOVER_CSS = `
   flex-direction: column;
   gap: 6px;
   border: 1px solid var(--tt-border-strong);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   background: var(--tt-bg-elevated);
   color: var(--tt-fg);
   box-shadow: none;
@@ -393,7 +393,7 @@ const DATETIME_POPOVER_CSS = `
   color: var(--tt-fg-bright);
   background: var(--tt-bg-sunken);
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   appearance: none;
@@ -462,7 +462,7 @@ const DATETIME_POPOVER_CSS = `
   color: var(--tt-fg);
   background: var(--tt-bg-sunken);
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -534,7 +534,7 @@ const DATETIME_POPOVER_CSS = `
   color: var(--tt-fg);
   background: none;
   border: 1px solid transparent;
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -616,7 +616,7 @@ const DATETIME_POPOVER_CSS = `
   color: var(--tt-fg-bright);
   background: var(--tt-bg-sunken);
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   appearance: none;
@@ -670,7 +670,7 @@ const DATETIME_POPOVER_CSS = `
   color: var(--tt-fg);
   background: var(--tt-bg-sunken);
   border: 1px solid var(--tt-border);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   outline: none;
   cursor: pointer;
@@ -1207,11 +1207,7 @@ export function openDateTimePickerPopover(
       setInlineStyle(container, 'boxSizing', 'border-box');
       setInlineStyle(container, 'padding', '8px');
       setInlineStyle(container, 'border', '1px solid var(--tt-border-strong)');
-      setInlineStyle(
-        container,
-        'borderRadius',
-        'var(--tt-radius, 2px)',
-      );
+      setInlineStyle(container, 'borderRadius', '0px');
       setInlineStyle(container, 'background', 'var(--tt-bg-elevated)');
       setInlineStyle(container, 'color', 'var(--tt-fg)');
       setInlineStyle(container, 'boxShadow', 'none');

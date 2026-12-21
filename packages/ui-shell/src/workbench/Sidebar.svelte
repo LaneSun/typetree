@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Disposer } from '@typetree/kernel';
+  import { resolveLocalizedText } from '@typetree/plugin-sdk';
   import type {
     FileMenuAction,
     SidebarPanel,
@@ -50,6 +51,13 @@
   const isEnglish = $derived(locale.toLowerCase().startsWith('en'));
   const timelineHeading = $derived(isEnglish ? 'Timeline' : '时间轴');
   const fileHeading = $derived(isEnglish ? 'File' : '文件');
+  const paneItems = $derived.by(() => {
+    void locale;
+    return panels.map((panel) => ({
+      panel,
+      title: resolveLocalizedText(panel.title),
+    }));
+  });
 
   function clampWidth(value: number): number {
     return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, value));
@@ -166,7 +174,7 @@
 </script>
 
 {#if open}
-  <aside class="tt-sidebar" style:width={`${width}px`} aria-label="Sidebar">
+  <aside class="tt-sidebar" style:width={`${width}px`} aria-label={isEnglish ? 'Sidebar' : '侧边栏'}>
     <div class="tt-sb-inner tt-scrollbar">
     <section
       class={`tt-sb-section tt-sb-section--timeline${timelineExpanded ? ' tt-sb-section--expanded' : ''}`}
@@ -199,32 +207,32 @@
       {/if}
     </section>
 
-    {#each panels as panel (panel.id)}
+    {#each paneItems as item (item.panel.id)}
       <section
-        class={`tt-sb-section tt-sb-panel${isPanelExpanded(panel.id) ? ' tt-sb-section--expanded' : ''}${panel.grow === true && isPanelExpanded(panel.id) ? ' tt-sb-panel--grow' : ''}`}
-        data-panel-id={panel.id}
+        class={`tt-sb-section tt-sb-panel${isPanelExpanded(item.panel.id) ? ' tt-sb-section--expanded' : ''}${item.panel.grow === true && isPanelExpanded(item.panel.id) ? ' tt-sb-panel--grow' : ''}`}
+        data-panel-id={item.panel.id}
       >
         <button
           type="button"
           class="tt-sb-head"
-          aria-expanded={isPanelExpanded(panel.id)}
-          onclick={() => togglePanel(panel.id)}
+          aria-expanded={isPanelExpanded(item.panel.id)}
+          onclick={() => togglePanel(item.panel.id)}
         >
           <span class="tt-sb-chev" aria-hidden="true">
-            {@html renderIconSvg(isPanelExpanded(panel.id) ? 'chevron-down' : 'chevron-right', 12)}
+            {@html renderIconSvg(isPanelExpanded(item.panel.id) ? 'chevron-down' : 'chevron-right', 12)}
           </span>
-          {#if panel.icon}
+          {#if item.panel.icon}
             <span class="tt-sb-icon" aria-hidden="true">
-              {@html renderIconSvg(panel.icon, 12)}
+              {@html renderIconSvg(item.panel.icon, 12)}
             </span>
           {/if}
-          <span class="tt-sb-title">{panel.title}</span>
+          <span class="tt-sb-title">{item.title}</span>
         </button>
-        {#if isPanelExpanded(panel.id)}
+        {#if isPanelExpanded(item.panel.id)}
           <!-- svelte-ignore action_deprecated -->
           <div
             class="tt-sb-body tt-sb-panel-body tt-scrollbar"
-            use:mountPanel={panel}
+            use:mountPanel={item.panel}
           ></div>
         {/if}
       </section>
@@ -262,7 +270,7 @@
       class={`tt-sb-resizer${resizing ? ' tt-sb-resizer--active' : ''}`}
       role="separator"
       aria-orientation="vertical"
-      aria-label="Resize sidebar"
+      aria-label={isEnglish ? 'Resize sidebar' : '调整侧栏宽度'}
       aria-valuemin={SIDEBAR_MIN_WIDTH}
       aria-valuemax={SIDEBAR_MAX_WIDTH}
       aria-valuenow={width}
@@ -313,6 +321,10 @@
     box-sizing: border-box;
   }
 
+  .tt-sb-section:not(:first-child) {
+    border-top: 1px solid var(--tt-border);
+  }
+
   .tt-sb-section--timeline.tt-sb-section--expanded,
   .tt-sb-panel--grow {
     flex: 1 1 0;
@@ -321,7 +333,6 @@
 
   .tt-sb-section--file {
     margin-top: auto;
-    border-top: 1px solid var(--tt-border);
   }
 
   .tt-sb-head {
@@ -332,11 +343,11 @@
     width: 100%;
     height: 22px;
     min-height: 22px;
-    padding: 0 5px;
+    padding: 0 6px 0 8px;
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-bottom: 1px solid var(--tt-border);
+    border-bottom: 0;
     background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -347,6 +358,10 @@
     text-align: left;
     cursor: pointer;
     box-shadow: none;
+  }
+
+  .tt-sb-section--expanded > .tt-sb-head {
+    border-bottom: 1px solid var(--tt-border);
   }
 
   .tt-sb-head:hover {
@@ -394,7 +409,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 10px;

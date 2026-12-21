@@ -1,4 +1,9 @@
-import { ICON_PATHS, isIconName } from '../tokens/icons.js';
+import {
+  ICON_PATHS,
+  ICON_RECTS,
+  computeIconStrokeWidth,
+  isIconName,
+} from '../tokens/icons.js';
 
 const BaseHTMLElement: typeof HTMLElement =
   typeof HTMLElement !== 'undefined'
@@ -116,9 +121,9 @@ export class TtIconElement extends BaseHTMLElement {
     svg.setAttribute('viewBox', '0 0 24 24');
     svg.setAttribute('fill', 'none');
     svg.setAttribute('stroke', 'currentColor');
-    svg.setAttribute('stroke-width', '2');
-    svg.setAttribute('stroke-linecap', 'round');
-    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('stroke-width', String(computeIconStrokeWidth(size)));
+    svg.setAttribute('stroke-linecap', 'square');
+    svg.setAttribute('stroke-linejoin', 'miter');
     const label = this.label;
     if (label !== null && label.trim().length > 0) {
       svg.setAttribute('role', 'img');
@@ -129,9 +134,23 @@ export class TtIconElement extends BaseHTMLElement {
 
     const name = this.name;
     if (isIconName(name)) {
-      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      path.setAttribute('d', ICON_PATHS[name]);
-      svg.appendChild(path);
+      const rects = ICON_RECTS[name];
+      if (rects !== undefined) {
+        for (const rect of rects) {
+          const rectEl = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+          rectEl.setAttribute('x', String(rect.x));
+          rectEl.setAttribute('y', String(rect.y));
+          rectEl.setAttribute('width', String(rect.width));
+          rectEl.setAttribute('height', String(rect.height));
+          rectEl.setAttribute('fill', 'currentColor');
+          rectEl.setAttribute('stroke', 'none');
+          svg.appendChild(rectEl);
+        }
+      } else {
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('d', ICON_PATHS[name]);
+        svg.appendChild(path);
+      }
     }
 
     this._root.appendChild(svg);

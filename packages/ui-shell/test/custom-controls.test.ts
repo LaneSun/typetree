@@ -1009,6 +1009,7 @@ let ttSelect: typeof import('../src/elements/tt-select.js');
 let ttToggle: typeof import('../src/elements/tt-toggle.js');
 let ttInput: typeof import('../src/elements/tt-input.js');
 let ttNumberInput: typeof import('../src/elements/tt-number-input.js');
+let ttIcon: typeof import('../src/elements/tt-icon.js');
 let ttColorPicker: typeof import('../src/elements/tt-color-picker.js');
 let ttDatetimePicker: typeof import('../src/elements/tt-datetime-picker.js');
 let ttCodeEditor: typeof import('../src/elements/tt-code-editor.js');
@@ -1030,6 +1031,7 @@ async function loadModules(): Promise<void> {
     tg,
     inp,
     num,
+    ic,
     col,
     dtp,
     ce,
@@ -1046,6 +1048,7 @@ async function loadModules(): Promise<void> {
     import('../src/elements/tt-toggle.js'),
     import('../src/elements/tt-input.js'),
     import('../src/elements/tt-number-input.js'),
+    import('../src/elements/tt-icon.js'),
     import('../src/elements/tt-color-picker.js'),
     import('../src/elements/tt-datetime-picker.js'),
     import('../src/elements/tt-code-editor.js'),
@@ -1062,6 +1065,7 @@ async function loadModules(): Promise<void> {
   ttToggle = tg;
   ttInput = inp;
   ttNumberInput = num;
+  ttIcon = ic;
   ttColorPicker = col;
   ttDatetimePicker = dtp;
   ttCodeEditor = ce;
@@ -3722,6 +3726,272 @@ describe('number stepping and scrubber controls', () => {
     expect(changes).toHaveBeenCalledTimes(1);
     expect(find(host.shadowRoot, '.tt-num-value').textContent).toBe('11');
   });
+
+  it('never scrubs when dragging across .tt-num-readout and suppresses the trailing click', () => {
+    const { handle, readout, input, valueSpan, onPreview, onCommit } =
+      makeScrubber('10');
+    fire(readout, 'pointerdown', {
+      button: 0,
+      pointerId: 14,
+      clientX: 100,
+    });
+    fire(win as any, 'pointermove', { pointerId: 14, clientX: 160 });
+    fire(win as any, 'pointerup', { pointerId: 14, clientX: 160 });
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(valueSpan.textContent).toBe('10');
+    expect(handle.el.classList.contains('editing')).toBe(false);
+
+    // The synthetic click that follows a readout drag is suppressed.
+    fire(readout, 'click');
+    expect(handle.el.classList.contains('editing')).toBe(false);
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(onCommit).not.toHaveBeenCalled();
+
+    // A fresh click with dx <= 3 enters edit mode cleanly.
+    fire(readout, 'pointerdown', {
+      button: 0,
+      pointerId: 15,
+      clientX: 100,
+    });
+    fire(win as any, 'pointerup', { pointerId: 15, clientX: 102 });
+    expect(handle.el.classList.contains('editing')).toBe(true);
+    expect(input.value).toBe('10');
+    expect(doc.activeElement).toBe(input);
+    fire(readout, 'click');
+    expect(handle.el.classList.contains('editing')).toBe(true);
+    handle.dispose();
+  });
+
+  it('gates scrubbing and inline edit on armed state for controls and <tt-number-input>, dispatching tt-select when unarmed', () => {
+    const onSelect = vi.fn();
+    const { handle, handleEl, readout, input, valueSpan, onPreview, onCommit } =
+      makeScrubber('10', { armed: false, onSelect });
+    expect(handle.el.classList.contains('unarmed')).toBe(true);
+
+    fire(handleEl, 'pointerdown', {
+      button: 0,
+      pointerId: 20,
+      clientX: 100,
+    });
+    fire(win as any, 'pointermove', { pointerId: 20, clientX: 120 });
+    fire(win as any, 'pointerup', { pointerId: 20, clientX: 120 });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(valueSpan.textContent).toBe('10');
+    expect(handle.el.classList.contains('editing')).toBe(false);
+
+    // Pointerdown + drag + click on the readout only selects once.
+    fire(readout, 'pointerdown', {
+      button: 0,
+      pointerId: 21,
+      clientX: 100,
+    });
+    fire(win as any, 'pointermove', { pointerId: 21, clientX: 160 });
+    fire(win as any, 'pointerup', { pointerId: 21, clientX: 160 });
+    fire(readout, 'click');
+    expect(onSelect).toHaveBeenCalledTimes(2);
+    expect(onPreview).not.toHaveBeenCalled();
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(handle.el.classList.contains('editing')).toBe(false);
+
+    const enterUnarmed = fire(readout, 'keydown', keyEventInit('Enter'));
+    expect(enterUnarmed.defaultPrevented).toBe(true);
+    expect(onSelect).toHaveBeenCalledTimes(3);
+    expect(handle.el.classList.contains('editing')).toBe(false);
+
+    const f2Unarmed = fire(readout, 'keydown', keyEventInit('F2'));
+    expect(f2Unarmed.defaultPrevented).toBe(true);
+    expect(onSelect).toHaveBeenCalledTimes(4);
+    expect(handle.el.classList.contains('editing')).toBe(false);
+
+    handle.setArmed(true);
+    expect(handle.el.classList.contains('unarmed')).toBe(false);
+    fire(handleEl, 'pointerdown', {
+      button: 0,
+      pointerId: 22,
+      clientX: 100,
+    });
+    fire(win as any, 'pointermove', { pointerId: 22, clientX: 112 });
+    expect(onPreview).toHaveBeenLastCalledWith('13');
+    fire(win as any, 'pointerup', { pointerId: 22, clientX: 112 });
+    expect(onCommit).toHaveBeenCalledWith('13');
+    expect(valueSpan.textContent).toBe('13');
+    fire(readout, 'pointerdown', {
+      button: 0,
+      pointerId: 23,
+      clientX: 100,
+    });
+    fire(win as any, 'pointerup', { pointerId: 23, clientX: 101 });
+    expect(handle.el.classList.contains('editing')).toBe(true);
+    expect(input.value).toBe('13');
+    handle.dispose();
+
+    const host = new ttNumberInput.TtNumberInputElement() as any;
+    host.setAttribute('value', '10');
+    host.setAttribute('step', '1');
+    host.setAttribute('armed', 'false');
+    doc.body.appendChild(host);
+    expect(host.armed).toBe(false);
+    const hostRoot = find(host.shadowRoot, '.tt-num');
+    const hostHandle = find(hostRoot, '.tt-num-handle');
+    const hostReadout = find(hostRoot, '.tt-num-readout');
+    expect(hostRoot.classList.contains('unarmed')).toBe(true);
+
+    const selects = vi.fn();
+    const inputs = vi.fn();
+    const changes = vi.fn();
+    host.addEventListener('tt-select', selects);
+    host.addEventListener('tt-input', inputs);
+    host.addEventListener('change', changes);
+
+    fire(hostHandle, 'pointerdown', {
+      button: 0,
+      pointerId: 30,
+      clientX: 100,
+    });
+    fire(win as any, 'pointermove', { pointerId: 30, clientX: 130 });
+    fire(win as any, 'pointerup', { pointerId: 30, clientX: 130 });
+    expect(selects).toHaveBeenCalledTimes(1);
+    expect(inputs).not.toHaveBeenCalled();
+    expect(changes).not.toHaveBeenCalled();
+    expect(host.value).toBe('10');
+    expect(hostRoot.classList.contains('editing')).toBe(false);
+
+    fire(hostReadout, 'pointerdown', {
+      button: 0,
+      pointerId: 31,
+      clientX: 100,
+    });
+    fire(hostReadout, 'click');
+    expect(selects).toHaveBeenCalledTimes(2);
+    expect(hostRoot.classList.contains('editing')).toBe(false);
+    expect(host.value).toBe('10');
+
+    const hostEnter = fire(hostReadout, 'keydown', keyEventInit('Enter'));
+    expect(hostEnter.defaultPrevented).toBe(true);
+    expect(selects).toHaveBeenCalledTimes(3);
+    expect(hostRoot.classList.contains('editing')).toBe(false);
+
+    const hostF2 = fire(hostReadout, 'keydown', keyEventInit('F2'));
+    expect(hostF2.defaultPrevented).toBe(true);
+    expect(selects).toHaveBeenCalledTimes(4);
+    expect(hostRoot.classList.contains('editing')).toBe(false);
+
+    host.armed = true;
+    expect(host.armed).toBe(true);
+    expect(hostRoot.classList.contains('unarmed')).toBe(false);
+    fire(hostHandle, 'pointerdown', {
+      button: 0,
+      pointerId: 32,
+      clientX: 100,
+    });
+    fire(win as any, 'pointermove', { pointerId: 32, clientX: 112 });
+    expect(inputs).toHaveBeenCalled();
+    expect(inputs.mock.calls.at(-1)?.[0].detail).toEqual({ value: '13' });
+    fire(win as any, 'pointerup', { pointerId: 32, clientX: 112 });
+    expect(changes).toHaveBeenCalledTimes(1);
+    expect(host.value).toBe('13');
+    fire(hostReadout, 'pointerdown', {
+      button: 0,
+      pointerId: 33,
+      clientX: 100,
+    });
+    fire(win as any, 'pointerup', { pointerId: 33, clientX: 101 });
+    expect(hostRoot.classList.contains('editing')).toBe(true);
+
+    host.armed = false;
+    expect(host.armed).toBe(false);
+    expect(hostRoot.classList.contains('unarmed')).toBe(true);
+    expect(hostRoot.classList.contains('editing')).toBe(false);
+    fire(hostReadout, 'pointerdown', {
+      button: 0,
+      pointerId: 34,
+      clientX: 100,
+    });
+    fire(hostReadout, 'click');
+    expect(selects).toHaveBeenCalledTimes(5);
+    expect(hostRoot.classList.contains('editing')).toBe(false);
+    host.armed = true;
+    expect(hostRoot.classList.contains('unarmed')).toBe(false);
+  });
+
+  it('stops Enter and Escape propagation from inline edit inputs to parent and host listeners', () => {
+    const { handle, readout, input, valueSpan } = makeScrubber('10');
+    const controlBubbled: string[] = [];
+    const bodyControlListener = (event: any): void => {
+      controlBubbled.push(`body:${event.key}`);
+    };
+    doc.body.addEventListener('keydown', bodyControlListener);
+    try {
+      fire(readout, 'pointerdown', {
+        button: 0,
+        pointerId: 40,
+        clientX: 100,
+      });
+      fire(win as any, 'pointerup', { pointerId: 40, clientX: 101 });
+      expect(handle.el.classList.contains('editing')).toBe(true);
+      input.value = '20';
+      const enter = fire(input, 'keydown', keyEventInit('Enter'));
+      expect(enter.defaultPrevented).toBe(true);
+      expect(controlBubbled).toEqual([]);
+      expect(valueSpan.textContent).toBe('20');
+
+      fire(readout, 'click');
+      expect(handle.el.classList.contains('editing')).toBe(true);
+      input.value = '30';
+      const escape = fire(input, 'keydown', keyEventInit('Escape'));
+      expect(escape.defaultPrevented).toBe(true);
+      expect(controlBubbled).toEqual([]);
+      expect(valueSpan.textContent).toBe('20');
+    } finally {
+      doc.body.removeEventListener('keydown', bodyControlListener);
+      handle.dispose();
+    }
+
+    const host = new ttNumberInput.TtNumberInputElement() as any;
+    host.setAttribute('value', '10');
+    host.setAttribute('step', '1');
+    doc.body.appendChild(host);
+    const hostRoot = find(host.shadowRoot, '.tt-num');
+    const hostReadout = find(hostRoot, '.tt-num-readout');
+    const hostInput = find(hostRoot, '.tt-num-edit');
+    const hostBubbled: string[] = [];
+    const hostListener = (event: any): void => {
+      hostBubbled.push(`host:${event.key}`);
+    };
+    const bodyHostListener = (event: any): void => {
+      hostBubbled.push(`body:${event.key}`);
+    };
+    host.addEventListener('keydown', hostListener);
+    doc.body.addEventListener('keydown', bodyHostListener);
+    try {
+      fire(hostReadout, 'pointerdown', {
+        button: 0,
+        pointerId: 41,
+        clientX: 100,
+      });
+      fire(win as any, 'pointerup', { pointerId: 41, clientX: 101 });
+      expect(hostRoot.classList.contains('editing')).toBe(true);
+      hostInput.value = '25';
+      const enter = fire(hostInput, 'keydown', keyEventInit('Enter'));
+      expect(enter.defaultPrevented).toBe(true);
+      expect(hostBubbled).toEqual([]);
+      expect(host.value).toBe('25');
+
+      fire(hostReadout, 'click');
+      expect(hostRoot.classList.contains('editing')).toBe(true);
+      hostInput.value = '40';
+      const escape = fire(hostInput, 'keydown', keyEventInit('Escape'));
+      expect(escape.defaultPrevented).toBe(true);
+      expect(hostBubbled).toEqual([]);
+      expect(host.value).toBe('25');
+    } finally {
+      host.removeEventListener('keydown', hostListener);
+      doc.body.removeEventListener('keydown', bodyHostListener);
+    }
+  });
 });
 
 describe('color picker popover and <tt-color-picker>', () => {
@@ -3922,6 +4192,87 @@ describe('color picker popover and <tt-color-picker>', () => {
     expect(changes).toHaveBeenCalledTimes(1);
     expect(ttChanges).toHaveBeenCalledTimes(1);
     portal.dispose();
+  });
+
+  it('splits compare-before and compare-draft into equal flex halves with zero border radius', () => {
+    const { portal, handle } = openColor({ value: '#ff8000' });
+    const panel = handle.panelEl;
+    const beforeHalf = find(panel, '.compare-before');
+    const draftHalf = find(panel, '.compare-draft');
+    expect(beforeHalf).toBe(find(panel, '[data-swatch="before"]'));
+    expect(draftHalf).toBe(find(panel, '[data-swatch="draft"]'));
+
+    for (const half of [beforeHalf, draftHalf]) {
+      expect(half.className).toContain('compare-half');
+      expect(half.style.flex).toBe('1 1 0');
+      expect(half.style.width ?? '').not.toBe('18px');
+      expect(half.style.width ?? '').toBe('');
+      const inlineRadius = half.style.borderRadius;
+      expect(
+        inlineRadius === undefined ||
+          inlineRadius === '' ||
+          inlineRadius === '0' ||
+          inlineRadius === '0px',
+      ).toBe(true);
+    }
+
+    const styleEl = doc.querySelector(
+      'style[data-tt-color-popover-styles]',
+    );
+    expect(styleEl).not.toBeNull();
+    const cssText = styleEl?.textContent ?? '';
+    const compareHalfRule =
+      /\.compare-half\s*\{([^}]*)\}/.exec(cssText)?.[1] ?? '';
+    expect(compareHalfRule).toMatch(/flex:\s*1 1 0\s*;/);
+    expect(compareHalfRule).toMatch(/border-radius:\s*(?:0|0px)\s*;/);
+    expect(cssText).not.toMatch(
+      /\.compare-(?:before|draft)\s*\{[^}]*width:\s*18px/,
+    );
+    portal.dispose();
+  });
+});
+
+describe('<tt-icon>', () => {
+  it('renders ellipsis as three filled rects with square/miter constant stroke', () => {
+    const host = new ttIcon.TtIconElement() as any;
+    host.setAttribute('name', 'ellipsis');
+    host.setAttribute('size', '14');
+    doc.body.appendChild(host);
+    const svg = find(host.shadowRoot, 'svg');
+    expect(svg.getAttribute('width')).toBe('14');
+    expect(svg.getAttribute('height')).toBe('14');
+    expect(svg.getAttribute('stroke-width')).toBe('1.71');
+    expect(svg.getAttribute('stroke-linecap')).toBe('square');
+    expect(svg.getAttribute('stroke-linejoin')).toBe('miter');
+
+    const rects = svg.querySelectorAll('rect');
+    expect(rects).toHaveLength(3);
+    expect(rects.map((rect: any) => rect.getAttribute('x'))).toEqual([
+      '4',
+      '11',
+      '18',
+    ]);
+    for (const rect of rects) {
+      expect(rect.getAttribute('y')).toBe('11');
+      expect(rect.getAttribute('width')).toBe('2');
+      expect(rect.getAttribute('height')).toBe('2');
+      expect(rect.getAttribute('fill')).toBe('currentColor');
+      expect(rect.getAttribute('stroke')).toBe('none');
+    }
+    expect(svg.querySelectorAll('path')).toHaveLength(0);
+  });
+
+  it('renders command path with constant 1.5px physical stroke at 16px', () => {
+    const host = new ttIcon.TtIconElement() as any;
+    host.setAttribute('name', 'command');
+    host.setAttribute('size', '16');
+    doc.body.appendChild(host);
+    const svg = find(host.shadowRoot, 'svg');
+    expect(svg.getAttribute('stroke-width')).toBe('1.5');
+    expect(svg.getAttribute('stroke-linecap')).toBe('square');
+    expect(svg.getAttribute('stroke-linejoin')).toBe('miter');
+    const pathEl = find(svg, 'path');
+    expect(pathEl.getAttribute('d')).toContain('M9 3v18');
   });
 });
 
@@ -4188,6 +4539,16 @@ const WAVE_A_VISUAL_AUDIT_FILES = [
   'workbench/BreadcrumbBar.svelte',
   'workbench/StatusBar.svelte',
   'workbench/Workbench.svelte',
+  'tokens/tokens.css',
+  'tokens/icons.ts',
+  'elements/tt-icon.ts',
+  'elements/tt-badge.ts',
+  'elements/tt-button.ts',
+  'elements/tt-chip.ts',
+  'workbench/InspectorDock.svelte',
+  'workbench/Sidebar.svelte',
+  'workbench/FileMenuPanel.svelte',
+  'workbench/TimelinePanel.svelte',
 ] as const;
 
 describe('Wave A static visual constitution audit', () => {
@@ -4211,6 +4572,65 @@ describe('Wave A static visual constitution audit', () => {
         forbiddenShadows,
         `${relativeFile} has non-none box-shadow declarations`,
       ).toEqual([]);
+
+      // ZERO non-zero border-radius declarations.
+      const allowedRadiusValues = new Set([
+        '0',
+        '0px',
+        'var(--tt-radius)',
+        'var(--tt-radius, 0px)',
+      ]);
+      const borderRadiusDeclarations = [
+        ...source.matchAll(/border-radius\s*:\s*([^;}"'\n]+)/gi),
+      ].map((match) =>
+        match[1]!.trim().replace(/\s*!important$/i, ''),
+      );
+      expect(
+        borderRadiusDeclarations.filter(
+          (value) => !allowedRadiusValues.has(value),
+        ),
+        `${relativeFile} has non-zero border-radius declarations`,
+      ).toEqual([]);
+
+      // ZERO non-zero inline borderRadius assignments.
+      const inlineBorderRadiusValues: string[] = [];
+      const inlineBorderRadiusPattern =
+        /(?:borderRadius\s*[:=]\s*|setInlineStyle\([^)]*?['"]borderRadius['"]\s*,\s*)(['"])(.*?)\1/g;
+      for (const match of source.matchAll(inlineBorderRadiusPattern)) {
+        inlineBorderRadiusValues.push(match[2]!);
+      }
+      expect(
+        inlineBorderRadiusValues.filter(
+          (value) => value !== '0' && value !== '0px',
+        ),
+        `${relativeFile} has non-zero inline borderRadius assignments`,
+      ).toEqual([]);
+
+      // ZERO round linecaps/linejoins or stale M5 12h.01 dot paths.
+      expect(
+        source,
+        `${relativeFile} uses round stroke-linecap`,
+      ).not.toMatch(/stroke-linecap\s*=\s*["']round["']/i);
+      expect(
+        source,
+        `${relativeFile} uses round stroke-linejoin`,
+      ).not.toMatch(/stroke-linejoin\s*=\s*["']round["']/i);
+      expect(
+        source,
+        `${relativeFile} sets round stroke-linecap programmatically`,
+      ).not.toMatch(
+        /setAttribute\(\s*['"]stroke-linecap['"]\s*,\s*['"]round['"]\s*\)/i,
+      );
+      expect(
+        source,
+        `${relativeFile} sets round stroke-linejoin programmatically`,
+      ).not.toMatch(
+        /setAttribute\(\s*['"]stroke-linejoin['"]\s*,\s*['"]round['"]\s*\)/i,
+      );
+      expect(
+        source,
+        `${relativeFile} contains stale M5 12h.01 dot path`,
+      ).not.toContain('M5 12h.01');
 
       // ZERO <select> elements (template or programmatic).
       expect(source, `${relativeFile} contains <select`).not.toMatch(

@@ -41,6 +41,7 @@
     context?: unknown | (() => unknown);
     focusStack?: FocusStack;
     ariaLabel?: string;
+    locale?: string;
   }
 
   let {
@@ -49,8 +50,11 @@
     items,
     context,
     focusStack,
-    ariaLabel = 'Menu bar',
+    ariaLabel,
+    locale,
   }: Props = $props();
+
+  const isZh = $derived(locale !== undefined && locale.toLowerCase().startsWith('zh'));
 
   let barEl: HTMLDivElement | undefined = $state();
   let openIndex = $state<number | null>(null);
@@ -179,7 +183,7 @@
 <div
   class="tt-menubar"
   role="menubar"
-  aria-label={ariaLabel}
+  aria-label={ariaLabel ?? (isZh ? '菜单栏' : 'Menu bar')}
   bind:this={barEl}
 >
   {#each menuEntries as menu, index (menu.id)}
@@ -237,7 +241,7 @@
     font-size: 11px;
     line-height: 20px;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);

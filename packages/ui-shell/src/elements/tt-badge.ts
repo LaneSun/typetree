@@ -26,7 +26,7 @@ const BADGE_CSS = `
   font-weight: 500;
   white-space: nowrap;
   border: 1px solid var(--_badge-stroke, var(--tt-border));
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
   box-shadow: none;
   color: var(--_badge-fg, var(--tt-fg));
   background: var(--_badge-bg, var(--tt-bg-elevated));

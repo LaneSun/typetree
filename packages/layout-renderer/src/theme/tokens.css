@@ -1,6 +1,6 @@
 :root,
 .tt-viewport-host {
-  --tt-radius: 2px;
+  --tt-radius: 0px;
   --border-radius: var(--tt-radius);
   --tt-micro-gutter: 1px;
   --tt-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
@@ -32,26 +32,26 @@
   :root,
   .tt-viewport-host {
     /* Light mode */
-    --c-bg: oklch(0.97 0 0);
-    --tt-bg: oklch(0.97 0 0);
-    --tt-bg-sunken: oklch(1 0 0);
-    --tt-bg-elevated: oklch(0.95 0 0);
-    --tt-border: oklch(0.88 0 0);
-    --tt-border-strong: oklch(0.76 0 0);
-    --c-b: oklch(0.88 0 0);
-    --c-fg: oklch(0.32 0 0);
-    --tt-fg: oklch(0.32 0 0);
-    --tt-fg-bright: oklch(0.18 0 0);
-    --tt-fg-muted: oklch(0.52 0 0);
-    --tt-selection: oklch(0.52 0.18 240);
-    --tt-selection-fill: oklch(0.56 0.18 240 / 0.18);
-    --tt-cursor-accent: oklch(0.48 0.22 240);
+    --c-bg: oklch(0.985 0 0);
+    --tt-bg: oklch(0.985 0 0);
+    --tt-bg-sunken: oklch(0.945 0 0);
+    --tt-bg-elevated: oklch(0.995 0 0);
+    --tt-border: oklch(0.78 0 0);
+    --tt-border-strong: oklch(0.58 0 0);
+    --c-b: oklch(0.78 0 0);
+    --c-fg: oklch(0.22 0 0);
+    --tt-fg: oklch(0.22 0 0);
+    --tt-fg-bright: oklch(0.10 0 0);
+    --tt-fg-muted: oklch(0.45 0 0);
+    --tt-selection: oklch(0.48 0.17 250);
+    --tt-selection-fill: oklch(0.48 0.17 250 / 0.18);
+    --tt-cursor-accent: oklch(0.46 0.19 250);
     --tt-search-highlight: oklch(0.82 0.16 85 / 0.35);
     --tt-search-active: oklch(0.74 0.20 75 / 0.55);
   }
 }
 
-:root[data-theme='dark'],
+[data-theme='dark'],
 .tt-viewport-host[data-theme='dark'],
 [data-theme='dark'] .tt-viewport-host {
   /* Explicit dark mode override */
@@ -73,24 +73,24 @@
   --tt-search-active: oklch(0.80 0.19 75 / 0.55);
 }
 
-:root[data-theme='light'],
+[data-theme='light'],
 .tt-viewport-host[data-theme='light'],
 [data-theme='light'] .tt-viewport-host {
   /* Explicit light mode override */
-  --c-bg: oklch(0.97 0 0);
-  --tt-bg: oklch(0.97 0 0);
-  --tt-bg-sunken: oklch(1 0 0);
-  --tt-bg-elevated: oklch(0.95 0 0);
-  --tt-border: oklch(0.88 0 0);
-  --tt-border-strong: oklch(0.76 0 0);
-  --c-b: oklch(0.88 0 0);
-  --c-fg: oklch(0.32 0 0);
-  --tt-fg: oklch(0.32 0 0);
-  --tt-fg-bright: oklch(0.18 0 0);
-  --tt-fg-muted: oklch(0.52 0 0);
-  --tt-selection: oklch(0.52 0.18 240);
-  --tt-selection-fill: oklch(0.56 0.18 240 / 0.18);
-  --tt-cursor-accent: oklch(0.48 0.22 240);
+  --c-bg: oklch(0.985 0 0);
+  --tt-bg: oklch(0.985 0 0);
+  --tt-bg-sunken: oklch(0.945 0 0);
+  --tt-bg-elevated: oklch(0.995 0 0);
+  --tt-border: oklch(0.78 0 0);
+  --tt-border-strong: oklch(0.58 0 0);
+  --c-b: oklch(0.78 0 0);
+  --c-fg: oklch(0.22 0 0);
+  --tt-fg: oklch(0.22 0 0);
+  --tt-fg-bright: oklch(0.10 0 0);
+  --tt-fg-muted: oklch(0.45 0 0);
+  --tt-selection: oklch(0.48 0.17 250);
+  --tt-selection-fill: oklch(0.48 0.17 250 / 0.18);
+  --tt-cursor-accent: oklch(0.46 0.19 250);
   --tt-search-highlight: oklch(0.82 0.16 85 / 0.35);
   --tt-search-active: oklch(0.74 0.20 75 / 0.55);
 }
@@ -166,7 +166,7 @@
 }
 
 .tt-dom-leaf.tt-error {
-  color: oklch(0.68 0.19 25);
+  color: var(--tt-hue-red-fg);
 }
 
 .tt-dom-slot {
@@ -222,7 +222,7 @@
 
 .tt-inline-multi::-webkit-scrollbar-thumb {
   background: var(--tt-border-strong);
-  border-radius: var(--tt-radius, 2px);
+  border-radius: var(--tt-radius, 0px);
 }
 
 .tt-inline-multi::-webkit-scrollbar-corner {

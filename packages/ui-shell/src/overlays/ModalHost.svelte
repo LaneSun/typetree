@@ -24,10 +24,13 @@
     request: ModalRequest | null;
     focusStack: FocusStack;
     shortcuts?: readonly ShortcutEntry[];
+    locale?: string;
     onClose?: () => void;
   }
 
-  let { request, focusStack, shortcuts, onClose }: Props = $props();
+  let { request, focusStack, shortcuts, locale, onClose }: Props = $props();
+
+  const isZh = $derived(locale !== undefined && locale.toLowerCase().startsWith('zh'));
 
   const DEFAULT_SHORTCUTS: readonly ShortcutEntry[] = [
     { keys: '↑ / ↓', description: 'Move selection between siblings', group: 'Navigation' },
@@ -44,6 +47,23 @@
     { keys: 'Shift+F10', description: 'Open context menu for selection', group: 'Overlays' },
     { keys: '?', description: 'Show keyboard shortcuts', group: 'Overlays' },
     { keys: 'Escape', description: 'Close active overlay or menu', group: 'Overlays' },
+  ];
+
+  const DEFAULT_SHORTCUTS_ZH: readonly ShortcutEntry[] = [
+    { keys: '↑ / ↓', description: '在兄弟节点间移动选择', group: '导航' },
+    { keys: '← / →', description: '折叠、展开或移动到父节点', group: '导航' },
+    { keys: 'Ctrl/⌘ K', description: '打开命令面板', group: '导航' },
+    { keys: 'Ctrl/⌘ F', description: '搜索键和值', group: '导航' },
+    { keys: 'Enter', description: '编辑选中的值', group: '编辑' },
+    { keys: 'Tab / Shift+Tab', description: '提交并移到下一个值', group: '编辑' },
+    { keys: 'Ctrl/⌘ Z', description: '撤销', group: '编辑' },
+    { keys: 'Ctrl/⌘ Shift+Z', description: '重做', group: '编辑' },
+    { keys: 'Ctrl/⌘ B', description: '切换侧边栏', group: '布局' },
+    { keys: 'Ctrl/⌘ J', description: '切换底部时间线', group: '布局' },
+    { keys: 'Ctrl/⌘ \\', description: '切换分屏视图', group: '布局' },
+    { keys: 'Shift+F10', description: '为选中项打开上下文菜单', group: '浮层' },
+    { keys: '?', description: '显示键盘快捷键', group: '浮层' },
+    { keys: 'Escape', description: '关闭活动浮层或菜单', group: '浮层' },
   ];
 
   type ShortcutRow =
@@ -76,7 +96,9 @@
 
   let settled = false;
 
-  const effectiveShortcuts = $derived(shortcuts ?? DEFAULT_SHORTCUTS);
+  const effectiveShortcuts = $derived(
+    shortcuts ?? (isZh ? DEFAULT_SHORTCUTS_ZH : DEFAULT_SHORTCUTS),
+  );
 
   const shortcutCommanderItems = $derived.by((): readonly CommanderItem[] =>
     effectiveShortcuts.map((entry, index) => ({
@@ -423,14 +445,15 @@
         <button
           type="button"
           class="tt-modal-close"
-          aria-label="Close"
+          aria-label={isZh ? '关闭' : 'Close'}
+          title={isZh ? '关闭' : 'Close'}
           onclick={handleCancel}
         >
           {@html renderIconSvg('x', 12)}
         </button>
       </div>
 
-      <div class="tt-modal-body tt-scrollbar">
+      <div class={`tt-modal-body tt-scrollbar${request.kind === 'diff' ? ' tt-modal-body--flush' : ''}`}>
         {#if request.kind === 'paste'}
           {#if request.message}
             <div class="tt-modal-message tt-modal-message--hint">
@@ -458,12 +481,12 @@
               bind:value={shortcutQuery}
               spellcheck="false"
               autocomplete="off"
-              placeholder="Filter shortcuts…"
-              aria-label="Filter shortcuts"
+              placeholder={isZh ? '筛选快捷键…' : 'Filter shortcuts…'}
+              aria-label={isZh ? '筛选快捷键' : 'Filter shortcuts'}
             />
           </div>
           {#if shortcutRows.length === 0}
-            <div class="tt-shortcut-empty">No matching shortcuts</div>
+            <div class="tt-shortcut-empty">{isZh ? '没有匹配的快捷键' : 'No matching shortcuts'}</div>
           {:else}
             <div class="tt-shortcut-grid" role="list">
               {#each shortcutRows as row}
@@ -544,6 +567,8 @@
             confirmLabel={request.confirmLabel}
             revertLabel={request.extraLabel}
             cancelLabel={request.cancelLabel}
+            embedded={true}
+            {locale}
             onSave={() => handleConfirm(request.diffAfter)}
             onRevert={request.onExtra ? handleExtra : undefined}
             onCancel={handleCancel}
@@ -555,31 +580,31 @@
 
       {#if request.kind === 'paste'}
         <div class="tt-modal-footer">
-          <span class="tt-modal-hint">Ctrl/⌘ + Enter</span>
+          <kbd class="tt-modal-hint">Ctrl/⌘ + Enter</kbd>
           <button
             type="button"
             class="tt-modal-btn"
             onclick={handleCancel}
           >
-            {request.cancelLabel ?? 'Cancel'}
+            {request.cancelLabel ?? (isZh ? '取消' : 'Cancel')}
           </button>
           <button
             type="button"
             class="tt-modal-btn tt-modal-btn--primary"
             onclick={() => handleConfirm(pasteText)}
           >
-            {request.confirmLabel ?? 'Confirm'}
+            {request.confirmLabel ?? (isZh ? '确认' : 'Confirm')}
           </button>
         </div>
       {:else if request.kind === 'shortcuts'}
         <div class="tt-modal-footer">
-          <span class="tt-modal-hint">Escape</span>
+          <kbd class="tt-modal-hint">Escape</kbd>
           <button
             type="button"
             class="tt-modal-btn"
             onclick={handleCancel}
           >
-            {request.cancelLabel ?? request.confirmLabel ?? 'Close'}
+            {request.cancelLabel ?? request.confirmLabel ?? (isZh ? '关闭' : 'Close')}
           </button>
         </div>
       {:else if request.kind === 'confirm'}
@@ -589,7 +614,7 @@
             class="tt-modal-btn"
             onclick={handleCancel}
           >
-            {request.cancelLabel ?? 'Cancel'}
+            {request.cancelLabel ?? (isZh ? '取消' : 'Cancel')}
           </button>
           {#if request.extraLabel || request.onExtra}
             <button
@@ -597,7 +622,7 @@
               class="tt-modal-btn"
               onclick={handleExtra}
             >
-              {request.extraLabel ?? 'More'}
+              {request.extraLabel ?? (isZh ? '更多' : 'More')}
             </button>
           {/if}
           <button
@@ -605,18 +630,18 @@
             class="tt-modal-btn tt-modal-btn--primary"
             onclick={() => handleConfirm()}
           >
-            {request.confirmLabel ?? 'Confirm'}
+            {request.confirmLabel ?? (isZh ? '确认' : 'Confirm')}
           </button>
         </div>
       {:else if request.kind === 'code'}
         <div class="tt-modal-footer">
-          <span class="tt-modal-hint">Ctrl/⌘ + Enter</span>
+          <kbd class="tt-modal-hint">Ctrl/⌘ + Enter</kbd>
           <button
             type="button"
             class="tt-modal-btn"
             onclick={handleCancel}
           >
-            {request.cancelLabel ?? 'Cancel'}
+            {request.cancelLabel ?? (isZh ? '取消' : 'Cancel')}
           </button>
           <button
             type="button"
@@ -624,18 +649,18 @@
             disabled={codeError !== null}
             onclick={() => handleConfirm(codeText)}
           >
-            {request.confirmLabel ?? 'Confirm'}
+            {request.confirmLabel ?? (isZh ? '确认' : 'Confirm')}
           </button>
         </div>
       {:else if request.kind === 'input'}
         <div class="tt-modal-footer">
-          <span class="tt-modal-hint">Enter</span>
+          <kbd class="tt-modal-hint">Enter</kbd>
           <button
             type="button"
             class="tt-modal-btn"
             onclick={handleCancel}
           >
-            {request.cancelLabel ?? 'Cancel'}
+            {request.cancelLabel ?? (isZh ? '取消' : 'Cancel')}
           </button>
           <button
             type="button"
@@ -643,7 +668,7 @@
             disabled={inputError !== null}
             onclick={() => handleConfirm(inputText)}
           >
-            {request.confirmLabel ?? 'Confirm'}
+            {request.confirmLabel ?? (isZh ? '确认' : 'Confirm')}
           </button>
         </div>
       {:else if request.kind === 'custom' && showCustomFooter}
@@ -654,7 +679,7 @@
               class="tt-modal-btn"
               onclick={handleCancel}
             >
-              {request.cancelLabel ?? 'Cancel'}
+              {request.cancelLabel ?? (isZh ? '取消' : 'Cancel')}
             </button>
           {/if}
           {#if request.extraLabel || request.onExtra}
@@ -663,7 +688,7 @@
               class="tt-modal-btn"
               onclick={handleExtra}
             >
-              {request.extraLabel ?? 'More'}
+              {request.extraLabel ?? (isZh ? '更多' : 'More')}
             </button>
           {/if}
           {#if request.confirmLabel || request.onConfirm}
@@ -672,7 +697,7 @@
               class="tt-modal-btn tt-modal-btn--primary"
               onclick={() => handleConfirm()}
             >
-              {request.confirmLabel ?? 'Confirm'}
+              {request.confirmLabel ?? (isZh ? '确认' : 'Confirm')}
             </button>
           {/if}
         </div>
@@ -702,7 +727,7 @@
     overflow: hidden;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     box-shadow: none;
@@ -739,7 +764,7 @@
     height: 22px;
     padding: 0;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;
@@ -765,6 +790,10 @@
     box-sizing: border-box;
   }
 
+  .tt-modal-body--flush {
+    padding: 0;
+  }
+
   .tt-modal-textarea {
     display: block;
     width: 100%;
@@ -773,7 +802,7 @@
     padding: 6px 8px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-mono);
@@ -795,7 +824,7 @@
     padding: 0 8px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-bright);
     font-family: var(--tt-font-mono);
@@ -859,7 +888,7 @@
     padding: 0 8px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-sunken);
     box-shadow: none;
   }
@@ -909,7 +938,7 @@
     justify-content: center;
     height: 30px;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-sunken);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-sans);
@@ -924,7 +953,7 @@
     gap: 1px;
     background: var(--tt-border);
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     overflow: hidden;
     box-shadow: none;
   }
@@ -997,7 +1026,7 @@
   .tt-shortcut-hl {
     margin: 0;
     padding: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-search-highlight);
     color: var(--tt-fg-bright);
     font-weight: 600;
@@ -1016,11 +1045,23 @@
   }
 
   .tt-modal-hint {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
     margin-right: auto;
+    padding: 0 4px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: 0px;
+    background: transparent;
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono);
-    font-size: 11px;
+    font-size: 10px;
+    line-height: 16px;
     white-space: nowrap;
+    user-select: none;
+    pointer-events: none;
+    cursor: default;
   }
 
   .tt-modal-btn {
@@ -1028,7 +1069,7 @@
     padding: 0 8px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border-strong);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans);

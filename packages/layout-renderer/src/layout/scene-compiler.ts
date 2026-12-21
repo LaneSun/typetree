@@ -113,6 +113,10 @@ export function compileSceneIR(
       hover?.hoveredFoldNodeId !== undefined &&
       hover.hoveredFoldNodeId !== null &&
       hover.hoveredFoldNodeId === box.nodeId;
+    const isEditingNode =
+      hover?.editingNodeId !== undefined &&
+      hover.editingNodeId !== null &&
+      hover.editingNodeId === box.nodeId;
 
     // 1. Widget Slot
     if (
@@ -190,6 +194,7 @@ export function compileSceneIR(
         ...(descriptor.customPainterId !== undefined
           ? { customPainterId: descriptor.customPainterId }
           : {}),
+        ...(descriptor.domSlotId !== undefined ? { hasWidget: true } : {}),
         ...(descriptor.badgeText !== undefined &&
         descriptor.badgeText.length > 0
           ? { badgeText: descriptor.badgeText }
@@ -265,6 +270,9 @@ export function compileSceneIR(
                 ...(isHovered ? { isHovered: true } : {}),
               }
             : {}),
+          ...(descriptor.decor === 'quotes' && isEditingNode
+            ? { hideClosingQuote: true }
+            : {}),
         });
       }
       if (extras?.foldRect !== undefined && descriptor.decor !== 'fold-chevron') {
@@ -310,7 +318,7 @@ export function compileSceneIR(
                 height: extras.kvLabelHeight,
               }
             : baseTextRect;
-        if (rectsIntersect(runRect, cullRect)) {
+        if (rectsIntersect(runRect, cullRect) && !isEditingNode) {
           const multiline = isCollapsed
             ? false
             : Boolean(descriptor.multiline) ||
@@ -475,6 +483,17 @@ export function compileSceneIR(
             }
             if (cell === undefined) continue;
 
+            const isEditingCell =
+              (hover?.editingCellKey !== undefined &&
+                hover.editingCellKey !== null &&
+                hover.editingCellKey.tableId === table.tableId &&
+                hover.editingCellKey.rowId === cell.rowId &&
+                hover.editingCellKey.colKey === cell.colKey) ||
+              (cell.cellNodeId !== undefined &&
+                hover?.editingNodeId !== undefined &&
+                hover.editingNodeId !== null &&
+                hover.editingNodeId === cell.cellNodeId);
+
             if (cell.isExtra) {
               if ((cell.extraCount ?? 0) > 0) {
                 frames.push({
@@ -509,18 +528,20 @@ export function compileSceneIR(
                 hue: 'neutral',
                 isGhost: true,
               });
-              textRuns.push({
-                nodeId: table.tableId,
-                rect: paddedRect(cell.rect),
-                text: cell.text.length > 0 ? cell.text : '—',
-                hue: 'neutral',
-                mono: true,
-                align: 'center',
-                multiline: false,
-                isGhost: true,
-                colKey: cell.colKey,
-                rowId: cell.rowId,
-              });
+              if (!isEditingCell) {
+                textRuns.push({
+                  nodeId: table.tableId,
+                  rect: paddedRect(cell.rect),
+                  text: cell.text.length > 0 ? cell.text : '—',
+                  hue: 'neutral',
+                  mono: true,
+                  align: 'center',
+                  multiline: false,
+                  isGhost: true,
+                  colKey: cell.colKey,
+                  rowId: cell.rowId,
+                });
+              }
             } else {
               const cellId = cell.cellNodeId ?? table.tableId;
               frames.push({
@@ -529,17 +550,22 @@ export function compileSceneIR(
                 surface: 'inline',
                 hue: descriptor.hue,
               });
-              textRuns.push({
-                nodeId: cellId,
-                rect: paddedRect(cell.rect),
-                text: cell.text,
-                hue: descriptor.hue,
-                mono: true,
-                align: cell.align,
-                multiline: cell.text.includes('\n'),
-                colKey: cell.colKey,
-                rowId: cell.rowId,
-              });
+              if (!isEditingCell) {
+                const cellHue =
+                  table.meta.getCellHue?.(cell.rowId, cell.colKey) ??
+                  descriptor.hue;
+                textRuns.push({
+                  nodeId: cellId,
+                  rect: paddedRect(cell.rect),
+                  text: cell.text,
+                  hue: cellHue,
+                  mono: true,
+                  align: cell.align,
+                  multiline: cell.text.includes('\n'),
+                  colKey: cell.colKey,
+                  rowId: cell.rowId,
+                });
+              }
             }
           }
         }

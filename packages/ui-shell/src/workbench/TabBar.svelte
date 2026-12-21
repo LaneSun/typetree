@@ -24,6 +24,7 @@
     onSelectTab?: (tabId: string) => void;
     onCloseTab?: (tabId: string) => void;
     onNewTab?: () => void;
+    onOpenFile?: () => void;
     onSelectPreset?: (presetId: string) => void;
     onClickDirty?: (tabId: string) => void;
     onTabContextMenu?: (tabId: string, ev: MouseEvent) => void;
@@ -44,6 +45,7 @@
     onSelectTab,
     onCloseTab,
     onNewTab,
+    onOpenFile,
     onSelectPreset,
     onClickDirty,
     onTabContextMenu,
@@ -70,6 +72,7 @@
         : 'Unsaved changes',
   );
   const newTabLabel = $derived(isZh ? '新建标签页' : 'New tab');
+  const openFileLabel = $derived(isZh ? '打开文件' : 'Open file');
   const presetsLabel = $derived(isZh ? '标签页预设' : 'Tab presets');
   const tabsLabel = $derived(isZh ? '打开的标签页' : 'Open tabs');
   const tabMenuLabel = $derived(isZh ? '标签页菜单' : 'Tab menu');
@@ -116,6 +119,12 @@
 
   let presetsOpen = $state(false);
   let presetAnchor = $state<AnchorRect | null>(null);
+
+  $effect(() => {
+    if (presets.length === 0) {
+      presetsOpen = false;
+    }
+  });
 
   interface TabContextMenuState {
     readonly tab: WorkbenchTabView;
@@ -417,6 +426,17 @@
     >
       {@html renderIconSvg('plus', 12)}
     </button>
+    {#if onOpenFile !== undefined}
+      <button
+        type="button"
+        class="tt-tb-open"
+        aria-label={openFileLabel}
+        title={openFileLabel}
+        onclick={() => onOpenFile()}
+      >
+        {@html renderIconSvg('folder-open', 12)}
+      </button>
+    {/if}
     {#if presets.length > 0}
       <button
         type="button"
@@ -433,17 +453,19 @@
     {/if}
   </div>
 
-  <MenuSurface
-    open={presetsOpen}
-    entries={presetEntries}
-    anchor={presetAnchor}
-    placement="bottom-end"
-    {focusStack}
-    ignoreElements={[presetBtnEl]}
-    ariaLabel={presetsLabel}
-    onClose={closePresets}
-    onCloseAll={closePresets}
-  />
+  {#if presets.length > 0}
+    <MenuSurface
+      open={presetsOpen}
+      entries={presetEntries}
+      anchor={presetAnchor}
+      placement="bottom-end"
+      {focusStack}
+      ignoreElements={[presetBtnEl]}
+      ariaLabel={presetsLabel}
+      onClose={closePresets}
+      onCloseAll={closePresets}
+    />
+  {/if}
 
   {#if tabMenu !== null}
     <MenuSurface
@@ -481,7 +503,8 @@
     align-items: stretch;
     flex: 1 1 auto;
     min-width: 0;
-    height: 100%;
+    margin-bottom: -1px;
+    height: calc(100% + 1px);
     box-sizing: border-box;
     overflow-x: auto;
     overflow-y: hidden;
@@ -494,17 +517,17 @@
   }
 
   .tt-tb-tab {
+    position: relative;
     display: flex;
     align-items: center;
     flex: 0 0 auto;
     min-width: 88px;
     max-width: 180px;
-    height: 100%;
-    padding: 2px 4px 0 6px;
+    height: calc(100% - 1px);
+    padding: 0 4px 0 6px;
     gap: 4px;
     box-sizing: border-box;
     border-right: 1px solid var(--tt-border);
-    border-bottom: 2px solid transparent;
     background: transparent;
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -529,8 +552,18 @@
   .tt-tb-tab--active {
     background: var(--tt-bg);
     color: var(--tt-fg-bright);
-    border-bottom: 2px solid var(--tt-selection);
     box-shadow: none;
+  }
+
+  .tt-tb-tab--active::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 2px;
+    background: var(--tt-selection);
+    pointer-events: none;
   }
 
   .tt-tb-badge {
@@ -542,7 +575,7 @@
     padding: 0 3px;
     box-sizing: border-box;
     border: 1px solid var(--tt-border);
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 9px;
@@ -578,7 +611,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     cursor: pointer;
     opacity: 1;
@@ -596,9 +629,9 @@
 
   .tt-tb-dirty-dot {
     display: block;
-    width: 6px;
-    height: 6px;
-    border-radius: var(--tt-radius, 2px);
+    width: 5px;
+    height: 5px;
+    border-radius: 0px;
     background: var(--tt-hue-amber-fg);
     box-shadow: none;
   }
@@ -614,7 +647,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;
@@ -657,10 +690,10 @@
     display: flex;
     align-items: stretch;
     box-sizing: border-box;
-    border-left: 1px solid var(--tt-border);
   }
 
   .tt-tb-new,
+  .tt-tb-open,
   .tt-tb-preset-btn {
     display: inline-flex;
     align-items: center;
@@ -676,7 +709,8 @@
     box-shadow: none;
   }
 
-  .tt-tb-new {
+  .tt-tb-new,
+  .tt-tb-open {
     width: 24px;
   }
 
@@ -686,18 +720,21 @@
   }
 
   .tt-tb-new:hover,
+  .tt-tb-open:hover,
   .tt-tb-preset-btn:hover {
     background: var(--tt-selection-fill);
     color: var(--tt-fg-bright);
   }
 
   .tt-tb-new:focus-visible,
+  .tt-tb-open:focus-visible,
   .tt-tb-preset-btn:focus-visible {
     outline: 1px solid var(--tt-focus-ring);
     outline-offset: -1px;
   }
 
   .tt-tb-new :global(svg),
+  .tt-tb-open :global(svg),
   .tt-tb-preset-btn :global(svg) {
     display: block;
     width: 12px;

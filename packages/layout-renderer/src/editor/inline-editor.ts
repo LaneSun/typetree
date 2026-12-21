@@ -17,12 +17,17 @@ import {
   isWideCodePoint,
   isZeroWidthCodePoint,
 } from '../layout/measure.js';
+import {
+  snapCameraToDevicePixels,
+  snapFillPx,
+} from '../render/pixel-snap.js';
 
 export interface FloatingInlineEditorOptions {
   readonly host: HTMLElement;
   readonly focusStack: FocusStack;
   readonly quotesInsetPx?: number;
   readonly onRestoreFocus?: () => void;
+  readonly onInvalidBlur?: (error: string) => void;
 }
 
 export interface InlineEditOpenContext {
@@ -30,9 +35,13 @@ export interface InlineEditOpenContext {
   readonly palette?: ThemePaletteSnapshot;
   readonly decor?: FrameDecorKind;
   readonly quotesInsetPx?: number;
+  readonly textRect?: Rect;
+  readonly dpr?: number;
   readonly selectAll?: boolean;
   readonly forceMultiline?: boolean;
 }
+
+export type InlineEditCloseReason = 'keyboard' | 'blur' | 'programmatic';
 
 export type InlineEditorOpenOptions = InlineEditOpenContext;
 
@@ -46,6 +55,17 @@ export interface CompletionPopupAnchor {
 export interface CompletionPopupViewport {
   readonly width: number;
   readonly height: number;
+}
+
+interface ScreenTextRect {
+  readonly tx0: number;
+  readonly ty0: number;
+  readonly tx1: number;
+  readonly ty1: number;
+  readonly tw: number;
+  readonly th: number;
+  readonly zoom: number;
+  readonly safeDpr: number;
 }
 
 export interface InlineCompletionPopupOptions {
@@ -227,6 +247,11 @@ export class InlineCompletionPopup {
   private readonly _document: Document;
   private readonly _element: HTMLDivElement;
   private readonly _rows: HTMLDivElement[] = [];
+  private readonly _rowListeners: Array<{
+    readonly row: HTMLDivElement;
+    readonly onPointerDown: (e: Event) => void;
+    readonly onMouseDown: (e: Event) => void;
+  }> = [];
   private _items: readonly InlineCompletionItem[] = [];
   private _palette: ThemePaletteSnapshot | null = null;
   private _activeIndex = -1;
@@ -235,6 +260,10 @@ export class InlineCompletionPopup {
 
   private readonly _handleContainerPointerDown = (e: Event): void => {
     e.preventDefault();
+    e.stopPropagation();
+  };
+
+  private readonly _handleContainerStopPropagation = (e: Event): void => {
     e.stopPropagation();
   };
 
@@ -271,12 +300,13 @@ export class InlineCompletionPopup {
     this._element = this._document.createElement('div');
     this._element.className = 'tt-inline-completion-popup';
     this._element.setAttribute('role', 'listbox');
+    this._element.setAttribute('data-tt-inline-editor', 'true');
     this._element.style.position = 'absolute';
     this._element.style.left = '0';
     this._element.style.top = '100%';
     this._element.style.minWidth = '100%';
     this._element.style.boxShadow = 'none';
-    this._element.style.borderRadius = 'var(--tt-radius, 2px)';
+    this._element.style.borderRadius = 'var(--tt-radius, 0px)';
     this._element.style.maxHeight = `${POPUP_MAX_HEIGHT_PX}px`;
     this._element.style.overflowY = 'auto';
     this._element.style.boxSizing = 'border-box';
@@ -292,6 +322,23 @@ export class InlineCompletionPopup {
     this._element.addEventListener(
       'pointerdown',
       this._handleContainerPointerDown,
+    );
+    this._element.addEventListener('mousedown', this._handleContainerPointerDown);
+    this._element.addEventListener(
+      'pointerup',
+      this._handleContainerStopPropagation,
+    );
+    this._element.addEventListener(
+      'click',
+      this._handleContainerStopPropagation,
+    );
+    this._element.addEventListener(
+      'dblclick',
+      this._handleContainerStopPropagation,
+    );
+    this._element.addEventListener(
+      'contextmenu',
+      this._handleContainerStopPropagation,
     );
   }
 
@@ -348,8 +395,8 @@ export class InlineCompletionPopup {
   ): void {
     if (this._disposed) return;
     if (isPortal) {
-      const width = anchor.width;
-      const maxLeft = Math.max(0, viewport.width - width);
+      const actualWidth = Math.max(anchor.width, this._element.offsetWidth || 0);
+      const maxLeft = Math.max(0, viewport.width - actualWidth);
       const clampedLeft = Math.max(0, Math.min(anchor.left, maxLeft));
       const estimatedHeight = Math.min(
         POPUP_MAX_HEIGHT_PX,
@@ -387,6 +434,7 @@ export class InlineCompletionPopup {
     const next = this._activeIndex + Math.trunc(delta);
     this._activeIndex = ((next % length) + length) % length;
     this._syncSelection();
+    this._rows[this._activeIndex]?.scrollIntoView?.({ block: 'nearest' });
   }
 
   getActiveItem(): InlineCompletionItem | null {
@@ -406,6 +454,26 @@ export class InlineCompletionPopup {
     this._element.removeEventListener(
       'pointerdown',
       this._handleContainerPointerDown,
+    );
+    this._element.removeEventListener(
+      'mousedown',
+      this._handleContainerPointerDown,
+    );
+    this._element.removeEventListener(
+      'pointerup',
+      this._handleContainerStopPropagation,
+    );
+    this._element.removeEventListener(
+      'click',
+      this._handleContainerStopPropagation,
+    );
+    this._element.removeEventListener(
+      'dblclick',
+      this._handleContainerStopPropagation,
+    );
+    this._element.removeEventListener(
+      'contextmenu',
+      this._handleContainerStopPropagation,
     );
     this._clearRows();
     this._items = [];
@@ -433,6 +501,11 @@ export class InlineCompletionPopup {
   }
 
   private _clearRows(): void {
+    for (const listener of this._rowListeners) {
+      listener.row.removeEventListener('pointerdown', listener.onPointerDown);
+      listener.row.removeEventListener('mousedown', listener.onMouseDown);
+    }
+    this._rowListeners.length = 0;
     for (const row of this._rows) {
       detachNode(row);
     }
@@ -496,7 +569,7 @@ export class InlineCompletionPopup {
         badge.textContent = item.badge;
         badge.style.color = fgMuted;
         badge.style.border = `1px solid ${borderStrong}`;
-        badge.style.borderRadius = 'var(--tt-radius, 2px)';
+        badge.style.borderRadius = 'var(--tt-radius, 0px)';
         badge.style.padding = '0 4px';
         badge.style.fontSize = '10px';
         badge.style.lineHeight = '14px';
@@ -504,13 +577,20 @@ export class InlineCompletionPopup {
         row.appendChild(badge);
       }
 
-      row.addEventListener('pointerdown', (e: Event) => {
+      const onPointerDown = (e: Event): void => {
         e.preventDefault();
         e.stopPropagation();
         const pointer = e as PointerEvent;
         if (pointer.button !== 0) return;
         this._onSelect(item);
-      });
+      };
+      const onMouseDown = (e: Event): void => {
+        e.preventDefault();
+        e.stopPropagation();
+      };
+      row.addEventListener('pointerdown', onPointerDown);
+      row.addEventListener('mousedown', onMouseDown);
+      this._rowListeners.push({ row, onPointerDown, onMouseDown });
 
       this._element.appendChild(row);
       this._rows.push(row);
@@ -547,6 +627,7 @@ export class FloatingInlineEditor {
   private readonly _focusStack: FocusStack;
   private readonly _quotesInsetPx: number;
   private readonly _onRestoreFocus: (() => void) | undefined;
+  private readonly _onInvalidBlur: ((error: string) => void) | undefined;
   private readonly _document: Document;
   private readonly _wrapper: HTMLDivElement;
   private readonly _input: HTMLTextAreaElement;
@@ -565,7 +646,11 @@ export class FloatingInlineEditor {
   private _fontSizePx = DEFAULT_FONT_SIZE;
   private _fontFamily = 'var(--tt-font-mono)';
   private _lastRect: Rect | null = null;
+  private _lastTextRect: Rect | undefined = undefined;
   private _lastCamera: FrameCamera | undefined = undefined;
+  private _openedAtMs = 0;
+  private _lastDpr = 1;
+  private _anchorOffscreen = false;
   private _rawTop = 0;
   private _measureCtx: CanvasRenderingContext2D | null | undefined = undefined;
   private _disposed = false;
@@ -584,6 +669,72 @@ export class FloatingInlineEditor {
   private _scrubPointerId: number | null = null;
   private _scrubStartX = 0;
   private _scrubBaseText = '';
+
+  private readonly _handleWrapperPointerDown = (e: Event): void => {
+    e.stopPropagation();
+    if (e.target !== this._input) {
+      e.preventDefault();
+      this._focusInput();
+    }
+  };
+
+  private readonly _handleStopPropagation = (e: Event): void => {
+    e.stopPropagation();
+  };
+
+  private readonly _handleWrapperWheel = (e: Event): void => {
+    if (this._active !== null) {
+      e.stopPropagation();
+    }
+  };
+
+  private readonly _handleWrapperKeyDown = (e: KeyboardEvent): void => {
+    if (e.key !== 'Escape') return;
+    if (this._active === null || this._isComposing) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (this.isCompletionOpen) {
+      this._dismissCompletions(true);
+      return;
+    }
+    this.cancel('keyboard');
+  };
+
+  private readonly _handleErrorPointerDown = (e: Event): void => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
+  private readonly _handleBeforeInput = (e: Event): void => {
+    const req = this._active;
+    if (req === null) return;
+    const inputEv = e as InputEvent;
+    const inputType = typeof inputEv.inputType === 'string' ? inputEv.inputType : '';
+    const data = typeof inputEv.data === 'string' ? inputEv.data : '';
+    const isLineBreak =
+      inputType === 'insertLineBreak' ||
+      inputType === 'insertParagraph' ||
+      data === '\n' ||
+      data === '\r';
+    if (!isLineBreak) return;
+    const elapsed =
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) -
+      this._openedAtMs;
+    if (!this._isMultiline || elapsed < 60) {
+      e.preventDefault();
+    }
+  };
+
+  private readonly _handleKeyPress = (e: KeyboardEvent): void => {
+    if (this._active === null) return;
+    if (e.key !== 'Enter') return;
+    const elapsed =
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) -
+      this._openedAtMs;
+    if (!this._isMultiline || elapsed < 60) {
+      e.preventDefault();
+    }
+  };
 
   private readonly _handleInput = (): void => {
     const req = this._active;
@@ -615,7 +766,7 @@ export class FloatingInlineEditor {
         this._dismissCompletions(true);
         return;
       }
-      this.cancel();
+      this.cancel('keyboard');
       return;
     }
 
@@ -676,7 +827,7 @@ export class FloatingInlineEditor {
         e.stopPropagation();
         const direction: 1 | -1 = e.shiftKey ? -1 : 1;
         const nextText = this._input.value;
-        if (this.commit()) {
+        if (this.commit('keyboard')) {
           req.onTabCommit(direction, nextText);
         }
       }
@@ -712,6 +863,8 @@ export class FloatingInlineEditor {
             this._lastCamera,
             this._decor,
             this._activeQuotesInsetPx,
+            this._lastTextRect,
+            this._lastDpr,
           );
           this._validate(nextVal);
           this._refreshCompletions();
@@ -720,7 +873,7 @@ export class FloatingInlineEditor {
       }
       e.preventDefault();
       e.stopPropagation();
-      this.commit();
+      this.commit('keyboard');
     }
   };
 
@@ -749,7 +902,7 @@ export class FloatingInlineEditor {
 
   private readonly _handleBlur = (): void => {
     if (this._active !== null && !this._isComposing) {
-      this.commit();
+      this.commit('blur');
     }
   };
 
@@ -824,15 +977,20 @@ export class FloatingInlineEditor {
     this._quotesInsetPx = options.quotesInsetPx ?? DEFAULT_QUOTES_INSET_PX;
     this._activeQuotesInsetPx = this._quotesInsetPx;
     this._onRestoreFocus = options.onRestoreFocus;
+    this._onInvalidBlur = options.onInvalidBlur;
 
     this._wrapper = doc.createElement('div');
     this._wrapper.className = 'tt-inline-editor-wrap';
+    this._wrapper.setAttribute('data-tt-inline-editor', 'true');
     this._wrapper.style.position = 'absolute';
     this._wrapper.style.display = 'none';
     this._wrapper.style.zIndex = '20';
     this._wrapper.style.boxSizing = 'border-box';
     this._wrapper.style.margin = '0';
     this._wrapper.style.padding = '0';
+    this._wrapper.style.border = '1px solid var(--tt-accent, var(--tt-selection))';
+    this._wrapper.style.borderRadius = 'var(--tt-radius, 0px)';
+    this._wrapper.style.backgroundColor = 'var(--tt-bg-sunken)';
     this._wrapper.style.boxShadow = 'none';
     this._wrapper.style.pointerEvents = 'auto';
 
@@ -843,18 +1001,23 @@ export class FloatingInlineEditor {
     this._input.style.width = '100%';
     this._input.style.height = '100%';
     this._input.style.margin = '0';
-    this._input.style.padding = '1px 4px';
+    this._input.style.padding = '0';
+    this._input.style.border = '0';
+    this._input.style.backgroundColor = 'transparent';
     this._input.style.resize = 'none';
     this._input.style.overflow = 'hidden';
     this._input.style.outline = 'none';
     this._input.style.boxShadow = 'none';
-    this._input.style.borderRadius = 'var(--tt-radius, 2px)';
-    this._input.style.border = '1px solid var(--tt-selection)';
+    this._input.style.borderRadius = '0px';
+    this._input.style.fontWeight = '400';
+    this._input.style.letterSpacing = '0';
+    this._input.style.textIndent = '0';
     this._input.spellcheck = false;
 
     this._error = doc.createElement('div');
     this._error.className = 'tt-inline-editor-error';
     this._error.setAttribute('role', 'alert');
+    this._error.setAttribute('data-tt-inline-editor', 'true');
     this._error.style.position = 'absolute';
     this._error.style.left = '0';
     this._error.style.top = '100%';
@@ -867,18 +1030,39 @@ export class FloatingInlineEditor {
     this._error.style.boxSizing = 'border-box';
     this._error.style.boxShadow = 'none';
     this._error.style.borderRadius =
-      '0 0 var(--tt-radius, 2px) var(--tt-radius, 2px)';
+      '0 0 var(--tt-radius, 0px) var(--tt-radius, 0px)';
     this._error.style.display = 'none';
 
     this._wrapper.appendChild(this._input);
     this._wrapper.appendChild(this._error);
     this._host.appendChild(this._wrapper);
 
+    this._input.addEventListener('beforeinput', this._handleBeforeInput);
+    this._input.addEventListener('keypress', this._handleKeyPress);
     this._input.addEventListener('input', this._handleInput);
     this._input.addEventListener('keydown', this._handleKeyDown);
     this._input.addEventListener('compositionstart', this._handleCompositionStart);
     this._input.addEventListener('compositionend', this._handleCompositionEnd);
     this._input.addEventListener('blur', this._handleBlur);
+
+    this._wrapper.addEventListener('pointerdown', this._handleWrapperPointerDown);
+    this._wrapper.addEventListener('mousedown', this._handleWrapperPointerDown);
+    this._wrapper.addEventListener('pointermove', this._handleStopPropagation);
+    this._wrapper.addEventListener('pointerup', this._handleStopPropagation);
+    this._wrapper.addEventListener('pointercancel', this._handleStopPropagation);
+    this._wrapper.addEventListener('mouseup', this._handleStopPropagation);
+    this._wrapper.addEventListener('click', this._handleStopPropagation);
+    this._wrapper.addEventListener('dblclick', this._handleStopPropagation);
+    this._wrapper.addEventListener('contextmenu', this._handleStopPropagation);
+    this._wrapper.addEventListener('wheel', this._handleWrapperWheel);
+    this._wrapper.addEventListener('keydown', this._handleWrapperKeyDown);
+
+    this._error.addEventListener('pointerdown', this._handleErrorPointerDown);
+    this._error.addEventListener('mousedown', this._handleErrorPointerDown);
+    this._error.addEventListener('pointerup', this._handleStopPropagation);
+    this._error.addEventListener('click', this._handleStopPropagation);
+    this._error.addEventListener('dblclick', this._handleStopPropagation);
+    this._error.addEventListener('contextmenu', this._handleStopPropagation);
   }
 
   get isOpen(): boolean {
@@ -939,6 +1123,8 @@ export class FloatingInlineEditor {
         this._lastCamera,
         this._decor,
         this._activeQuotesInsetPx,
+        this._lastTextRect,
+        this._lastDpr,
       );
       this._validate(this._input.value);
       this._refreshCompletions();
@@ -948,10 +1134,12 @@ export class FloatingInlineEditor {
   open(request: InlineEditRequest, context?: InlineEditOpenContext): void {
     if (this._disposed) return;
     if (this._active !== null) {
-      this.cancel();
+      this.cancel('programmatic');
     }
 
     this._active = request;
+    this._openedAtMs =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
     this._palette = context?.palette ?? null;
     this._decor = context?.decor;
     this._activeQuotesInsetPx =
@@ -964,7 +1152,11 @@ export class FloatingInlineEditor {
         request.initialText.includes('\n'),
     );
     this._lastRect = request.rect;
+    this._lastTextRect = context?.textRect ?? request.textRect;
     this._lastCamera = context?.camera;
+    this._lastDpr = context?.dpr ?? 1;
+    this._anchorOffscreen = false;
+    this._rawTop = 0;
     this._validationError = null;
     this._currentHeight = null;
     this._completionsDismissedForValue = null;
@@ -985,6 +1177,8 @@ export class FloatingInlineEditor {
       context?.camera,
       this._decor,
       this._activeQuotesInsetPx,
+      this._lastTextRect,
+      context?.dpr,
     );
     this._validate(initialText);
 
@@ -999,7 +1193,7 @@ export class FloatingInlineEditor {
             this._dismissCompletions(true);
             return true;
           }
-          this.cancel();
+          this.cancel('keyboard');
           return true;
         }
         return false;
@@ -1009,7 +1203,7 @@ export class FloatingInlineEditor {
       },
     });
 
-    this._input.focus?.();
+    this._focusInput();
     if (context?.selectAll !== false) {
       this._input.select?.();
     }
@@ -1020,6 +1214,8 @@ export class FloatingInlineEditor {
     camera?: FrameCamera,
     decor?: FrameDecorKind,
     quotesInsetPx?: number,
+    textRect?: Rect,
+    dpr?: number,
   ): void {
     if (this._active === null) return;
     this._lastRect = rect;
@@ -1032,11 +1228,19 @@ export class FloatingInlineEditor {
     if (quotesInsetPx !== undefined) {
       this._activeQuotesInsetPx = quotesInsetPx;
     }
+    if (textRect !== undefined) {
+      this._lastTextRect = textRect;
+    }
+    if (dpr !== undefined) {
+      this._lastDpr = dpr;
+    }
     this._applyLayout(
       rect,
       this._lastCamera,
       this._decor,
       this._activeQuotesInsetPx,
+      this._lastTextRect,
+      dpr ?? this._lastDpr,
     );
   }
 
@@ -1059,7 +1263,7 @@ export class FloatingInlineEditor {
     this._refreshCompletions();
   }
 
-  commit(): boolean {
+  commit(reason: InlineEditCloseReason = 'programmatic'): boolean {
     const req = this._active;
     if (req === null) {
       return false;
@@ -1067,6 +1271,12 @@ export class FloatingInlineEditor {
     const nextText = this._input.value;
     const error = this._validate(nextText);
     if (error !== null) {
+      if (reason === 'blur') {
+        this.cancel('blur');
+        req.onInvalidBlur?.(error);
+        this._onInvalidBlur?.(error);
+        return false;
+      }
       return false;
     }
 
@@ -1076,12 +1286,14 @@ export class FloatingInlineEditor {
     pop?.();
 
     this._hideSession();
-    this._restoreFocus();
+    if (reason === 'keyboard') {
+      this._restoreFocus();
+    }
     req.onCommit(nextText);
     return true;
   }
 
-  cancel(): void {
+  cancel(reason: InlineEditCloseReason = 'keyboard'): void {
     const req = this._active;
     if (req === null) {
       return;
@@ -1093,7 +1305,9 @@ export class FloatingInlineEditor {
     pop?.();
 
     this._hideSession();
-    this._restoreFocus();
+    if (reason === 'keyboard') {
+      this._restoreFocus();
+    }
     req.onCancel?.();
   }
 
@@ -1102,7 +1316,7 @@ export class FloatingInlineEditor {
     this._disposed = true;
 
     if (this._active !== null) {
-      this.cancel();
+      this.cancel('programmatic');
     }
     if (this._popFocus !== null) {
       const pop = this._popFocus;
@@ -1113,11 +1327,32 @@ export class FloatingInlineEditor {
     this._disposeCompletionPopup();
     this._detachScrubGutter();
 
+    this._input.removeEventListener('beforeinput', this._handleBeforeInput);
+    this._input.removeEventListener('keypress', this._handleKeyPress);
     this._input.removeEventListener('input', this._handleInput);
     this._input.removeEventListener('keydown', this._handleKeyDown);
     this._input.removeEventListener('compositionstart', this._handleCompositionStart);
     this._input.removeEventListener('compositionend', this._handleCompositionEnd);
     this._input.removeEventListener('blur', this._handleBlur);
+
+    this._wrapper.removeEventListener('pointerdown', this._handleWrapperPointerDown);
+    this._wrapper.removeEventListener('mousedown', this._handleWrapperPointerDown);
+    this._wrapper.removeEventListener('pointermove', this._handleStopPropagation);
+    this._wrapper.removeEventListener('pointerup', this._handleStopPropagation);
+    this._wrapper.removeEventListener('pointercancel', this._handleStopPropagation);
+    this._wrapper.removeEventListener('mouseup', this._handleStopPropagation);
+    this._wrapper.removeEventListener('click', this._handleStopPropagation);
+    this._wrapper.removeEventListener('dblclick', this._handleStopPropagation);
+    this._wrapper.removeEventListener('contextmenu', this._handleStopPropagation);
+    this._wrapper.removeEventListener('wheel', this._handleWrapperWheel);
+    this._wrapper.removeEventListener('keydown', this._handleWrapperKeyDown);
+
+    this._error.removeEventListener('pointerdown', this._handleErrorPointerDown);
+    this._error.removeEventListener('mousedown', this._handleErrorPointerDown);
+    this._error.removeEventListener('pointerup', this._handleStopPropagation);
+    this._error.removeEventListener('click', this._handleStopPropagation);
+    this._error.removeEventListener('dblclick', this._handleStopPropagation);
+    this._error.removeEventListener('contextmenu', this._handleStopPropagation);
 
     detachNode(this._error);
     detachNode(this._wrapper);
@@ -1128,71 +1363,87 @@ export class FloatingInlineEditor {
     camera: FrameCamera | undefined,
     decor: FrameDecorKind | undefined,
     quotesInsetPx: number | undefined,
+    textRect?: Rect,
+    dpr?: number,
   ): void {
     const req = this._active;
     if (req === null) return;
-
-    let zoom = 1;
-    let sx = rect.x;
-    let sy = rect.y;
-    let sw = rect.width;
-    let sh = rect.height;
-
-    if (camera !== undefined) {
-      zoom = camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
-      sx = (rect.x - camera.x) * zoom;
-      sy = (rect.y - camera.y) * zoom;
-      sw = rect.width * zoom;
-      sh = rect.height * zoom;
+    if (textRect !== undefined) {
+      this._lastTextRect = textRect;
+    }
+    if (decor !== undefined) {
+      this._decor = decor;
+    }
+    if (quotesInsetPx !== undefined) {
+      this._activeQuotesInsetPx = quotesInsetPx;
     }
 
+    const screen = this._computeScreenTextRect(rect, camera, dpr);
+    const zoom = screen.zoom;
     const palette = this._palette;
     const hasScrub = req.numericStep !== undefined;
 
-    let fontFamily: string;
-    let fontSize: string;
-    let lineHeight: string;
-    let lineHeightPx: number;
-    let fontSizePx: number;
-    let color: string;
-    let backgroundColor: string;
+    const fontFamily =
+      palette !== null
+        ? req.mono
+          ? palette.fontMono
+          : palette.fontSans
+        : req.mono
+          ? 'var(--tt-font-mono)'
+          : 'var(--tt-font-sans)';
+    const color =
+      palette !== null ? palette.resolveHue(req.hue).fg : 'var(--tt-fg)';
 
-    if (palette !== null) {
-      fontFamily = req.mono ? palette.fontMono : palette.fontSans;
-      fontSizePx = Math.round(palette.fontSizePx * zoom);
-      fontSize = `${fontSizePx}px`;
-      lineHeightPx = Math.round(palette.lineHeightPx * zoom);
-      lineHeight = `${lineHeightPx}px`;
-      const resolved = palette.resolveHue(req.hue);
-      color = resolved.fg;
-      backgroundColor = resolved.bg || palette.bgElevated;
-    } else {
-      fontFamily = req.mono ? 'var(--tt-font-mono)' : 'var(--tt-font-sans)';
-      fontSizePx = Math.round(DEFAULT_FONT_SIZE * zoom);
-      fontSize = 'var(--tt-font-size)';
-      lineHeightPx = Math.round(DEFAULT_LINE_HEIGHT * zoom);
-      lineHeight = 'var(--tt-line-height)';
-      color = 'var(--tt-fg)';
-      backgroundColor = 'var(--tt-bg-elevated)';
-    }
+    const fontSizePx = Math.max(
+      8,
+      Math.round((palette?.fontSizePx ?? DEFAULT_FONT_SIZE) * zoom),
+    );
+    const baseLineH = Math.max(
+      10,
+      Math.round((palette?.lineHeightPx ?? DEFAULT_LINE_HEIGHT) * zoom),
+    );
+    const lineHeightPx = this._isMultiline
+      ? baseLineH
+      : screen.th > 0
+        ? screen.th
+        : baseLineH;
 
     this._lineHeightPx = lineHeightPx;
     this._fontSizePx = fontSizePx;
     this._fontFamily = fontFamily;
+
+    const focusBorderColor =
+      this._validationError !== null
+        ? (palette !== null ? palette.resolveHue('red').stroke : '') ||
+          'var(--tt-error-stroke, oklch(0.66 0.22 25))'
+        : palette !== null
+          ? palette.selection
+          : 'var(--tt-accent, var(--tt-selection))';
     this._wrapper.style.backgroundColor =
       palette !== null ? palette.bgSunken : 'var(--tt-bg-sunken)';
-    this._wrapper.style.borderRadius = 'var(--tt-radius, 2px)';
-    this._input.style.fontFamily = fontFamily;
-    this._input.style.fontSize = fontSize;
-    this._input.style.lineHeight = lineHeight;
-    this._input.style.color = color;
-    this._input.style.backgroundColor = backgroundColor;
-    this._input.style.textAlign = req.align ?? 'left';
+    this._wrapper.style.borderRadius = 'var(--tt-radius, 0px)';
+    this._wrapper.style.border = `1px solid ${focusBorderColor}`;
+    this._wrapper.style.boxShadow = 'none';
 
-    const scaledLineH = Math.max(
-      12,
-      Math.round((palette?.lineHeightPx ?? DEFAULT_LINE_HEIGHT) * zoom),
-    );
+    this._input.style.border = '0';
+    this._input.style.padding = '0';
+    this._input.style.margin = '0';
+    this._input.style.display = 'block';
+    this._input.style.width = '100%';
+    this._input.style.height = '100%';
+    this._input.style.backgroundColor = 'transparent';
+    this._input.style.borderRadius = '0px';
+    this._input.style.outline = 'none';
+    this._input.style.boxShadow = 'none';
+    this._input.style.resize = 'none';
+    this._input.style.fontWeight = '400';
+    this._input.style.letterSpacing = '0';
+    this._input.style.textIndent = '0';
+    this._input.style.fontFamily = fontFamily;
+    this._input.style.fontSize = `${fontSizePx}px`;
+    this._input.style.lineHeight = `${lineHeightPx}px`;
+    this._input.style.color = color;
+    this._input.style.textAlign = req.align ?? 'left';
 
     if (!this._isMultiline) {
       this._input.className = 'tt-inline-editor-input tt-inline-single';
@@ -1201,17 +1452,8 @@ export class FloatingInlineEditor {
       this._input.style.overflowX = 'hidden';
       this._input.style.overflowY = 'hidden';
       this._input.style.resize = 'none';
-      this._input.style.padding = hasScrub ? '0 4px 0 12px' : '0 4px';
-      this._input.style.border =
-        palette !== null
-          ? `1px solid ${palette.selection}`
-          : '1px solid var(--tt-accent, var(--tt-selection))';
       this._input.style.height = '100%';
-      this._input.style.lineHeight = `${Math.max(10, scaledLineH - 2)}px`;
-      this._wrapperHeight = scaledLineH;
-      this._currentHeight = scaledLineH;
-      this._wrapper.style.height = `${scaledLineH}px`;
-      this._syncSingleLineGeometry();
+      this._syncSingleLineGeometry(screen);
       return;
     }
 
@@ -1219,35 +1461,117 @@ export class FloatingInlineEditor {
     this._input.style.whiteSpace = 'pre-wrap';
     this._input.style.overflowX = 'hidden';
     this._input.style.resize = 'none';
-    this._input.style.padding = hasScrub ? '3px 6px 3px 12px' : '3px 6px';
-    this._input.style.lineHeight = `${scaledLineH}px`;
-    this._input.style.border =
-      palette !== null
-        ? `1px solid ${palette.selection}`
-        : '1px solid var(--tt-accent, var(--tt-selection))';
+
+    const borderPx = 1;
+    const padL = hasScrub ? 12 : 4;
+    const padR = 4;
+    const padT = 2;
+    const padB = 2;
+    this._wrapper.style.padding = `${padT}px ${padR}px ${padB}px ${padL}px`;
+    const chromeW = borderPx * 2 + padL + padR;
 
     const vp = this._getHostViewportSize(camera);
-    const inset =
-      decor === 'quotes'
-        ? (quotesInsetPx ?? this._activeQuotesInsetPx ?? DEFAULT_QUOTES_INSET_PX) *
-          zoom
-        : 0;
-    const rawLeft = sx + inset;
-    const desiredW = Math.max(sw, 220);
+    const desiredW = Math.max(screen.tw + chromeW, 220);
     const finalW = Math.max(
       80,
-      Math.min(desiredW, Math.max(80, vp.width - 12)),
+      Math.min(desiredW, Math.max(80, vp.width - 8)),
     );
-    const finalLeft = Math.max(
-      4,
-      Math.min(rawLeft, Math.max(4, vp.width - finalW - 6)),
-    );
-    this._rawTop = Math.round(sy);
-    this._wrapperLeft = Math.round(finalLeft);
-    this._wrapperWidth = Math.round(finalW);
+    const align = req.align ?? 'left';
+    const rawLeft =
+      align === 'right'
+        ? screen.tx1 + padR + borderPx - finalW
+        : align === 'center'
+          ? (screen.tx0 + screen.tx1) / 2 -
+            (finalW - chromeW) / 2 -
+            padL -
+            borderPx
+          : screen.tx0 - borderPx - padL;
+
+    let finalLeft = rawLeft;
+    if (!this._anchorOffscreen) {
+      if (finalLeft + finalW > vp.width - 4) {
+        finalLeft = Math.max(4, vp.width - 4 - finalW);
+      }
+      if (finalLeft < 4) {
+        finalLeft = 4;
+      }
+    }
+    this._rawTop = snapFillPx(screen.ty0 - borderPx - padT, screen.safeDpr);
+    this._wrapperLeft = snapFillPx(finalLeft, screen.safeDpr);
+    this._wrapperWidth = snapFillPx(finalW, screen.safeDpr);
     this._wrapper.style.left = `${this._wrapperLeft}px`;
     this._wrapper.style.width = `${this._wrapperWidth}px`;
     this._syncAutoHeight();
+  }
+
+  private _resolveSafeDpr(dpr?: number): number {
+    if (dpr !== undefined && dpr > 0 && Number.isFinite(dpr)) {
+      return dpr;
+    }
+    if (
+      typeof window !== 'undefined' &&
+      Number.isFinite(window.devicePixelRatio) &&
+      window.devicePixelRatio > 0
+    ) {
+      return window.devicePixelRatio;
+    }
+    return 1;
+  }
+
+  private _computeScreenTextRect(
+    rect: Rect,
+    camera: FrameCamera | undefined,
+    dpr: number | undefined,
+  ): ScreenTextRect {
+    const safeDpr = this._resolveSafeDpr(dpr);
+    this._lastDpr = safeDpr;
+
+    let tr: Rect;
+    if (this._lastTextRect !== undefined) {
+      tr = this._lastTextRect;
+    } else if (this._decor === 'quotes') {
+      const q = this._activeQuotesInsetPx ?? DEFAULT_QUOTES_INSET_PX;
+      tr = {
+        x: rect.x + q,
+        y: rect.y,
+        width: Math.max(0, rect.width - q * 2),
+        height: rect.height,
+      };
+    } else {
+      tr = rect;
+    }
+
+    let zoom: number;
+    let tx0: number;
+    let ty0: number;
+    let tx1: number;
+    let ty1: number;
+
+    if (camera !== undefined) {
+      const renderCam = snapCameraToDevicePixels(camera, safeDpr);
+      zoom =
+        renderCam.zoom > 0 && Number.isFinite(renderCam.zoom)
+          ? renderCam.zoom
+          : 1;
+      tx0 = snapFillPx((tr.x - renderCam.x) * zoom, safeDpr);
+      ty0 = snapFillPx((tr.y - renderCam.y) * zoom, safeDpr);
+      tx1 = snapFillPx((tr.x + tr.width - renderCam.x) * zoom, safeDpr);
+      ty1 = snapFillPx((tr.y + tr.height - renderCam.y) * zoom, safeDpr);
+    } else {
+      zoom = 1;
+      tx0 = snapFillPx(tr.x, safeDpr);
+      ty0 = snapFillPx(tr.y, safeDpr);
+      tx1 = snapFillPx(tr.x + tr.width, safeDpr);
+      ty1 = snapFillPx(tr.y + tr.height, safeDpr);
+    }
+
+    const tw = Math.max(0, tx1 - tx0);
+    const th = Math.max(0, ty1 - ty0);
+    const vp = this._getHostViewportSize(camera);
+    this._anchorOffscreen =
+      tx1 <= 0 || tx0 >= vp.width || ty1 <= 0 || ty0 >= vp.height;
+
+    return { tx0, ty0, tx1, ty1, tw, th, zoom, safeDpr };
   }
 
   private _measureSingleLineWidth(
@@ -1325,66 +1649,82 @@ export class FloatingInlineEditor {
     return { width: 1024, height: 768 };
   }
 
-  private _syncSingleLineGeometry(): void {
+  private _syncSingleLineGeometry(screen?: ScreenTextRect): void {
     const req = this._active;
     const rect = this._lastRect;
     if (req === null || rect === null) return;
 
-    const camera = this._lastCamera;
-    let zoom = 1;
-    let sx = rect.x;
-    let sy = rect.y;
-    let sw = rect.width;
-
-    if (camera !== undefined) {
-      zoom = camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
-      sx = (rect.x - camera.x) * zoom;
-      sy = (rect.y - camera.y) * zoom;
-      sw = rect.width * zoom;
-    }
-
+    const resolved =
+      screen ?? this._computeScreenTextRect(rect, this._lastCamera, this._lastDpr);
+    const { tx0, ty0, tx1, tw, safeDpr } = resolved;
+    const vp = this._getHostViewportSize(this._lastCamera);
     const hasScrub = req.numericStep !== undefined;
-    const chromeX = hasScrub ? 18 : 10;
-    const minW = hasScrub ? 44 : 28;
+
+    const borderPx = 1;
+    const padL = hasScrub ? 12 : 3;
+    const padR = 3;
+    const padT = 0;
+    const padB = 0;
+    this._wrapper.style.padding = `${padT}px ${padR}px ${padB}px ${padL}px`;
+    const chromeW = borderPx * 2 + padL + padR;
+    const chromeH = borderPx * 2 + padT + padB;
+
     const textW = this._measureSingleLineWidth(
       this._input.value,
       this._fontFamily,
       this._fontSizePx,
     );
-    const contentW = textW + chromeX + 12;
+    const desiredContentW = Math.max(24, tw, textW + 8);
+    const maxWrapperW = Math.max(chromeW + 24, vp.width - 8);
+    const wrapperW = snapFillPx(
+      Math.min(maxWrapperW, Math.ceil(desiredContentW) + chromeW),
+      safeDpr,
+    );
+    const contentW = Math.max(0, wrapperW - chromeW);
 
-    let innerLeft = sx;
-    let baseW = sw;
-    if (this._decor === 'quotes') {
-      const inset =
-        (this._activeQuotesInsetPx ?? DEFAULT_QUOTES_INSET_PX) * zoom;
-      innerLeft = sx + inset;
-      baseW = Math.max(0, sw - inset * 2);
+    const align = req.align ?? 'left';
+    let rawLeft: number;
+    if (align === 'right') {
+      rawLeft = tx1 + padR + borderPx - wrapperW;
+    } else if (align === 'center') {
+      rawLeft = (tx0 + tx1) / 2 - contentW / 2 - padL - borderPx;
+    } else {
+      rawLeft = tx0 - borderPx - padL;
     }
 
-    const desiredW = Math.max(minW, baseW, contentW);
-    const vp = this._getHostViewportSize(camera);
-    const maxAllowedW = Math.max(minW, vp.width - 12);
-    const finalW = Math.min(desiredW, maxAllowedW);
-    let finalLeft = innerLeft;
-    if (finalLeft + finalW > vp.width - 6) {
-      finalLeft = Math.max(4, vp.width - 6 - finalW);
-    } else if (finalLeft < 0) {
-      finalLeft = 4;
-    }
+    const wrapperH = snapFillPx(this._lineHeightPx + chromeH, safeDpr);
+    const rawTop = ty0 - borderPx - padT;
 
-    const roundedLeft = Math.round(finalLeft);
-    const roundedTop = Math.round(sy);
-    const roundedW = Math.round(finalW);
-    const roundedH = Math.round(this._wrapperHeight);
-    this._wrapperLeft = roundedLeft;
-    this._wrapperTop = roundedTop;
-    this._wrapperWidth = roundedW;
-    this._wrapperHeight = roundedH;
-    this._wrapper.style.left = `${roundedLeft}px`;
-    this._wrapper.style.top = `${roundedTop}px`;
-    this._wrapper.style.width = `${roundedW}px`;
-    this._wrapper.style.height = `${roundedH}px`;
+    let finalLeft = rawLeft;
+    if (!this._anchorOffscreen) {
+      if (finalLeft + wrapperW > vp.width - 4) {
+        finalLeft = Math.max(4, vp.width - 4 - wrapperW);
+      }
+      if (finalLeft < 4) {
+        finalLeft = 4;
+      }
+    }
+    let finalTop = rawTop;
+    if (!this._anchorOffscreen) {
+      if (finalTop + wrapperH > vp.height - 4) {
+        finalTop = Math.max(4, vp.height - 4 - wrapperH);
+      }
+      if (finalTop < 0) {
+        finalTop = 0;
+      }
+    }
+    finalLeft = snapFillPx(finalLeft, safeDpr);
+    finalTop = snapFillPx(finalTop, safeDpr);
+
+    this._wrapperLeft = finalLeft;
+    this._wrapperTop = finalTop;
+    this._wrapperWidth = wrapperW;
+    this._wrapperHeight = wrapperH;
+    this._currentHeight = wrapperH;
+    this._wrapper.style.left = `${finalLeft}px`;
+    this._wrapper.style.top = `${finalTop}px`;
+    this._wrapper.style.width = `${wrapperW}px`;
+    this._wrapper.style.height = `${wrapperH}px`;
     this._repositionOverlays();
   }
 
@@ -1393,7 +1733,8 @@ export class FloatingInlineEditor {
     if (req === null || !this._isMultiline) return;
 
     const vp = this._getHostViewportSize(this._lastCamera);
-    const minHeight = Math.max(56, this._lineHeightPx * 3 + 8);
+    const chromeH = 1 * 2 + 2 + 2;
+    const minHeight = Math.max(56, this._lineHeightPx * 3 + chromeH);
     const maxHeight = Math.min(240, Math.max(96, vp.height - 16));
 
     this._input.style.overflowY = 'hidden';
@@ -1403,23 +1744,28 @@ export class FloatingInlineEditor {
     const lineCount = this._input.value.split(/\r\n|\r|\n/).length;
     const rawScrollH = this._input.scrollHeight;
     const measured =
-      rawScrollH > 0 ? rawScrollH : lineCount * this._lineHeightPx + 8;
-    const contentNeeded = measured + 2;
+      rawScrollH > 0 ? rawScrollH : lineCount * this._lineHeightPx;
+    const contentNeeded = measured + chromeH;
     const nextHeight = Math.min(
       maxHeight,
       Math.max(minHeight, contentNeeded),
     );
     this._input.style.overflowY = contentNeeded > maxHeight ? 'auto' : 'hidden';
     this._input.style.height = '100%';
-    this._wrapper.style.height = `${nextHeight}px`;
-    this._wrapperHeight = nextHeight;
 
-    const clampedTop = Math.max(
-      4,
-      Math.min(this._rawTop, Math.max(4, vp.height - nextHeight - 4)),
-    );
-    this._wrapperTop = clampedTop;
-    this._wrapper.style.top = `${clampedTop}px`;
+    let finalTop = this._rawTop;
+    if (!this._anchorOffscreen) {
+      if (finalTop + nextHeight > vp.height - 4) {
+        finalTop = Math.max(4, vp.height - nextHeight - 4);
+      }
+      if (finalTop < 0) {
+        finalTop = 4;
+      }
+    }
+    this._wrapperTop = finalTop;
+    this._wrapper.style.top = `${finalTop}px`;
+    this._wrapperHeight = nextHeight;
+    this._wrapper.style.height = `${nextHeight}px`;
 
     const previousHeight = this._currentHeight;
     if (previousHeight === null) {
@@ -1456,12 +1802,12 @@ export class FloatingInlineEditor {
       this._error.style.backgroundColor = solidRed;
       this._error.style.color = '#ffffff';
       this._error.style.border = `1px solid ${borderRed}`;
-      this._input.style.border = `1px solid ${borderRed}`;
+      this._wrapper.style.border = `1px solid ${borderRed}`;
     } else {
       this._error.style.display = 'none';
       this._error.textContent = '';
       const palette = this._palette;
-      this._input.style.border =
+      this._wrapper.style.border =
         palette !== null
           ? `1px solid ${palette.selection}`
           : '1px solid var(--tt-accent, var(--tt-selection))';
@@ -1483,9 +1829,15 @@ export class FloatingInlineEditor {
 
     if (portalRoot !== undefined) {
       appendChildNode(portalRoot, this._error);
+      this._error.style.display = this._anchorOffscreen
+        ? 'none'
+        : this._validationError !== null
+          ? 'block'
+          : 'none';
       const anchor = this._getAnchorViewportRect();
       const viewport = this._getViewportSize(portalRoot);
-      const maxLeft = Math.max(0, viewport.width - anchor.width);
+      const actualWidth = Math.max(anchor.width, this._error.offsetWidth || 0);
+      const maxLeft = Math.max(0, viewport.width - actualWidth);
       const clampedLeft = Math.max(0, Math.min(anchor.left, maxLeft));
       const belowTop = anchor.top + anchor.height;
       const shouldFlip =
@@ -1502,8 +1854,8 @@ export class FloatingInlineEditor {
       this._error.style.top = `${Math.round(top)}px`;
       this._error.style.minWidth = `${Math.round(anchor.width)}px`;
       this._error.style.borderRadius = shouldFlip
-        ? 'var(--tt-radius, 2px) var(--tt-radius, 2px) 0 0'
-        : '0 0 var(--tt-radius, 2px) var(--tt-radius, 2px)';
+        ? 'var(--tt-radius, 0px) var(--tt-radius, 0px) 0 0'
+        : '0 0 var(--tt-radius, 0px) var(--tt-radius, 0px)';
     } else {
       appendChildNode(this._wrapper, this._error);
       this._errorIsAbove = false;
@@ -1513,7 +1865,7 @@ export class FloatingInlineEditor {
       this._error.style.top = '100%';
       this._error.style.minWidth = '100%';
       this._error.style.borderRadius =
-        '0 0 var(--tt-radius, 2px) var(--tt-radius, 2px)';
+        '0 0 var(--tt-radius, 0px) var(--tt-radius, 0px)';
     }
   }
 
@@ -1531,6 +1883,13 @@ export class FloatingInlineEditor {
     const hasErrorAbove =
       this._validationError !== null && this._errorIsAbove;
     popup.position(anchor, viewport, isPortal, hasErrorBelow, hasErrorAbove);
+    if (portalRoot !== undefined) {
+      if (this._anchorOffscreen) {
+        popup.element.style.display = 'none';
+      } else {
+        popup.element.style.display = popup.isVisible ? 'block' : 'none';
+      }
+    }
   }
 
   private _getAnchorViewportRect(): CompletionPopupAnchor {
@@ -1724,24 +2083,44 @@ export class FloatingInlineEditor {
     this._error.style.top = '100%';
     this._error.style.minWidth = '100%';
     this._error.style.borderRadius =
-      '0 0 var(--tt-radius, 2px) var(--tt-radius, 2px)';
+      '0 0 var(--tt-radius, 0px) var(--tt-radius, 0px)';
     this._errorIsAbove = false;
 
-    const palette = this._palette;
     this._input.className = 'tt-inline-editor-input tt-inline-single';
-    this._input.style.border =
-      palette !== null
-        ? `1px solid ${palette.selection}`
-        : '1px solid var(--tt-accent, var(--tt-selection))';
-    this._input.style.padding = '0 4px';
+    this._input.style.border = '0';
+    this._input.style.padding = '0';
+    this._input.style.margin = '0';
+    this._input.style.display = 'block';
+    this._input.style.width = '100%';
+    this._input.style.height = '100%';
+    this._input.style.backgroundColor = 'transparent';
+    this._input.style.borderRadius = '0px';
+    this._input.style.outline = 'none';
+    this._input.style.boxShadow = 'none';
+    this._input.style.resize = 'none';
+    this._input.style.fontWeight = '400';
+    this._input.style.letterSpacing = '0';
+    this._input.style.textIndent = '0';
     this._palette = null;
     this._decor = undefined;
     this._currentHeight = null;
     this._isMultiline = false;
     this._lastRect = null;
+    this._lastTextRect = undefined;
     this._lastCamera = undefined;
+    this._lastDpr = 1;
+    this._anchorOffscreen = false;
+    this._rawTop = 0;
     this._input.blur?.();
     this._isComposing = false;
+  }
+
+  private _focusInput(): void {
+    try {
+      this._input.focus?.({ preventScroll: true });
+    } catch {
+      this._input.focus?.();
+    }
   }
 
   private _restoreFocus(): void {

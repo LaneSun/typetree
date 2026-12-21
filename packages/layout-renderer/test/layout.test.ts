@@ -621,7 +621,7 @@ describe('TextMeasurer and visual density constants', () => {
 
     const hint = getDecorInsets('hint-bar');
     expect(hint.left).toBe(DECOR_HINT_BAR_LEFT);
-    expect(hint.left).toBe(7);
+    expect(hint.left).toBe(8);
     expect(hint.right).toBe(0);
     expect(getDecorInsets('hint-bar', true).right).toBe(
       DECOR_ARROW_RIGHT,
@@ -635,8 +635,8 @@ describe('TextMeasurer and visual density constants', () => {
     ] as const) {
       const insets = getDecorInsets(decor);
       expect(insets.left).toBe(DECOR_BRACKET_X);
-      expect(insets.left).toBe(8);
-      expect(insets.right).toBe(8);
+      expect(insets.left).toBe(10);
+      expect(insets.right).toBe(10);
       expect(getDecorInsets(decor, true).right).toBe(
         DECOR_BRACKET_X + DECOR_ARROW_RIGHT,
       );
@@ -644,8 +644,8 @@ describe('TextMeasurer and visual density constants', () => {
 
     const quotes = getDecorInsets('quotes');
     expect(quotes.left).toBe(DECOR_QUOTES_X);
-    expect(quotes.left).toBe(7);
-    expect(quotes.right).toBe(7);
+    expect(quotes.left).toBe(13);
+    expect(quotes.right).toBe(13);
 
     // Arrow insets are never double counted with showArrow.
     const arrow = getDecorInsets('arrow');
@@ -1893,10 +1893,10 @@ describe('Empty containers, placeholders, decorations, and ErrorNode blocks', ()
     );
     const hintRoot = must(hintArena.getBox(doc.rootId), 'hint root');
     const hintChild = must(hintArena.getBox(childId), 'hint child');
-    expect(hintChild.rect.x).toBe(hintRoot.rect.x + 7);
-    expect(hintChild.rect.x - hintRoot.rect.x).toBe(7);
+    expect(hintChild.rect.x).toBe(hintRoot.rect.x + 8);
+    expect(hintChild.rect.x - hintRoot.rect.x).toBe(8);
     expect(hintRoot.rect.width).toBeCloseTo(
-      hintChild.rect.width + 7,
+      hintChild.rect.width + 8,
       10,
     );
     expect(hintChild.rect.y).toBe(hintRoot.rect.y);
@@ -1916,16 +1916,16 @@ describe('Empty containers, placeholders, decorations, and ErrorNode blocks', ()
       bracketArena.getBox(childId),
       'bracket child',
     );
-    expect(bracketChild.rect.x).toBe(bracketRoot.rect.x + 8);
-    expect(bracketChild.rect.x - bracketRoot.rect.x).toBe(8);
+    expect(bracketChild.rect.x).toBe(bracketRoot.rect.x + 10);
+    expect(bracketChild.rect.x - bracketRoot.rect.x).toBe(10);
     expect(
       bracketRoot.rect.width - bracketChild.rect.width,
-    ).toBeCloseTo(16, 10);
+    ).toBeCloseTo(20, 10);
     expect(
       bracketRoot.rect.x +
         bracketRoot.rect.width -
         (bracketChild.rect.x + bracketChild.rect.width),
-    ).toBe(8);
+    ).toBeCloseTo(10, 10);
   });
 
   it('lays out ErrorNode in a stack and emits error frame and text run', () => {

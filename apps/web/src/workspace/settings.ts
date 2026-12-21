@@ -155,4 +155,5 @@ export function applySettingsToDocument(
   root.style.setProperty('--tt-line-height', `${lineHeightPx}px`);
   root.style.setProperty('--tt-row-height', `${rowHeightPx}px`);
   root.setAttribute('data-density', settings.density);
+  root.lang = settings.locale;
 }

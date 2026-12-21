@@ -952,4 +952,71 @@ describe('createMenuRegistry', () => {
       host.dispose();
     }
   });
+
+  it('re-resolves locale-reactive dynamic labels on top-level and nested submenu items', () => {
+    const registry = createMenuRegistry();
+    let locale: 'en' | 'zh-CN' = 'en';
+    const dispose = registry.register(
+      menuItem(
+        'localized-parent',
+        '1_file',
+        {
+          order: 1,
+          label: () => (locale === 'zh-CN' ? '文件' : 'File'),
+          submenu: [
+            menuItem('localized-child', '1_file', {
+              order: 1,
+              label: () => (locale === 'zh-CN' ? '保存' : 'Save'),
+            }),
+            menuItem('localized-nested', '2_edit', {
+              order: 2,
+              label: () => (locale === 'zh-CN' ? '另存为' : 'Save As'),
+              submenu: [
+                menuItem('localized-grandchild', '1_file', {
+                  order: 1,
+                  label: () => (locale === 'zh-CN' ? '副本' : 'Copy'),
+                }),
+              ],
+            }),
+          ],
+        },
+        'menubar/file',
+      ),
+    );
+
+    try {
+      const initial = registry.resolve('menubar/file');
+      const initialParent = itemById(initial, 'localized-parent');
+      expect(initialParent.label).toBe('File');
+      const initialChildren = initialParent.submenu ?? [];
+      expect(itemById(initialChildren, 'localized-child').label).toBe('Save');
+      const initialNested = itemById(initialChildren, 'localized-nested');
+      expect(initialNested.label).toBe('Save As');
+      expect(
+        itemById(initialNested.submenu ?? [], 'localized-grandchild').label,
+      ).toBe('Copy');
+
+      locale = 'zh-CN';
+      const localized = registry.resolve('menubar/file');
+      const localizedParent = itemById(localized, 'localized-parent');
+      expect(localizedParent.label).toBe('文件');
+      const localizedChildren = localizedParent.submenu ?? [];
+      expect(itemById(localizedChildren, 'localized-child').label).toBe('保存');
+      const localizedNested = itemById(localizedChildren, 'localized-nested');
+      expect(localizedNested.label).toBe('另存为');
+      expect(
+        itemById(localizedNested.submenu ?? [], 'localized-grandchild').label,
+      ).toBe('副本');
+
+      locale = 'en';
+      const restored = registry.resolve('menubar/file');
+      const restoredParent = itemById(restored, 'localized-parent');
+      expect(restoredParent.label).toBe('File');
+      expect(
+        itemById(restoredParent.submenu ?? [], 'localized-child').label,
+      ).toBe('Save');
+    } finally {
+      dispose();
+    }
+  });
 });

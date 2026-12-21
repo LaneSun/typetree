@@ -6,6 +6,7 @@ import {
   ScalarSubKind,
   effect as runEffect,
   type DocReader,
+  type DocStore,
   type FocusKeyEvent,
   type NodeId,
   type SemanticSelection,
@@ -22,7 +23,6 @@ import {
   compileSceneIR,
   computeCursorVisual,
   computeRangeVisual,
-  hitTestLayout,
   paintOverlayCursor,
   paintOverlayRange,
   paintSearchHighlights,
@@ -50,6 +50,7 @@ import {
   buildRestructTransaction,
   buildToggleBooleanTransaction,
   childIdsOf,
+  computeJsonPath,
   createJsonAtomicWidgetSlots,
   createJsonNodeDescriber,
   detectTabularKind,
@@ -103,6 +104,17 @@ interface TableCellContext {
   readonly tableId: NodeId;
   readonly rowId: NodeId;
   readonly colKey: string;
+}
+
+const CELL_PAD_X = 4;
+
+function paddedCellTextRect(r: Rect): Rect {
+  return {
+    x: r.x + CELL_PAD_X,
+    y: r.y,
+    width: Math.max(0, r.width - CELL_PAD_X * 2),
+    height: r.height,
+  };
 }
 
 function ensureWidgetStyleSheet(doc: Document): void {
@@ -206,35 +218,41 @@ function isEditableScalar(reader: DocReader, nodeId: NodeId): boolean {
   return !isJsonError(reader, nodeId);
 }
 
-function isInteractiveControlTarget(target: EventTarget | null): boolean {
-  if (target === null || typeof target !== 'object') return false;
-  const maybeTag = (target as { readonly tagName?: unknown }).tagName;
-  if (typeof maybeTag === 'string') {
-    const tag = maybeTag.toUpperCase();
-    if (
-      tag === 'INPUT' ||
-      tag === 'BUTTON' ||
-      tag === 'SELECT' ||
-      tag === 'TEXTAREA' ||
-      tag === 'A' ||
-      tag === 'TT-INPUT' ||
-      tag === 'TT-NUMBER-INPUT' ||
-      tag === 'TT-CODE-EDITOR'
-    ) {
-      return true;
+function isTabTextEditableScalar(reader: DocReader, nodeId: NodeId): boolean {
+  return isEditableScalar(reader, nodeId) && !isNonKeyBooleanScalar(reader, nodeId);
+}
+
+function resolveDrillLabel(reader: DocReader, nodeId: NodeId): string {
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return '$';
+  if (nodeId === reader.rootId) return '$';
+  const parentId = reader.parent(nodeId);
+  if (parentId !== NONE_ID && reader.exists(parentId)) {
+    if (reader.kind(parentId) === NodeKind.Mapping) {
+      let cur = reader.firstChild(parentId);
+      let prevKey: NodeId = NONE_ID;
+      while (cur !== NONE_ID && cur !== nodeId) {
+        if ((reader.flags(cur) & FLAG_IS_KEY) !== 0) prevKey = cur;
+        cur = reader.nextSibling(cur);
+      }
+      if (
+        cur === nodeId &&
+        prevKey !== NONE_ID &&
+        (reader.flags(prevKey) & FLAG_IS_KEY) !== 0
+      ) {
+        return readJsonKey(reader, prevKey);
+      }
+    }
+    if (reader.kind(parentId) === NodeKind.Sequence) {
+      let cur = reader.firstChild(parentId);
+      let idx = 0;
+      while (cur !== NONE_ID) {
+        if (cur === nodeId) return `[${idx}]`;
+        idx += 1;
+        cur = reader.nextSibling(cur);
+      }
     }
   }
-  const maybeClosest = (target as { readonly closest?: unknown }).closest;
-  if (typeof maybeClosest === 'function') {
-    const hit = (
-      maybeClosest as (selector: string) => Element | null
-    ).call(
-      target,
-      'input, button, select, a, [data-tt-widget], .tt-json-widget, [data-tt-text-input]',
-    );
-    if (hit !== null) return true;
-  }
-  return false;
+  return computeJsonPath(reader, nodeId);
 }
 
 export function mountJsonWorkbenchViewport(
@@ -244,6 +262,12 @@ export function mountJsonWorkbenchViewport(
   const doc = host.ownerDocument;
   ensureWidgetStyleSheet(doc);
   let disposed = false;
+
+  const getDevicePixelRatio = (): number => {
+    const view = doc.defaultView;
+    const raw = view?.devicePixelRatio ?? 1;
+    return Number.isFinite(raw) && raw > 0 ? raw : 1;
+  };
 
   const container = doc.createElement('div');
   container.className = 'tt-json-viewport-split';
@@ -330,15 +354,25 @@ export function mountJsonWorkbenchViewport(
   let lastRangeVisual: OverlayRangeVisual | null = null;
   let colResizeGuide: ColResizeGuide | null = null;
   let activeInlineCellCtx: TableCellContext | null = null;
+  let activeEditingIsGhost = false;
+  let hoveredFoldNodeId: NodeId | null = null;
   let layoutDirty = true;
 
   const resolveActiveRootId = (reader: DocReader): NodeId => {
+    if (
+      !wb.hasOpenDocument.peek() ||
+      reader.rootId === NONE_ID ||
+      !reader.exists(reader.rootId)
+    ) {
+      return NONE_ID;
+    }
     if (wb.drillStack.canPop && reader.exists(wb.drillStack.activeRootId)) {
       return wb.drillStack.activeRootId;
     }
     if (wb.viewMode.peek() === 'table') {
-      const tbl = findFirstTabularNode(reader, reader.rootId);
-      if (tbl !== null) return tbl;
+      const tbl =
+        wb.activeTableId.peek() ?? findFirstTabularNode(reader, reader.rootId);
+      if (tbl !== null && reader.exists(tbl)) return tbl;
     }
     return reader.rootId;
   };
@@ -380,6 +414,97 @@ export function mountJsonWorkbenchViewport(
     return undefined;
   };
 
+  const resolveCellNodeId = (
+    tableId: NodeId,
+    rowId: NodeId,
+    colKey: string,
+    fallback?: NodeId,
+  ): NodeId | null => {
+    if (fallback !== undefined && fallback !== NONE_ID) return fallback;
+    return (
+      arena.getTableRegion(tableId)?.meta.getCellNodeId?.(rowId, colKey) ?? null
+    );
+  };
+
+  const focusedNodeIdForSelection = (
+    sel: SemanticSelection,
+  ): NodeId | null => {
+    if (sel.type === 'nodes') return sel.focusId;
+    if (sel.type === 'cells') {
+      return resolveCellNodeId(
+        sel.containerId,
+        sel.focus.rowId,
+        sel.focus.colKey,
+        sel.focus.cellNodeId,
+      );
+    }
+    if (sel.type === 'text') return sel.nodeId;
+    return null;
+  };
+
+  const toggleBooleanForSelection = (
+    store: DocStore,
+    sel: SemanticSelection,
+  ): boolean => {
+    if (sel.type === 'nodes') {
+      if (!isNonKeyBooleanScalar(store.reader, sel.focusId)) return false;
+      const tx = buildToggleBooleanTransaction(store, sel);
+      if (tx !== null) {
+        store.dispatch(tx);
+        return true;
+      }
+      return false;
+    }
+    if (sel.type === 'cells') {
+      const cellNodeId = resolveCellNodeId(
+        sel.containerId,
+        sel.focus.rowId,
+        sel.focus.colKey,
+        sel.focus.cellNodeId,
+      );
+      if (
+        cellNodeId === null ||
+        !isNonKeyBooleanScalar(store.reader, cellNodeId)
+      ) {
+        return false;
+      }
+      const sameCoord =
+        sel.anchor.rowId === sel.focus.rowId &&
+        sel.anchor.colKey === sel.focus.colKey;
+      const anchor = sameCoord
+        ? { ...sel.anchor, cellNodeId }
+        : sel.anchor;
+      const focus = { ...sel.focus, cellNodeId };
+      const normalizedSel: SemanticSelection = {
+        type: 'cells',
+        containerId: sel.containerId,
+        anchor,
+        focus,
+      };
+      const tx = buildToggleBooleanTransaction(store, normalizedSel);
+      if (tx !== null) {
+        store.dispatch(tx);
+        return true;
+      }
+      return false;
+    }
+    if (sel.type === 'text') {
+      if (!isNonKeyBooleanScalar(store.reader, sel.nodeId)) return false;
+      const tx = buildToggleBooleanTransaction(store, {
+        type: 'nodes',
+        anchorId: sel.nodeId,
+        focusId: sel.nodeId,
+        nodeIds: [sel.nodeId],
+      });
+      if (tx !== null) {
+        store.dispatch(tx);
+        return true;
+      }
+      return false;
+    }
+    return false;
+  };
+
   const domSlots = createJsonAtomicWidgetSlots({
     onCommitScalar: (nodeId, nextValue) => {
       wb.commitWidgetScalar(nodeId, nextValue);
@@ -393,6 +518,34 @@ export function mountJsonWorkbenchViewport(
     },
     onOpenUrl: (url) => {
       wb.ui.notify(`URL → ${url}`, { hue: 'cyan' });
+    },
+    isNodeArmed: (nodeId: NodeId): boolean => {
+      if (doc.activeElement !== canvasHost || inlineEditor.isOpen) return false;
+      const sel = wb.store.peek().selection.peek();
+      if (sel === null) return false;
+      if (sel.type === 'nodes') {
+        return sel.nodeIds.length === 1 && sel.focusId === nodeId;
+      }
+      if (sel.type === 'cells') {
+        if (
+          sel.anchor.rowId !== sel.focus.rowId ||
+          sel.anchor.colKey !== sel.focus.colKey
+        ) {
+          return false;
+        }
+        const cellNodeId = resolveCellNodeId(
+          sel.containerId,
+          sel.focus.rowId,
+          sel.focus.colKey,
+          sel.focus.cellNodeId,
+        );
+        return cellNodeId === nodeId;
+      }
+      return false;
+    },
+    restoreFocusEl: () => canvasHost,
+    onEditNode: (nodeId: NodeId) => {
+      openEditorForNode(nodeId);
     },
     getEvaluatedType: (reader, nodeId) => wb.resolveSchemaForNode(reader, nodeId),
     portal: wb.ui.portal,
@@ -408,10 +561,12 @@ export function mountJsonWorkbenchViewport(
   const ensureLayout = (): void => {
     if (!layoutDirty) return;
     layoutDirty = false;
+    if (!wb.hasOpenDocument.peek()) return;
     const store = wb.store.peek();
     const reader = store.reader;
-    const diagMap = wb.diagnosticMap.peek();
     const rootId = resolveActiveRootId(reader);
+    if (rootId === NONE_ID || !reader.exists(rootId)) return;
+    const diagMap = wb.diagnosticMap.peek();
     const settings = wb.settings.peek();
     const hasWidgets = wb.activeSchemaHasWidgets();
     const viewState: JsonViewStateStore = {
@@ -581,6 +736,9 @@ export function mountJsonWorkbenchViewport(
     onRestoreFocus: () => {
       canvasHost.focus();
     },
+    onInvalidBlur: (reason: string) => {
+      wb.ui.notify(reason, { hue: 'red' });
+    },
   });
 
   const getEffectivePalette = (): ThemePaletteSnapshot =>
@@ -603,10 +761,39 @@ export function mountJsonWorkbenchViewport(
       const store = wb.store.peek();
       const reader = store.reader;
       const rev = store.revSignal.peek();
-      const packet = compileSceneIR(arena, camera, reader, rev);
+      if (
+        !wb.hasOpenDocument.peek() ||
+        reader.rootId === NONE_ID ||
+        !reader.exists(reader.rootId)
+      ) {
+        const packet = compileSceneIR(arena, camera, reader, rev);
+        const palette = getEffectivePalette();
+        const overlay: OverlayState = {
+          range: null,
+          cursor: null,
+          hoveredHandle: null,
+          activeHandle: null,
+          searchHighlights: [],
+          activeSearchHighlight: null,
+          colResizeGuide: null,
+          hoveredFoldNodeId: null,
+        };
+        lastRangeVisual = null;
+        return { packet, overlay, palette, reader };
+      }
+      const editingNodeId =
+        inlineEditor.isOpen && !activeEditingIsGhost
+          ? inlineEditor.activeNodeId
+          : null;
+      const editingCellKey = inlineEditor.isOpen ? activeInlineCellCtx : null;
+      const packet = compileSceneIR(arena, camera, reader, rev, {
+        hoveredFoldNodeId,
+        editingNodeId,
+        editingCellKey,
+      });
       const selection = store.selection.peek();
       const palette = getEffectivePalette();
-      const focused = doc.activeElement === canvasHost || !inlineEditor.isOpen;
+      const focused = doc.activeElement === canvasHost && !inlineEditor.isOpen;
 
       const range = computeRangeVisual(
         selection,
@@ -644,6 +831,7 @@ export function mountJsonWorkbenchViewport(
         searchHighlights,
         activeSearchHighlight,
         colResizeGuide,
+        hoveredFoldNodeId,
       };
 
       return { packet, overlay, palette, reader };
@@ -651,6 +839,7 @@ export function mountJsonWorkbenchViewport(
     onCameraChange: (camera: FrameCamera) => {
       notifyCameraListeners();
       if (inlineEditor.isOpen && inlineEditor.activeNodeId !== null) {
+        const dpr = getDevicePixelRatio();
         if (activeInlineCellCtx !== null) {
           const cellRect = arena.getCellRect(
             activeInlineCellCtx.tableId,
@@ -658,22 +847,53 @@ export function mountJsonWorkbenchViewport(
             activeInlineCellCtx.colKey,
           );
           if (cellRect !== undefined) {
-            inlineEditor.reposition(cellRect, camera);
+            inlineEditor.reposition(
+              cellRect,
+              camera,
+              undefined,
+              undefined,
+              paddedCellTextRect(cellRect),
+              dpr,
+            );
             return;
           }
         }
         const box = arena.getBox(inlineEditor.activeNodeId);
+        const textRect = arena.getTextRect(inlineEditor.activeNodeId, camera);
         if (box !== undefined) {
-          inlineEditor.reposition(box.rect, camera, box.descriptor.decor);
+          inlineEditor.reposition(
+            box.rect,
+            camera,
+            box.descriptor.decor,
+            undefined,
+            textRect,
+            dpr,
+          );
           return;
         }
         const fallbackRect = resolveNodeRect(inlineEditor.activeNodeId);
         if (fallbackRect !== undefined) {
-          inlineEditor.reposition(fallbackRect, camera);
+          inlineEditor.reposition(
+            fallbackRect,
+            camera,
+            undefined,
+            undefined,
+            textRect,
+            dpr,
+          );
         }
       }
     },
   });
+
+  const cancelInlineEditorProgrammatic = (): void => {
+    if (inlineEditor.isOpen) {
+      inlineEditor.cancel('programmatic');
+    }
+    activeInlineCellCtx = null;
+    activeEditingIsGhost = false;
+    clock.markDirty();
+  };
 
   clock.setProfiler({
     onFrame: (sample) => {
@@ -681,6 +901,12 @@ export function mountJsonWorkbenchViewport(
     },
   });
   clock.attach(canvasHost);
+
+  const onCanvasFocusChange = (): void => {
+    clock.markDirty();
+  };
+  canvasHost.addEventListener('focusin', onCanvasFocusChange);
+  canvasHost.addEventListener('focusout', onCanvasFocusChange);
 
   const scrollbars = attachCanvasScrollbars(canvasHost, clock);
 
@@ -704,7 +930,12 @@ export function mountJsonWorkbenchViewport(
     },
     zoomReset: () => {
       const b = clock.getScrollBounds();
-      clock.zoomAt(1, b.viewWidth / 2, b.viewHeight / 2);
+      clock.zoomAt(1, 0, b.viewHeight / 2);
+      const cam = clock.getCamera();
+      if (cam.x !== 0) {
+        clock.scrollTo(0, cam.y);
+      }
+      clock.markDirty();
     },
     zoomFit: () => {
       ensureLayout();
@@ -757,9 +988,12 @@ export function mountJsonWorkbenchViewport(
     tableCellCtx?: TableCellContext,
     options?: { readonly forceMultiline?: boolean },
   ): void {
+    if (!wb.hasOpenDocument.peek()) return;
     const store = wb.store.peek();
     const reader = store.reader;
     if (!reader.exists(nodeId)) return;
+    const openedStore = store;
+    const openedTabId = wb.activeTabId.peek();
 
     if (isJsonError(reader, nodeId)) {
       wb.openRepairErrorModal(nodeId);
@@ -802,6 +1036,12 @@ export function mountJsonWorkbenchViewport(
 
     let committedText = initialText;
     const commitText = (nextText: string): void => {
+      if (
+        wb.store.peek() !== openedStore ||
+        wb.activeTabId.peek() !== openedTabId
+      ) {
+        return;
+      }
       if (nextText === committedText) return;
       if (isNumericValue && !isValidJsonNumber(nextText.trim())) {
         wb.ui.notify('Invalid JSON number (RFC 8259)', { hue: 'red' });
@@ -838,44 +1078,54 @@ export function mountJsonWorkbenchViewport(
     const completions =
       isKey && hasSchema
         ? (query: string): readonly InlineCompletionItem[] => {
+            if (wb.store.peek() !== openedStore) return [];
+            if (query === initialText) return [];
+            const needle = query.trim().toLowerCase();
+            if (needle.length === 0) return [];
             const provider = wb.facets.first(SchemaFacet, NodeKind.Mapping);
             const raw =
-              provider?.complete?.(wb.store.peek().reader, {
+              provider?.complete?.(openedStore.reader, {
                 type: 'nodes',
                 anchorId: nodeId,
                 focusId: nodeId,
                 nodeIds: [nodeId],
               }) ?? [];
-            const needle = query.trim().toLowerCase();
             const items: InlineCompletionItem[] = [];
             for (const item of raw) {
-              if (needle.length > 0) {
-                const matchesLabel = item.label.toLowerCase().includes(needle);
-                const matchesInsert = item.insertText
-                  .toLowerCase()
-                  .includes(needle);
-                if (!matchesLabel && !matchesInsert) continue;
-              }
+              if (item.kind !== 'key') continue;
+              if (item.insertText === query) continue;
+              const matchesLabel = item.label.toLowerCase().startsWith(needle);
+              const matchesInsert = item.insertText
+                .toLowerCase()
+                .startsWith(needle);
+              if (!matchesLabel && !matchesInsert) continue;
               items.push({
                 label: item.label,
                 insertText: item.insertText,
                 ...(item.detail !== undefined ? { detail: item.detail } : {}),
-                kind: item.kind,
-                ...(item.kind === 'key' ? { badge: 'KEY' } : {}),
+                kind: 'key',
+                badge: 'KEY',
               });
             }
             return items;
           }
         : undefined;
 
+    const camera = clock.getCamera();
+    const dpr = getDevicePixelRatio();
+    const textRect =
+      tableCellCtx !== undefined
+        ? paddedCellTextRect(rect)
+        : arena.getTextRect(nodeId, camera);
     activeInlineCellCtx = tableCellCtx ?? null;
+    activeEditingIsGhost = false;
     inlineEditor.open(
       {
         nodeId,
         rect,
         initialText,
         multiline,
-        mono: true,
+        mono: box?.descriptor.mono ?? true,
         hue,
         align: isNumericValue ? 'right' : 'left',
         validate: isNumericValue
@@ -886,30 +1136,50 @@ export function mountJsonWorkbenchViewport(
           : undefined,
         onCommit: (nextText: string) => {
           activeInlineCellCtx = null;
+          activeEditingIsGhost = false;
+          clock.markDirty();
           commitText(nextText);
         },
         onCancel: () => {
           activeInlineCellCtx = null;
+          activeEditingIsGhost = false;
+          clock.markDirty();
         },
         ...(numericStep !== undefined ? { numericStep } : {}),
         ...(completions !== undefined ? { completions } : {}),
+        ...(textRect !== undefined ? { textRect } : {}),
         onTabCommit: (direction: 1 | -1, nextText: string): void => {
           activeInlineCellCtx = null;
+          activeEditingIsGhost = false;
+          clock.markDirty();
           commitText(nextText);
           queueMicrotask(() => {
-            if (!disposed) advanceInlineEdit(nodeId, direction, tableCellCtx);
+            if (
+              !disposed &&
+              wb.store.peek() === openedStore &&
+              wb.activeTabId.peek() === openedTabId
+            ) {
+              advanceInlineEdit(nodeId, direction, tableCellCtx);
+            }
           });
         },
         portalRoot: getInlinePortalRoot(),
       },
       {
-        camera: clock.getCamera(),
+        camera,
         palette: getEffectivePalette(),
         decor: box?.descriptor.decor,
         selectAll: true,
+        ...(textRect !== undefined ? { textRect } : {}),
+        dpr,
         ...(forceMultiline ? { forceMultiline: true } : {}),
       },
     );
+    if (inlineEditor.isOpen) {
+      activeInlineCellCtx = tableCellCtx ?? null;
+      activeEditingIsGhost = false;
+    }
+    clock.markDirty();
   }
 
   function openGhostCellEditor(
@@ -918,8 +1188,17 @@ export function mountJsonWorkbenchViewport(
     colKey: string,
     rect: Rect,
   ): void {
+    if (!wb.hasOpenDocument.peek()) return;
+    const openedStore = wb.store.peek();
+    const openedTabId = wb.activeTabId.peek();
     let committedText: string | null = null;
     const commitGhost = (nextText: string): void => {
+      if (
+        wb.store.peek() !== openedStore ||
+        wb.activeTabId.peek() !== openedTabId
+      ) {
+        return;
+      }
       if (nextText === committedText) return;
       const trimmed = nextText.trim();
       if (trimmed.length === 0) return;
@@ -929,15 +1208,18 @@ export function mountJsonWorkbenchViewport(
       else if (trimmed === 'false') value = false;
       else if (isValidJsonNumber(trimmed)) value = Number(trimmed);
       const tx = buildGhostCellInsertTransaction(
-        wb.store.peek(),
+        openedStore,
         rowId,
         colKey,
         value,
       );
-      if (tx !== null) wb.store.peek().dispatch(tx);
+      if (tx !== null) openedStore.dispatch(tx);
       committedText = nextText;
     };
+    const textRect = paddedCellTextRect(rect);
+    const dpr = getDevicePixelRatio();
     activeInlineCellCtx = { tableId, rowId, colKey };
+    activeEditingIsGhost = true;
     inlineEditor.open(
       {
         nodeId: rowId,
@@ -946,18 +1228,29 @@ export function mountJsonWorkbenchViewport(
         multiline: false,
         mono: true,
         hue: 'amber',
+        textRect,
         onCommit: (nextText: string) => {
           activeInlineCellCtx = null;
+          activeEditingIsGhost = false;
+          clock.markDirty();
           commitGhost(nextText);
         },
         onCancel: () => {
           activeInlineCellCtx = null;
+          activeEditingIsGhost = false;
+          clock.markDirty();
         },
         onTabCommit: (direction: 1 | -1, nextText: string): void => {
           activeInlineCellCtx = null;
+          activeEditingIsGhost = false;
+          clock.markDirty();
           commitGhost(nextText);
           queueMicrotask(() => {
-            if (!disposed) {
+            if (
+              !disposed &&
+              wb.store.peek() === openedStore &&
+              wb.activeTabId.peek() === openedTabId
+            ) {
               advanceInlineEdit(rowId, direction, { tableId, rowId, colKey });
             }
           });
@@ -968,8 +1261,15 @@ export function mountJsonWorkbenchViewport(
         camera: clock.getCamera(),
         palette: getEffectivePalette(),
         selectAll: true,
+        textRect,
+        dpr,
       },
     );
+    if (inlineEditor.isOpen) {
+      activeInlineCellCtx = { tableId, rowId, colKey };
+      activeEditingIsGhost = true;
+    }
+    clock.markDirty();
   }
 
   function closeExtraPopover(): void {
@@ -1120,13 +1420,12 @@ export function mountJsonWorkbenchViewport(
     tableCellCtx?: TableCellContext,
   ): void {
     ensureLayout();
+    if (!wb.hasOpenDocument.peek()) return;
     const store = wb.store.peek();
     const reader = store.reader;
 
     if (tableCellCtx !== undefined) {
-      const tbl = arena
-        .tableRegions()
-        .find((region) => region.tableId === tableCellCtx.tableId);
+      const tbl = arena.getTableRegion(tableCellCtx.tableId);
       if (tbl === undefined) return;
       const dataColumns = tbl.columns.filter(
         (col) => col.isExtra !== true && col.key !== '_extra',
@@ -1143,94 +1442,71 @@ export function mountJsonWorkbenchViewport(
       if (rowIdx === undefined || colIdx < 0) return;
       const total = tbl.rows.length * dataColumns.length;
       if (total <= 0) return;
-      const linear =
-        (((rowIdx * dataColumns.length + colIdx + direction) % total) + total) %
-        total;
-      const nextRowIdx = Math.floor(linear / dataColumns.length);
-      const nextColIdx = linear % dataColumns.length;
-      const nextRowId = tbl.rows[nextRowIdx];
-      const nextCol = dataColumns[nextColIdx];
-      if (nextRowId === undefined || nextCol === undefined) return;
-      const rect = tbl.getCellRect(nextRowId, nextCol.key);
-      if (rect === undefined) return;
-      const cellNodeId = tbl.meta.getCellNodeId?.(nextRowId, nextCol.key);
-      const isGhost =
-        tbl.meta.isGhostCell !== undefined
-          ? tbl.meta.isGhostCell(nextRowId, nextCol.key)
-          : tbl.meta.getCellNodeId !== undefined
-            ? cellNodeId === undefined
-            : false;
-      const coord = {
-        rowId: nextRowId,
-        colKey: nextCol.key,
-        ...(cellNodeId !== undefined ? { cellNodeId } : {}),
-      };
-      const nextSelection: SemanticSelection = {
-        type: 'cells',
-        containerId: tableCellCtx.tableId,
-        anchor: coord,
-        focus: coord,
-      };
-      wb.setSelection(nextSelection);
-      clock.ensureVisible(rect, 32);
-      clock.markDirty();
-      if (cellNodeId !== undefined && !isGhost) {
-        openEditorForNode(cellNodeId, rect, {
-          tableId: tableCellCtx.tableId,
+      for (let step = 1; step <= total; step++) {
+        const linear =
+          (((rowIdx * dataColumns.length +
+            colIdx +
+            direction * step) %
+            total) +
+            total) %
+          total;
+        const nextRowIdx = Math.floor(linear / dataColumns.length);
+        const nextColIdx = linear % dataColumns.length;
+        const nextRowId = tbl.rows[nextRowIdx];
+        const nextCol = dataColumns[nextColIdx];
+        if (nextRowId === undefined || nextCol === undefined) continue;
+        const rect = tbl.getCellRect(nextRowId, nextCol.key);
+        if (rect === undefined) continue;
+        const cellNodeId = tbl.meta.getCellNodeId?.(nextRowId, nextCol.key);
+        const isGhost =
+          tbl.meta.isGhostCell !== undefined
+            ? tbl.meta.isGhostCell(nextRowId, nextCol.key)
+            : tbl.meta.getCellNodeId !== undefined
+              ? cellNodeId === undefined
+              : false;
+        const coord = {
           rowId: nextRowId,
           colKey: nextCol.key,
-        });
-      } else {
+          ...(cellNodeId !== undefined ? { cellNodeId } : {}),
+        };
+        const nextSelection: SemanticSelection = {
+          type: 'cells',
+          containerId: tableCellCtx.tableId,
+          anchor: coord,
+          focus: coord,
+        };
+        if (cellNodeId !== undefined && !isGhost) {
+          if (isNonKeyBooleanScalar(reader, cellNodeId)) continue;
+          if (
+            arena.getBox(cellNodeId)?.descriptor.domSlotId !== undefined
+          ) {
+            wb.setSelection(nextSelection);
+            clock.ensureVisible(rect, 32);
+            clock.markDirty();
+            if (domSlots.activateWidget(cellNodeId)) return;
+            continue;
+          }
+          if (!isTabTextEditableScalar(reader, cellNodeId)) continue;
+          wb.setSelection(nextSelection);
+          clock.ensureVisible(rect, 32);
+          clock.markDirty();
+          openEditorForNode(cellNodeId, rect, {
+            tableId: tableCellCtx.tableId,
+            rowId: nextRowId,
+            colKey: nextCol.key,
+          });
+          return;
+        }
+        wb.setSelection(nextSelection);
+        clock.ensureVisible(rect, 32);
+        clock.markDirty();
         openGhostCellEditor(tableCellCtx.tableId, nextRowId, nextCol.key, rect);
+        return;
       }
       return;
     }
 
     if (!reader.exists(fromNodeId)) return;
-    const isKeyNode = (reader.flags(fromNodeId) & FLAG_IS_KEY) !== 0;
-    if (isKeyNode) {
-      if (direction === 1) {
-        const nextId = reader.nextSibling(fromNodeId);
-        if (nextId === NONE_ID || !isEditableScalar(reader, nextId)) return;
-        const rect = resolveNodeRect(nextId);
-        const nextSelection: SemanticSelection = {
-          type: 'nodes',
-          anchorId: nextId,
-          focusId: nextId,
-          nodeIds: [nextId],
-        };
-        wb.setSelection(nextSelection);
-        if (rect !== undefined) clock.ensureVisible(rect, 32);
-        clock.markDirty();
-        openEditorForNode(nextId, rect);
-        return;
-      }
-      const parentId = reader.parent(fromNodeId);
-      if (parentId === NONE_ID) return;
-      const siblings = childIdsOf(reader, parentId);
-      const idx = siblings.indexOf(fromNodeId);
-      if (idx < 0) return;
-      for (let i = idx - 1; i >= 0; i--) {
-        const candidate = siblings[i];
-        if (candidate === undefined || !isEditableScalar(reader, candidate)) {
-          continue;
-        }
-        const rect = resolveNodeRect(candidate);
-        const nextSelection: SemanticSelection = {
-          type: 'nodes',
-          anchorId: candidate,
-          focusId: candidate,
-          nodeIds: [candidate],
-        };
-        wb.setSelection(nextSelection);
-        if (rect !== undefined) clock.ensureVisible(rect, 32);
-        clock.markDirty();
-        openEditorForNode(candidate, rect);
-        return;
-      }
-      return;
-    }
-
     const parentId = reader.parent(fromNodeId);
     if (parentId === NONE_ID) return;
     const siblings = childIdsOf(reader, parentId);
@@ -1242,9 +1518,23 @@ export function mountJsonWorkbenchViewport(
       i += direction
     ) {
       const candidate = siblings[i];
-      if (candidate === undefined || !isEditableScalar(reader, candidate)) {
+      if (candidate === undefined || !reader.exists(candidate)) continue;
+      if (isNonKeyBooleanScalar(reader, candidate)) continue;
+      const candidateBox = arena.getBox(candidate);
+      if (candidateBox?.descriptor.domSlotId !== undefined) {
+        const nextSelection: SemanticSelection = {
+          type: 'nodes',
+          anchorId: candidate,
+          focusId: candidate,
+          nodeIds: [candidate],
+        };
+        wb.setSelection(nextSelection);
+        clock.ensureVisible(candidateBox.rect, 32);
+        clock.markDirty();
+        if (domSlots.activateWidget(candidate)) return;
         continue;
       }
+      if (!isTabTextEditableScalar(reader, candidate)) continue;
       const rect = resolveNodeRect(candidate);
       const nextSelection: SemanticSelection = {
         type: 'nodes',
@@ -1267,10 +1557,57 @@ export function mountJsonWorkbenchViewport(
     getReader: () => wb.store.peek().reader,
     getSelection: () => wb.store.peek().selection.peek(),
     getRangeVisual: () => lastRangeVisual,
+    isEditing: () => inlineEditor.isOpen,
     callbacks: {
       onSelectionChange: (sel: SemanticSelection | null) => {
         canvasHost.focus();
         wb.setSelection(sel);
+        clock.markDirty();
+      },
+      onArmedClick: (target: HitTarget) => {
+        if (inlineEditor.isOpen || !wb.hasOpenDocument.peek()) return;
+        const store = wb.store.peek();
+        if (target.kind === 'node') {
+          if (!isNonKeyBooleanScalar(store.reader, target.nodeId)) return;
+          const tx = buildToggleBooleanTransaction(store, {
+            type: 'nodes',
+            anchorId: target.nodeId,
+            focusId: target.nodeId,
+            nodeIds: [target.nodeId],
+          });
+          if (tx !== null) store.dispatch(tx);
+          return;
+        }
+        if (target.kind === 'cell' && !target.isGhost) {
+          const cellNodeId = resolveCellNodeId(
+            target.tableId,
+            target.rowId,
+            target.colKey,
+            target.cellNodeId,
+          );
+          if (
+            cellNodeId === null ||
+            !isNonKeyBooleanScalar(store.reader, cellNodeId)
+          ) {
+            return;
+          }
+          const coord = {
+            rowId: target.rowId,
+            colKey: target.colKey,
+            cellNodeId,
+          };
+          const tx = buildToggleBooleanTransaction(store, {
+            type: 'cells',
+            containerId: target.tableId,
+            anchor: coord,
+            focus: coord,
+          });
+          if (tx !== null) store.dispatch(tx);
+        }
+      },
+      onHoverFoldChange: (nodeId: NodeId | null) => {
+        if (hoveredFoldNodeId === nodeId) return;
+        hoveredFoldNodeId = nodeId;
         clock.markDirty();
       },
       onContextMenu: (clientX: number, clientY: number, target: HitTarget) => {
@@ -1284,7 +1621,16 @@ export function mountJsonWorkbenchViewport(
           return;
         }
         if (target.kind === 'table-header') {
-          wb.selectNode(target.tableId);
+          const curSel = wb.store.peek().selection.peek();
+          if (
+            !(curSel?.type === 'cells' && curSel.containerId === target.tableId) &&
+            !(
+              curSel?.type === 'nodes' &&
+              curSel.nodeIds.includes(target.tableId)
+            )
+          ) {
+            wb.selectNode(target.tableId);
+          }
           const resolved = wb.resolveEditorContextMenu(target.tableId, {
             tableId: target.tableId,
             colKey: target.colKey,
@@ -1301,6 +1647,24 @@ export function mountJsonWorkbenchViewport(
           return;
         }
         if (target.kind === 'cell') {
+          const curSel = wb.store.peek().selection.peek();
+          if (
+            !(curSel?.type === 'cells' && curSel.containerId === target.tableId)
+          ) {
+            const coord = {
+              rowId: target.rowId,
+              colKey: target.colKey,
+              ...(target.cellNodeId !== undefined
+                ? { cellNodeId: target.cellNodeId }
+                : {}),
+            };
+            wb.setSelection({
+              type: 'cells',
+              containerId: target.tableId,
+              anchor: coord,
+              focus: coord,
+            });
+          }
           const nid = target.cellNodeId ?? target.rowId;
           const resolved = wb.resolveEditorContextMenu(nid, {
             tableId: target.tableId,
@@ -1319,7 +1683,10 @@ export function mountJsonWorkbenchViewport(
           return;
         }
         if (target.kind === 'node') {
-          wb.selectNode(target.nodeId);
+          const curSel = wb.store.peek().selection.peek();
+          const alreadySelected =
+            curSel?.type === 'nodes' && curSel.nodeIds.includes(target.nodeId);
+          if (!alreadySelected) wb.selectNode(target.nodeId);
           const resolved = wb.resolveEditorContextMenu(target.nodeId);
           if (resolved.entries.length > 0) {
             wb.ui.openContextMenu({
@@ -1426,7 +1793,7 @@ export function mountJsonWorkbenchViewport(
         openExtraPropertiesPopover(tableId, rowId, clientX, clientY);
       },
       onDrillDown: (nodeId: NodeId) => {
-        wb.drillInto(nodeId, `Node #${nodeId}`);
+        wb.drillInto(nodeId, resolveDrillLabel(wb.store.peek().reader, nodeId));
       },
       onFoldToggle: (nodeId: NodeId, _collapsed: boolean, recursive?: boolean) => {
         wb.toggleFold(nodeId, recursive);
@@ -1465,86 +1832,94 @@ export function mountJsonWorkbenchViewport(
         activeHandle = snap.activeHandle;
         scalerBadge = snap.scalerBadge;
         colResizeGuide = snap.colResizeGuide ?? null;
+        if (snap.hoveredFoldNodeId !== undefined) {
+          hoveredFoldNodeId = snap.hoveredFoldNodeId;
+        }
         clock.markDirty();
       },
     },
   });
 
-  let booleanPointerDown: {
-    readonly x: number;
-    readonly y: number;
-    readonly pointerId: number;
-  } | null = null;
-
-  const onBooleanPointerDown = (ev: PointerEvent): void => {
+  const onDocPaste = (ev: ClipboardEvent): void => {
     if (
-      ev.button !== 0 ||
-      ev.ctrlKey ||
-      ev.metaKey ||
-      ev.shiftKey ||
-      ev.altKey
+      disposed ||
+      doc.activeElement !== canvasHost ||
+      inlineEditor.isOpen ||
+      !wb.hasOpenDocument.peek()
     ) {
-      booleanPointerDown = null;
       return;
     }
-    if (isInteractiveControlTarget(ev.target)) {
-      booleanPointerDown = null;
+    const text = ev.clipboardData?.getData('text/plain') ?? '';
+    ev.preventDefault();
+    if (text.length > 0) {
+      const sel = wb.store.peek().selection.peek();
+      if (sel?.type === 'cells' && text.includes('\t')) {
+        ensureLayout();
+        const region = arena.getTableRegion(sel.containerId);
+        if (region !== undefined) {
+          const rowIdx =
+            region.rowIndexMap.get(sel.focus.rowId) ??
+            region.rows.indexOf(sel.focus.rowId);
+          const dataColumns = region.columns.filter(
+            (col) => col.isExtra !== true && col.key !== '_extra',
+          );
+          const colIdx = dataColumns.findIndex(
+            (col) => col.key === sel.focus.colKey,
+          );
+          if (rowIdx >= 0 && colIdx >= 0) {
+            wb.pasteTableTsv(sel.containerId, rowIdx, colIdx, text);
+            return;
+          }
+        }
+      }
+      wb.pasteFromText(text);
+    } else {
+      void wb.pasteFromClipboard();
+    }
+  };
+
+  const onDocCopy = (ev: ClipboardEvent): void => {
+    if (
+      disposed ||
+      doc.activeElement !== canvasHost ||
+      inlineEditor.isOpen ||
+      !wb.hasOpenDocument.peek()
+    ) {
       return;
     }
-    booleanPointerDown = {
-      x: ev.clientX,
-      y: ev.clientY,
-      pointerId: ev.pointerId,
-    };
+    if (wb.store.peek().selection.peek() === null) return;
+    ev.preventDefault();
+    wb.copySelection();
   };
 
-  const onBooleanPointerUp = (ev: PointerEvent): void => {
-    const down = booleanPointerDown;
-    if (down === null || down.pointerId !== ev.pointerId) return;
-    booleanPointerDown = null;
-    if (Math.hypot(ev.clientX - down.x, ev.clientY - down.y) > 4) return;
-    if (inlineEditor.isOpen) return;
-    ensureLayout();
-    const hostRect = canvasHost.getBoundingClientRect();
-    const cam = clock.getCamera();
-    const zoom = cam.zoom > 0 && Number.isFinite(cam.zoom) ? cam.zoom : 1;
-    const worldX = cam.x + (ev.clientX - hostRect.left) / zoom;
-    const worldY = cam.y + (ev.clientY - hostRect.top) / zoom;
-    const target = hitTestLayout(arena, worldX, worldY, cam);
-    let scalarId: NodeId | null = null;
-    if (target.kind === 'node') {
-      scalarId = target.nodeId;
-    } else if (
-      target.kind === 'cell' &&
-      !target.isGhost &&
-      target.cellNodeId !== undefined
-    ) {
-      scalarId = target.cellNodeId;
-    }
-    if (scalarId === null) return;
-    const store = wb.store.peek();
-    if (!isNonKeyBooleanScalar(store.reader, scalarId)) return;
-    const tx = buildToggleBooleanTransaction(store, {
-      type: 'nodes',
-      anchorId: scalarId,
-      focusId: scalarId,
-      nodeIds: [scalarId],
-    });
-    if (tx !== null) store.dispatch(tx);
-  };
-
-  const onBooleanPointerCancel = (ev: PointerEvent): void => {
+  const onDocCut = (ev: ClipboardEvent): void => {
     if (
-      booleanPointerDown !== null &&
-      booleanPointerDown.pointerId === ev.pointerId
+      disposed ||
+      doc.activeElement !== canvasHost ||
+      inlineEditor.isOpen ||
+      !wb.hasOpenDocument.peek()
     ) {
-      booleanPointerDown = null;
+      return;
     }
+    if (wb.store.peek().selection.peek() === null) return;
+    ev.preventDefault();
+    wb.cutSelection();
   };
 
-  canvasHost.addEventListener('pointerdown', onBooleanPointerDown);
-  canvasHost.addEventListener('pointerup', onBooleanPointerUp);
-  canvasHost.addEventListener('pointercancel', onBooleanPointerCancel);
+  doc.addEventListener('paste', onDocPaste);
+  doc.addEventListener('copy', onDocCopy);
+  doc.addEventListener('cut', onDocCut);
+
+  const onHostKeyDownCapture = (ev: KeyboardEvent): void => {
+    const mod = ev.ctrlKey || ev.metaKey;
+    if (!mod || ev.altKey || ev.shiftKey) return;
+    if (ev.key.toLowerCase() === 'h' && wb.hasOpenDocument.peek()) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      wb.openReplace();
+    }
+  };
+  host.addEventListener('keydown', onHostKeyDownCapture, { capture: true });
 
   // -------------------------------------------------------------------------
   // Commercial Keyboard Shortcuts wired to FocusStack (CanvasNav Layer)
@@ -1575,21 +1950,22 @@ export function mountJsonWorkbenchViewport(
           const rawShortcutAllowed =
             mod &&
             !ev.altKey &&
-            ((lowerKey === 's') ||
+            (lowerKey === 's' ||
               (!ev.shiftKey && lowerKey === 'k') ||
               (ev.shiftKey && lowerKey === 'p') ||
               (!ev.shiftKey && key === ',') ||
               (ev.shiftKey && lowerKey === 'x') ||
-              (!ev.shiftKey && lowerKey === 'i'));
+              (!ev.shiftKey && lowerKey === 'i') ||
+              (!ev.shiftKey && lowerKey === 'b') ||
+              (!ev.shiftKey && lowerKey === 'j') ||
+              (ev.shiftKey && lowerKey === 'v') ||
+              (ev.shiftKey && lowerKey === 'd'));
           if (!rawShortcutAllowed) return false;
         }
       }
 
-      const store = wb.store.peek();
-      const sel = store.selection.peek();
-
-      // Global workbench shortcuts (Shift combinations first)
-      if (mod && lowerKey === 'k') {
+      // Global workbench shortcuts (work outside canvas focus unless editing text)
+      if (mod && !ev.shiftKey && lowerKey === 'k') {
         wb.openCommandPalette();
         return true;
       }
@@ -1597,49 +1973,19 @@ export function mountJsonWorkbenchViewport(
         wb.openCommandPalette();
         return true;
       }
-      if (mod && !ev.shiftKey && lowerKey === 'f') {
-        wb.openSearch('text');
-        return true;
-      }
-      if (mod && !ev.shiftKey && lowerKey === 'h') {
-        wb.openReplace();
-        return true;
-      }
-      if (mod && ev.shiftKey && lowerKey === 'd') {
-        wb.openDiffModal();
-        return true;
-      }
-      if (mod && ev.shiftKey && lowerKey === 't') {
-        wb.openJsTransformModal();
-        return true;
-      }
-      if (ev.shiftKey && ev.altKey && lowerKey === 'f') {
-        wb.formatDocument();
-        return true;
-      }
       if (mod && !ev.shiftKey && lowerKey === 'o') {
         void wb.openFile();
-        return true;
-      }
-      if (mod && ev.shiftKey && lowerKey === 's') {
-        if (rawEditorDirty && activeEl !== null && rawPane.contains(activeEl)) {
-          applyRawEditorText();
-        }
-        void wb.saveFile(true);
-        return true;
-      }
-      if (mod && !ev.shiftKey && lowerKey === 's') {
-        if (rawEditorDirty && activeEl !== null && rawPane.contains(activeEl)) {
-          applyRawEditorText();
-        }
-        void wb.saveFile(false);
         return true;
       }
       if (mod && ev.altKey && lowerKey === 'n') {
         wb.newTab();
         return true;
       }
-      if (mod && key === ',') {
+      if (mod && ev.shiftKey && lowerKey === 'v') {
+        void wb.newFromClipboard();
+        return true;
+      }
+      if (mod && !ev.altKey && key === ',') {
         wb.openSettingsModal();
         return true;
       }
@@ -1647,26 +1993,89 @@ export function mountJsonWorkbenchViewport(
         wb.openPluginManagerModal();
         return true;
       }
+      if (mod && !ev.shiftKey && lowerKey === 'b') {
+        wb.ui.toggleSidebar();
+        return true;
+      }
       if (mod && !ev.shiftKey && lowerKey === 'i') {
         wb.ui.toggleInspector();
+        return true;
+      }
+      if (mod && !ev.shiftKey && lowerKey === 'j') {
+        wb.ui.toggleBottomPanel();
         return true;
       }
       if (!mod && !ev.altKey && key === '?') {
         wb.openShortcutsModal();
         return true;
       }
-      if (mod && (key === '+' || key === '=')) {
-        wb.zoomIn();
-        return true;
+
+      // Document-scoped global shortcuts
+      if (wb.hasOpenDocument.peek()) {
+        if (mod && !ev.shiftKey && lowerKey === 'f') {
+          wb.openSearch('text');
+          return true;
+        }
+        if (mod && !ev.shiftKey && lowerKey === 'h') {
+          wb.openReplace();
+          return true;
+        }
+        if (mod && ev.shiftKey && lowerKey === 'd') {
+          wb.openDiffModal();
+          return true;
+        }
+        if (mod && ev.shiftKey && lowerKey === 't') {
+          wb.openJsTransformModal();
+          return true;
+        }
+        if (ev.shiftKey && ev.altKey && lowerKey === 'f') {
+          wb.formatDocument();
+          return true;
+        }
+        if (mod && ev.shiftKey && lowerKey === 's') {
+          if (rawEditorDirty && activeEl !== null && rawPane.contains(activeEl)) {
+            applyRawEditorText();
+          }
+          void wb.saveFile(true);
+          return true;
+        }
+        if (mod && !ev.shiftKey && lowerKey === 's') {
+          if (rawEditorDirty && activeEl !== null && rawPane.contains(activeEl)) {
+            applyRawEditorText();
+          }
+          void wb.saveFile(false);
+          return true;
+        }
+        if (mod && (key === '+' || key === '=')) {
+          wb.zoomIn();
+          return true;
+        }
+        if (mod && key === '-') {
+          wb.zoomOut();
+          return true;
+        }
+        if (mod && key === '0') {
+          wb.zoomReset();
+          return true;
+        }
+        if (!mod && !ev.altKey && !ev.shiftKey && key === 'F8') {
+          wb.jumpToNextProblem();
+          return true;
+        }
       }
-      if (mod && key === '-') {
-        wb.zoomOut();
-        return true;
+
+      // Strict focus gate for all canvas-local keys
+      if (
+        activeEl !== canvasHost ||
+        inlineEditor.isOpen ||
+        !wb.hasOpenDocument.peek()
+      ) {
+        return false;
       }
-      if (mod && key === '0') {
-        wb.zoomReset();
-        return true;
-      }
+
+      const store = wb.store.peek();
+      const sel = store.selection.peek();
+
       if (mod && lowerKey === 'z') {
         if (ev.shiftKey) store.history.redo();
         else store.history.undo();
@@ -1693,39 +2102,35 @@ export function mountJsonWorkbenchViewport(
       if (mod && !ev.shiftKey && lowerKey === 'c') {
         return wb.copySelection();
       }
+      if (mod && !ev.shiftKey && lowerKey === 'x') {
+        return wb.cutSelection();
+      }
       if (mod && !ev.shiftKey && lowerKey === 'v') {
-        return wb.pasteFromText('');
+        return false;
       }
 
-      // Space toggles a selected non-key boolean scalar
+      // Space activates armed widget or toggles a selected non-key boolean
       if (key === ' ' && !mod && !ev.altKey && !ev.shiftKey && sel !== null) {
-        let focusedId: NodeId | null = null;
-        if (sel.type === 'nodes') focusedId = sel.focusId;
-        else if (sel.type === 'cells') focusedId = sel.focus.cellNodeId ?? null;
-        else if (sel.type === 'text') focusedId = sel.nodeId;
-        if (
-          focusedId !== null &&
-          isNonKeyBooleanScalar(store.reader, focusedId)
-        ) {
-          const tx = buildToggleBooleanTransaction(store, {
-            type: 'nodes',
-            anchorId: focusedId,
-            focusId: focusedId,
-            nodeIds: [focusedId],
-          });
-          if (tx !== null) {
-            store.dispatch(tx);
-            return true;
-          }
+        const focusedId = focusedNodeIdForSelection(sel);
+        if (focusedId !== null && domSlots.activateWidget(focusedId)) {
+          return true;
         }
+        if (toggleBooleanForSelection(store, sel)) return true;
       }
 
       // Enter / F2 opens inline editor for selected node or table cell
       if ((key === 'Enter' || key === 'F2') && !mod && sel !== null) {
-        const forceMultiline = key === 'Enter' && ev.shiftKey && !mod && !ev.altKey;
+        const forceMultiline =
+          key === 'Enter' && ev.shiftKey && !mod && !ev.altKey;
         const editorOptions = forceMultiline
           ? { forceMultiline: true }
           : undefined;
+        if (!forceMultiline) {
+          const focusedId = focusedNodeIdForSelection(sel);
+          if (focusedId !== null && domSlots.activateWidget(focusedId)) {
+            return true;
+          }
+        }
         if (sel.type === 'nodes') {
           openEditorForNode(sel.focusId, undefined, undefined, editorOptions);
           return true;
@@ -1741,9 +2146,15 @@ export function mountJsonWorkbenchViewport(
             rowId: sel.focus.rowId,
             colKey: sel.focus.colKey,
           };
-          if (sel.focus.cellNodeId !== undefined) {
+          const cellNodeId = resolveCellNodeId(
+            sel.containerId,
+            sel.focus.rowId,
+            sel.focus.colKey,
+            sel.focus.cellNodeId,
+          );
+          if (cellNodeId !== null) {
             openEditorForNode(
-              sel.focus.cellNodeId,
+              cellNodeId,
               rect,
               tableCellCtx,
               editorOptions,
@@ -1804,20 +2215,38 @@ export function mountJsonWorkbenchViewport(
         const nextSel = navigateSelection(store.reader, sel, navDir, {
           extend: ev.shiftKey,
           edgeSlot: mod,
-          columnsOf: (seqId) => wb.viewState.getMatrixColumns(seqId) ?? 1,
+          columnsOf: (seqId) =>
+            arena.getBox(seqId)?.columns ??
+            wb.viewState.getMatrixColumns(seqId) ??
+            1,
+          columnsOfTable: (tableId) => {
+            const region = arena.getTableRegion(tableId);
+            if (region === undefined) return [];
+            return region.columns
+              .filter((col) => col.isExtra !== true && col.key !== '_extra')
+              .map((col) => col.key);
+          },
         });
         if (nextSel !== null) {
           wb.setSelection(nextSel);
-          const focusId =
-            nextSel.type === 'nodes'
-              ? nextSel.focusId
-              : nextSel.type === 'cells'
-                ? (nextSel.focus.cellNodeId ?? nextSel.focus.rowId)
+          if (nextSel.type === 'cells') {
+            const cellRect = arena.getCellRect(
+              nextSel.containerId,
+              nextSel.focus.rowId,
+              nextSel.focus.colKey,
+            );
+            if (cellRect !== undefined) clock.ensureVisible(cellRect, 24);
+          } else {
+            const focusId =
+              nextSel.type === 'nodes'
+                ? nextSel.focusId
                 : nextSel.type === 'slot'
                   ? nextSel.parentId
                   : nextSel.nodeId;
-          const box = arena.getBox(focusId);
-          if (box !== undefined) clock.ensureVisible(box.rect);
+            const rect = resolveNodeRect(focusId);
+            if (rect !== undefined) clock.ensureVisible(rect, 24);
+          }
+          clock.markDirty();
           return true;
         }
       }
@@ -1926,13 +2355,41 @@ export function mountJsonWorkbenchViewport(
   rawHeader.style.color = 'var(--tt-fg-muted)';
   rawHeader.style.boxSizing = 'border-box';
 
+  const rawInfoGroup = doc.createElement('div');
+  rawInfoGroup.className = 'tt-json-raw-info-group';
+  rawInfoGroup.style.display = 'flex';
+  rawInfoGroup.style.alignItems = 'center';
+  rawInfoGroup.style.gap = '6px';
+  rawInfoGroup.style.minWidth = '0';
+  rawInfoGroup.style.overflow = 'hidden';
+
   const rawInfoSpan = doc.createElement('span');
   rawInfoSpan.className = 'tt-json-raw-info';
   rawInfoSpan.style.overflow = 'hidden';
   rawInfoSpan.style.textOverflow = 'ellipsis';
   rawInfoSpan.style.whiteSpace = 'nowrap';
   rawInfoSpan.style.fontFamily = 'var(--tt-font-mono)';
-  rawInfoSpan.textContent = 'JSONC · 0L · Dirty-Span';
+  rawInfoSpan.textContent = 'JSON · 0L';
+
+  const rawUnsyncedBadge = doc.createElement('span');
+  rawUnsyncedBadge.className = 'tt-json-raw-unsynced';
+  rawUnsyncedBadge.style.display = 'none';
+  rawUnsyncedBadge.style.alignItems = 'center';
+  rawUnsyncedBadge.style.height = '16px';
+  rawUnsyncedBadge.style.padding = '0 5px';
+  rawUnsyncedBadge.style.borderRadius = '0px';
+  rawUnsyncedBadge.style.border =
+    '1px solid var(--tt-hue-amber-stroke, oklch(0.62 0.14 75))';
+  rawUnsyncedBadge.style.background =
+    'var(--tt-hue-amber-bg, oklch(0.26 0.05 75))';
+  rawUnsyncedBadge.style.color =
+    'var(--tt-hue-amber-fg, oklch(0.84 0.12 75))';
+  rawUnsyncedBadge.style.fontSize = '10px';
+  rawUnsyncedBadge.style.lineHeight = '14px';
+  rawUnsyncedBadge.style.fontFamily = 'var(--tt-font-mono)';
+  rawUnsyncedBadge.style.whiteSpace = 'nowrap';
+  rawUnsyncedBadge.style.flexShrink = '0';
+  rawInfoGroup.append(rawInfoSpan, rawUnsyncedBadge);
 
   const rawActions = doc.createElement('div');
   rawActions.style.display = 'flex';
@@ -1948,7 +2405,7 @@ export function mountJsonWorkbenchViewport(
     btn.style.minHeight = '18px';
     btn.style.padding = '0 6px';
     btn.style.whiteSpace = 'nowrap';
-    btn.style.borderRadius = 'var(--tt-radius, 2px)';
+    btn.style.borderRadius = '0px';
     btn.style.border = '1px solid var(--tt-border-strong)';
     btn.style.background = 'var(--tt-bg)';
     btn.style.color = 'var(--tt-fg)';
@@ -1974,7 +2431,7 @@ export function mountJsonWorkbenchViewport(
     wb.openDiffModal();
   });
   rawActions.append(rawFormatBtn, rawMinifyBtn, rawApplyBtn, rawDiffBtn);
-  rawHeader.append(rawInfoSpan, rawActions);
+  rawHeader.append(rawInfoGroup, rawActions);
 
   const rawEditor = doc.createElement('tt-code-editor') as TtCodeEditorElement;
   rawEditor.language = 'jsonc';
@@ -1992,14 +2449,24 @@ export function mountJsonWorkbenchViewport(
     rawFormatBtn.textContent = isEn ? 'Format' : '格式化';
     rawMinifyBtn.textContent = isEn ? 'Minify' : '压缩';
     rawApplyBtn.textContent = isEn ? 'Apply' : '应用';
-    rawDiffBtn.textContent = isEn ? 'Diff' : '差异';
+    rawDiffBtn.textContent = isEn ? 'Changes' : '更改';
   }
 
   function updateRawPaneInfo(): void {
-    const lineCount = rawEditor.value.split(/\r?\n/).length;
-    const formatLabel = wb.formatLabel.peek();
-    const suffix = rawEditorDirty ? ' •' : '';
-    rawInfoSpan.textContent = `${formatLabel} · ${lineCount}L · Dirty-Span${suffix}`;
+    const isEn = wb.locale.peek().toLowerCase().startsWith('en');
+    const lineCount =
+      rawEditor.value.length === 0
+        ? 0
+        : rawEditor.value.split(/\r?\n/).length;
+    const formatLabel = wb.formatLabel.peek() || 'JSON';
+    rawInfoSpan.textContent = isEn
+      ? `${formatLabel} · ${lineCount}L`
+      : `${formatLabel} · ${lineCount} 行`;
+    rawUnsyncedBadge.textContent = isEn ? 'Unsynced' : '未同步';
+    rawUnsyncedBadge.style.display = rawEditorDirty ? 'inline-flex' : 'none';
+    rawApplyBtn.disabled = !rawEditorDirty;
+    rawApplyBtn.style.opacity = rawEditorDirty ? '1' : '0.45';
+    rawApplyBtn.style.cursor = rawEditorDirty ? 'pointer' : 'default';
   }
 
   function applyRawEditorText(): void {
@@ -2020,6 +2487,9 @@ export function mountJsonWorkbenchViewport(
   rawEditor.addEventListener('tt-input', onRawEditorInput);
   rawEditor.addEventListener('tt-submit', onRawEditorSubmit);
 
+  updateRawPaneLabels();
+  updateRawPaneInfo();
+
   // -------------------------------------------------------------------------
   // P0 Decoupled Reactivity: 3 strictly separate effects
   // -------------------------------------------------------------------------
@@ -2031,6 +2501,7 @@ export function mountJsonWorkbenchViewport(
 
   const stopLayoutEffect = runEffect(() => {
     const currentTabId = wb.activeTabId();
+    const hasOpen = wb.hasOpenDocument();
     wb.store();
     wb.rev();
     wb.viewStateVersion();
@@ -2043,16 +2514,34 @@ export function mountJsonWorkbenchViewport(
       | { readonly x: number; readonly y: number; readonly zoom: number }
       | null = null;
     if (currentTabId !== lastViewportTabId) {
-      const prevCam = clock.getCamera();
-      cameraByTab.set(lastViewportTabId, {
-        x: prevCam.x,
-        y: prevCam.y,
-        zoom: prevCam.zoom,
-      });
+      cancelInlineEditorProgrammatic();
+      closeExtraPopover();
+      if (lastViewportTabId.length > 0) {
+        const prevCam = clock.getCamera();
+        cameraByTab.set(lastViewportTabId, {
+          x: prevCam.x,
+          y: prevCam.y,
+          zoom: prevCam.zoom,
+        });
+      }
       lastViewportTabId = currentTabId;
       pendingTabCam = cameraByTab.get(currentTabId) ?? { x: 0, y: 0, zoom: 1 };
     }
     const mode = wb.viewMode.peek();
+    if (mode === 'table') {
+      wb.activeTableId();
+    }
+    if (!hasOpen) {
+      cancelInlineEditorProgrammatic();
+      closeExtraPopover();
+      canvasHost.style.display = 'none';
+      rawPane.style.display = 'none';
+      return;
+    }
+    if (mode === 'raw') {
+      cancelInlineEditorProgrammatic();
+      closeExtraPopover();
+    }
     canvasHost.style.display = mode === 'raw' ? 'none' : 'block';
     rawPane.style.display =
       mode === 'raw' || mode === 'split' ? 'flex' : 'none';
@@ -2105,12 +2594,22 @@ export function mountJsonWorkbenchViewport(
   let lastSyncedMode: ReturnType<JsonWorkbenchState['viewMode']> | null = null;
 
   const stopRawPaneEffect = runEffect(() => {
+    const hasOpen = wb.hasOpenDocument();
     const mode = wb.viewMode();
     const rev = wb.rev();
     const store = wb.store();
     wb.locale();
     wb.formatLabel();
     wb.dirty();
+    if (!hasOpen) {
+      rawEditor.value = '';
+      rawEditorDirty = false;
+      lastSyncedStore = null;
+      lastSyncedRev = -1;
+      updateRawPaneLabels();
+      updateRawPaneInfo();
+      return;
+    }
     if (mode !== 'split' && mode !== 'raw') {
       lastSyncedMode = mode;
       return;
@@ -2168,9 +2667,12 @@ export function mountJsonWorkbenchViewport(
     unsubMetrics();
     unregViewportActions();
     scrollbars.dispose();
-    canvasHost.removeEventListener('pointerdown', onBooleanPointerDown);
-    canvasHost.removeEventListener('pointerup', onBooleanPointerUp);
-    canvasHost.removeEventListener('pointercancel', onBooleanPointerCancel);
+    canvasHost.removeEventListener('focusin', onCanvasFocusChange);
+    canvasHost.removeEventListener('focusout', onCanvasFocusChange);
+    doc.removeEventListener('paste', onDocPaste);
+    doc.removeEventListener('copy', onDocCopy);
+    doc.removeEventListener('cut', onDocCut);
+    host.removeEventListener('keydown', onHostKeyDownCapture, { capture: true });
     rawEditor.removeEventListener('tt-input', onRawEditorInput);
     rawEditor.removeEventListener('tt-submit', onRawEditorSubmit);
     popCanvasFocus();

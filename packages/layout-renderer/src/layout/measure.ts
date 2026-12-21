@@ -7,11 +7,11 @@ export const CELL_PAD_X = 4;
 export const CELL_PAD_Y = 1;
 export const MICRO_GUTTER = 1;
 
-export const DECOR_HINT_BAR_LEFT = 7; // 3px color bar + 4px gap
-export const DECOR_BRACKET_X = 8; // sbracket/cbracket/pbracket/abracket left & right
-export const DECOR_QUOTES_X = 7; // quotes leading & trailing
+export const DECOR_HINT_BAR_LEFT = 8; // 2px margin + 2px bar + 4px gap
+export const DECOR_BRACKET_X = 10; // 2px pad + 4px ear + 4px gap
+export const DECOR_QUOTES_X = 13; // 3px outer margin + 8px quote glyph + 2px inner gap at 12px mono
 export const DECOR_ARROW_RIGHT = 14; // right reserve for '→'
-export const DECOR_FOLD_GUTTER = 16; // left reserve for fold chevron
+export const DECOR_FOLD_GUTTER = 14; // tightened fold gutter
 export const COLLAPSED_PREVIEW_MAX_WIDTH = 220;
 export const COLLAPSED_PREVIEW_GAP = 8;
 export const MIN_PLACEHOLDER_WIDTH = 28;
@@ -139,6 +139,13 @@ export class TextMeasurer {
       return this._baselineOffset;
     }
     return (this.lineHeight - this.fontSize) / 2 + this.fontSize * 0.8;
+  }
+
+  getQuotesInset(): number {
+    const mOut = 3;
+    const wQuote = Math.ceil(this.measureLineWidth('"', true));
+    const gQuote = Math.max(2, Math.round(this.fontSize * 0.17));
+    return mOut + wQuote + gQuote;
   }
 
   measureLineWidth(line: string, mono = true): number {
@@ -498,13 +505,15 @@ export function getDecorInsets(
         top: 0,
         bottom: 0,
       };
-    case 'quotes':
+    case 'quotes': {
+      const qInset = measurer ? measurer.getQuotesInset() : DECOR_QUOTES_X;
       return {
-        left: DECOR_QUOTES_X + foldLeft,
-        right: DECOR_QUOTES_X + arrowRight,
+        left: qInset + foldLeft,
+        right: qInset + arrowRight,
         top: 0,
         bottom: 0,
       };
+    }
     case 'arrow':
       // Never double-count the arrow decor.
       return {

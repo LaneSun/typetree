@@ -6,6 +6,7 @@
     PluginContext,
     ViewBadgeState,
   } from '@typetree/plugin-sdk';
+  import { resolveLocalizedText } from '@typetree/plugin-sdk';
   import type {
     ResolvedMenuEntry,
     ResolvedMenuItem,
@@ -15,7 +16,8 @@
   interface Props {
     view?: ExtensionViewDescriptor;
     id?: string;
-    title?: string;
+    title?: string | (() => string);
+    locale?: string;
     icon?: string;
     badge?: ViewBadgeState | (() => ViewBadgeState | undefined);
     collapsed?: boolean;
@@ -33,6 +35,7 @@
     view,
     id,
     title,
+    locale,
     icon,
     badge,
     collapsed,
@@ -47,7 +50,11 @@
   }: Props = $props();
 
   const effectiveId = $derived(view?.id ?? id ?? '');
-  const effectiveTitle = $derived(view?.title ?? title ?? '');
+  const effectiveTitle = $derived.by(() => {
+    void locale;
+    const raw = view?.title ?? title;
+    return raw !== undefined ? resolveLocalizedText(raw) : '';
+  });
   const effectiveIcon = $derived(view?.icon ?? icon);
   const effectiveCollapsible = $derived(
     collapsible ?? view?.collapsible ?? true,
@@ -277,8 +284,12 @@
     font-size: var(--tt-font-size-xs, 11px);
   }
 
+  .tt-view-pane:not(:first-child) {
+    border-top: 1px solid var(--tt-border);
+  }
+
   .tt-view-pane--collapsed {
-    flex: 0 0 22px;
+    flex: 0 0 auto;
     min-height: 22px;
     overflow: hidden;
   }
@@ -290,12 +301,20 @@
     flex: 0 0 auto;
     height: var(--tt-pane-header-h, 22px);
     min-height: 22px;
-    padding: 0 4px;
+    padding: 0 4px 0 8px;
     box-sizing: border-box;
     border-bottom: 1px solid var(--tt-border);
     background: transparent;
     color: var(--tt-fg-muted);
     user-select: none;
+  }
+
+  .tt-view-pane--collapsed > .tt-vp-header {
+    border-bottom: 0;
+  }
+
+  .tt-view-pane--collapsed:last-child > .tt-vp-header {
+    border-bottom: 1px solid var(--tt-border);
   }
 
   .tt-vp-toggle {
@@ -309,7 +328,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: inherit;
     font-family: var(--tt-font-sans, system-ui, sans-serif);
@@ -379,7 +398,7 @@
     margin: 0;
     box-sizing: border-box;
     border: 0;
-    border-radius: var(--tt-radius, 2px);
+    border-radius: var(--tt-radius, 0px);
     background: transparent;
     color: var(--tt-fg-muted);
     cursor: pointer;
