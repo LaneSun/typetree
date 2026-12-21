@@ -26,6 +26,7 @@
   import type { FocusStack } from '@typetree/core';
   import type { ExtensionMenuItemDescriptor } from '@typetree/plugin-sdk';
   import type { AnchorRect } from '../contracts.js';
+  import { isEditableEventTarget } from '../overlays/focus-bridge.js';
   import { fromSignal } from '../workbench/signal-bridge.svelte.js';
   import MenuSurface from './MenuSurface.svelte';
   import {
@@ -159,6 +160,45 @@
     const next = (current + delta + count) % count;
     openMenu(next);
   }
+
+  function mnemonicIndex(label: string, mnemonic: string): number {
+    if (mnemonic.length === 0) return -1;
+    return label.toLowerCase().indexOf(mnemonic.toLowerCase());
+  }
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const entries = menuEntries;
+    const onKeyDown = (ev: KeyboardEvent): void => {
+      if (!ev.altKey || ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      if (ev.isComposing || ev.defaultPrevented) return;
+      if (isEditableEventTarget(ev)) return;
+      if (entries.length === 0) return;
+      const candidates: string[] = [];
+      if (typeof ev.key === 'string' && ev.key.length === 1) {
+        candidates.push(ev.key.toLowerCase());
+      }
+      if (typeof ev.code === 'string' && ev.code.startsWith('Key')) {
+        candidates.push(ev.code.slice(3).toLowerCase());
+      }
+      if (candidates.length === 0) return;
+      let index = -1;
+      for (const candidate of candidates) {
+        index = entries.findIndex(
+          (menu) => (menu.mnemonic ?? '').toLowerCase() === candidate,
+        );
+        if (index >= 0) break;
+      }
+      if (index < 0) return;
+      ev.preventDefault();
+      if (openIndex === index) closeMenu();
+      else openMenu(index);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  });
   function handleTriggerKeyDown(ev: KeyboardEvent, index: number): void {
     const count = menuEntries.length;
     if (count === 0) return;
@@ -192,6 +232,9 @@
       role="menuitem"
       aria-haspopup="menu"
       aria-expanded={openIndex === index ? 'true' : 'false'}
+      aria-keyshortcuts={menu.mnemonic !== undefined
+        ? `Alt+${menu.mnemonic.toUpperCase()}`
+        : undefined}
       class={`tt-menubar-trigger${openIndex === index ? ' tt-menubar-trigger--open' : ''}`}
       data-menu-index={index}
       onclick={() => toggleMenu(index)}
@@ -202,7 +245,15 @@
         }
       }}
     >
-      {menu.label}
+      {#if menu.mnemonic !== undefined && menu.mnemonic.length > 0}
+        {#if mnemonicIndex(menu.label, menu.mnemonic) >= 0}
+          {menu.label.slice(0, mnemonicIndex(menu.label, menu.mnemonic))}<span class="tt-menubar-mnemonic">{menu.label.slice(mnemonicIndex(menu.label, menu.mnemonic), mnemonicIndex(menu.label, menu.mnemonic) + menu.mnemonic.length)}</span>{menu.label.slice(mnemonicIndex(menu.label, menu.mnemonic) + menu.mnemonic.length)}
+        {:else}
+          {menu.label} (<span class="tt-menubar-mnemonic">{menu.mnemonic}</span>)
+        {/if}
+      {:else}
+        {menu.label}
+      {/if}
     </button>
   {/each}
 </div>
@@ -259,5 +310,10 @@
   .tt-menubar-trigger:focus-visible {
     outline: 1px solid var(--tt-focus-ring);
     outline-offset: -1px;
+  }
+
+  .tt-menubar-mnemonic {
+    text-decoration: underline;
+    text-underline-offset: 1px;
   }
 </style>

@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import {
   mkdtemp,
   readdir,
+  readFile,
   rm,
   symlink,
   writeFile,
@@ -424,6 +425,100 @@ describe('createLocalPluginStore', () => {
         await store.readPluginFile('symlink-plugin', 'index.js'),
       ),
     ).toBe('safe');
+  });
+
+  it('persists optional installSource metadata across list/get/update', async () => {
+    const rootDir = await makeTempDir();
+    const store = createLocalPluginStore(rootDir);
+    const installSource = {
+      type: 'npm',
+      packageName: 'demo-plugin',
+      version: '1.0.0',
+      registry: 'https://registry.npmjs.org',
+    };
+    const entry = await store.installFiles(
+      makeManifest('npm-plugin', { installSource }),
+      { 'index.js': 'export default 1;' },
+    );
+    expect(entry.installSource).toEqual(installSource);
+    expect((await store.list())[0]?.installSource).toEqual(installSource);
+    expect((await store.get('npm-plugin'))?.installSource).toEqual(installSource);
+
+    const registryRaw = await readFile(
+      join(rootDir, 'plugins', 'registry.json'),
+      'utf8',
+    );
+    const registry = JSON.parse(registryRaw) as {
+      plugins: Array<{ id: string; installSource?: Record<string, unknown> }>;
+    };
+    expect(registry.plugins[0]?.installSource).toEqual(installSource);
+
+    const updatedSource = {
+      type: 'github',
+      owner: 'typetree',
+      repo: 'demo-plugin',
+      ref: 'main',
+    };
+    const updated = await store.installFiles(
+      makeManifest('npm-plugin', {
+        version: '2.0.0',
+        __installSource: updatedSource,
+      }),
+      { 'index.js': 'export default 2;' },
+    );
+    expect(updated.installSource).toEqual(updatedSource);
+    expect((await store.get('npm-plugin'))?.installSource).toEqual(updatedSource);
+
+    const preserved = await store.installFiles(
+      makeManifest('npm-plugin', { version: '2.0.1' }),
+      { 'index.js': 'export default 3;' },
+    );
+    expect(preserved.installSource).toEqual(updatedSource);
+  });
+
+  it('accepts installSource through install options and legacy registries without it', async () => {
+    const rootDir = await makeTempDir();
+    const store = createLocalPluginStore(rootDir);
+    const source = {
+      type: 'url',
+      url: 'https://example.com/plugin.tgz',
+    };
+    const entry = await store.installFiles(
+      makeManifest('url-plugin'),
+      { 'index.js': 'url' },
+      { installSource: source },
+    );
+    expect(entry.installSource).toEqual(source);
+
+    const explicitTar = gzipSync(
+      buildStandardTar([{ path: 'index.js', content: 'tarred' }]),
+    );
+    const tarSource = {
+      type: 'index',
+      catalogId: 'typetree/index-plugin',
+    };
+    const tarEntry = await store.installTarGz(
+      makeManifest('tar-plugin'),
+      explicitTar,
+      { installSource: tarSource },
+    );
+    expect(tarEntry.installSource).toEqual(tarSource);
+    expect((await store.get('tar-plugin'))?.installSource).toEqual(tarSource);
+
+    // schemaVersion 1 registries that omit installSource still load cleanly.
+    const registryPath = join(rootDir, 'plugins', 'registry.json');
+    const registry = JSON.parse(await readFile(registryPath, 'utf8')) as {
+      schemaVersion: number;
+      plugins: Array<Record<string, unknown>>;
+    };
+    for (const plugin of registry.plugins) delete plugin.installSource;
+    await writeFile(registryPath, JSON.stringify(registry, null, 2), 'utf8');
+    const listed = await store.list();
+    expect(listed).toHaveLength(2);
+    expect(listed.every((plugin) => plugin.installSource === undefined)).toBe(
+      true,
+    );
+    expect((await store.get('url-plugin'))?.installSource).toBeUndefined();
   });
 
   it('serializes concurrent writes without corrupting registry.json', async () => {

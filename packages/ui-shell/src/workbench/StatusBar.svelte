@@ -7,6 +7,8 @@
     selectedPath?: string;
     selectionSummary?: string;
     diagnosticCount?: number;
+    errorCount?: number;
+    warningCount?: number;
     frameMs?: number;
     slowPlugin?: { readonly id: string; readonly ms: number } | null;
     resolvedTheme?: 'dark' | 'light';
@@ -35,6 +37,8 @@
     selectedPath,
     selectionSummary,
     diagnosticCount = 0,
+    errorCount,
+    warningCount,
     frameMs = 0,
     slowPlugin = null,
     resolvedTheme = 'dark',
@@ -66,13 +70,41 @@
   );
   const localeLabel = $derived(isZh ? 'ZH' : 'EN');
   const frameSlow = $derived(frameMs > 16.6);
-  const hasDiagnostics = $derived(diagnosticCount > 0);
-  const diagText = $derived(
+  const resolvedErrorCount = $derived(
+    Math.max(0, errorCount ?? diagnosticCount),
+  );
+  const resolvedWarningCount = $derived(Math.max(0, warningCount ?? 0));
+  const hasErrors = $derived(resolvedErrorCount > 0);
+  const hasWarnings = $derived(resolvedWarningCount > 0);
+  const hasDiagnostics = $derived(hasErrors || hasWarnings);
+  const errorText = $derived(
     isZh
-      ? `${diagnosticCount} 个错误`
-      : diagnosticCount === 1
+      ? `${resolvedErrorCount} 个错误`
+      : resolvedErrorCount === 1
         ? '1 error'
-        : `${diagnosticCount} errors`,
+        : `${resolvedErrorCount} errors`,
+  );
+  const warningText = $derived(
+    isZh
+      ? `${resolvedWarningCount} 个警告`
+      : resolvedWarningCount === 1
+        ? '1 warning'
+        : `${resolvedWarningCount} warnings`,
+  );
+  const diagText = $derived.by(() => {
+    if (hasErrors && hasWarnings) return `${errorText} · ${warningText}`;
+    if (hasWarnings) return warningText;
+    return errorText;
+  });
+  const diagToneClass = $derived(
+    hasErrors
+      ? ' tt-status-diag--error'
+      : hasWarnings
+        ? ' tt-status-diag--warning'
+        : ' tt-status-diag--ok',
+  );
+  const diagIcon = $derived(
+    hasErrors ? 'alert' : hasWarnings ? 'alert-triangle' : 'check',
   );
   const showZoomPill = $derived(
     !hideZoom &&
@@ -191,15 +223,20 @@
 
     <button
       type="button"
-      class={`tt-status-item tt-status-item--button tt-status-diag${hasDiagnostics ? ' tt-status-diag--error' : ' tt-status-diag--ok'}`}
+      class={`tt-status-item tt-status-item--button tt-status-diag${diagToneClass}`}
       aria-label={isZh ? '诊断问题' : 'Diagnostics'}
       title={diagText}
       onclick={() => onDiagnosticClick?.()}
     >
       <span class="tt-status-icon" aria-hidden="true">
-        {@html renderIconSvg(hasDiagnostics ? 'alert' : 'check', 12)}
+        {@html renderIconSvg(diagIcon, 12)}
       </span>
-      <span class="tt-status-count tt-status-diag-label">{diagText}</span>
+      {#if hasErrors || !hasWarnings}
+        <span class="tt-status-count tt-status-diag-label tt-status-diag-error">{errorText}</span>
+      {/if}
+      {#if hasWarnings}
+        <span class="tt-status-count tt-status-diag-label tt-status-diag-warning">{warningText}</span>
+      {/if}
     </button>
 
     {#if showFrameBudget}
@@ -416,8 +453,24 @@
     color: var(--tt-hue-red-fg);
   }
 
+  .tt-status-diag--warning {
+    color: var(--tt-hue-amber-fg);
+  }
+
   .tt-status-diag--ok {
     color: var(--tt-fg-muted);
+  }
+
+  .tt-status-diag-error {
+    color: var(--tt-hue-red-fg);
+  }
+
+  .tt-status-diag-warning {
+    color: var(--tt-hue-amber-fg);
+  }
+
+  .tt-status-diag--ok .tt-status-diag-error {
+    color: inherit;
   }
 
   .tt-status-count {

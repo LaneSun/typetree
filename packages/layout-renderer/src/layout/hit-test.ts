@@ -1,6 +1,11 @@
 import { NONE_ID } from '@typetree/core';
 import type { NodeId } from '@typetree/core';
-import type { FrameCamera, HitTarget, Rect } from '../contracts.js';
+import type {
+  FrameCamera,
+  HitTarget,
+  Rect,
+  StickyFrameState,
+} from '../contracts.js';
 import type { LayoutArena } from './arena.js';
 import {
   TABLE_EXTRA_COL_KEY,
@@ -8,6 +13,7 @@ import {
   TABLE_MIN_COL_WIDTH,
   resolveTableExtraCount,
 } from './containers.js';
+import { solveStickyLayout } from './sticky-solver.js';
 
 function safeZoom(camera: FrameCamera): number {
   return camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
@@ -51,18 +57,62 @@ export function hitTestLayout(
   worldX: number,
   worldY: number,
   camera: FrameCamera,
+  stickyState?: StickyFrameState,
 ): HitTarget {
   const zoom = safeZoom(camera);
   const resizeHalfBand = 4 / zoom;
+  const sticky = stickyState ?? solveStickyLayout(arena, camera);
 
-  // Priority 1: DataTables (deeper tables win when nested).
+  // Priority 1 (front-to-back): sticky ancestor block headers.
+  for (let i = sticky.blockHeaders.length - 1; i >= 0; i--) {
+    const bh = sticky.blockHeaders[i];
+    if (bh === undefined) continue;
+    if (!pointInRect(worldX, worldY, bh.rect)) continue;
+    if (
+      bh.foldRect !== undefined &&
+      pointInRect(worldX, worldY, bh.foldRect)
+    ) {
+      return {
+        kind: 'fold-toggle',
+        nodeId: bh.nodeId,
+        collapsed: false,
+        rect: bh.foldRect,
+      };
+    }
+    return { kind: 'sticky-ancestor', nodeId: bh.nodeId, rect: bh.rect };
+  }
+
+  // Priority 2: DataTables (deeper tables win when nested).
   const tables = arena.tableRegions();
   for (let ti = tables.length - 1; ti >= 0; ti--) {
     const table = tables[ti];
     if (table === undefined) continue;
 
+    const geom = sticky.tables.get(table.tableId);
+    const headerY = geom?.headerY ?? table.rect.y;
+    const footerY = geom?.footerY ?? table.footerRect?.y;
+    const isLeftFrozen = geom?.isLeftFrozen === true;
+    const frozenColCount = isLeftFrozen ? (geom?.frozenColCount ?? 0) : 0;
+    const frozenOriginX = geom?.frozenOriginX ?? table.rect.x;
+    const computeFrozenWidth = (): number => {
+      if (geom !== undefined && geom.frozenWidth > 0) return geom.frozenWidth;
+      if (frozenColCount <= 0) return 0;
+      const lastIndex = frozenColCount - 1;
+      const lastX = table.colX[lastIndex];
+      const lastW = table.colWidths[lastIndex];
+      if (lastX === undefined || lastW === undefined) return 0;
+      return lastX + lastW - table.rect.x;
+    };
+    const frozenWidth = computeFrozenWidth();
+    const colHitX = (c: number): number => {
+      const originalX = table.colX[c] ?? table.rect.x;
+      return isLeftFrozen && c < frozenColCount
+        ? frozenOriginX + (originalX - table.rect.x)
+        : originalX;
+    };
+
     const inHeaderBandY =
-      worldY >= table.rect.y && worldY < table.rect.y + table.headerHeight;
+      worldY >= headerY && worldY < headerY + table.headerHeight;
     const inTableBounds = pointInRect(worldX, worldY, table.rect);
     const inHeaderResizeX =
       inHeaderBandY &&
@@ -70,74 +120,263 @@ export function hitTestLayout(
       worldX <= table.rect.x + table.rect.width + resizeHalfBand;
     if (!inTableBounds && !inHeaderResizeX) continue;
 
-    // 1a. Header right-edge resize handles take priority over header hits.
+    // 2a. Sticky/static header band (frozen corner columns win).
     if (inHeaderBandY) {
-      for (let c = 0; c < table.columns.length; c++) {
+      const hitHeaderColumn = (c: number, x: number): HitTarget | undefined => {
         const col = table.columns[c];
-        if (col === undefined) continue;
-        if (col.isExtra === true || col.key === TABLE_EXTRA_COL_KEY) continue;
-        const cx = table.colX[c];
+        if (col === undefined) return undefined;
         const cw = table.colWidths[c];
-        if (cx === undefined || cw === undefined) continue;
-        const edgeX = cx + cw;
-        if (Math.abs(worldX - edgeX) <= resizeHalfBand) {
-          const minWidth = col.minWidth ?? TABLE_MIN_COL_WIDTH;
-          return {
-            kind: 'table-col-resize',
-            tableId: table.tableId,
-            colKey: col.key,
-            colIndex: c,
-            currentWidth: cw,
-            minWidth,
-            maxWidth: Math.max(
+        if (cw === undefined) return undefined;
+        const isExtra = col.isExtra === true || col.key === TABLE_EXTRA_COL_KEY;
+        if (!isExtra) {
+          const edgeX = x + cw;
+          if (Math.abs(worldX - edgeX) <= resizeHalfBand) {
+            const minWidth = col.minWidth ?? TABLE_MIN_COL_WIDTH;
+            return {
+              kind: 'table-col-resize',
+              tableId: table.tableId,
+              colKey: col.key,
+              colIndex: c,
+              currentWidth: cw,
               minWidth,
-              col.maxWidth ?? TABLE_MANUAL_MAX_COL_WIDTH,
-            ),
-            rect: {
-              x: edgeX - resizeHalfBand,
-              y: table.rect.y,
-              width: resizeHalfBand * 2,
-              height: table.headerHeight,
-            },
+              maxWidth: Math.max(
+                minWidth,
+                col.maxWidth ?? TABLE_MANUAL_MAX_COL_WIDTH,
+              ),
+              rect: {
+                x: edgeX - resizeHalfBand,
+                y: headerY,
+                width: resizeHalfBand * 2,
+                height: table.headerHeight,
+              },
+            };
+          }
+        }
+        const header = table.headers[c];
+        if (header !== undefined) {
+          const hRect: Rect = {
+            x,
+            y: headerY,
+            width: header.rect.width,
+            height: header.rect.height,
           };
+          if (pointInRect(worldX, worldY, hRect)) {
+            return {
+              kind: 'table-header',
+              tableId: table.tableId,
+              colKey: header.colKey,
+              rect: hRect,
+            };
+          }
+        }
+        return undefined;
+      };
+
+      for (let c = 0; c < frozenColCount; c++) {
+        const hit = hitHeaderColumn(c, colHitX(c));
+        if (hit !== undefined) return hit;
+      }
+
+      const corner = geom?.topLeftCornerRect;
+      const insideFrozenHeader =
+        corner !== undefined
+          ? pointInRect(worldX, worldY, corner)
+          : isLeftFrozen &&
+            frozenWidth > 0 &&
+            worldX >= frozenOriginX &&
+            worldX < frozenOriginX + frozenWidth;
+      if (!insideFrozenHeader) {
+        for (let c = frozenColCount; c < table.columns.length; c++) {
+          const x = table.colX[c];
+          if (x === undefined) continue;
+          const hit = hitHeaderColumn(c, x);
+          if (hit !== undefined) return hit;
         }
       }
 
-      const headerCol = findSpanIndex(table.colX, table.colWidths, worldX);
-      if (headerCol >= 0) {
-        const header = table.headers[headerCol];
-        if (header !== undefined && pointInRect(worldX, worldY, header.rect)) {
-          return {
-            kind: 'table-header',
-            tableId: table.tableId,
-            colKey: header.colKey,
-            rect: header.rect,
-          };
-        }
+      if (
+        geom?.headerBandRect !== undefined &&
+        pointInRect(worldX, worldY, geom.headerBandRect)
+      ) {
+        return { kind: 'none' };
       }
     }
 
-    // 1b. Footer summary cells.
+    // 2b. Sticky/static footer band (never fires on _extra column).
     if (
+      footerY !== undefined &&
       table.footerRect !== undefined &&
-      table.footerCells !== undefined &&
-      pointInRect(worldX, worldY, table.footerRect)
+      worldY >= footerY &&
+      worldY < footerY + table.footerRect.height
     ) {
-      const footerCol = findSpanIndex(table.colX, table.colWidths, worldX);
-      if (footerCol >= 0) {
-        const fcell = table.footerCells[footerCol];
-        if (fcell !== undefined && pointInRect(worldX, worldY, fcell.rect)) {
+      const hitFooterColumn = (c: number, x: number): HitTarget | undefined => {
+        const col = table.columns[c];
+        if (col === undefined) return undefined;
+        if (col.isExtra === true || col.key === TABLE_EXTRA_COL_KEY) {
+          return undefined;
+        }
+        const fcell = table.footerCells?.[c];
+        if (fcell === undefined) return undefined;
+        const fRect: Rect = {
+          x,
+          y: footerY,
+          width: fcell.rect.width,
+          height: fcell.rect.height,
+        };
+        if (pointInRect(worldX, worldY, fRect)) {
           return {
             kind: 'table-summary',
             tableId: table.tableId,
             colKey: fcell.colKey,
-            rect: fcell.rect,
+            rect: fRect,
           };
         }
+        return undefined;
+      };
+
+      for (let c = 0; c < frozenColCount; c++) {
+        const hit = hitFooterColumn(c, colHitX(c));
+        if (hit !== undefined) return hit;
+      }
+
+      const bottomCorner = geom?.bottomLeftCornerRect;
+      const insideFrozenFooter =
+        bottomCorner !== undefined
+          ? pointInRect(worldX, worldY, bottomCorner)
+          : isLeftFrozen &&
+            frozenWidth > 0 &&
+            worldX >= frozenOriginX &&
+            worldX < frozenOriginX + frozenWidth;
+      if (!insideFrozenFooter) {
+        for (let c = frozenColCount; c < table.columns.length; c++) {
+          const x = table.colX[c];
+          if (x === undefined) continue;
+          const hit = hitFooterColumn(c, x);
+          if (hit !== undefined) return hit;
+        }
+      }
+
+      if (
+        geom?.footerBandRect !== undefined &&
+        pointInRect(worldX, worldY, geom.footerBandRect)
+      ) {
+        return { kind: 'none' };
+      }
+      if (
+        worldY >= footerY &&
+        worldY < footerY + table.footerRect.height &&
+        worldX >= table.rect.x &&
+        worldX <= table.rect.x + table.rect.width + resizeHalfBand
+      ) {
+        return { kind: 'none' };
       }
     }
 
-    // 1c. Drill-down button
+    // 2c. Frozen column body (sticky-1d) occludes scrolling body behind it.
+    if (
+      isLeftFrozen &&
+      geom?.frozenBandRect !== undefined &&
+      pointInRect(worldX, worldY, geom.frozenBandRect)
+    ) {
+      let r = -1;
+      if (
+        table.visibleRowCount > 0 &&
+        table.rowStepY > 0 &&
+        worldY >= table.rowsStartY
+      ) {
+        const relY = worldY - table.rowsStartY;
+        const cand = Math.floor(relY / table.rowStepY);
+        if (
+          cand >= 0 &&
+          cand < table.visibleRowCount &&
+          relY - cand * table.rowStepY < table.rowHeight
+        ) {
+          r = cand;
+        }
+      }
+      if (r >= 0) {
+        const rowId = table.rows[r];
+        if (rowId !== undefined) {
+          for (let c = 0; c < frozenColCount; c++) {
+            const cx = colHitX(c);
+            const cw = table.colWidths[c];
+            if (cw === undefined) continue;
+            if (worldX < cx || worldX >= cx + cw) continue;
+            const col = table.columns[c];
+            if (col === undefined) break;
+            const rect: Rect = {
+              x: cx,
+              y: table.rowsStartY + r * table.rowStepY,
+              width: cw,
+              height: table.rowHeight,
+            };
+            if (table.cells.length > 0) {
+              const cell = table.cellIndex.get(rowId)?.get(col.key);
+              if (cell !== undefined) {
+                if (cell.isExtra) {
+                  if ((cell.extraCount ?? 0) > 0) {
+                    return {
+                      kind: 'extra-badge',
+                      tableId: table.tableId,
+                      rowId: cell.rowId,
+                      rect,
+                    };
+                  }
+                } else {
+                  return {
+                    kind: 'cell',
+                    tableId: table.tableId,
+                    rowId: cell.rowId,
+                    colKey: cell.colKey,
+                    ...(cell.cellNodeId !== undefined
+                      ? { cellNodeId: cell.cellNodeId }
+                      : {}),
+                    isGhost: cell.isGhost,
+                    rect,
+                  };
+                }
+              }
+            } else {
+              if (col.isExtra === true || col.key === TABLE_EXTRA_COL_KEY) {
+                const count = resolveTableExtraCount(table.meta, rowId);
+                if (count > 0) {
+                  return {
+                    kind: 'extra-badge',
+                    tableId: table.tableId,
+                    rowId,
+                    rect,
+                  };
+                }
+              } else {
+                const cellNodeId = table.meta.getCellNodeId?.(
+                  rowId,
+                  col.key,
+                );
+                const isGhost =
+                  table.meta.isGhostCell !== undefined
+                    ? table.meta.isGhostCell(rowId, col.key)
+                    : table.meta.getCellNodeId !== undefined
+                      ? cellNodeId === undefined
+                      : false;
+                return {
+                  kind: 'cell',
+                  tableId: table.tableId,
+                  rowId,
+                  colKey: col.key,
+                  ...(cellNodeId !== undefined ? { cellNodeId } : {}),
+                  isGhost,
+                  rect,
+                };
+              }
+            }
+            break;
+          }
+        }
+      }
+      return { kind: 'none' };
+    }
+
+    // 2d. Drill-down button (body).
     if (
       table.drillDownRect !== undefined &&
       pointInRect(worldX, worldY, table.drillDownRect)
@@ -149,7 +388,7 @@ export function hitTestLayout(
       };
     }
 
-    // 1d. Data rows (_extra badge before normal cell), O(1) arithmetic.
+    // 2e. Scrolling Data rows (_extra badge before normal cell), O(1).
     let r = -1;
     if (
       table.visibleRowCount > 0 &&
@@ -168,6 +407,9 @@ export function hitTestLayout(
     }
     const c = findSpanIndex(table.colX, table.colWidths, worldX);
     if (r >= 0 && c >= 0) {
+      if (isLeftFrozen && c < frozenColCount) {
+        return { kind: 'none' };
+      }
       const rowId = table.rows[r];
       const col = table.columns[c];
       if (rowId !== undefined && col !== undefined) {
@@ -243,6 +485,23 @@ export function hitTestLayout(
           }
         }
       }
+    }
+  }
+
+  // Priority 3: KV-grid sticky key fold chevrons (sticky-1d).
+  for (const kvGeom of sticky.kvKeys.values()) {
+    if (
+      kvGeom.isSticky &&
+      kvGeom.foldRect !== undefined &&
+      pointInRect(worldX, worldY, kvGeom.foldRect)
+    ) {
+      const box = arena.getBox(kvGeom.nodeId);
+      return {
+        kind: 'fold-toggle',
+        nodeId: kvGeom.nodeId,
+        collapsed: box?.descriptor.collapsed === true,
+        rect: kvGeom.foldRect,
+      };
     }
   }
 

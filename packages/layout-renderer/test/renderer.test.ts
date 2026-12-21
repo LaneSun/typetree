@@ -691,14 +691,14 @@ describe('ViewportLayoutController', () => {
       expect(controller.getCamera()).toMatchObject({ x: 104, y: 94 });
     }
 
-    // Works under zoom = 2 (world viewport is 200 x 150).
+    // Works under zoom = 2 (world viewport is 200 x 150, pad scales to 8 world px).
     {
       const { controller } = createScrollController(
         { x: 0, y: 0, zoom: 2, viewportWidth: 400, viewportHeight: 300 },
         { width: 1000, height: 1000 },
       );
       controller.ensureVisible({ x: 180, y: 130, width: 30, height: 20 }, 16);
-      expect(controller.getCamera()).toMatchObject({ x: 26, y: 16, zoom: 2 });
+      expect(controller.getCamera()).toMatchObject({ x: 18, y: 8, zoom: 2 });
     }
   });
 
@@ -1747,7 +1747,7 @@ describe('FlatDomPool', () => {
 // ---------------------------------------------------------------------------
 
 describe('HybridRenderer', () => {
-  it('assembles the exact 3-layer stack in host and exposes all four layer references', () => {
+  it('assembles the exact 5-layer stack in host and exposes all layer references', () => {
     const { host } = createHost(400, 300);
     const hostEl = asElement(host);
     const renderer = new HybridRenderer();
@@ -1756,39 +1756,61 @@ describe('HybridRenderer', () => {
     renderer.attach(hostEl);
 
     expect(host.classes.has('tt-viewport-host')).toBe(true);
-    expect(host.children).toHaveLength(3);
-    const [bgCanvas, domLayer, overlayCanvas] = host.children;
+    expect(host.children).toHaveLength(5);
+    const [bgCanvas, domLayer, overlayCanvas, stickyCanvas, stickyDomLayer] =
+      host.children;
     if (
       bgCanvas === undefined ||
       domLayer === undefined ||
-      overlayCanvas === undefined
+      overlayCanvas === undefined ||
+      stickyCanvas === undefined ||
+      stickyDomLayer === undefined
     ) {
       throw new Error('Missing hybrid layers');
     }
     expect(bgCanvas).toBeInstanceOf(MockCanvasElement);
     expect(overlayCanvas).toBeInstanceOf(MockCanvasElement);
+    expect(stickyCanvas).toBeInstanceOf(MockCanvasElement);
     expect(bgCanvas.tagName).toBe('CANVAS');
     expect(domLayer.tagName).toBe('DIV');
     expect(overlayCanvas.tagName).toBe('CANVAS');
+    expect(stickyCanvas.tagName).toBe('CANVAS');
+    expect(stickyDomLayer.tagName).toBe('DIV');
 
     const bgMock = bgCanvas as MockCanvasElement;
     const overlayMock = overlayCanvas as MockCanvasElement;
+    const stickyMock = stickyCanvas as MockCanvasElement;
     expect(bgMock.className).toBe('tt-bg-canvas');
     expect(domLayer.className).toBe('tt-dom-layer');
     expect(overlayMock.className).toBe('tt-overlay-canvas');
+    expect(stickyMock.className).toBe('tt-sticky-canvas');
+    expect(stickyDomLayer.className).toBe('tt-sticky-dom-layer');
 
     expect(bgMock.style.position).toBe('absolute');
     expect(bgMock.style.inset).toBe('0');
     expect(bgMock.style.pointerEvents).toBe('none');
     expect(bgMock.style.display).toBe('block');
+    expect(bgMock.style.zIndex).toBe('1');
     expect(domLayer.style.position).toBe('absolute');
     expect(domLayer.style.inset).toBe('0');
     expect(domLayer.style.overflow).toBe('clip');
     expect(domLayer.style.pointerEvents).toBe('none');
+    expect(domLayer.style.zIndex).toBe('2');
     expect(overlayMock.style.position).toBe('absolute');
     expect(overlayMock.style.inset).toBe('0');
     expect(overlayMock.style.pointerEvents).toBe('none');
     expect(overlayMock.style.display).toBe('block');
+    expect(overlayMock.style.zIndex).toBe('3');
+    expect(stickyMock.style.position).toBe('absolute');
+    expect(stickyMock.style.inset).toBe('0');
+    expect(stickyMock.style.pointerEvents).toBe('none');
+    expect(stickyMock.style.display).toBe('block');
+    expect(stickyMock.style.zIndex).toBe('4');
+    expect(stickyDomLayer.style.position).toBe('absolute');
+    expect(stickyDomLayer.style.inset).toBe('0');
+    expect(stickyDomLayer.style.overflow).toBe('clip');
+    expect(stickyDomLayer.style.pointerEvents).toBe('none');
+    expect(stickyDomLayer.style.zIndex).toBe('5');
 
     const layers = renderer.getLayers();
     expect(layers).not.toBeNull();
@@ -1797,6 +1819,8 @@ describe('HybridRenderer', () => {
     expect(layers.bgCanvas).toBe(bgMock);
     expect(layers.domLayer).toBe(domLayer);
     expect(layers.overlayCanvas).toBe(overlayMock);
+    expect(layers.stickyCanvas).toBe(stickyMock);
+    expect(layers.stickyDomLayer).toBe(stickyDomLayer);
 
     expect(bgMock.width).toBe(400);
     expect(bgMock.height).toBe(300);
@@ -1806,8 +1830,13 @@ describe('HybridRenderer', () => {
     expect(overlayMock.height).toBe(300);
     expect(overlayMock.style.width).toBe('400px');
     expect(overlayMock.style.height).toBe('300px');
+    expect(stickyMock.width).toBe(400);
+    expect(stickyMock.height).toBe(300);
+    expect(stickyMock.style.width).toBe('400px');
+    expect(stickyMock.style.height).toBe('300px');
 
     expect(renderer.getDomPoolActiveCount()).toBe(0);
+    expect(renderer.getStickyDomPoolActiveCount()).toBe(0);
     expect(renderer.getLastOverflowCount()).toBe(0);
   });
 

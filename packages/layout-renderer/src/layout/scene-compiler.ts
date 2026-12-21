@@ -8,6 +8,7 @@ import type {
   SceneFrameRect,
   SceneGridLine,
   SceneIRPacket,
+  SceneRenderLayer,
   SceneTextRun,
   SceneWidgetSlot,
 } from '../contracts.js';
@@ -19,6 +20,7 @@ import {
   type TableCellLayout,
 } from './containers.js';
 import { CELL_PAD_X } from './measure.js';
+import { solveStickyLayout } from './sticky-solver.js';
 
 export const VIEWPORT_CULL_BUFFER = 200;
 export const DEFAULT_GRID_LINE_COLOR = 'rgba(128, 128, 128, 0.22)';
@@ -84,6 +86,7 @@ export function compileSceneIR(
   const textRuns: SceneTextRun[] = [];
   const widgetSlots: SceneWidgetSlot[] = [];
   const gridLines: SceneGridLine[] = [];
+  const sticky = solveStickyLayout(arena, camera);
 
   const rootId = arena.rootId;
   if (rootId === NONE_ID) {
@@ -95,6 +98,7 @@ export function compileSceneIR(
       textRuns,
       widgetSlots,
       gridLines,
+      sticky,
     };
   }
 
@@ -134,6 +138,7 @@ export function compileSceneIR(
     let stickyY: number | undefined;
     let stickyDeltaY: number | undefined;
     let isStickyActive = false;
+    let kvFoldRect: Rect | undefined = extras?.foldRect;
     if (
       extras?.isKvKey === true &&
       descriptor.stickyHeader !== false &&
@@ -141,14 +146,33 @@ export function compileSceneIR(
       extras.kvRowBottom !== undefined &&
       extras.kvLabelHeight !== undefined
     ) {
-      stickyY = computeVirtualStickyY(
-        camera.y,
-        extras.kvRowTop,
-        extras.kvRowBottom,
-        extras.kvLabelHeight,
-      );
-      isStickyActive = stickyY > extras.kvRowTop;
-      stickyDeltaY = stickyY - extras.kvRowTop;
+      const kvSticky = sticky.kvKeys.get(box.nodeId);
+      if (kvSticky !== undefined) {
+        stickyY = kvSticky.stickyY;
+        stickyDeltaY = kvSticky.deltaY;
+        isStickyActive = kvSticky.isSticky;
+        if (kvSticky.foldRect !== undefined) {
+          kvFoldRect = kvSticky.foldRect;
+        }
+      } else {
+        stickyY = computeVirtualStickyY(
+          camera.y,
+          extras.kvRowTop,
+          extras.kvRowBottom,
+          extras.kvLabelHeight,
+          Math.max(2, sticky.blockTopInset),
+        );
+        isStickyActive = stickyY > extras.kvRowTop;
+        stickyDeltaY = stickyY - extras.kvRowTop;
+        if (extras.foldRect !== undefined && stickyDeltaY !== 0) {
+          kvFoldRect = {
+            x: extras.foldRect.x,
+            y: extras.foldRect.y + stickyDeltaY,
+            width: extras.foldRect.width,
+            height: extras.foldRect.height,
+          };
+        }
+      }
     }
 
     // 3. Frame
@@ -211,7 +235,7 @@ export function compileSceneIR(
       decors.push({
         nodeId: box.nodeId,
         kind: 'fold-chevron',
-        rect: extras?.foldRect ?? box.rect,
+        rect: kvFoldRect ?? box.rect,
         hue: descriptor.hue,
         collapsed: true,
         ...(isHovered ? { isHovered: true } : {}),
@@ -219,8 +243,9 @@ export function compileSceneIR(
     } else {
       if (descriptor.decor !== 'none') {
         let decorRect = box.rect;
+        const isArrowDecor = descriptor.decor === 'arrow';
         if (
-          descriptor.decor === 'arrow' &&
+          isArrowDecor &&
           stickyY !== undefined &&
           extras?.kvLabelHeight !== undefined
         ) {
@@ -230,21 +255,37 @@ export function compileSceneIR(
             width: box.rect.width,
             height: extras.kvLabelHeight,
           };
-        }
-        if (descriptor.decor === 'fold-chevron') {
-          decorRect = extras?.foldRect ?? decorRect;
-        }
-        if (
-          extras?.foldRect !== undefined &&
-          descriptor.decor !== 'fold-chevron' &&
-          descriptor.decor !== 'arrow'
-        ) {
-          decorRect = {
-            x: decorRect.x + extras.foldRect.width,
-            y: decorRect.y,
-            width: Math.max(0, decorRect.width - extras.foldRect.width),
-            height: decorRect.height,
-          };
+        } else if (descriptor.decor === 'fold-chevron') {
+          decorRect = kvFoldRect ?? decorRect;
+          if (
+            stickyDeltaY !== undefined &&
+            stickyDeltaY !== 0 &&
+            kvFoldRect === extras?.foldRect
+          ) {
+            decorRect = {
+              x: decorRect.x,
+              y: decorRect.y + stickyDeltaY,
+              width: decorRect.width,
+              height: decorRect.height,
+            };
+          }
+        } else {
+          if (kvFoldRect !== undefined) {
+            decorRect = {
+              x: decorRect.x + kvFoldRect.width,
+              y: decorRect.y,
+              width: Math.max(0, decorRect.width - kvFoldRect.width),
+              height: decorRect.height,
+            };
+          }
+          if (stickyDeltaY !== undefined && stickyDeltaY !== 0) {
+            decorRect = {
+              x: decorRect.x,
+              y: decorRect.y + stickyDeltaY,
+              width: decorRect.width,
+              height: decorRect.height,
+            };
+          }
         }
         const quoteEndX =
           descriptor.decor === 'quotes' ? extras?.lastLineEndX : undefined;
@@ -275,11 +316,11 @@ export function compileSceneIR(
             : {}),
         });
       }
-      if (extras?.foldRect !== undefined && descriptor.decor !== 'fold-chevron') {
+      if (kvFoldRect !== undefined && descriptor.decor !== 'fold-chevron') {
         decors.push({
           nodeId: box.nodeId,
           kind: 'fold-chevron',
-          rect: extras.foldRect,
+          rect: kvFoldRect,
           hue: descriptor.hue,
           collapsed: descriptor.collapsed === true,
           ...(isHovered ? { isHovered: true } : {}),
@@ -366,19 +407,50 @@ export function compileSceneIR(
     ) {
       const table = arena.getTableRegion(box.nodeId);
       if (table !== undefined && rectsIntersect(table.rect, cullRect)) {
+        const tableSticky = sticky.tables.get(table.tableId);
+        const headerY = tableSticky?.headerY ?? table.rect.y;
+        const isHeaderSticky = tableSticky?.isHeaderSticky === true;
+        const footerY = tableSticky?.footerY ?? table.footerRect?.y;
+        const isFooterSticky = tableSticky?.isFooterSticky === true;
+        const isLeftFrozen = tableSticky?.isLeftFrozen === true;
+        const frozenColCount = isLeftFrozen
+          ? (tableSticky?.frozenColCount ?? 0)
+          : 0;
+        const frozenOriginX = tableSticky?.frozenOriginX ?? table.rect.x;
+        const isFrozenColAt = (c: number): boolean =>
+          isLeftFrozen && c < frozenColCount;
+        const colRenderX = (c: number, originalX: number): number =>
+          isFrozenColAt(c)
+            ? frozenOriginX + (originalX - table.rect.x)
+            : originalX;
+
         // Headers
-        if (
-          table.rect.y < cullBottom &&
-          table.rect.y + table.headerHeight > cullRect.y
-        ) {
-          for (const header of table.headers) {
-            if (!rectsIntersect(header.rect, cullRect)) continue;
+        if (headerY < cullBottom && headerY + table.headerHeight > cullRect.y) {
+          for (let c = 0; c < table.columns.length; c++) {
+            const header = table.headers[c];
+            if (header === undefined) continue;
+            const isFrozenCol = isFrozenColAt(c);
+            const hx = colRenderX(c, header.rect.x);
+            const hRect: Rect = {
+              x: hx,
+              y: headerY,
+              width: header.rect.width,
+              height: header.rect.height,
+            };
+            if (!rectsIntersect(hRect, cullRect)) continue;
+            const layer: SceneRenderLayer =
+              isHeaderSticky && isFrozenCol
+                ? 'sticky-2d'
+                : isHeaderSticky || isFrozenCol
+                  ? 'sticky-1d'
+                  : 'body';
             frames.push({
               nodeId: table.tableId,
-              rect: header.rect,
+              rect: hRect,
               surface: 'bg',
               hue: descriptor.hue,
               isHeader: true,
+              layer,
             });
             const sortSuffix =
               header.sortDir === 'asc'
@@ -388,14 +460,27 @@ export function compileSceneIR(
                   : '';
             textRuns.push({
               nodeId: table.tableId,
-              rect: paddedRect(header.rect),
+              rect: paddedRect(hRect),
               text: header.title + sortSuffix,
               hue: descriptor.hue,
               mono: true,
               align: header.align,
               multiline: false,
               colKey: header.colKey,
+              layer,
+              ...(layer !== 'body' ? { isSticky: true } : {}),
             });
+            if (layer !== 'body' && c < table.columns.length - 1) {
+              const sepX = hRect.x + hRect.width;
+              gridLines.push({
+                x1: sepX,
+                y1: hRect.y,
+                x2: sepX,
+                y2: hRect.y + hRect.height,
+                color: DEFAULT_GRID_LINE_COLOR,
+                layer,
+              });
+            }
           }
         }
 
@@ -430,7 +515,10 @@ export function compileSceneIR(
             const cx = table.colX[c];
             const cw = table.colWidths[c];
             if (cx === undefined || cw === undefined) continue;
-            if (cx + cw <= cullRect.x || cx >= cullRight) continue;
+            const isFrozenCol = isFrozenColAt(c);
+            const cellX = colRenderX(c, cx);
+            const cullX = isFrozenCol ? cellX : cx;
+            if (cullX + cw <= cullRect.x || cullX >= cullRight) continue;
 
             let cell: TableCellLayout | undefined;
             if (!table.virtualized) {
@@ -482,6 +570,19 @@ export function compileSceneIR(
               }
             }
             if (cell === undefined) continue;
+            if (isFrozenCol) {
+              cell = {
+                ...cell,
+                rect: { ...cell.rect, x: cellX },
+              };
+            }
+            const cellLayer: SceneRenderLayer = isFrozenCol
+              ? 'sticky-1d'
+              : 'body';
+            const cellDiag = table.meta.getCellDiagnostic?.(
+              cell.rowId,
+              cell.colKey,
+            );
 
             const isEditingCell =
               (hover?.editingCellKey !== undefined &&
@@ -506,6 +607,10 @@ export function compileSceneIR(
                   },
                   surface: 'badge',
                   hue: 'amber',
+                  layer: cellLayer,
+                  ...(cellDiag !== undefined
+                    ? { diagnosticSeverity: cellDiag }
+                    : {}),
                 });
                 textRuns.push({
                   nodeId: table.tableId,
@@ -518,15 +623,21 @@ export function compileSceneIR(
                   multiline: false,
                   colKey: cell.colKey,
                   rowId: cell.rowId,
+                  layer: cellLayer,
+                  ...(cellDiag === 'error' ? { isError: true } : {}),
                 });
               }
             } else if (cell.isGhost) {
               frames.push({
                 nodeId: table.tableId,
                 rect: cell.rect,
-                surface: 'placeholder',
+                surface: isFrozenCol ? 'bg' : 'placeholder',
                 hue: 'neutral',
                 isGhost: true,
+                layer: cellLayer,
+                ...(cellDiag !== undefined
+                  ? { diagnosticSeverity: cellDiag }
+                  : {}),
               });
               if (!isEditingCell) {
                 textRuns.push({
@@ -540,6 +651,8 @@ export function compileSceneIR(
                   isGhost: true,
                   colKey: cell.colKey,
                   rowId: cell.rowId,
+                  layer: cellLayer,
+                  ...(cellDiag === 'error' ? { isError: true } : {}),
                 });
               }
             } else {
@@ -547,8 +660,12 @@ export function compileSceneIR(
               frames.push({
                 nodeId: cellId,
                 rect: cell.rect,
-                surface: 'inline',
+                surface: isFrozenCol ? 'bg' : 'inline',
                 hue: descriptor.hue,
+                layer: cellLayer,
+                ...(cellDiag !== undefined
+                  ? { diagnosticSeverity: cellDiag }
+                  : {}),
               });
               if (!isEditingCell) {
                 const cellHue =
@@ -564,8 +681,33 @@ export function compileSceneIR(
                   multiline: cell.text.includes('\n'),
                   colKey: cell.colKey,
                   rowId: cell.rowId,
+                  layer: cellLayer,
+                  ...(cellDiag === 'error' ? { isError: true } : {}),
+                  ...(isFrozenCol ? { isSticky: true } : {}),
                 });
               }
+            }
+
+            if (isFrozenCol) {
+              const cellRect = cell.rect;
+              const rightX = cellRect.x + cellRect.width;
+              const bottomY = cellRect.y + cellRect.height;
+              gridLines.push({
+                x1: rightX,
+                y1: cellRect.y,
+                x2: rightX,
+                y2: bottomY,
+                color: DEFAULT_GRID_LINE_COLOR,
+                layer: 'sticky-1d',
+              });
+              gridLines.push({
+                x1: cellRect.x,
+                y1: bottomY,
+                x2: rightX,
+                y2: bottomY,
+                color: DEFAULT_GRID_LINE_COLOR,
+                layer: 'sticky-1d',
+              });
             }
           }
         }
@@ -574,28 +716,49 @@ export function compileSceneIR(
         if (
           table.footerRect !== undefined &&
           table.footerCells !== undefined &&
-          rectsIntersect(table.footerRect, cullRect)
+          footerY !== undefined &&
+          footerY < cullBottom &&
+          footerY + table.footerRect.height > cullRect.y
         ) {
-          for (const fcell of table.footerCells) {
-            if (!rectsIntersect(fcell.rect, cullRect)) continue;
+          for (let c = 0; c < table.footerCells.length; c++) {
+            const fcell = table.footerCells[c];
+            if (fcell === undefined) continue;
+            const isFrozenCol = isFrozenColAt(c);
+            const fx = colRenderX(c, fcell.rect.x);
+            const fRect: Rect = {
+              x: fx,
+              y: footerY,
+              width: fcell.rect.width,
+              height: fcell.rect.height,
+            };
+            if (!rectsIntersect(fRect, cullRect)) continue;
+            const layer: SceneRenderLayer =
+              isFooterSticky && isFrozenCol
+                ? 'sticky-2d'
+                : isFooterSticky || isFrozenCol
+                  ? 'sticky-1d'
+                  : 'body';
             const footerHue = fcell.hue ?? descriptor.hue;
             frames.push({
               nodeId: table.tableId,
-              rect: fcell.rect,
+              rect: fRect,
               surface: 'bg',
               hue: footerHue,
               isFooter: true,
+              layer,
             });
             if (fcell.text.length > 0) {
               textRuns.push({
                 nodeId: table.tableId,
-                rect: paddedRect(fcell.rect),
+                rect: paddedRect(fRect),
                 text: fcell.text,
                 hue: footerHue,
                 mono: true,
                 align: fcell.align,
                 multiline: false,
                 colKey: '__footer:' + fcell.colKey,
+                layer,
+                ...(layer !== 'body' ? { isSticky: true } : {}),
               });
             }
           }
@@ -696,6 +859,86 @@ export function compileSceneIR(
               x2: x,
               y2: dataBottom,
               color: DEFAULT_GRID_LINE_COLOR,
+            });
+          }
+        }
+
+        // Sticky table separators (crisp band and corner edges).
+        if (isHeaderSticky || isFooterSticky || isLeftFrozen) {
+          const headerBand = tableSticky?.headerBandRect;
+          if (isHeaderSticky && headerBand !== undefined) {
+            const sepY = headerBand.y + headerBand.height;
+            gridLines.push({
+              x1: headerBand.x,
+              y1: sepY,
+              x2: headerBand.x + headerBand.width,
+              y2: sepY,
+              color: DEFAULT_GRID_LINE_COLOR,
+              layer: 'sticky-1d',
+            });
+          }
+          const footerBand = tableSticky?.footerBandRect;
+          if (isFooterSticky && footerBand !== undefined) {
+            gridLines.push({
+              x1: footerBand.x,
+              y1: footerBand.y,
+              x2: footerBand.x + footerBand.width,
+              y2: footerBand.y,
+              color: DEFAULT_GRID_LINE_COLOR,
+              layer: 'sticky-1d',
+            });
+          }
+          const frozenBand = tableSticky?.frozenBandRect;
+          if (isLeftFrozen && frozenBand !== undefined) {
+            const sepX = frozenOriginX + (tableSticky?.frozenWidth ?? 0);
+            gridLines.push({
+              x1: sepX,
+              y1: frozenBand.y,
+              x2: sepX,
+              y2: frozenBand.y + frozenBand.height,
+              color: DEFAULT_GRID_LINE_COLOR,
+              layer: 'sticky-1d',
+            });
+          }
+          const topLeft = tableSticky?.topLeftCornerRect;
+          if (topLeft !== undefined) {
+            const rightX = topLeft.x + topLeft.width;
+            const bottomY = topLeft.y + topLeft.height;
+            gridLines.push({
+              x1: rightX,
+              y1: topLeft.y,
+              x2: rightX,
+              y2: bottomY,
+              color: DEFAULT_GRID_LINE_COLOR,
+              layer: 'sticky-2d',
+            });
+            gridLines.push({
+              x1: topLeft.x,
+              y1: bottomY,
+              x2: rightX,
+              y2: bottomY,
+              color: DEFAULT_GRID_LINE_COLOR,
+              layer: 'sticky-2d',
+            });
+          }
+          const bottomLeft = tableSticky?.bottomLeftCornerRect;
+          if (bottomLeft !== undefined) {
+            const rightX = bottomLeft.x + bottomLeft.width;
+            gridLines.push({
+              x1: rightX,
+              y1: bottomLeft.y,
+              x2: rightX,
+              y2: bottomLeft.y + bottomLeft.height,
+              color: DEFAULT_GRID_LINE_COLOR,
+              layer: 'sticky-2d',
+            });
+            gridLines.push({
+              x1: bottomLeft.x,
+              y1: bottomLeft.y,
+              x2: rightX,
+              y2: bottomLeft.y,
+              color: DEFAULT_GRID_LINE_COLOR,
+              layer: 'sticky-2d',
             });
           }
         }
@@ -866,6 +1109,62 @@ export function compileSceneIR(
 
   compileNode(rootId);
 
+  // 9. Ancestor sticky block headers (top-most sticky layer)
+  for (const bh of sticky.blockHeaders) {
+    frames.push({
+      nodeId: bh.nodeId,
+      rect: bh.rect,
+      surface: 'bg',
+      hue: bh.hue,
+      isHeader: true,
+      layer: 'sticky-ancestor',
+    });
+    decors.push({
+      nodeId: bh.nodeId,
+      kind: 'hint-bar',
+      rect: {
+        x: bh.rect.x,
+        y: bh.rect.y,
+        width: 2,
+        height: bh.rect.height,
+      },
+      hue: bh.hue,
+      layer: 'sticky-ancestor',
+    });
+    if (bh.foldRect !== undefined) {
+      decors.push({
+        nodeId: bh.nodeId,
+        kind: 'fold-chevron',
+        rect: bh.foldRect,
+        hue: bh.hue,
+        collapsed: false,
+        isHovered: hover?.hoveredFoldNodeId === bh.nodeId,
+        layer: 'sticky-ancestor',
+      });
+    }
+    const leftOffset = bh.foldRect !== undefined ? bh.foldRect.width + 4 : 6;
+    const textRect: Rect = {
+      x: bh.rect.x + leftOffset,
+      y: bh.rect.y,
+      width: Math.max(0, bh.rect.width - leftOffset - 6),
+      height: bh.rect.height,
+    };
+    textRuns.push({
+      nodeId: bh.nodeId,
+      rect: textRect,
+      text: bh.label,
+      ...(bh.summary !== undefined && bh.summary.length > 0
+        ? { collapsedPreview: bh.summary }
+        : {}),
+      hue: bh.hue,
+      mono: true,
+      align: 'left',
+      multiline: false,
+      isSticky: true,
+      layer: 'sticky-ancestor',
+    });
+  }
+
   return {
     rev,
     contentSize: arena.contentSize,
@@ -874,5 +1173,6 @@ export function compileSceneIR(
     textRuns,
     widgetSlots,
     gridLines,
+    sticky,
   };
 }

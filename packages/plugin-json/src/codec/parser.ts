@@ -12,6 +12,7 @@ import {
   type NodeId,
   type SerializedSubtree,
   type Transaction,
+  type TriviaEntry,
 } from '@typetree/core';
 import type {
   CodecDiagnostic,
@@ -244,6 +245,7 @@ class JsoncParser {
   readonly diagnostics: CodecDiagnostic[] = [];
   readonly duplicateKeys: JsonDuplicateKeyDiagnostic[] = [];
   readonly errorNodeIds: NodeId[] = [];
+  readonly triviaMap = new Map<NodeId, TriviaEntry>();
 
   private readonly scanner: JSONScanner;
   private tok: number = TokenKind.EOF;
@@ -254,6 +256,9 @@ class JsoncParser {
   private prevTokEnd = 0;
   private objectDepth = 0;
   private arrayDepth = 0;
+  private pendingLeadingComments: string[] = [];
+  private lastCompletedNodeId: NodeId = NONE_ID;
+  private lineBreakSinceLastCompleted = true;
 
   constructor(
     private readonly text: string,
@@ -267,6 +272,35 @@ class JsoncParser {
     this.loadNextToken();
   }
 
+  private appendTrivia(
+    id: NodeId,
+    side: 'leading' | 'trailing',
+    comment: string,
+  ): void {
+    const previous = this.triviaMap.get(id);
+    const existing = previous?.[side];
+    const merged =
+      existing !== undefined && existing.length > 0
+        ? `${existing}\n${comment}`
+        : comment;
+    const next: { leading?: string; trailing?: string } = {};
+    if (previous?.leading !== undefined) next.leading = previous.leading;
+    if (previous?.trailing !== undefined) next.trailing = previous.trailing;
+    next[side] = merged;
+    this.triviaMap.set(id, next);
+  }
+
+  private attachPendingLeading(id: NodeId): void {
+    if (this.pendingLeadingComments.length === 0) return;
+    this.appendTrivia(id, 'leading', this.pendingLeadingComments.join('\n'));
+    this.pendingLeadingComments = [];
+  }
+
+  private markCompleted(id: NodeId): void {
+    this.lastCompletedNodeId = id;
+    this.lineBreakSinceLastCompleted = false;
+  }
+
   private loadNextToken(): void {
     for (;;) {
       const k = this.scanner.scan();
@@ -274,17 +308,43 @@ class JsoncParser {
       const length = this.scanner.getTokenLength();
       const err = this.scanner.getTokenError();
       if (isTriviaToken(k)) {
-        if (
-          k === TokenKind.BlockCommentTrivia &&
-          err === ScannerError.UnexpectedEndOfComment
+        if (k === TokenKind.LineBreakTrivia) {
+          this.lineBreakSinceLastCompleted = true;
+        } else if (
+          k === TokenKind.LineCommentTrivia ||
+          k === TokenKind.BlockCommentTrivia
         ) {
-          this.diagnostics.push({
-            severity: 'error',
-            message: 'Unterminated block comment',
-            spanStart: this.toByte(offset),
-            spanEnd: this.toByte(offset + length),
-            code: 'json.unterminatedComment',
-          });
+          if (
+            k === TokenKind.BlockCommentTrivia &&
+            err === ScannerError.UnexpectedEndOfComment
+          ) {
+            this.diagnostics.push({
+              severity: 'error',
+              message: 'Unterminated block comment',
+              spanStart: this.toByte(offset),
+              spanEnd: this.toByte(offset + length),
+              code: 'json.unterminatedComment',
+            });
+          } else {
+            const raw = this.text.slice(offset, offset + length).trim();
+            if (raw.length > 0) {
+              const inline =
+                !this.lineBreakSinceLastCompleted &&
+                this.lastCompletedNodeId !== NONE_ID;
+              if (inline) {
+                this.appendTrivia(
+                  this.lastCompletedNodeId,
+                  'trailing',
+                  raw,
+                );
+              } else {
+                this.pendingLeadingComments.push(raw);
+              }
+              if (raw.includes('\n') || raw.includes('\r')) {
+                this.lineBreakSinceLastCompleted = true;
+              }
+            }
+          }
         }
         continue;
       }
@@ -334,6 +394,7 @@ class JsoncParser {
       spanStart,
       spanEnd,
     );
+    this.attachPendingLeading(id);
     this.errorNodeIds.push(id);
     this.diagnostics.push({
       severity: 'error',
@@ -407,6 +468,8 @@ class JsoncParser {
         this.toByte(spanEnd),
       );
     }
+    this.attachPendingLeading(id);
+    this.markCompleted(id);
     this.advance();
     return id;
   }
@@ -431,6 +494,8 @@ class JsoncParser {
         this.toByte(end),
       );
     }
+    this.attachPendingLeading(id);
+    this.markCompleted(id);
     this.advance();
     return id;
   }
@@ -451,6 +516,8 @@ class JsoncParser {
           this.toByte(this.tokStart),
           this.toByte(this.tokEnd),
         );
+        this.attachPendingLeading(id);
+        this.markCompleted(id);
         this.advance();
         return id;
       }
@@ -460,6 +527,8 @@ class JsoncParser {
           this.toByte(this.tokStart),
           this.toByte(this.tokEnd),
         );
+        this.attachPendingLeading(id);
+        this.markCompleted(id);
         this.advance();
         return id;
       }
@@ -469,6 +538,8 @@ class JsoncParser {
           this.toByte(this.tokStart),
           this.toByte(this.tokEnd),
         );
+        this.attachPendingLeading(id);
+        this.markCompleted(id);
         this.advance();
         return id;
       }
@@ -588,6 +659,7 @@ class JsoncParser {
       objStartByte,
       objStartByte,
     );
+    this.attachPendingLeading(objId);
     const keyOccurrences = new Map<string, NodeId[]>();
     const dupEntries: Array<{
       readonly key: string;
@@ -598,6 +670,7 @@ class JsoncParser {
     let spanFinalized = false;
     let betweenPairs = false;
     let skipCommaDiagnostic = false;
+    this.lineBreakSinceLastCompleted = true;
     this.advance();
 
     try {
@@ -606,6 +679,7 @@ class JsoncParser {
 
         if (this.tok === TokenKind.CloseBrace) {
           const closeEnd = this.tokEnd;
+          this.markCompleted(objId);
           this.advance();
           this.builder.setSpan(objId, objStartByte, this.toByte(closeEnd));
           spanFinalized = true;
@@ -797,11 +871,14 @@ class JsoncParser {
               });
             }
           }
+          this.attachPendingLeading(keyId);
+          this.markCompleted(keyId);
           this.builder.appendChild(objId, keyId);
           this.advance();
 
           let adjacentKeyAfterMissingColon = false;
           if (this.currentToken() === TokenKind.Colon) {
+            this.lineBreakSinceLastCompleted = true;
             this.advance();
             const valueId = this.parseObjectValue(depth);
             this.builder.appendChild(objId, valueId);
@@ -924,9 +1001,11 @@ class JsoncParser {
       arrStartByte,
       arrStartByte,
     );
+    this.attachPendingLeading(arrId);
     this.arrayDepth++;
     let spanFinalized = false;
     let afterElement = false;
+    this.lineBreakSinceLastCompleted = true;
     this.advance();
 
     try {
@@ -935,6 +1014,7 @@ class JsoncParser {
 
         if (this.tok === TokenKind.CloseBracket) {
           const closeEnd = this.tokEnd;
+          this.markCompleted(arrId);
           this.advance();
           this.builder.setSpan(arrId, arrStartByte, this.toByte(closeEnd));
           spanFinalized = true;
@@ -1073,6 +1153,7 @@ class JsoncParser {
         0,
         this.bytes.byteLength,
       );
+      this.attachPendingLeading(id);
       this.errorNodeIds.push(id);
       this.diagnostics.push({
         severity: 'error',
@@ -1093,6 +1174,14 @@ class JsoncParser {
         code: 'json.trailingContent',
       });
     }
+    if (this.pendingLeadingComments.length > 0) {
+      this.appendTrivia(
+        rootId,
+        'trailing',
+        this.pendingLeadingComments.join('\n'),
+      );
+      this.pendingLeadingComments = [];
+    }
     return rootId;
   }
 }
@@ -1106,12 +1195,15 @@ export function parseJsoncWithMeta(
   const rootId = parser.parseRoot();
   const finished = parser.builder.finish(rootId);
   const diagnostics: readonly CodecDiagnostic[] = parser.diagnostics;
+  const trivia =
+    parser.triviaMap.size > 0 ? parser.triviaMap : undefined;
   return {
     tape: finished.tape,
     rootId: finished.rootId,
     keys: parser.keys,
     sourceBytes: bytes,
     diagnostics,
+    ...(trivia !== undefined ? { trivia } : {}),
     meta: {
       style: sniffJsonStyle(text),
       diagnostics,
@@ -1129,6 +1221,7 @@ export function parseJsonc(bytes: Uint8Array): CodecParseResult {
     keys: parsed.keys,
     sourceBytes: parsed.sourceBytes,
     diagnostics: parsed.diagnostics,
+    ...(parsed.trivia !== undefined ? { trivia: parsed.trivia } : {}),
   };
 }
 
@@ -1160,6 +1253,13 @@ function convertSubtreeToSerialized(
     result.keyId = store.reader.keys.intern(key);
   } else if (kind === NodeKind.Scalar) {
     result.raw = subReader.rawText(sourceId);
+  }
+  const trivia = subReader.triviaOf(sourceId);
+  if (trivia !== undefined) {
+    const copy: { leading?: string; trailing?: string } = {};
+    if (trivia.leading !== undefined) copy.leading = trivia.leading;
+    if (trivia.trailing !== undefined) copy.trailing = trivia.trailing;
+    result.trivia = copy;
   }
   const children: SerializedSubtree[] = [];
   for (const childId of subReader.childrenOf(sourceId)) {

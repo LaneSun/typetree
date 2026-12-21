@@ -1141,7 +1141,14 @@ describe('Phase 2 Wave A — virtualized 5,000-row x 8-column DataTable', () => 
     expect(packet.gridLines.length).toBeLessThan(100);
     const verticalLines = packet.gridLines.filter((line) => line.x1 === line.x2);
     const horizontalLines = packet.gridLines.filter((line) => line.y1 === line.y2);
-    expect(verticalLines).toHaveLength(COL_COUNT - 1);
+    const bodyVerticalLines = verticalLines.filter(
+      (line) => line.layer === undefined || line.layer === 'body',
+    );
+    const stickyHeaderVerticalLines = verticalLines.filter(
+      (line) => line.layer === 'sticky-1d',
+    );
+    expect(bodyVerticalLines).toHaveLength(COL_COUNT - 1);
+    expect(stickyHeaderVerticalLines).toHaveLength(COL_COUNT - 1);
     expect(horizontalLines.length).toBeGreaterThan(45);
     expect(horizontalLines.length).toBeLessThan(65);
     for (const line of packet.gridLines) {
@@ -2426,10 +2433,13 @@ describe('Phase 2 Wave A — table column resize & footer summary row', () => {
       'resize',
       120,
     );
+    const guideBottom = table.footerRect !== undefined
+      ? table.footerRect.y + table.footerRect.height
+      : table.rect.y + table.rect.height;
     const expectedGuide120 = {
       x: edgeX + 20,
       y1: table.rect.y,
-      y2: table.rect.y + table.rect.height,
+      y2: guideBottom,
     };
     expect(harness.controller.colResizeGuide).toEqual(expectedGuide120);
     expect(onColResizeGuideChange).toHaveBeenLastCalledWith(expectedGuide120);
@@ -2791,6 +2801,8 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
       maxScrollY: 340,
       viewWidth: 400,
       viewHeight: 300,
+      worldViewWidth: 400,
+      worldViewHeight: 300,
       contentWidth: 840,
       contentHeight: 640,
       viewportWidth: 400,
@@ -2808,6 +2820,8 @@ describe('Phase 2 Wave A — ViewportLayoutController & CanvasScrollbarOverlay',
       maxScrollY: 490,
       viewWidth: 200,
       viewHeight: 150,
+      worldViewWidth: 200,
+      worldViewHeight: 150,
       contentWidth: 840,
       contentHeight: 640,
       viewportWidth: 400,

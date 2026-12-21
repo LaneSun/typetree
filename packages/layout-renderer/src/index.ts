@@ -2,6 +2,7 @@ export * from './contracts.js';
 export * from './layout/measure.js';
 export * from './layout/containers.js';
 export * from './layout/arena.js';
+export * from './layout/sticky-solver.js';
 export * from './layout/hit-test.js';
 export * from './layout/scene-compiler.js';
 export * from './theme/palette.js';

@@ -4,8 +4,10 @@ import type {
   DomSlotDescriptor,
   FrameCamera,
   SceneIRPacket,
+  SceneRenderLayer,
   SceneTextRun,
   SceneWidgetSlot,
+  StickyOcclusionRect,
   ThemePaletteSnapshot,
 } from '../contracts.js';
 import { snapFillPx } from './pixel-snap.js';
@@ -16,6 +18,31 @@ const MAX_IDLE_WIDGET_NODES = 24;
 
 export interface FlatDomPoolOptions {
   readonly maxActiveDom?: number;
+}
+
+export interface FlatDomPoolSyncOptions {
+  readonly occlusionRects?: readonly StickyOcclusionRect[];
+  readonly clipLayer?: SceneRenderLayer;
+}
+
+const LAYER_RANK: Readonly<Record<SceneRenderLayer, number>> = {
+  body: 0,
+  'sticky-1d': 1,
+  'sticky-2d': 2,
+  'sticky-ancestor': 3,
+};
+
+interface ScreenOcclusion {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly rank: number;
+}
+
+interface OcclusionClipResult {
+  readonly hidden: boolean;
+  readonly clipPath: string;
 }
 
 export interface DomPoolSyncResult {
@@ -39,6 +66,9 @@ interface TextLeafNode {
   lastFont: string | null;
   lastOpacity: string | null;
   lastDisplay: string | null;
+  lastClipPath: string | null;
+  lastVisibility: string | null;
+  lastMultiline: boolean | null;
   summaryEl: HTMLSpanElement | null;
   previewEl: HTMLSpanElement | null;
 }
@@ -53,6 +83,9 @@ interface WidgetNode {
   lastDisplay: string | null;
   lastSlotH: string | null;
   lastSlotFont: string | null;
+  lastClipPath: string | null;
+  lastVisibility: string | null;
+  lastPointerEvents: string | null;
   descriptor: DomSlotDescriptor | null;
   nodeId: NodeId | null;
 }
@@ -105,6 +138,253 @@ function resolveSyncArgs(
   const reader = arg4;
   const descriptors = arg5 !== undefined && isDescriptorMap(arg5) ? arg5 : undefined;
   return { descriptors, reader };
+}
+
+function isPoolSyncOptions(value: unknown): value is FlatDomPoolSyncOptions {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    'occlusionRects' in candidate ||
+    'clipLayer' in candidate
+  );
+}
+
+function normalizeSyncOptions(
+  raw: FlatDomPoolSyncOptions | readonly StickyOcclusionRect[] | undefined,
+): FlatDomPoolSyncOptions | undefined {
+  if (raw === undefined) return undefined;
+  if (Array.isArray(raw)) {
+    return { occlusionRects: raw as readonly StickyOcclusionRect[] };
+  }
+  return raw as FlatDomPoolSyncOptions;
+}
+
+function buildScreenOcclusions(
+  camera: FrameCamera,
+  zoom: number,
+  occlusionRects: readonly StickyOcclusionRect[] | undefined,
+): readonly ScreenOcclusion[] {
+  if (occlusionRects === undefined || occlusionRects.length === 0) return [];
+  const result: ScreenOcclusion[] = [];
+  for (const entry of occlusionRects) {
+    const rank = LAYER_RANK[entry.layer];
+    result.push({
+      x: (entry.rect.x - camera.x) * zoom,
+      y: (entry.rect.y - camera.y) * zoom,
+      width: entry.rect.width * zoom,
+      height: entry.rect.height * zoom,
+      rank: rank ?? 0,
+    });
+  }
+  return result;
+}
+
+function occlusionsForLayer(
+  all: readonly ScreenOcclusion[],
+  layer: SceneRenderLayer,
+): readonly ScreenOcclusion[] {
+  if (all.length === 0) return all;
+  const layerRank = LAYER_RANK[layer];
+  const filtered: ScreenOcclusion[] = [];
+  for (const entry of all) {
+    if (entry.rank > layerRank) filtered.push(entry);
+  }
+  return filtered;
+}
+
+function computeOcclusionClip(
+  x0: number,
+  y0: number,
+  width: number,
+  height: number,
+  occlusions: readonly ScreenOcclusion[],
+): OcclusionClipResult {
+  if (occlusions.length === 0 || width <= 0 || height <= 0) {
+    return { hidden: false, clipPath: '' };
+  }
+  const x1 = x0 + width;
+  const y1 = y0 + height;
+  let vx0 = x0;
+  let vy0 = y0;
+  let vx1 = x1;
+  let vy1 = y1;
+
+  // Iteratively clip full-width and full-height occluders against the
+  // *remaining* visible rect so L-shaped junctions (e.g. a sticky header
+  // above a frozen left column starting at headerBottom) clip cleanly on
+  // both axes instead of misclassifying the frozen column as a bottom cut.
+  let passes = 0;
+  let changed = true;
+  while (changed && passes <= occlusions.length) {
+    changed = false;
+    passes += 1;
+    for (const occ of occlusions) {
+      if (vx1 - vx0 <= 0.001 || vy1 - vy0 <= 0.001) {
+        return { hidden: true, clipPath: '' };
+      }
+      const ox0 = occ.x;
+      const oy0 = occ.y;
+      const ox1 = occ.x + occ.width;
+      const oy1 = occ.y + occ.height;
+      const ix0 = Math.max(vx0, ox0);
+      const iy0 = Math.max(vy0, oy0);
+      const ix1 = Math.min(vx1, ox1);
+      const iy1 = Math.min(vy1, oy1);
+      if (ix1 <= ix0 || iy1 <= iy0) continue;
+
+      const spansFullW = ox0 <= vx0 && ox1 >= vx1;
+      const spansFullH = oy0 <= vy0 && oy1 >= vy1;
+      if (spansFullW) {
+        if (oy0 <= vy0) {
+          if (iy1 > vy0) {
+            vy0 = iy1;
+            changed = true;
+          }
+        } else if (oy1 >= vy1) {
+          if (iy0 < vy1) {
+            vy1 = iy0;
+            changed = true;
+          }
+        } else {
+          const topHalf = oy0 - vy0;
+          const bottomHalf = vy1 - oy1;
+          if (topHalf >= bottomHalf) {
+            vy1 = oy0;
+          } else {
+            vy0 = oy1;
+          }
+          changed = true;
+        }
+      } else if (spansFullH) {
+        if (ox0 <= vx0) {
+          if (ix1 > vx0) {
+            vx0 = ix1;
+            changed = true;
+          }
+        } else if (ox1 >= vx1) {
+          if (ix0 < vx1) {
+            vx1 = ix0;
+            changed = true;
+          }
+        } else {
+          const leftHalf = ox0 - vx0;
+          const rightHalf = vx1 - ox1;
+          if (leftHalf >= rightHalf) {
+            vx1 = ox0;
+          } else {
+            vx0 = ox1;
+          }
+          changed = true;
+        }
+      }
+    }
+  }
+
+  // Any remaining partial corner overlap picks the single-edge cut that
+  // preserves the largest visible area.
+  for (const occ of occlusions) {
+    if (vx1 - vx0 <= 0.001 || vy1 - vy0 <= 0.001) {
+      return { hidden: true, clipPath: '' };
+    }
+    const ox0 = occ.x;
+    const oy0 = occ.y;
+    const ox1 = occ.x + occ.width;
+    const oy1 = occ.y + occ.height;
+    const ix0 = Math.max(vx0, ox0);
+    const iy0 = Math.max(vy0, oy0);
+    const ix1 = Math.min(vx1, ox1);
+    const iy1 = Math.min(vy1, oy1);
+    if (ix1 <= ix0 || iy1 <= iy0) continue;
+
+    let bestArea = -1;
+    let bestX0 = vx0;
+    let bestY0 = vy0;
+    let bestX1 = vx1;
+    let bestY1 = vy1;
+    let hasBest = false;
+    const consider = (
+      nx0: number,
+      ny0: number,
+      nx1: number,
+      ny1: number,
+    ): void => {
+      const area = Math.max(0, nx1 - nx0) * Math.max(0, ny1 - ny0);
+      if (area > bestArea) {
+        bestArea = area;
+        bestX0 = nx0;
+        bestY0 = ny0;
+        bestX1 = nx1;
+        bestY1 = ny1;
+        hasBest = true;
+      }
+    };
+    if (oy0 <= vy0 && iy1 > vy0) consider(vx0, iy1, vx1, vy1);
+    if (oy1 >= vy1 && iy0 < vy1) consider(vx0, vy0, vx1, iy0);
+    if (ox0 <= vx0 && ix1 > vx0) consider(ix1, vy0, vx1, vy1);
+    if (ox1 >= vx1 && ix0 < vx1) consider(vx0, vy0, ix0, vy1);
+    if (hasBest) {
+      vx0 = bestX0;
+      vy0 = bestY0;
+      vx1 = bestX1;
+      vy1 = bestY1;
+    } else {
+      vy0 = iy1;
+    }
+  }
+
+  const clipTop = Math.max(0, vy0 - y0);
+  const clipRight = Math.max(0, x1 - vx1);
+  const clipBottom = Math.max(0, y1 - vy1);
+  const clipLeft = Math.max(0, vx0 - x0);
+
+  const visibleW = width - clipLeft - clipRight;
+  const visibleH = height - clipTop - clipBottom;
+  if (visibleW <= 0.001 || visibleH <= 0.001) {
+    return { hidden: true, clipPath: '' };
+  }
+  if (
+    clipTop <= 0 &&
+    clipRight <= 0 &&
+    clipBottom <= 0 &&
+    clipLeft <= 0
+  ) {
+    return { hidden: false, clipPath: '' };
+  }
+  return {
+    hidden: false,
+    clipPath: `inset(${formatCssNumber(clipTop)}px ${formatCssNumber(clipRight)}px ${formatCssNumber(clipBottom)}px ${formatCssNumber(clipLeft)}px)`,
+  };
+}
+
+function setDataMultilineAttribute(el: HTMLElement, multiline: boolean): void {
+  const element = el as unknown as {
+    setAttribute?: (name: string, value: string) => void;
+    removeAttribute?: (name: string) => void;
+    getAttribute?: (name: string) => string | null;
+    attributes?: Map<string, string>;
+  };
+  if (multiline) {
+    if (typeof element.setAttribute === 'function') {
+      element.setAttribute('data-multiline', 'true');
+    }
+    return;
+  }
+  if (typeof element.removeAttribute === 'function') {
+    element.removeAttribute('data-multiline');
+  } else if (
+    element.attributes !== undefined &&
+    typeof element.attributes.delete === 'function'
+  ) {
+    element.attributes.delete('data-multiline');
+  } else if (
+    typeof element.setAttribute === 'function' &&
+    typeof element.getAttribute === 'function' &&
+    element.getAttribute('data-multiline') !== null
+  ) {
+    element.setAttribute('data-multiline', 'false');
+  }
 }
 
 function formatCssNumber(value: number): string {
@@ -181,6 +461,7 @@ export class FlatDomPool {
     descriptors?: ReadonlyMap<string, DomSlotDescriptor>,
     reader?: DocReader,
     dpr?: number,
+    options?: FlatDomPoolSyncOptions | readonly StickyOcclusionRect[],
   ): DomPoolSyncResult;
   sync(
     camera: FrameCamera,
@@ -189,21 +470,94 @@ export class FlatDomPool {
     reader?: DocReader,
     descriptors?: ReadonlyMap<string, DomSlotDescriptor>,
     dpr?: number,
+    options?: FlatDomPoolSyncOptions | readonly StickyOcclusionRect[],
   ): DomPoolSyncResult;
   sync(
     camera: FrameCamera,
     packet: Pick<SceneIRPacket, 'textRuns' | 'widgetSlots'>,
     palette: ThemePaletteSnapshot,
-    arg4?: ReadonlyMap<string, DomSlotDescriptor> | DocReader,
+    options: FlatDomPoolSyncOptions | readonly StickyOcclusionRect[],
+  ): DomPoolSyncResult;
+  sync(
+    camera: FrameCamera,
+    packet: Pick<SceneIRPacket, 'textRuns' | 'widgetSlots'>,
+    palette: ThemePaletteSnapshot,
+    arg4?:
+      | ReadonlyMap<string, DomSlotDescriptor>
+      | DocReader
+      | FlatDomPoolSyncOptions
+      | readonly StickyOcclusionRect[],
     arg5?: DocReader | ReadonlyMap<string, DomSlotDescriptor>,
-    dpr?: number,
+    arg6?:
+      | number
+      | FlatDomPoolSyncOptions
+      | readonly StickyOcclusionRect[],
+    arg7?: FlatDomPoolSyncOptions | readonly StickyOcclusionRect[],
   ): DomPoolSyncResult {
-    const { descriptors, reader } = resolveSyncArgs(arg4, arg5);
+    let descriptors: ReadonlyMap<string, DomSlotDescriptor> | undefined;
+    let reader: DocReader | undefined;
+    let rawDpr: number | undefined;
+    let rawOptions:
+      | FlatDomPoolSyncOptions
+      | readonly StickyOcclusionRect[]
+      | undefined;
+
+    if (isPoolSyncOptions(arg4) || Array.isArray(arg4)) {
+      rawOptions = arg4 as
+        | FlatDomPoolSyncOptions
+        | readonly StickyOcclusionRect[];
+      rawDpr = typeof arg6 === 'number' ? arg6 : undefined;
+    } else {
+      const resolved = resolveSyncArgs(
+        arg4 as
+          | ReadonlyMap<string, DomSlotDescriptor>
+          | DocReader
+          | undefined,
+        arg5,
+      );
+      descriptors = resolved.descriptors;
+      reader = resolved.reader;
+      if (typeof arg6 === 'number') {
+        rawDpr = arg6;
+        rawOptions = arg7;
+      } else if (arg6 !== undefined) {
+        rawOptions = arg6 as
+          | FlatDomPoolSyncOptions
+          | readonly StickyOcclusionRect[];
+        rawDpr = typeof arg7 === 'number' ? arg7 : undefined;
+      } else {
+        rawOptions = arg7;
+      }
+    }
+
+    const options = normalizeSyncOptions(rawOptions);
     const zoom = normalizeZoom(camera);
     const safeDpr =
-      dpr !== undefined && Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+      rawDpr !== undefined && Number.isFinite(rawDpr) && rawDpr > 0
+        ? rawDpr
+        : 1;
     const vw = camera.viewportWidth;
     const vh = camera.viewportHeight;
+    const screenOcclusions = buildScreenOcclusions(
+      camera,
+      zoom,
+      options?.occlusionRects,
+    );
+    const layerOcclusionCache = new Map<
+      SceneRenderLayer,
+      readonly ScreenOcclusion[]
+    >();
+    const getOcclusionsForLayer = (
+      layer: SceneRenderLayer,
+    ): readonly ScreenOcclusion[] => {
+      const cached = layerOcclusionCache.get(layer);
+      if (cached !== undefined) return cached;
+      const filtered = occlusionsForLayer(screenOcclusions, layer);
+      layerOcclusionCache.set(layer, filtered);
+      return filtered;
+    };
+    const widgetLayer: SceneRenderLayer = options?.clipLayer ?? 'body';
+    const widgetOcclusions = getOcclusionsForLayer(widgetLayer);
 
     if (this.container.scrollTop !== 0) this.container.scrollTop = 0;
     if (this.container.scrollLeft !== 0) this.container.scrollLeft = 0;
@@ -279,6 +633,7 @@ export class FlatDomPool {
           palette,
           zoom,
           safeDpr,
+          widgetOcclusions,
         );
         try {
           existing.descriptor.update(
@@ -298,7 +653,17 @@ export class FlatDomPool {
       node.poolKey = descriptor.poolKey;
       node.descriptor = descriptor;
       node.nodeId = slot.nodeId;
-      this.applyWidgetBox(node, sx, sy, sw, sh, palette, zoom, safeDpr);
+      this.applyWidgetBox(
+        node,
+        sx,
+        sy,
+        sw,
+        sh,
+        palette,
+        zoom,
+        safeDpr,
+        widgetOcclusions,
+      );
       this.activeWidgets.set(slotKey, {
         node,
         descriptor,
@@ -389,6 +754,9 @@ export class FlatDomPool {
         entry.sw,
         entry.sh,
         safeDpr,
+        getOcclusionsForLayer(
+          entry.run.layer ?? options?.clipLayer ?? 'body',
+        ),
       );
     }
 
@@ -597,6 +965,9 @@ export class FlatDomPool {
       lastDisplay: 'none',
       lastSlotH: null,
       lastSlotFont: null,
+      lastClipPath: null,
+      lastVisibility: null,
+      lastPointerEvents: null,
       descriptor: null,
       nodeId: null,
     };
@@ -625,6 +996,9 @@ export class FlatDomPool {
       lastFont: null,
       lastOpacity: null,
       lastDisplay: 'none',
+      lastClipPath: null,
+      lastVisibility: null,
+      lastMultiline: null,
       summaryEl: null,
       previewEl: null,
     };
@@ -642,6 +1016,7 @@ export class FlatDomPool {
     palette: ThemePaletteSnapshot,
     zoom: number,
     safeDpr: number,
+    occlusions: readonly ScreenOcclusion[],
   ): void {
     const x0 = snapFillPx(sx, safeDpr);
     const y0 = snapFillPx(sy, safeDpr);
@@ -676,10 +1051,26 @@ export class FlatDomPool {
       setCssVar(node.el, '--tt-slot-h', slotH);
       node.lastSlotH = slotH;
     }
-    const slotFont = `${Math.max(9, Math.round((palette.fontSizePx - 1) * zoom))}px`;
+    const slotFont = `${Math.max(3, Math.round((palette.fontSizePx - 1) * zoom))}px`;
     if (node.lastSlotFont !== slotFont) {
       setCssVar(node.el, '--tt-slot-font', slotFont);
       node.lastSlotFont = slotFont;
+    }
+
+    const clip = computeOcclusionClip(x0, y0, w, h, occlusions);
+    const visibility = clip.hidden ? 'hidden' : '';
+    if (node.lastVisibility !== visibility) {
+      node.el.style.visibility = visibility;
+      node.lastVisibility = visibility;
+    }
+    const pointerEvents = clip.hidden ? 'none' : '';
+    if (node.lastPointerEvents !== pointerEvents) {
+      node.el.style.pointerEvents = pointerEvents;
+      node.lastPointerEvents = pointerEvents;
+    }
+    if (node.lastClipPath !== clip.clipPath) {
+      node.el.style.clipPath = clip.clipPath;
+      node.lastClipPath = clip.clipPath;
     }
 
     if (node.lastDisplay !== '') {
@@ -698,6 +1089,7 @@ export class FlatDomPool {
     sw: number,
     sh: number,
     safeDpr: number,
+    occlusions: readonly ScreenOcclusion[],
   ): void {
     const x0 = snapFillPx(sx, safeDpr);
     const y0 = snapFillPx(sy, safeDpr);
@@ -736,6 +1128,11 @@ export class FlatDomPool {
     if (leaf.lastClassName !== className) {
       leaf.el.className = className;
       leaf.lastClassName = className;
+    }
+
+    if (leaf.lastMultiline !== run.multiline) {
+      setDataMultilineAttribute(leaf.el, run.multiline);
+      leaf.lastMultiline = run.multiline;
     }
 
     const preview = run.collapsedPreview;
@@ -837,8 +1234,8 @@ export class FlatDomPool {
       leaf.lastTextAlign = run.align;
     }
 
-    const fontSize = Math.max(8, Math.round(palette.fontSizePx * zoom));
-    const baseLineHeight = Math.max(10, Math.round(palette.lineHeightPx * zoom));
+    const fontSize = Math.max(3, Math.round(palette.fontSizePx * zoom));
+    const baseLineHeight = Math.max(4, Math.round(palette.lineHeightPx * zoom));
     const lineHeight = run.multiline
       ? baseLineHeight
       : h > 0
@@ -861,6 +1258,17 @@ export class FlatDomPool {
     if (leaf.lastOpacity !== opacity) {
       leaf.el.style.opacity = opacity;
       leaf.lastOpacity = opacity;
+    }
+
+    const clip = computeOcclusionClip(x0, y0, w, h, occlusions);
+    const visibility = clip.hidden ? 'hidden' : '';
+    if (leaf.lastVisibility !== visibility) {
+      leaf.el.style.visibility = visibility;
+      leaf.lastVisibility = visibility;
+    }
+    if (leaf.lastClipPath !== clip.clipPath) {
+      leaf.el.style.clipPath = clip.clipPath;
+      leaf.lastClipPath = clip.clipPath;
     }
 
     if (leaf.lastDisplay !== '') {

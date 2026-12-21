@@ -1,6 +1,6 @@
 <script lang="ts">
   import { mount, unmount, untrack } from 'svelte';
-  import { FocusLayer, effect as runCoreEffect } from '@typetree/core';
+  import { effect as runCoreEffect } from '@typetree/core';
   import type { Disposer } from '@typetree/kernel';
   import {
     MenuBar,
@@ -72,6 +72,9 @@
   const pendingCloseConfirm = fromSignal(wb.pendingCloseConfirm);
   const documentOutline = fromSignal(wb.documentOutline);
   const schemaCatalog = fromSignal(wb.schemaCatalog);
+  const errorCount = fromSignal(wb.errorCount);
+  const warningCount = fromSignal(wb.warningCount);
+  const activeTabExternalChange = fromSignal(wb.activeTabExternalChange);
 
   // Multi-tab, Breadcrumbs, Table & Zoom signals
   const tabs = fromSignal(wb.tabs);
@@ -98,6 +101,8 @@
   const searchMatches = fromSignal(wb.searchMatches);
   const searchActiveIndex = fromSignal(wb.searchActiveIndex);
   const searchError = fromSignal(wb.searchError);
+  const searchTruncated = fromSignal(wb.searchTruncated);
+  const rawSearchMatches = fromSignal(wb.rawSearchMatches);
 
   // Inspector & Schema signals
   const activeSchemaUri = fromSignal(wb.activeSchemaUri);
@@ -254,11 +259,13 @@
   const problemsPanelProps = $state<{
     problems: readonly ProblemItemView[];
     locale: string;
+    selectedNodeId: number | null;
     onJump: (nodeId: number) => void;
     onQuickFix: (item: ProblemItemView) => void;
   }>({
     problems: [],
     locale: 'zh-CN',
+    selectedNodeId: null,
     onJump: (nodeId) => wb.revealNode(nodeId),
     onQuickFix: (item) => wb.applyDiagnosticQuickFix(item),
   });
@@ -277,6 +284,10 @@
     onCloseAllTabs: () => void;
     onDuplicateTab: (tabId: string) => void;
     onCopyTabPath: (tabId: string) => void;
+    onSaveTab: (tabId: string) => void;
+    onCloseTabsToRight: (tabId: string) => void;
+    onCloseSavedTabs: () => void;
+    onRevealInFolder?: (tabId: string) => void;
   }>({
     tabs: [],
     locale: 'zh-CN',
@@ -290,12 +301,19 @@
     onCloseAllTabs: () => wb.requestCloseAllTabs(),
     onDuplicateTab: (tabId) => wb.duplicateTab(tabId),
     onCopyTabPath: (tabId) => wb.copyTabPath(tabId),
+    onSaveTab: (tabId) => void wb.saveTab(tabId),
+    onCloseTabsToRight: (tabId) => wb.requestCloseTabsToRight(tabId),
+    onCloseSavedTabs: () => wb.requestCloseSavedTabs(),
+    onRevealInFolder: wb.isDesktop
+      ? (tabId) => void wb.revealTabInFolder(tabId)
+      : undefined,
   });
 
   const explorerOutlineProps = $state<{
     items: ReturnType<typeof documentOutline>;
     hasOpenDocument: boolean;
     selectedNodeId: number | null;
+    selectedPath: string;
     locale: string;
     onRevealNode: (nodeId: number) => void;
     onDrillInto: (nodeId: number, label: string) => void;
@@ -303,6 +321,7 @@
     items: [],
     hasOpenDocument: false,
     selectedNodeId: null,
+    selectedPath: '',
     locale: 'zh-CN',
     onRevealNode: (nodeId) => wb.revealNode(nodeId),
     onDrillInto: (nodeId, label) => wb.drillInto(nodeId, label),
@@ -352,10 +371,18 @@
   const timelinePanelProps = $state<{
     items: readonly TimelineItemView[];
     emptyText: string;
+    locale: string;
+    baselineLabel: string;
+    onJumpBaseline: () => void;
+    onDiffEntry: (rev: number) => void;
     onJump: (rev: number, isRedo: boolean, steps: number) => void;
   }>({
     items: [],
     emptyText: '',
+    locale: 'zh-CN',
+    baselineLabel: '',
+    onJumpBaseline: () => wb.jumpTimelineBaseline(),
+    onDiffEntry: (rev) => wb.diffTimelineEntry(rev),
     onJump: (rev, isRedo, steps) => wb.jumpHistory(rev, isRedo, steps),
   });
 
@@ -411,6 +438,7 @@
   $effect(() => {
     problemsPanelProps.problems = diagnostics();
     problemsPanelProps.locale = locale();
+    problemsPanelProps.selectedNodeId = selectedNodeStats()?.nodeId ?? null;
   });
 
   $effect(() => {
@@ -422,6 +450,7 @@
     explorerOutlineProps.items = documentOutline();
     explorerOutlineProps.hasOpenDocument = hasOpenDocument();
     explorerOutlineProps.selectedNodeId = selectedNodeStats()?.nodeId ?? null;
+    explorerOutlineProps.selectedPath = hasOpenDocument() ? selectedPath() : '';
     explorerOutlineProps.locale = locale();
   });
 
@@ -438,6 +467,12 @@
   $effect(() => {
     timelinePanelProps.items = timeline();
     timelinePanelProps.emptyText = timelineEmptyText;
+    timelinePanelProps.locale = locale();
+    timelinePanelProps.baselineLabel = hasOpenDocument()
+      ? isEn
+        ? 'Initial baseline'
+        : '初始基线'
+      : '';
   });
 
   $effect(() => {
@@ -591,89 +626,36 @@
     );
   });
 
-  // Commercial global shortcuts (respecting composedPath editable firewall!)
+  // Global shortcuts delegated to the workbench keymap dispatcher
   $effect(() => {
     if (typeof window === 'undefined') return;
     const onKeyDown = (ev: KeyboardEvent): void => {
       if (ev.isComposing || ev.defaultPrevented) return;
-      const mod = ev.ctrlKey || ev.metaKey;
-      const key = ev.key.toLowerCase();
-
-      if (mod && ev.shiftKey && !ev.altKey && key === 'v') {
-        if (isEditableEventTarget(ev)) return;
-        ev.preventDefault();
-        void wb.newFromClipboard();
-        return;
-      }
-
-      if (mod && key === ',') {
-        ev.preventDefault();
-        if (wb.settingsModalOpen.peek()) wb.closeSettingsModal();
-        else wb.openSettingsModal();
-        return;
-      }
-
-      if (mod && !ev.shiftKey && !ev.altKey && key === 'b') {
-        if (isEditableEventTarget(ev)) return;
-        ev.preventDefault();
-        wb.ui.toggleSidebar();
-        return;
-      }
-
-      if (mod && ev.shiftKey && key === 'x') {
-        ev.preventDefault();
-        if (wb.pluginManagerModalOpen.peek()) wb.closePluginManagerModal();
-        else wb.openPluginManagerModal();
-        return;
-      }
-
-      if (mod && ev.shiftKey && key === 'd') {
-        if (!wb.hasOpenDocument.peek() && !wb.diffModalOpen.peek()) return;
-        ev.preventDefault();
-        if (wb.diffModalOpen.peek()) wb.closeDiffModal();
-        else wb.openDiffModal();
-        return;
-      }
-
-      if (mod && !ev.shiftKey && !ev.altKey && key === 'i') {
-        if (isEditableEventTarget(ev)) return;
-        ev.preventDefault();
-        wb.ui.toggleInspector();
-        return;
-      }
-
-      if (mod && ev.altKey && key === 'n') {
-        ev.preventDefault();
-        wb.newDocument();
-        return;
-      }
-
-      if (mod && !ev.shiftKey && key === 'h') {
-        if (!wb.hasOpenDocument.peek()) return;
-        ev.preventDefault();
-        wb.openReplace();
-        return;
-      }
-
-      if (
-        !mod &&
+      const lowerKey = ev.key.toLowerCase();
+      const isNativeClipboardChord =
+        (ev.ctrlKey || ev.metaKey) &&
         !ev.altKey &&
-        ev.key === '?' &&
-        !isEditableEventTarget(ev) &&
-        (wb.focusStack.activeLayer.peek() ?? FocusLayer.CanvasNav) <=
-          FocusLayer.EdgeInsert
+        !ev.shiftKey &&
+        (lowerKey === 'c' || lowerKey === 'x' || lowerKey === 'v');
+      if (
+        isNativeClipboardChord &&
+        (isEditableEventTarget(ev) ||
+          (typeof Element !== 'undefined' &&
+            document.activeElement instanceof Element &&
+            document.activeElement.closest('.tt-hybrid-canvas-host') !== null))
       ) {
-        ev.preventDefault();
-        wb.openShortcutsModal();
+        return;
       }
+      wb.keymapDispatcher.dispatch(ev);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   });
 
-  // Guard against closing the window with unsaved changes
+  // Guard against closing the window with unsaved changes (web only)
   $effect(() => {
     if (typeof window === 'undefined') return;
+    if (wb.isDesktop) return;
     const onBeforeUnload = (ev: BeforeUnloadEvent): void => {
       if (wb.tabs.peek().some((tab) => tab.dirty)) {
         ev.preventDefault();
@@ -829,6 +811,8 @@
     selectedPath={hasOpenDocument() ? selectedPath() : ''}
     selectionSummary={hasOpenDocument() ? selectionSummary() : ''}
     diagnosticCount={diagnostics().length}
+    errorCount={errorCount()}
+    warningCount={warningCount()}
     frameMs={frameMs()}
     slowPlugin={slowPlugin()}
     locale={locale()}
@@ -842,9 +826,19 @@
     onNewTab={() => wb.newDocument()}
     onOpenFile={() => void wb.openFile()}
     onClickTabDirty={() => wb.openDiffModal()}
+    onSaveTab={(id) => void wb.saveTab(id)}
+    onCloseTabsToRight={(id) => wb.requestCloseTabsToRight(id)}
+    onCloseSavedTabs={() => wb.requestCloseSavedTabs()}
+    onRevealInFolder={
+      wb.isDesktop ? (id) => void wb.revealTabInFolder(id) : undefined
+    }
+    onReorderTab={(fromId, toId, pos) => wb.reorderTab(fromId, toId, pos)}
     breadcrumbs={hasOpenDocument() ? breadcrumbs() : []}
     drillLabel={hasOpenDocument() ? drillLabel() : null}
     onSelectBreadcrumb={(id) => wb.selectBreadcrumb(id)}
+    onGetBreadcrumbSiblings={(id) => wb.getBreadcrumbSiblings(id)}
+    onSelectBreadcrumbSibling={(segId, sibId) =>
+      wb.selectBreadcrumbSibling(segId, sibId)}
     onExitDrill={() => wb.exitDrill()}
     onCopyBreadcrumbPath={handleCopyBreadcrumbPath}
     zoomPercent={zoomPercent()}
@@ -981,6 +975,45 @@
     {/snippet}
 
     {#snippet tableToolbar()}
+      {#if hasOpenDocument() && activeTabExternalChange() !== 'none'}
+        <div
+          class={`tt-ext-change-banner${activeTabExternalChange() === 'removed' ? ' tt-ext-change-banner--removed' : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span class="tt-ext-change-icon" aria-hidden="true">
+            {@html renderIconSvg('alert', 12)}
+          </span>
+          <span class="tt-ext-change-text">
+            {activeTabExternalChange() === 'removed'
+              ? isEn
+                ? 'This file was removed or moved on disk.'
+                : '此文件已在磁盘上被删除或移动。'
+              : isEn
+                ? 'This file changed on disk.'
+                : '此文件已在磁盘上被外部修改。'}
+          </span>
+          <span class="tt-ext-change-actions">
+            {#if activeTabExternalChange() === 'changed'}
+              <button
+                type="button"
+                class="tt-ext-change-btn tt-ext-change-btn--primary"
+                onclick={() => void wb.reloadActiveTabFromDisk()}
+              >{isEn ? 'Reload' : '重新加载'}</button>
+              <button
+                type="button"
+                class="tt-ext-change-btn"
+                onclick={() => void wb.openExternalChangeDiff()}
+              >{isEn ? 'Diff' : '对比差异'}</button>
+            {/if}
+            <button
+              type="button"
+              class="tt-ext-change-btn"
+              onclick={() => wb.dismissExternalChange()}
+            >{isEn ? 'Keep Local' : '保留本地版本'}</button>
+          </span>
+        </div>
+      {/if}
       {#if hasOpenDocument() && activeTableInfo() !== null && viewMode() !== 'raw'}
         <TableToolbar
           tableId={activeTableInfo()!.tableId}
@@ -988,6 +1021,7 @@
           visibleRows={activeTableInfo()!.visibleRows}
           totalRows={activeTableInfo()!.totalRows}
           filterQuery={activeTableInfo()!.filterQuery}
+          filterColKey={activeTableInfo()!.filterColKey}
           sort={activeTableInfo()!.sort}
           columns={activeTableInfo()!.columns}
           showSummaryRow={activeTableInfo()!.showSummaryRow}
@@ -997,7 +1031,25 @@
           focusStack={wb.focusStack}
           locale={locale()}
           onFilterChange={(q) => wb.setTableFilter(activeTableInfo()!.tableId, q)}
+          onFilterColumnChange={(colKey, q) =>
+            wb.setTableColumnFilter(
+              activeTableInfo()!.tableId,
+              colKey,
+              q,
+            )}
+          onAddColumn={(key) =>
+            wb.addTableColumn(activeTableInfo()!.tableId, key)}
+          onDeleteColumn={(key) =>
+            wb.deleteTableColumn(activeTableInfo()!.tableId, key)}
           onAddRow={() => wb.insertTableRow(activeTableInfo()!.tableId)}
+          onInsertRowAbove={() =>
+            wb.insertTableRowAbove(activeTableInfo()!.tableId)}
+          onInsertRowBelow={() =>
+            wb.insertTableRowBelow(activeTableInfo()!.tableId)}
+          onDuplicateRows={() =>
+            wb.duplicateSelectedTableRows(activeTableInfo()!.tableId)}
+          onDeleteRows={() =>
+            wb.deleteSelectedTableRows(activeTableInfo()!.tableId)}
           onToggleColumnHidden={(colKey) =>
             wb.toggleTableColumnHidden(activeTableInfo()!.tableId, colKey)}
           onMoveColumn={(colKey, dir) =>
@@ -1021,9 +1073,13 @@
           scope={searchScope()}
           caseSensitive={searchCaseSensitive()}
           preserveType={replacePreserveType()}
-          matchCount={searchMatches().length}
+          matchCount={viewMode() === 'raw'
+            ? rawSearchMatches().length
+            : searchMatches().length}
           activeIndex={searchActiveIndex()}
           error={searchError()}
+          truncated={viewMode() === 'raw' ? false : searchTruncated()}
+          isRawMode={viewMode() === 'raw'}
           focusStack={wb.focusStack}
           locale={locale()}
           onQueryChange={(q) => wb.setSearchQuery(q)}

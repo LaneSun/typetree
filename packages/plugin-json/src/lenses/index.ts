@@ -1,5 +1,6 @@
 export * from './view-state.js';
 export * from './matrix-scaler.js';
+export * from './projected-table.js';
 export * from './tabular-lens.js';
 export * from './tabular-ops.js';
 export * from './tabular-summary.js';

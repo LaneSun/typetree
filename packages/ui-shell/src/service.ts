@@ -65,6 +65,10 @@ export interface UiShellInternalState {
   readonly inspectorTabs: ReadonlySignal<readonly InspectorTabDescriptor[]>;
   readonly statusItems: ReadonlySignal<readonly StatusBarItem[]>;
   readonly activeActivityId: ReadonlySignal<string>;
+  readonly activeSecondaryContainerId: ReadonlySignal<string>;
+  readonly collapsedPanes: ReadonlySignal<Readonly<Record<string, boolean>>>;
+  readonly hiddenViews: ReadonlySignal<Readonly<Record<string, boolean>>>;
+  readonly paneWeights: ReadonlySignal<Readonly<Record<string, number>>>;
   readonly bottomPanelOpen: ReadonlySignal<boolean>;
   readonly bottomPanelHeight: ReadonlySignal<number>;
   readonly bottomPanelMaximized: ReadonlySignal<boolean>;
@@ -113,6 +117,12 @@ export function clampBottomPanelHeight(
   const rounded = Math.round(height);
   const upper = Math.max(BOTTOM_PANEL_MIN_HEIGHT, maxHeight);
   return Math.min(upper, Math.max(BOTTOM_PANEL_MIN_HEIGHT, rounded));
+}
+
+const DANGEROUS_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeRecordKey(key: string): boolean {
+  return key.trim().length > 0 && !DANGEROUS_RECORD_KEYS.has(key);
 }
 
 interface OrderedRegistration<T> {
@@ -196,6 +206,10 @@ export function createUiShellService(
   const toasts = signal<readonly ToastNotice[]>([]);
   const sidebarPanels = signal<readonly SidebarPanel[]>([]);
   const activeActivityId = signal<string>(LEGACY_SIDEBAR_CONTAINER_ID);
+  const activeSecondaryContainerId = signal<string>('');
+  const collapsedPanes = signal<Readonly<Record<string, boolean>>>({});
+  const hiddenViews = signal<Readonly<Record<string, boolean>>>({});
+  const paneWeights = signal<Readonly<Record<string, number>>>({});
   const bottomPanelOpen = signal(false);
   const bottomPanelHeight = signal(BOTTOM_PANEL_DEFAULT_HEIGHT);
   const bottomPanelMaximized = signal(false);
@@ -443,6 +457,17 @@ export function createUiShellService(
       if (!hasActiveSidebar) {
         activeActivityId.set(desc.id);
       }
+    } else if (desc.location === 'secondary') {
+      const activeId = activeSecondaryContainerId.peek();
+      const hasActiveSecondary = viewContainers
+        .peek()
+        .some(
+          (container) =>
+            container.id === activeId && container.location === 'secondary',
+        );
+      if (!hasActiveSecondary) {
+        activeSecondaryContainerId.set(desc.id);
+      }
     }
     let activeDisposer = true;
     return () => {
@@ -452,6 +477,15 @@ export function createUiShellService(
       if (index < 0) return;
       viewContainerRegistrations.splice(index, 1);
       viewContainerVersion.set(viewContainerVersion.peek() + 1);
+      if (
+        desc.location === 'secondary' &&
+        activeSecondaryContainerId.peek() === desc.id
+      ) {
+        const next = viewContainers
+          .peek()
+          .find((container) => container.location === 'secondary');
+        activeSecondaryContainerId.set(next?.id ?? '');
+      }
     };
   }
 
@@ -497,6 +531,57 @@ export function createUiShellService(
   function setActiveActivityId(id: string): void {
     if (id.length === 0) return;
     activeActivityId.set(id);
+  }
+
+  function setActiveSecondaryContainer(id: string): void {
+    if (typeof id !== 'string' || id.trim().length === 0) return;
+    activeSecondaryContainerId.set(id);
+  }
+
+  function setPaneCollapsed(viewId: string, collapsed: boolean): void {
+    if (typeof viewId !== 'string' || !isSafeRecordKey(viewId)) return;
+    if (typeof collapsed !== 'boolean') return;
+    const current = collapsedPanes.peek();
+    if (current[viewId] === collapsed) return;
+    collapsedPanes.set({ ...current, [viewId]: collapsed });
+  }
+
+  function setViewHidden(viewId: string, hidden: boolean): void {
+    if (typeof viewId !== 'string' || !isSafeRecordKey(viewId)) return;
+    if (typeof hidden !== 'boolean') return;
+    const current = hiddenViews.peek();
+    if (current[viewId] === hidden) return;
+    hiddenViews.set({ ...current, [viewId]: hidden });
+  }
+
+  function setPaneWeight(viewId: string, weight: number): void {
+    if (typeof viewId !== 'string' || !isSafeRecordKey(viewId)) return;
+    if (!Number.isFinite(weight) || weight <= 0) return;
+    const current = paneWeights.peek();
+    if (current[viewId] === weight) return;
+    paneWeights.set({ ...current, [viewId]: weight });
+  }
+
+  function restoreAllViewsInContainer(containerId: string): void {
+    if (typeof containerId !== 'string' || containerId.trim().length === 0) {
+      return;
+    }
+    const containerViewIds = views
+      .peek()
+      .filter((view) => view.containerId === containerId)
+      .map((view) => view.id);
+    if (containerViewIds.length === 0) return;
+    const current = hiddenViews.peek();
+    let changed = false;
+    const next: Record<string, boolean> = { ...current };
+    for (const viewId of containerViewIds) {
+      if (!isSafeRecordKey(viewId)) continue;
+      if (next[viewId] !== false) {
+        next[viewId] = false;
+        changed = true;
+      }
+    }
+    if (changed) hiddenViews.set(next);
   }
 
   function selectActivity(id: string): void {
@@ -554,6 +639,14 @@ export function createUiShellService(
           view.containerId === 'secondary' ||
           view.containerId === 'inspector'
         ) {
+          if (container?.location === 'secondary') {
+            activeSecondaryContainerId.set(container.id);
+          } else if (
+            view.containerId === 'secondary' ||
+            view.containerId === 'inspector'
+          ) {
+            activeSecondaryContainerId.set(view.containerId);
+          }
           inspectorOpen.set(true);
         } else {
           activeActivityId.set(view.containerId);
@@ -573,6 +666,7 @@ export function createUiShellService(
               activeActivityId.set(container.id);
               sidebarOpen.set(true);
             } else if (container.location === 'secondary') {
+              activeSecondaryContainerId.set(container.id);
               inspectorOpen.set(true);
             } else if (container.location === 'bottom') {
               bottomPanelOpen.set(true);
@@ -713,6 +807,10 @@ export function createUiShellService(
     sidebarPanels,
     statusItems,
     activeActivityId,
+    activeSecondaryContainerId,
+    collapsedPanes,
+    hiddenViews,
+    paneWeights,
     bottomPanelOpen,
     bottomPanelHeight,
     bottomPanelMaximized,
@@ -738,6 +836,10 @@ export function createUiShellService(
     inspectorWidth,
     inspectorActiveTab,
     activeActivityId,
+    activeSecondaryContainerId,
+    collapsedPanes,
+    hiddenViews,
+    paneWeights,
     bottomPanelOpen,
     bottomPanelHeight,
     bottomPanelMaximized,
@@ -773,6 +875,11 @@ export function createUiShellService(
     },
     setActiveActivityId,
     selectActivity,
+    setActiveSecondaryContainer,
+    setPaneCollapsed,
+    setViewHidden,
+    setPaneWeight,
+    restoreAllViewsInContainer,
     setBottomPanelOpen,
     toggleBottomPanel,
     setBottomPanelHeight,

@@ -50,9 +50,54 @@
     onToggleInspector,
   }: Props = $props();
 
+  function detectMacPlatform(): boolean {
+    if (typeof navigator === 'undefined') return false;
+    const nav = navigator as Navigator & {
+      readonly userAgentData?: { readonly platform?: string };
+    };
+    const platform =
+      nav.userAgentData?.platform ?? nav.platform ?? nav.userAgent ?? '';
+    return /mac|iphone|ipad|ipod/i.test(platform);
+  }
+
+  function formatShortcutHint(shortcut: string | undefined): string {
+    if (shortcut === undefined || shortcut.length === 0) return '';
+    const isMac = detectMacPlatform();
+    const parts = shortcut
+      .split('+')
+      .map((part) => part.trim())
+      .filter((part) => part.length > 0);
+    const mapped = parts.map((part) => {
+      const lower = part.toLowerCase();
+      if (
+        lower === 'mod' ||
+        lower === 'ctrl' ||
+        lower === 'control' ||
+        lower === 'cmd' ||
+        lower === 'command' ||
+        lower === 'meta' ||
+        part === '⌘'
+      ) {
+        return isMac ? '⌘' : 'Ctrl';
+      }
+      if (lower === 'shift' || part === '⇧') {
+        return isMac ? '⇧' : 'Shift';
+      }
+      if (lower === 'alt' || lower === 'option' || part === '⌥') {
+        return isMac ? '⌥' : 'Alt';
+      }
+      return part;
+    });
+    return isMac ? mapped.join('') : mapped.join('+');
+  }
+
   const isZh = $derived(
     locale !== undefined && locale.toLowerCase().startsWith('zh'),
   );
+  const commanderShortcut = formatShortcutHint('Ctrl+K');
+  const sidebarShortcut = formatShortcutHint('Ctrl+B');
+  const bottomPanelShortcut = formatShortcutHint('Ctrl+J');
+  const inspectorShortcut = formatShortcutHint('Ctrl+I');
 
   const editorTitleItems = $derived.by((): readonly ResolvedMenuItem[] => {
     const entries = editorTitleActions ?? [];
@@ -88,13 +133,17 @@
     <button
       type="button"
       class="tt-hdr-btn tt-hdr-cmd"
-      aria-label={isZh ? '打开命令面板 (Ctrl+K)' : 'Open command palette (Ctrl+K)'}
-      title={isZh ? '打开命令面板 (Ctrl+K)' : 'Open command palette (Ctrl+K)'}
+      aria-label={isZh
+        ? `打开命令面板 (${commanderShortcut})`
+        : `Open command palette (${commanderShortcut})`}
+      title={isZh
+        ? `打开命令面板 (${commanderShortcut})`
+        : `Open command palette (${commanderShortcut})`}
       onclick={() => onOpenCommander?.(null)}
     >
       {@html renderIconSvg('command', 12)}
       <span class="tt-hdr-cmd-text">{isZh ? '搜索命令…' : 'Search commands…'}</span>
-      <kbd class="tt-hdr-kbd">Ctrl+K</kbd>
+      <kbd class="tt-hdr-kbd">{commanderShortcut}</kbd>
     </button>
     {#if centerExtra}
       {@render centerExtra()}
@@ -111,7 +160,7 @@
         class="tt-hdr-btn tt-hdr-action"
         aria-label={item.label}
         title={item.shortcut !== undefined
-          ? `${item.label} (${item.shortcut})`
+          ? `${item.label} (${formatShortcutHint(item.shortcut)})`
           : item.label}
         disabled={item.disabled}
         onclick={() => item.run?.(actionContext)}
@@ -133,9 +182,13 @@
           <button
             type="button"
             class={`tt-hdr-btn${sidebarOpen ? ' tt-hdr-btn--active' : ''}`}
-            aria-label={isZh ? '切换侧边栏 (Ctrl+B)' : 'Toggle sidebar (Ctrl+B)'}
+            aria-label={isZh
+              ? `切换侧边栏 (${sidebarShortcut})`
+              : `Toggle sidebar (${sidebarShortcut})`}
             aria-pressed={sidebarOpen}
-            title={isZh ? '切换侧边栏 (Ctrl+B)' : 'Toggle sidebar (Ctrl+B)'}
+            title={isZh
+              ? `切换侧边栏 (${sidebarShortcut})`
+              : `Toggle sidebar (${sidebarShortcut})`}
             onclick={() => onToggleSidebar?.()}
           >
             {@html renderIconSvg('panel-left', 12)}
@@ -146,12 +199,12 @@
             type="button"
             class={`tt-hdr-btn${bottomPanelOpen ? ' tt-hdr-btn--active' : ''}`}
             aria-label={isZh
-              ? '切换底部面板 (Ctrl+J)'
-              : 'Toggle bottom panel (Ctrl+J)'}
+              ? `切换底部面板 (${bottomPanelShortcut})`
+              : `Toggle bottom panel (${bottomPanelShortcut})`}
             aria-pressed={bottomPanelOpen}
             title={isZh
-              ? '切换底部面板 (Ctrl+J)'
-              : 'Toggle bottom panel (Ctrl+J)'}
+              ? `切换底部面板 (${bottomPanelShortcut})`
+              : `Toggle bottom panel (${bottomPanelShortcut})`}
             onclick={() => onToggleBottomPanel?.()}
           >
             {@html renderIconSvg('panel-bottom', 12)}
@@ -162,12 +215,12 @@
             type="button"
             class={`tt-hdr-btn${inspectorOpen ? ' tt-hdr-btn--active' : ''}`}
             aria-label={isZh
-              ? '切换检查器 (Ctrl+I)'
-              : 'Toggle inspector (Ctrl+I)'}
+              ? `切换检查器 (${inspectorShortcut})`
+              : `Toggle inspector (${inspectorShortcut})`}
             aria-pressed={inspectorOpen}
             title={isZh
-              ? '切换检查器 (Ctrl+I)'
-              : 'Toggle inspector (Ctrl+I)'}
+              ? `切换检查器 (${inspectorShortcut})`
+              : `Toggle inspector (${inspectorShortcut})`}
             onclick={() => onToggleInspector?.()}
           >
             {@html renderIconSvg('panel-right', 12)}

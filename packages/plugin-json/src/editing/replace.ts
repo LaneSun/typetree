@@ -10,13 +10,15 @@ import {
 } from '@typetree/core';
 import {
   encodeJsonStringLiteral,
-  isJsonBigIntLexeme,
-  isValidJsonNumber,
   readJsonKey,
   readJsonNumberRaw,
   readJsonString,
   type JsonSearchMatch,
 } from '../contracts.js';
+import {
+  parseScalarInput,
+  validateKeyInput,
+} from '../codec/scalar-codec.js';
 
 export interface JsonReplaceOptions {
   readonly query: string;
@@ -118,6 +120,14 @@ export function buildReplaceMatchesTransaction(
         skippedCount++;
         continue;
       }
+      const validation = validateKeyInput(nextText, undefined, {
+        allowEmpty: false,
+        allowDuplicate: true,
+      });
+      if (!validation.ok) {
+        skippedCount++;
+        continue;
+      }
       steps.push({
         type: 'SetScalar',
         nodeId,
@@ -146,21 +156,10 @@ export function buildReplaceMatchesTransaction(
     let nextSubKind: ScalarSubKind;
     let nextRaw: string;
     if (preserveType) {
-      const trimmed = nextText.trim();
-      if (trimmed === 'null') {
-        nextSubKind = ScalarSubKind.Null;
-        nextRaw = 'null';
-      } else if (trimmed === 'true') {
-        nextSubKind = ScalarSubKind.BoolTrue;
-        nextRaw = 'true';
-      } else if (trimmed === 'false') {
-        nextSubKind = ScalarSubKind.BoolFalse;
-        nextRaw = 'false';
-      } else if (isValidJsonNumber(trimmed)) {
-        nextSubKind = isJsonBigIntLexeme(trimmed)
-          ? ScalarSubKind.BigInt
-          : ScalarSubKind.Number;
-        nextRaw = trimmed;
+      const parsed = parseScalarInput(nextText, { mode: 'auto' });
+      if (parsed.ok) {
+        nextSubKind = parsed.subKind;
+        nextRaw = parsed.raw;
       } else {
         nextSubKind = ScalarSubKind.String;
         nextRaw = encodeJsonStringLiteral(nextText);

@@ -11,11 +11,14 @@ import {
   type ExtensionDefinition,
   type ExtensionHostElement,
   type NodeId,
+  type WorkbenchService,
 } from '@typetree/plugin-sdk';
 import {
   computeDocumentStats,
+  computeDocumentSummary,
   formatBytesCompact,
   type DocumentStats,
+  type DocumentStatsSummary,
   type DuplicateKeyEntry,
   type EmptyContainerEntry,
   type SubtreeRankEntry,
@@ -116,6 +119,22 @@ const ZERO_STATS: DocumentStats = {
   duplicateKeys: [],
   emptyContainers: [],
 };
+
+const ZERO_SUMMARY: DocumentStatsSummary = {
+  totalNodes: 0,
+  maxDepth: 0,
+  estimatedBytes: 0,
+  hasDuplicateKeys: false,
+};
+
+function summarizeStats(stats: DocumentStats): DocumentStatsSummary {
+  return {
+    totalNodes: stats.totalNodes,
+    maxDepth: stats.maxDepth,
+    estimatedBytes: stats.estimatedBytes,
+    hasDuplicateKeys: stats.duplicateKeys.length > 0,
+  };
+}
 
 type HueName = 'blue' | 'purple' | 'green' | 'amber' | 'cyan' | 'neutral' | 'red';
 
@@ -800,14 +819,14 @@ export function createJsonStatsExtension(): ExtensionDefinition {
       }
 
       let currentStats: DocumentStats = ZERO_STATS;
+      let currentSummary: DocumentStatsSummary = ZERO_SUMMARY;
       let activeStore: DocStore | undefined;
-      let storeBound = false;
       let computedOnce = false;
       let lastStore: DocStore | undefined;
       let lastRev = -1;
       let lastHasOpenDoc = true;
       let lastLocale: string | undefined;
-      let storeSubscription: Disposer | undefined;
+      let lastVisible: boolean | undefined;
       let statusRegistered = false;
       let statusDisposer: Disposer | undefined;
       let stopReactive: Disposer | undefined;
@@ -852,11 +871,18 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         );
       };
 
-      const syncStatus = (): void => {
+      const isDocumentOpen = (
+        workbench: WorkbenchService | undefined,
+      ): boolean => {
+        if (workbench === undefined) return true;
+        return (
+          workbench.hasOpenDocument?.() ??
+          workbench.fileName().trim().length > 0
+        );
+      };
+
+      const syncStatus = (hasOpenDoc: boolean): void => {
         if (api.scope.disposed) return;
-        const wb = api.ctx.getService(WorkbenchServiceKey);
-        const hasOpenDoc =
-          wb === undefined || wb.fileName.peek().trim().length > 0;
         if (!hasOpenDoc) {
           if (statusDisposer !== undefined) {
             const disposeStatus = statusDisposer;
@@ -866,20 +892,20 @@ export function createJsonStatsExtension(): ExtensionDefinition {
           }
           return;
         }
-        const stats = currentStats;
-        const hue = stats.duplicateKeys.length > 0 ? 'amber' : 'neutral';
+        const summary = currentSummary;
+        const hue = summary.hasDuplicateKeys ? 'amber' : 'neutral';
         const text = t('jsonStats.status.text', '{nodes}n · d{depth}', {
-          nodes: stats.totalNodes,
-          depth: stats.maxDepth,
+          nodes: summary.totalNodes,
+          depth: summary.maxDepth,
         });
         const title = t(
           'jsonStats.status.tooltip',
           '{title}: {nodes} nodes, max depth {depth}, {size}',
           {
             title: t('jsonStats.status.title', 'Document Statistics'),
-            nodes: stats.totalNodes,
-            depth: stats.maxDepth,
-            size: formatBytesCompact(stats.estimatedBytes),
+            nodes: summary.totalNodes,
+            depth: summary.maxDepth,
+            size: formatBytesCompact(summary.estimatedBytes),
           },
         );
         if (!statusRegistered) {
@@ -902,51 +928,80 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         }
       };
 
+      const isAnalyticsVisible = (
+        workbench: WorkbenchService | undefined,
+      ): boolean =>
+        workbench?.isViewVisible?.('json-stats.panel') !== false;
+
       const recompute = (force = false): void => {
+        if (api.scope.disposed) return;
         const store = activeStore;
         const rev = store?.rev ?? 0;
         const i18n = api.ctx.getService(I18nRegistryKey);
-        const locale = i18n?.locale.peek() ?? '';
-        const wb = api.ctx.getService(WorkbenchServiceKey);
-        const hasOpenDoc =
-          wb === undefined || wb.fileName.peek().trim().length > 0;
+        const locale = i18n?.locale() ?? '';
+        const workbench = api.ctx.getService(WorkbenchServiceKey);
+        const hasOpenDoc = isDocumentOpen(workbench);
+        const visible = isAnalyticsVisible(workbench);
+        const dataChanged =
+          !computedOnce || store !== lastStore || rev !== lastRev;
+        const visibilityChanged = lastVisible !== visible;
         const localeChanged = locale !== lastLocale;
         const openChanged = hasOpenDoc !== lastHasOpenDoc;
         if (
           !force &&
-          !localeChanged &&
-          !openChanged &&
           computedOnce &&
-          store === lastStore &&
-          rev === lastRev
+          !dataChanged &&
+          !visibilityChanged &&
+          !localeChanged &&
+          !openChanged
         ) {
           return;
         }
+        const previousVisible = lastVisible;
+        const wasComputed = computedOnce;
         computedOnce = true;
         lastStore = store;
         lastRev = rev;
         lastHasOpenDoc = hasOpenDoc;
         lastLocale = locale;
-        currentStats =
-          store !== undefined ? computeDocumentStats(store.reader) : ZERO_STATS;
-        syncStatus();
-        renderPanels();
+        lastVisible = visible;
+
+        if (!hasOpenDoc) {
+          currentStats = ZERO_STATS;
+          currentSummary = ZERO_SUMMARY;
+          syncStatus(false);
+          if (visible) renderPanels();
+          return;
+        }
+
+        if (visible) {
+          const stats =
+            store !== undefined
+              ? computeDocumentStats(store.reader)
+              : ZERO_STATS;
+          currentStats = stats;
+          currentSummary = summarizeStats(stats);
+          syncStatus(true);
+          renderPanels();
+          return;
+        }
+
+        if (
+          store !== undefined &&
+          (dataChanged ||
+            wasComputed === false ||
+            previousVisible !== false ||
+            force)
+        ) {
+          currentSummary = computeDocumentSummary(store.reader);
+        } else if (store === undefined) {
+          currentSummary = ZERO_SUMMARY;
+        }
+        syncStatus(true);
       };
 
       const bindStore = (nextStore: DocStore | undefined): void => {
-        if (storeBound && nextStore === activeStore) return;
-        storeBound = true;
-        if (storeSubscription !== undefined) {
-          const off = storeSubscription;
-          storeSubscription = undefined;
-          off();
-        }
         activeStore = nextStore;
-        if (nextStore !== undefined) {
-          storeSubscription = nextStore.subscribe(() => {
-            recompute();
-          });
-        }
       };
 
       const mountStatsPanel = (el: ExtensionHostElement): Disposer => {
@@ -1105,17 +1160,21 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         stopReactive?.();
         stopReactive = undefined;
         for (const off of serviceOffs.splice(0)) off();
-        if (storeSubscription !== undefined) {
-          const off = storeSubscription;
-          storeSubscription = undefined;
-          off();
-        }
         if (statusDisposer !== undefined) {
           const disposeStatus = statusDisposer;
           statusDisposer = undefined;
           disposeStatus();
         }
         statusRegistered = false;
+        activeStore = undefined;
+        currentStats = ZERO_STATS;
+        currentSummary = ZERO_SUMMARY;
+        computedOnce = false;
+        lastStore = undefined;
+        lastRev = -1;
+        lastLocale = undefined;
+        lastVisible = undefined;
+        lastHasOpenDoc = true;
         for (const dispose of [...activePanelDisposers]) dispose();
         activePanelDisposers.clear();
         panelRenderers.clear();
@@ -1132,6 +1191,7 @@ export function createJsonStatsExtension(): ExtensionDefinition {
         if (workbench !== undefined) {
           workbench.rev();
           workbench.fileName();
+          workbench.hasOpenDocument?.();
         }
         nextStore?.revSignal();
         bindStore(nextStore);

@@ -27,6 +27,11 @@ const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'typetree:window:toggleMaximize';
 const WINDOW_CLOSE_CHANNEL = 'typetree:window:close';
 const WINDOW_SET_TITLE_CHANNEL = 'typetree:window:setTitle';
 const WINDOW_SET_DOCUMENT_EDITED_CHANNEL = 'typetree:window:setDocumentEdited';
+const WINDOW_REQUEST_CLOSE_CHANNEL = 'typetree:window:requestClose';
+const WINDOW_CONFIRM_CLOSE_CHANNEL = 'typetree:window:confirmClose';
+const APP_RENDERER_READY_CHANNEL = 'typetree:app:rendererReady';
+const APP_OPEN_FILES_CHANNEL = 'typetree:app:openFiles';
+const APP_MENU_COMMAND_CHANNEL = 'typetree:app:menuCommand';
 const PLUGINS_LIST_CHANNEL = 'typetree:plugins:list';
 const PLUGINS_INSTALL_CHANNEL = 'typetree:plugins:install';
 const PLUGINS_REMOVE_CHANNEL = 'typetree:plugins:remove';
@@ -52,9 +57,14 @@ export interface ElectronContextBridge {
   exposeInMainWorld(apiKey: string, api: unknown): void;
 }
 
+export interface ElectronWebUtils {
+  getPathForFile(file: File): string;
+}
+
 export interface ElectronPreloadRuntime {
   readonly contextBridge: ElectronContextBridge;
   readonly ipcRenderer: ElectronIpcRenderer;
+  readonly webUtils?: ElectronWebUtils;
 }
 
 export interface DialogFilter {
@@ -95,6 +105,7 @@ export interface HostFsBridge {
   statFingerprint(filePath: string): Promise<FileFingerprint>;
   openDialog(options?: OpenDialogOptions): Promise<string[]>;
   saveDialog(options?: SaveDialogOptions): Promise<string | null>;
+  getPathForFile(file: File): string | null;
 }
 
 export interface HostShellBridge {
@@ -116,6 +127,18 @@ export interface HostWindowBridge {
   close(): Promise<void>;
   setTitle(title: string): Promise<void>;
   setDocumentEdited(edited: boolean): Promise<void>;
+  onRequestClose(callback: () => void): () => void;
+  confirmClose(allow: boolean): Promise<void>;
+}
+
+export interface HostAppBridge {
+  signalReady(): Promise<void>;
+  onOpenFiles(callback: (filePaths: readonly string[]) => void): () => void;
+  onMenuCommand?(callback: (commandId: string) => void): () => void;
+}
+
+export interface HostPluginInstallOptions {
+  readonly installSource?: Record<string, unknown>;
 }
 
 export interface HostPluginsBridge {
@@ -125,6 +148,7 @@ export interface HostPluginsBridge {
     files:
       | Readonly<Record<string, string | Uint8Array>>
       | ReadonlyMap<string, string | Uint8Array>,
+    options?: HostPluginInstallOptions,
   ): Promise<LocalPluginEntry>;
   remove(id: string): Promise<boolean>;
   readFile(id: string, relativePath: string): Promise<Uint8Array>;
@@ -136,6 +160,7 @@ export interface TypeTreeHostBridge {
   readonly watcher: HostWatcherBridge;
   readonly window: HostWindowBridge;
   readonly plugins?: HostPluginsBridge;
+  readonly app: HostAppBridge;
   readonly platform: NodeJS.Platform;
 }
 
@@ -150,7 +175,10 @@ function isWatcherChangePayload(value: unknown): value is WatcherChangePayload {
   return typeof record.watchId === 'string' && 'event' in record;
 }
 
-export function createHostBridge(ipcRenderer: ElectronIpcRenderer): TypeTreeHostBridge {
+export function createHostBridge(
+  ipcRenderer: ElectronIpcRenderer,
+  webUtils?: ElectronWebUtils,
+): TypeTreeHostBridge {
   const watchListeners = new Map<string, (event: FileFingerprintEvent) => void>();
   let changeListenerAttached = false;
 
@@ -225,6 +253,22 @@ export function createHostBridge(ipcRenderer: ElectronIpcRenderer): TypeTreeHost
       }
       return result;
     },
+
+    getPathForFile(file: File): string | null {
+      if (
+        webUtils === undefined ||
+        webUtils === null ||
+        typeof webUtils.getPathForFile !== 'function'
+      ) {
+        return null;
+      }
+      try {
+        const filePath = webUtils.getPathForFile(file);
+        return typeof filePath === 'string' && filePath.length > 0 ? filePath : null;
+      } catch {
+        return null;
+      }
+    },
   };
 
   const shell: HostShellBridge = {
@@ -294,6 +338,68 @@ export function createHostBridge(ipcRenderer: ElectronIpcRenderer): TypeTreeHost
     setDocumentEdited(edited: boolean): Promise<void> {
       return invokeVoid(WINDOW_SET_DOCUMENT_EDITED_CHANNEL, edited);
     },
+
+    onRequestClose(callback: () => void): () => void {
+      const handler = (): void => {
+        callback();
+      };
+      ipcRenderer.on(WINDOW_REQUEST_CLOSE_CHANNEL, handler);
+      let disposed = false;
+      return () => {
+        if (disposed) return;
+        disposed = true;
+        ipcRenderer.removeListener(WINDOW_REQUEST_CLOSE_CHANNEL, handler);
+      };
+    },
+
+    confirmClose(allow: boolean): Promise<void> {
+      return invokeVoid(WINDOW_CONFIRM_CLOSE_CHANNEL, allow);
+    },
+  };
+
+  const app: HostAppBridge = {
+    signalReady(): Promise<void> {
+      return invokeVoid(APP_RENDERER_READY_CHANNEL);
+    },
+
+    onOpenFiles(callback: (filePaths: readonly string[]) => void): () => void {
+      const handler = (
+        _event: ElectronIpcRendererEvent,
+        ...args: unknown[]
+      ): void => {
+        const payload = args[0];
+        if (!Array.isArray(payload)) return;
+        const filePaths = payload.filter(
+          (entry): entry is string => typeof entry === 'string',
+        );
+        callback(filePaths);
+      };
+      ipcRenderer.on(APP_OPEN_FILES_CHANNEL, handler);
+      let disposed = false;
+      return () => {
+        if (disposed) return;
+        disposed = true;
+        ipcRenderer.removeListener(APP_OPEN_FILES_CHANNEL, handler);
+      };
+    },
+
+    onMenuCommand(callback: (commandId: string) => void): () => void {
+      const handler = (
+        _event: ElectronIpcRendererEvent,
+        ...args: unknown[]
+      ): void => {
+        const commandId = args[0];
+        if (typeof commandId !== 'string' || commandId.length === 0) return;
+        callback(commandId);
+      };
+      ipcRenderer.on(APP_MENU_COMMAND_CHANNEL, handler);
+      let disposed = false;
+      return () => {
+        if (disposed) return;
+        disposed = true;
+        ipcRenderer.removeListener(APP_MENU_COMMAND_CHANNEL, handler);
+      };
+    },
   };
 
   const plugins: HostPluginsBridge = {
@@ -310,12 +416,21 @@ export function createHostBridge(ipcRenderer: ElectronIpcRenderer): TypeTreeHost
       files:
         | Readonly<Record<string, string | Uint8Array>>
         | ReadonlyMap<string, string | Uint8Array>,
+      options?: HostPluginInstallOptions,
     ): Promise<LocalPluginEntry> {
-      const result = await ipcRenderer.invoke(
-        PLUGINS_INSTALL_CHANNEL,
-        manifest,
-        files,
-      );
+      const result =
+        options === undefined
+          ? await ipcRenderer.invoke(
+              PLUGINS_INSTALL_CHANNEL,
+              manifest,
+              files,
+            )
+          : await ipcRenderer.invoke(
+              PLUGINS_INSTALL_CHANNEL,
+              manifest,
+              files,
+              options,
+            );
       if (typeof result !== 'object' || result === null) {
         throw new TypeError('Invalid plugin entry returned from host');
       }
@@ -348,6 +463,7 @@ export function createHostBridge(ipcRenderer: ElectronIpcRenderer): TypeTreeHost
     watcher,
     window: windowBridge,
     plugins,
+    app,
     platform: process.platform,
   };
 }
@@ -366,6 +482,6 @@ if (process.versions.electron !== undefined) {
   const electron = loadElectronPreloadRuntime();
   electron.contextBridge.exposeInMainWorld(
     'typetreeHost',
-    createHostBridge(electron.ipcRenderer),
+    createHostBridge(electron.ipcRenderer, electron.webUtils),
   );
 }

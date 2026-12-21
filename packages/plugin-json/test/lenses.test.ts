@@ -1636,12 +1636,12 @@ describe('JSON tabular atomic operations', () => {
       ],
       'keep-both': [
         [
-          ['new', 1],
+          ['new_2', 1],
           ['new', 10],
         ],
         [['new', 2]],
         [
-          ['new', 3],
+          ['new_2', 3],
           ['new', 30],
           ['extra', true],
         ],

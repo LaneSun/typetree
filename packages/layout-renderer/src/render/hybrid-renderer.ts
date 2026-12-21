@@ -11,12 +11,15 @@ import type {
   OverlayState,
   Rect,
   SceneIRPacket,
+  SceneRenderLayer,
   SceneTextRun,
   ThemePaletteSnapshot,
 } from '../contracts.js';
+import { Z_LAYERS } from '../contracts.js';
 import {
   paintBackgroundCanvas,
   paintOverflowTextRuns,
+  paintStickyCanvas,
   type PainterErrorCallback,
 } from './bg-canvas.js';
 import { FlatDomPool } from './dom-pool.js';
@@ -62,6 +65,16 @@ export interface HybridRendererLayers {
   readonly bgCanvas: HTMLCanvasElement;
   readonly domLayer: HTMLElement;
   readonly overlayCanvas: HTMLCanvasElement;
+  readonly stickyCanvas: HTMLCanvasElement;
+  readonly stickyDomLayer: HTMLElement;
+}
+
+const STICKY_DOM_POOL_MAX = 120;
+
+function isStickyPrimitiveLayer(
+  layer: SceneRenderLayer | undefined,
+): boolean {
+  return layer !== undefined && layer !== 'body';
 }
 
 export interface HybridRendererOptions {
@@ -120,7 +133,9 @@ export class HybridRenderer implements IRenderer {
   private layers: HybridRendererLayers | null = null;
   private bgCtx: CanvasRenderingContext2D | null = null;
   private overlayCtx: CanvasRenderingContext2D | null = null;
+  private stickyCtx: CanvasRenderingContext2D | null = null;
   private domPool: FlatDomPool | null = null;
+  private stickyDomPool: FlatDomPool | null = null;
 
   private width = 0;
   private height = 0;
@@ -137,6 +152,7 @@ export class HybridRenderer implements IRenderer {
     readonly palette: ThemePaletteSnapshot;
     readonly reader: DocReader | undefined;
     readonly overflowRuns: readonly SceneTextRun[];
+    readonly stickyOverflowRuns: readonly SceneTextRun[];
   } | null = null;
 
   constructor(options?: HybridRendererOptions) {
@@ -165,6 +181,7 @@ export class HybridRenderer implements IRenderer {
     bgCanvas.style.inset = '0';
     bgCanvas.style.pointerEvents = 'none';
     bgCanvas.style.display = 'block';
+    bgCanvas.style.zIndex = String(Z_LAYERS.bgCanvas);
 
     const domLayer = doc.createElement('div');
     domLayer.className = 'tt-dom-layer';
@@ -172,6 +189,7 @@ export class HybridRenderer implements IRenderer {
     domLayer.style.inset = '0';
     domLayer.style.overflow = 'clip';
     domLayer.style.pointerEvents = 'none';
+    domLayer.style.zIndex = String(Z_LAYERS.bodyDom);
 
     const overlayCanvas = doc.createElement('canvas');
     overlayCanvas.className = 'tt-overlay-canvas';
@@ -179,18 +197,48 @@ export class HybridRenderer implements IRenderer {
     overlayCanvas.style.inset = '0';
     overlayCanvas.style.pointerEvents = 'none';
     overlayCanvas.style.display = 'block';
+    overlayCanvas.style.zIndex = String(Z_LAYERS.bodyOverlay);
+
+    const stickyCanvas = doc.createElement('canvas');
+    stickyCanvas.className = 'tt-sticky-canvas';
+    stickyCanvas.style.position = 'absolute';
+    stickyCanvas.style.inset = '0';
+    stickyCanvas.style.pointerEvents = 'none';
+    stickyCanvas.style.display = 'block';
+    stickyCanvas.style.zIndex = String(Z_LAYERS.stickyCanvas);
+
+    const stickyDomLayer = doc.createElement('div');
+    stickyDomLayer.className = 'tt-sticky-dom-layer';
+    stickyDomLayer.style.position = 'absolute';
+    stickyDomLayer.style.inset = '0';
+    stickyDomLayer.style.overflow = 'clip';
+    stickyDomLayer.style.pointerEvents = 'none';
+    stickyDomLayer.style.zIndex = String(Z_LAYERS.stickyDom);
 
     host.appendChild(bgCanvas);
     host.appendChild(domLayer);
     host.appendChild(overlayCanvas);
+    host.appendChild(stickyCanvas);
+    host.appendChild(stickyDomLayer);
 
     this.bgCtx = bgCanvas.getContext('2d');
     this.overlayCtx = overlayCanvas.getContext('2d');
+    this.stickyCtx = stickyCanvas.getContext('2d');
     this.domPool = new FlatDomPool(
       domLayer,
       this.maxActiveDom !== undefined ? { maxActiveDom: this.maxActiveDom } : undefined,
     );
-    this.layers = { host, bgCanvas, domLayer, overlayCanvas };
+    this.stickyDomPool = new FlatDomPool(stickyDomLayer, {
+      maxActiveDom: STICKY_DOM_POOL_MAX,
+    });
+    this.layers = {
+      host,
+      bgCanvas,
+      domLayer,
+      overlayCanvas,
+      stickyCanvas,
+      stickyDomLayer,
+    };
     this.physWidth = 0;
     this.physHeight = 0;
     this.lastPaletteFontSig = '';
@@ -228,12 +276,18 @@ export class HybridRenderer implements IRenderer {
       physH === prevPhysH &&
       safeDpr === prevDpr &&
       layers.bgCanvas.width === physW &&
-      layers.bgCanvas.height === physH
+      layers.bgCanvas.height === physH &&
+      layers.stickyCanvas.width === physW &&
+      layers.stickyCanvas.height === physH
     ) {
       return;
     }
 
-    for (const canvas of [layers.bgCanvas, layers.overlayCanvas]) {
+    for (const canvas of [
+      layers.bgCanvas,
+      layers.overlayCanvas,
+      layers.stickyCanvas,
+    ]) {
       canvas.width = physW;
       canvas.height = physH;
       canvas.style.width = cssW + 'px';
@@ -269,14 +323,30 @@ export class HybridRenderer implements IRenderer {
       overlay.hoveredFoldNodeId !== undefined
         ? overlay.hoveredFoldNodeId
         : this.hoveredFoldNodeId;
+    const stickyActive = packet.sticky?.hasActiveSticky === true;
+    const occlusionRects = packet.sticky?.occlusionRects;
+    const occlusionOptions =
+      occlusionRects !== undefined ? { occlusionRects } : undefined;
+    const bodyTextRuns = packet.textRuns.filter(
+      (run) => !isStickyPrimitiveLayer(run.layer),
+    );
+    const stickyTextRuns = packet.textRuns.filter((run) =>
+      isStickyPrimitiveLayer(run.layer),
+    );
 
-    // Guard against browser focus/scrollIntoView mutating scroll offsets on overlay/DOM containers.
+    // Guard against browser focus/scrollIntoView mutating scroll offsets.
     if (this.layers.domLayer.scrollTop !== 0) this.layers.domLayer.scrollTop = 0;
     if (this.layers.domLayer.scrollLeft !== 0) this.layers.domLayer.scrollLeft = 0;
+    if (this.layers.stickyDomLayer.scrollTop !== 0) {
+      this.layers.stickyDomLayer.scrollTop = 0;
+    }
+    if (this.layers.stickyDomLayer.scrollLeft !== 0) {
+      this.layers.stickyDomLayer.scrollLeft = 0;
+    }
     if (this.layers.host.scrollTop !== 0) this.layers.host.scrollTop = 0;
     if (this.layers.host.scrollLeft !== 0) this.layers.host.scrollLeft = 0;
 
-    // Layer 1 — Background canvas.
+    // Layer 1 — Background canvas (body primitives only).
     if (this.bgCtx !== null) {
       this.bgCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       paintBackgroundCanvas(
@@ -289,17 +359,19 @@ export class HybridRenderer implements IRenderer {
         this.onPainterError,
         this.dpr,
         effectiveHoveredFoldId,
+        (layer) => layer === 'body',
       );
     }
 
-    // Layer 2 — Pooled DOM layer.
+    // Layer 2 — Pooled body DOM layer with sticky occlusion clipping.
     const syncResult = this.domPool.sync(
       renderCamera,
-      packet,
+      { textRuns: bodyTextRuns, widgetSlots: packet.widgetSlots },
       palette,
       this.domSlots,
       reader,
       this.dpr,
+      occlusionOptions,
     );
     const overflowRuns = syncResult.overflowTextRuns;
     this.lastOverflowCount = overflowRuns.length;
@@ -313,13 +385,59 @@ export class HybridRenderer implements IRenderer {
       );
     }
 
+    // Layer 4/5 — Sticky canvas and sticky DOM pool.
+    const stickySyncResult =
+      this.stickyDomPool !== null
+        ? this.stickyDomPool.sync(
+            renderCamera,
+            { textRuns: stickyTextRuns, widgetSlots: [] },
+            palette,
+            this.domSlots,
+            reader,
+            this.dpr,
+            occlusionOptions,
+          )
+        : null;
+    const stickyOverflowRuns = stickySyncResult?.overflowTextRuns ?? [];
+    if (this.stickyCtx !== null) {
+      this.stickyCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      this.stickyCtx.shadowBlur = 0;
+      paintStickyCanvas(
+        this.stickyCtx,
+        renderCamera,
+        packet,
+        palette,
+        this.customPainters,
+        reader,
+        this.onPainterError,
+        this.dpr,
+        effectiveHoveredFoldId,
+        undefined,
+      );
+      if (stickyOverflowRuns.length > 0) {
+        paintOverflowTextRuns(
+          this.stickyCtx,
+          renderCamera,
+          stickyOverflowRuns,
+          palette,
+          this.dpr,
+        );
+      }
+    }
+
     this.lastCommitted = {
       renderCamera,
       packet,
       palette,
       reader,
       overflowRuns,
+      stickyOverflowRuns,
     };
+
+    const guide =
+      overlay.colResizeGuide !== undefined && overlay.colResizeGuide !== null
+        ? overlay.colResizeGuide
+        : null;
 
     // Layer 3 — Overlay canvas.
     if (this.overlayCtx !== null) {
@@ -362,54 +480,55 @@ export class HybridRenderer implements IRenderer {
           palette,
         );
       }
-      if (
-        overlay.colResizeGuide !== undefined &&
-        overlay.colResizeGuide !== null
-      ) {
-        const guide = overlay.colResizeGuide;
-        if (this.overlayHooks.paintColResizeGuide !== undefined) {
-          this.overlayHooks.paintColResizeGuide(
-            this.overlayCtx,
-            renderCamera,
-            guide,
-            palette,
-          );
-        } else {
-          const zoom =
-            renderCamera.zoom > 0 && Number.isFinite(renderCamera.zoom)
-              ? renderCamera.zoom
-              : 1;
-          const ctx = this.overlayCtx;
-          const { lineWidth, devPx } = strokeWidthForCssPx(1, this.dpr);
-          const x = snapStrokePx(
-            (guide.x - renderCamera.x) * zoom,
-            devPx,
-            this.dpr,
-          );
-          const y1 = snapFillPx(
-            (guide.y1 - renderCamera.y) * zoom,
-            this.dpr,
-          );
-          const y2 = snapFillPx(
-            (guide.y2 - renderCamera.y) * zoom,
-            this.dpr,
-          );
-          ctx.save();
-          try {
-            ctx.globalAlpha = 1;
-            ctx.strokeStyle = palette.selection;
-            ctx.lineWidth = lineWidth;
-            ctx.setLineDash?.([3, 2]);
-            ctx.beginPath();
-            ctx.moveTo(x, y1);
-            ctx.lineTo(x, y2);
-            ctx.stroke();
-          } finally {
-            ctx.setLineDash?.([]);
-            ctx.restore();
-          }
-        }
+      if (guide !== null && !stickyActive) {
+        this.paintColResizeGuideOn(
+          this.overlayCtx,
+          renderCamera,
+          guide,
+          palette,
+        );
       }
+    }
+
+    if (guide !== null && stickyActive && this.stickyCtx !== null) {
+      this.paintColResizeGuideOn(
+        this.stickyCtx,
+        renderCamera,
+        guide,
+        palette,
+      );
+    }
+  }
+
+  private paintColResizeGuideOn(
+    ctx: CanvasRenderingContext2D,
+    camera: FrameCamera,
+    guide: ColResizeGuide,
+    palette: ThemePaletteSnapshot,
+  ): void {
+    if (this.overlayHooks.paintColResizeGuide !== undefined) {
+      this.overlayHooks.paintColResizeGuide(ctx, camera, guide, palette);
+      return;
+    }
+    const zoom =
+      camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+    const { lineWidth, devPx } = strokeWidthForCssPx(1, this.dpr);
+    const x = snapStrokePx((guide.x - camera.x) * zoom, devPx, this.dpr);
+    const y1 = snapFillPx((guide.y1 - camera.y) * zoom, this.dpr);
+    const y2 = snapFillPx((guide.y2 - camera.y) * zoom, this.dpr);
+    ctx.save();
+    try {
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = palette.selection;
+      ctx.lineWidth = lineWidth;
+      ctx.setLineDash?.([3, 2]);
+      ctx.beginPath();
+      ctx.moveTo(x, y1);
+      ctx.lineTo(x, y2);
+      ctx.stroke();
+    } finally {
+      ctx.setLineDash?.([]);
+      ctx.restore();
     }
   }
 
@@ -425,16 +544,23 @@ export class HybridRenderer implements IRenderer {
       this.domPool.dispose();
       this.domPool = null;
     }
+    if (this.stickyDomPool !== null) {
+      this.stickyDomPool.dispose();
+      this.stickyDomPool = null;
+    }
 
     if (layers !== null) {
       removeElementSafely(layers.host, layers.bgCanvas);
       removeElementSafely(layers.host, layers.domLayer);
       removeElementSafely(layers.host, layers.overlayCanvas);
+      removeElementSafely(layers.host, layers.stickyCanvas);
+      removeElementSafely(layers.host, layers.stickyDomLayer);
     }
 
     this.layers = null;
     this.bgCtx = null;
     this.overlayCtx = null;
+    this.stickyCtx = null;
     this.lastOverflowCount = 0;
   }
 
@@ -444,19 +570,42 @@ export class HybridRenderer implements IRenderer {
     this.syncPaletteFontVars(this.layers?.host, palette);
     if (changed && this.lastCommitted !== null && this.domPool !== null) {
       const prev = this.lastCommitted;
+      const occlusionRects = prev.packet.sticky?.occlusionRects;
+      const occlusionOptions =
+        occlusionRects !== undefined ? { occlusionRects } : undefined;
+      const bodyTextRuns = prev.packet.textRuns.filter(
+        (run) => !isStickyPrimitiveLayer(run.layer),
+      );
+      const stickyTextRuns = prev.packet.textRuns.filter((run) =>
+        isStickyPrimitiveLayer(run.layer),
+      );
       const syncResult = this.domPool.sync(
         prev.renderCamera,
-        prev.packet,
+        { textRuns: bodyTextRuns, widgetSlots: prev.packet.widgetSlots },
         palette,
         this.domSlots,
         prev.reader,
         this.dpr,
+        occlusionOptions,
       );
+      const stickySyncResult =
+        this.stickyDomPool !== null
+          ? this.stickyDomPool.sync(
+              prev.renderCamera,
+              { textRuns: stickyTextRuns, widgetSlots: [] },
+              palette,
+              this.domSlots,
+              prev.reader,
+              this.dpr,
+              occlusionOptions,
+            )
+          : null;
       this.lastOverflowCount = syncResult.overflowTextRuns.length;
       this.lastCommitted = {
         ...prev,
         palette,
         overflowRuns: syncResult.overflowTextRuns,
+        stickyOverflowRuns: stickySyncResult?.overflowTextRuns ?? [],
       };
       this.repaintForHover();
     }
@@ -536,32 +685,64 @@ export class HybridRenderer implements IRenderer {
   private repaintForHover(): void {
     const committed = this.lastCommitted;
     const bgCtx = this.bgCtx;
-    if (committed === null || bgCtx === null) return;
-    bgCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    paintBackgroundCanvas(
-      bgCtx,
-      committed.renderCamera,
-      committed.packet,
-      committed.palette,
-      this.customPainters,
-      committed.reader,
-      this.onPainterError,
-      this.dpr,
-      this.hoveredFoldNodeId,
-    );
-    if (committed.overflowRuns.length > 0) {
-      paintOverflowTextRuns(
+    if (committed === null) return;
+    if (bgCtx !== null) {
+      bgCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      paintBackgroundCanvas(
         bgCtx,
         committed.renderCamera,
-        committed.overflowRuns,
+        committed.packet,
         committed.palette,
+        this.customPainters,
+        committed.reader,
+        this.onPainterError,
         this.dpr,
+        this.hoveredFoldNodeId,
+        (layer) => layer === 'body',
       );
+      if (committed.overflowRuns.length > 0) {
+        paintOverflowTextRuns(
+          bgCtx,
+          committed.renderCamera,
+          committed.overflowRuns,
+          committed.palette,
+          this.dpr,
+        );
+      }
+    }
+    const stickyCtx = this.stickyCtx;
+    if (stickyCtx !== null) {
+      stickyCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+      stickyCtx.shadowBlur = 0;
+      paintStickyCanvas(
+        stickyCtx,
+        committed.renderCamera,
+        committed.packet,
+        committed.palette,
+        this.customPainters,
+        committed.reader,
+        this.onPainterError,
+        this.dpr,
+        this.hoveredFoldNodeId,
+      );
+      if (committed.stickyOverflowRuns.length > 0) {
+        paintOverflowTextRuns(
+          stickyCtx,
+          committed.renderCamera,
+          committed.stickyOverflowRuns,
+          committed.palette,
+          this.dpr,
+        );
+      }
     }
   }
 
   getDomPoolActiveCount(): number {
     return this.domPool?.getActiveCount() ?? 0;
+  }
+
+  getStickyDomPoolActiveCount(): number {
+    return this.stickyDomPool?.getActiveCount() ?? 0;
   }
 
   getLastOverflowCount(): number {

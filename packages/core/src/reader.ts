@@ -63,6 +63,7 @@ export interface DocReaderOptions {
   overlay?: Overlay;
   idToSlot?: PagedSlotMap | null;
   rev?: number;
+  baseTrivia?: ReadonlyMap<NodeId, TriviaEntry>;
 }
 
 export class DocReader {
@@ -74,6 +75,7 @@ export class DocReader {
   private _baseNodeCount: number;
   private _idToSlot: PagedSlotMap | null;
   private readonly _overlay: Overlay;
+  private readonly _baseTrivia: ReadonlyMap<NodeId, TriviaEntry> | undefined;
   private readonly _textCache = new Map<NodeId, string>();
 
   constructor(options?: DocReaderOptions);
@@ -85,6 +87,7 @@ export class DocReader {
     overlay?: Overlay,
     idToSlot?: PagedSlotMap | null,
     rev?: number,
+    baseTrivia?: ReadonlyMap<NodeId, TriviaEntry>,
   );
   constructor(
     tapeOrOptions: Uint32Array | DocReaderOptions = {},
@@ -94,6 +97,7 @@ export class DocReader {
     overlay?: Overlay,
     idToSlot?: PagedSlotMap | null,
     rev?: number,
+    baseTrivia?: ReadonlyMap<NodeId, TriviaEntry>,
   ) {
     if (tapeOrOptions instanceof Uint32Array) {
       this._baseTape = tapeOrOptions;
@@ -103,6 +107,7 @@ export class DocReader {
       this._overlay = overlay ?? new Overlay();
       this._idToSlot = idToSlot ?? null;
       this._rev = rev ?? 0;
+      this._baseTrivia = baseTrivia;
     } else {
       const options = tapeOrOptions;
       this._baseTape = options.tape ?? new Uint32Array(0);
@@ -113,6 +118,7 @@ export class DocReader {
       this._overlay = options.overlay ?? new Overlay();
       this._idToSlot = options.idToSlot ?? null;
       this._rev = options.rev ?? 0;
+      this._baseTrivia = options.baseTrivia;
     }
     this._baseNodeCount = getTapeNodeCount(this._baseTape);
   }
@@ -528,8 +534,18 @@ export class DocReader {
 
   triviaOf(id: NodeId): TriviaEntry | undefined {
     const patch = this._patch(id);
-    if (patch === undefined || patch.deleted === true) return undefined;
-    return patch.trivia;
+    if (patch !== undefined) {
+      if (patch.deleted === true) return undefined;
+      if (patch.clearTrivia === true) return undefined;
+      if (patch.trivia !== undefined) return patch.trivia;
+    }
+    return this._baseTrivia?.get(id);
+  }
+
+  hasTriviaOverride(id: NodeId): boolean {
+    const patch = this._patch(id);
+    if (patch === undefined || patch.deleted === true) return false;
+    return patch.trivia !== undefined || patch.clearTrivia === true;
   }
 
   isDirty(id: NodeId): boolean {

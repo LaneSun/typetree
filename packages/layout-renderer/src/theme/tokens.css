@@ -112,7 +112,8 @@
 }
 
 .tt-bg-canvas,
-.tt-overlay-canvas {
+.tt-overlay-canvas,
+.tt-sticky-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -130,11 +131,21 @@
   contain: layout style paint;
 }
 
+.tt-sticky-dom-layer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  pointer-events: none;
+  contain: layout style paint;
+}
+
 .tt-dom-leaf {
   position: absolute;
   top: 0;
   left: 0;
   contain: layout style paint;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: pre;
   pointer-events: none;
   box-sizing: border-box;
@@ -148,25 +159,9 @@
   line-height: var(--tt-line-height);
 }
 
-.tt-dom-leaf.tt-mono {
-  font-family: var(--tt-font-mono);
-}
-
-.tt-dom-leaf.tt-sans {
-  font-family: var(--tt-font-sans);
-}
-
-.tt-dom-leaf.tt-placeholder {
-  color: var(--tt-fg-muted);
-}
-
-.tt-dom-leaf.tt-ghost {
-  color: var(--tt-fg-muted);
-  opacity: 0.45;
-}
-
-.tt-dom-leaf.tt-error {
-  color: var(--tt-hue-red-fg);
+.tt-dom-leaf[data-multiline='true'] {
+  white-space: pre-wrap;
+  text-overflow: clip;
 }
 
 .tt-dom-slot {

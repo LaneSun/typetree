@@ -967,6 +967,14 @@ describe('Workbench dock, modals, menus, diagnostics, tabs and layout', () => {
         'json-stats.overview': true,
         'explorer.editors': false,
       },
+      hiddenViews: {
+        'explorer.outline': true,
+      },
+      paneWeights: {
+        'explorer.editors': 1.25,
+      },
+      activeSecondaryContainerId: 'inspector',
+      splitPaneRatio: 0.45,
     };
 
     saveWorkbenchLayout(validLayout);

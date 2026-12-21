@@ -9,7 +9,9 @@ import type {
   InlineNumericStep,
   Rect,
   ThemePaletteSnapshot,
+  ViewportSafeInsets,
 } from '../contracts.js';
+import { Z_LAYERS } from '../contracts.js';
 import {
   DECOR_QUOTES_X,
   DEFAULT_FONT_SIZE,
@@ -39,6 +41,7 @@ export interface InlineEditOpenContext {
   readonly dpr?: number;
   readonly selectAll?: boolean;
   readonly forceMultiline?: boolean;
+  readonly safeInsets?: Partial<ViewportSafeInsets>;
 }
 
 export type InlineEditCloseReason = 'keyboard' | 'blur' | 'programmatic';
@@ -310,7 +313,7 @@ export class InlineCompletionPopup {
     this._element.style.maxHeight = `${POPUP_MAX_HEIGHT_PX}px`;
     this._element.style.overflowY = 'auto';
     this._element.style.boxSizing = 'border-box';
-    this._element.style.zIndex = '110';
+    this._element.style.zIndex = String(Z_LAYERS.completionPopup);
     this._element.style.display = 'none';
     this._element.style.margin = '0';
     this._element.style.padding = '0';
@@ -412,13 +415,13 @@ export class InlineCompletionPopup {
       const top = shouldFlip ? aboveAnchorTop - estimatedHeight : belowTop;
 
       this._element.style.position = 'fixed';
-      this._element.style.zIndex = '110';
+      this._element.style.zIndex = String(Z_LAYERS.completionPopup);
       this._element.style.left = `${Math.round(clampedLeft)}px`;
       this._element.style.top = `${Math.round(top)}px`;
       this._element.style.minWidth = `${Math.round(anchor.width)}px`;
     } else {
       this._element.style.position = 'absolute';
-      this._element.style.zIndex = '110';
+      this._element.style.zIndex = String(Z_LAYERS.completionPopup);
       this._element.style.left = '0';
       this._element.style.top = hasErrorBelow
         ? `calc(100% + ${ERROR_HEIGHT_PX}px)`
@@ -543,6 +546,23 @@ export class InlineCompletionPopup {
       row.style.overflow = 'hidden';
       row.style.color = fg;
 
+      if (item.kind !== undefined) {
+        const kindLabel =
+          item.kind === 'key' ? 'key' : item.kind === 'value' ? 'val' : 'snip';
+        const kindBadge = this._document.createElement('span');
+        kindBadge.className = 'tt-inline-completion-kind';
+        kindBadge.textContent = kindLabel;
+        kindBadge.style.color = fgMuted;
+        kindBadge.style.border = `1px solid ${borderStrong}`;
+        kindBadge.style.borderRadius = 'var(--tt-radius, 0px)';
+        kindBadge.style.padding = '0 4px';
+        kindBadge.style.fontSize = '10px';
+        kindBadge.style.lineHeight = '14px';
+        kindBadge.style.flex = '0 0 auto';
+        kindBadge.style.textTransform = 'lowercase';
+        row.appendChild(kindBadge);
+      }
+
       const label = this._document.createElement('span');
       label.className = 'tt-inline-completion-label';
       label.textContent = item.label;
@@ -652,6 +672,9 @@ export class FloatingInlineEditor {
   private _lastDpr = 1;
   private _anchorOffscreen = false;
   private _rawTop = 0;
+  private _safeInsets: Partial<ViewportSafeInsets> = {};
+  private _anchorBehindSticky = false;
+  private _lastZoom = 1;
   private _measureCtx: CanvasRenderingContext2D | null | undefined = undefined;
   private _disposed = false;
 
@@ -683,7 +706,7 @@ export class FloatingInlineEditor {
   };
 
   private readonly _handleWrapperWheel = (e: Event): void => {
-    if (this._active !== null) {
+    if (this._active !== null && this._isMultiline) {
       e.stopPropagation();
     }
   };
@@ -836,40 +859,11 @@ export class FloatingInlineEditor {
 
     if (e.key === 'Enter') {
       if (e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        if (this._isMultiline) {
+        if (req.multiline !== false && this._isMultiline) {
           return;
         }
-        if (!this._isMultiline && req.numericStep === undefined) {
-          e.preventDefault();
-          e.stopPropagation();
-          const value = this._input.value;
-          const rawStart = this._input.selectionStart;
-          const rawEnd = this._input.selectionEnd;
-          const start =
-            typeof rawStart === 'number' && Number.isFinite(rawStart)
-              ? Math.max(0, Math.min(rawStart, value.length))
-              : value.length;
-          const end =
-            typeof rawEnd === 'number' && Number.isFinite(rawEnd)
-              ? Math.max(start, Math.min(rawEnd, value.length))
-              : start;
-          const nextVal = value.slice(0, start) + '\n' + value.slice(end);
-          this._isMultiline = true;
-          this._input.value = nextVal;
-          const caret = start + 1;
-          this._input.setSelectionRange?.(caret, caret);
-          this._applyLayout(
-            this._lastRect ?? req.rect,
-            this._lastCamera,
-            this._decor,
-            this._activeQuotesInsetPx,
-            this._lastTextRect,
-            this._lastDpr,
-          );
-          this._validate(nextVal);
-          this._refreshCompletions();
-          return;
-        }
+        // Strict multiline:false guard: never promote a single-line editor
+        // into inserting a newline; fall through to commit instead.
       }
       e.preventDefault();
       e.stopPropagation();
@@ -984,7 +978,7 @@ export class FloatingInlineEditor {
     this._wrapper.setAttribute('data-tt-inline-editor', 'true');
     this._wrapper.style.position = 'absolute';
     this._wrapper.style.display = 'none';
-    this._wrapper.style.zIndex = '20';
+    this._wrapper.style.zIndex = String(Z_LAYERS.inlineEditor);
     this._wrapper.style.boxSizing = 'border-box';
     this._wrapper.style.margin = '0';
     this._wrapper.style.padding = '0';
@@ -1155,7 +1149,14 @@ export class FloatingInlineEditor {
     this._lastTextRect = context?.textRect ?? request.textRect;
     this._lastCamera = context?.camera;
     this._lastDpr = context?.dpr ?? 1;
+    const requestSafeInsets = (
+      request as InlineEditRequest & {
+        readonly safeInsets?: Partial<ViewportSafeInsets>;
+      }
+    ).safeInsets;
+    this._safeInsets = context?.safeInsets ?? requestSafeInsets ?? {};
     this._anchorOffscreen = false;
+    this._anchorBehindSticky = false;
     this._rawTop = 0;
     this._validationError = null;
     this._currentHeight = null;
@@ -1216,6 +1217,7 @@ export class FloatingInlineEditor {
     quotesInsetPx?: number,
     textRect?: Rect,
     dpr?: number,
+    safeInsets?: Partial<ViewportSafeInsets>,
   ): void {
     if (this._active === null) return;
     this._lastRect = rect;
@@ -1234,6 +1236,9 @@ export class FloatingInlineEditor {
     if (dpr !== undefined) {
       this._lastDpr = dpr;
     }
+    if (safeInsets !== undefined) {
+      this._safeInsets = safeInsets;
+    }
     this._applyLayout(
       rect,
       this._lastCamera,
@@ -1242,6 +1247,20 @@ export class FloatingInlineEditor {
       this._lastTextRect,
       dpr ?? this._lastDpr,
     );
+  }
+
+  setSafeInsets(safeInsets: Partial<ViewportSafeInsets>): void {
+    this._safeInsets = safeInsets;
+    if (this._active !== null && this._lastRect !== null) {
+      this._applyLayout(
+        this._lastRect,
+        this._lastCamera,
+        this._decor,
+        this._activeQuotesInsetPx,
+        this._lastTextRect,
+        this._lastDpr,
+      );
+    }
   }
 
   setValue(nextText: string): void {
@@ -1504,6 +1523,34 @@ export class FloatingInlineEditor {
     this._syncAutoHeight();
   }
 
+  private _getSafeInsetsPx(zoom: number): {
+    readonly top: number;
+    readonly bottom: number;
+    readonly left: number;
+    readonly right: number;
+  } {
+    const read = (value: number | undefined): number =>
+      value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
+    return {
+      top: read(this._safeInsets.top) * zoom,
+      bottom: read(this._safeInsets.bottom) * zoom,
+      left: read(this._safeInsets.left) * zoom,
+      right: read(this._safeInsets.right) * zoom,
+    };
+  }
+
+  private _syncWrapperStickyVisibility(): void {
+    const hidden = this._anchorBehindSticky;
+    const display = hidden ? 'none' : 'block';
+    if (this._wrapper.style.display !== display) {
+      this._wrapper.style.display = display;
+    }
+    const visibility = hidden ? 'hidden' : '';
+    if (this._wrapper.style.visibility !== visibility) {
+      this._wrapper.style.visibility = visibility;
+    }
+  }
+
   private _resolveSafeDpr(dpr?: number): number {
     if (dpr !== undefined && dpr > 0 && Number.isFinite(dpr)) {
       return dpr;
@@ -1568,8 +1615,14 @@ export class FloatingInlineEditor {
     const tw = Math.max(0, tx1 - tx0);
     const th = Math.max(0, ty1 - ty0);
     const vp = this._getHostViewportSize(camera);
+    this._lastZoom = zoom;
     this._anchorOffscreen =
       tx1 <= 0 || tx0 >= vp.width || ty1 <= 0 || ty0 >= vp.height;
+    const insets = this._getSafeInsetsPx(zoom);
+    this._anchorBehindSticky =
+      (insets.top > 0 && ty1 <= insets.top + 0.5) ||
+      (insets.left > 0 && tx1 <= insets.left + 0.5) ||
+      (insets.bottom > 0 && ty0 >= vp.height - insets.bottom - 0.5);
 
     return { tx0, ty0, tx1, ty1, tw, th, zoom, safeDpr };
   }
@@ -1694,23 +1747,27 @@ export class FloatingInlineEditor {
 
     const wrapperH = snapFillPx(this._lineHeightPx + chromeH, safeDpr);
     const rawTop = ty0 - borderPx - padT;
+    const insets = this._getSafeInsetsPx(resolved.zoom);
 
     let finalLeft = rawLeft;
     if (!this._anchorOffscreen) {
-      if (finalLeft + wrapperW > vp.width - 4) {
-        finalLeft = Math.max(4, vp.width - 4 - wrapperW);
+      const minLeft = 4 + insets.left;
+      const maxRight = vp.width - 4 - insets.right;
+      if (finalLeft + wrapperW > maxRight) {
+        finalLeft = Math.max(minLeft, maxRight - wrapperW);
       }
-      if (finalLeft < 4) {
-        finalLeft = 4;
+      if (finalLeft < minLeft) {
+        finalLeft = minLeft;
       }
     }
     let finalTop = rawTop;
     if (!this._anchorOffscreen) {
-      if (finalTop + wrapperH > vp.height - 4) {
-        finalTop = Math.max(4, vp.height - 4 - wrapperH);
+      const maxBottom = vp.height - 4 - insets.bottom;
+      if (finalTop + wrapperH > maxBottom) {
+        finalTop = Math.max(insets.top, maxBottom - wrapperH);
       }
-      if (finalTop < 0) {
-        finalTop = 0;
+      if (finalTop < insets.top) {
+        finalTop = insets.top;
       }
     }
     finalLeft = snapFillPx(finalLeft, safeDpr);
@@ -1725,6 +1782,7 @@ export class FloatingInlineEditor {
     this._wrapper.style.top = `${finalTop}px`;
     this._wrapper.style.width = `${wrapperW}px`;
     this._wrapper.style.height = `${wrapperH}px`;
+    this._syncWrapperStickyVisibility();
     this._repositionOverlays();
   }
 
@@ -1753,19 +1811,23 @@ export class FloatingInlineEditor {
     this._input.style.overflowY = contentNeeded > maxHeight ? 'auto' : 'hidden';
     this._input.style.height = '100%';
 
+    const insets = this._getSafeInsetsPx(this._lastZoom);
     let finalTop = this._rawTop;
     if (!this._anchorOffscreen) {
-      if (finalTop + nextHeight > vp.height - 4) {
-        finalTop = Math.max(4, vp.height - nextHeight - 4);
+      const maxBottom = vp.height - 4 - insets.bottom;
+      if (finalTop + nextHeight > maxBottom) {
+        finalTop = Math.max(4, maxBottom - nextHeight);
       }
-      if (finalTop < 0) {
-        finalTop = 4;
+      const minTop = Math.max(4, insets.top);
+      if (finalTop < minTop) {
+        finalTop = minTop;
       }
     }
     this._wrapperTop = finalTop;
     this._wrapper.style.top = `${finalTop}px`;
     this._wrapperHeight = nextHeight;
     this._wrapper.style.height = `${nextHeight}px`;
+    this._syncWrapperStickyVisibility();
 
     const previousHeight = this._currentHeight;
     if (previousHeight === null) {
@@ -1829,11 +1891,12 @@ export class FloatingInlineEditor {
 
     if (portalRoot !== undefined) {
       appendChildNode(portalRoot, this._error);
-      this._error.style.display = this._anchorOffscreen
-        ? 'none'
-        : this._validationError !== null
-          ? 'block'
-          : 'none';
+      this._error.style.display =
+        this._anchorOffscreen || this._anchorBehindSticky
+          ? 'none'
+          : this._validationError !== null
+            ? 'block'
+            : 'none';
       const anchor = this._getAnchorViewportRect();
       const viewport = this._getViewportSize(portalRoot);
       const actualWidth = Math.max(anchor.width, this._error.offsetWidth || 0);
@@ -1849,7 +1912,7 @@ export class FloatingInlineEditor {
 
       this._errorIsAbove = shouldFlip;
       this._error.style.position = 'fixed';
-      this._error.style.zIndex = '100';
+      this._error.style.zIndex = String(Z_LAYERS.completionPopup);
       this._error.style.left = `${Math.round(clampedLeft)}px`;
       this._error.style.top = `${Math.round(top)}px`;
       this._error.style.minWidth = `${Math.round(anchor.width)}px`;
@@ -1860,7 +1923,7 @@ export class FloatingInlineEditor {
       appendChildNode(this._wrapper, this._error);
       this._errorIsAbove = false;
       this._error.style.position = 'absolute';
-      this._error.style.zIndex = '30';
+      this._error.style.zIndex = String(Z_LAYERS.completionPopup);
       this._error.style.left = '0';
       this._error.style.top = '100%';
       this._error.style.minWidth = '100%';
@@ -1884,7 +1947,7 @@ export class FloatingInlineEditor {
       this._validationError !== null && this._errorIsAbove;
     popup.position(anchor, viewport, isPortal, hasErrorBelow, hasErrorAbove);
     if (portalRoot !== undefined) {
-      if (this._anchorOffscreen) {
+      if (this._anchorOffscreen || this._anchorBehindSticky) {
         popup.element.style.display = 'none';
       } else {
         popup.element.style.display = popup.isVisible ? 'block' : 'none';
@@ -2078,7 +2141,7 @@ export class FloatingInlineEditor {
       appendChildNode(this._wrapper, this._error);
     }
     this._error.style.position = 'absolute';
-    this._error.style.zIndex = '30';
+    this._error.style.zIndex = String(Z_LAYERS.completionPopup);
     this._error.style.left = '0';
     this._error.style.top = '100%';
     this._error.style.minWidth = '100%';
@@ -2109,8 +2172,12 @@ export class FloatingInlineEditor {
     this._lastTextRect = undefined;
     this._lastCamera = undefined;
     this._lastDpr = 1;
+    this._safeInsets = {};
     this._anchorOffscreen = false;
+    this._anchorBehindSticky = false;
+    this._lastZoom = 1;
     this._rawTop = 0;
+    this._wrapper.style.visibility = '';
     this._input.blur?.();
     this._isComposing = false;
   }

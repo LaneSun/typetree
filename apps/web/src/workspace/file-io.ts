@@ -1,8 +1,17 @@
+import {
+  extractBasename,
+  resolvePlatformHost,
+  type PlatformFileFingerprint,
+  type PlatformHost,
+} from './platform-host.js';
+
 export interface PickedFile {
   readonly name: string;
   readonly text: string;
   readonly bytes: Uint8Array;
   readonly handle?: FileSystemFileHandle;
+  readonly filePath?: string;
+  readonly diskFingerprint?: PlatformFileFingerprint | null;
 }
 
 interface FilePickerAcceptType {
@@ -143,6 +152,24 @@ const PICKER_TYPES: readonly FilePickerAcceptType[] = [
   },
 ];
 
+const DESKTOP_OPEN_FILTERS: readonly {
+  readonly name: string;
+  readonly extensions: readonly string[];
+}[] = [
+  {
+    name: 'JSON, JSONC, CSV, TSV, and text files',
+    extensions: ['json', 'jsonc', 'csv', 'tsv', 'txt'],
+  },
+];
+
+const DESKTOP_SAVE_FILTERS: readonly {
+  readonly name: string;
+  readonly extensions: readonly string[];
+}[] = [
+  { name: 'JSON and JSONC files', extensions: ['json', 'jsonc'] },
+  { name: 'CSV, TSV, and text files', extensions: ['csv', 'tsv', 'txt'] },
+];
+
 const SAVE_PICKER_TYPES: readonly FilePickerAcceptType[] = [
   {
     description: 'JSON and JSONC files',
@@ -192,6 +219,34 @@ async function readFileToPicked(
   return handle !== undefined
     ? { name: file.name, text, bytes, handle }
     : { name: file.name, text, bytes };
+}
+
+export async function openFilesFromHostPaths(
+  host: PlatformHost,
+  filePaths: readonly string[],
+): Promise<readonly PickedFile[]> {
+  const picked: PickedFile[] = [];
+  for (const filePath of filePaths) {
+    try {
+      const bytes = await host.fs.readFile(filePath);
+      let diskFingerprint: PlatformFileFingerprint | null = null;
+      try {
+        diskFingerprint = await host.fs.statFingerprint(filePath);
+      } catch {
+        diskFingerprint = null;
+      }
+      picked.push({
+        name: extractBasename(filePath),
+        text: utf8Decoder.decode(bytes),
+        bytes,
+        filePath,
+        diskFingerprint,
+      });
+    } catch {
+      // Skip unreadable files without failing the whole batch.
+    }
+  }
+  return picked;
 }
 
 function pickFilesWithInputFallback(): Promise<readonly PickedFile[]> {
@@ -278,7 +333,21 @@ function pickFilesWithInputFallback(): Promise<readonly PickedFile[]> {
   });
 }
 
-export async function openFilesWithPicker(): Promise<readonly PickedFile[]> {
+export async function openFilesWithPicker(
+  host?: PlatformHost,
+): Promise<readonly PickedFile[]> {
+  const effectiveHost = host ?? resolvePlatformHost();
+  if (effectiveHost.isDesktop) {
+    try {
+      const paths = await effectiveHost.fs.openDialog({
+        multiple: true,
+        filters: DESKTOP_OPEN_FILTERS,
+      });
+      return await openFilesFromHostPaths(effectiveHost, paths);
+    } catch {
+      return [];
+    }
+  }
   if (typeof window !== 'undefined') {
     const pickerWindow = window as PickerWindow;
     if (typeof pickerWindow.showOpenFilePicker === 'function') {
@@ -303,8 +372,10 @@ export async function openFilesWithPicker(): Promise<readonly PickedFile[]> {
   return pickFilesWithInputFallback();
 }
 
-export async function openFileWithPicker(): Promise<PickedFile | null> {
-  const files = await openFilesWithPicker();
+export async function openFileWithPicker(
+  host?: PlatformHost,
+): Promise<PickedFile | null> {
+  const files = await openFilesWithPicker(host);
   return files[0] ?? null;
 }
 
@@ -349,12 +420,50 @@ export async function saveFileWithPicker(
     readonly suggestedName: string;
     readonly existingHandle?: FileSystemFileHandle;
     readonly forcePicker?: boolean;
+    readonly existingPath?: string;
+    readonly host?: PlatformHost;
+    readonly bytes?: Uint8Array;
   },
 ): Promise<{
   readonly saved: boolean;
   readonly handle?: FileSystemFileHandle;
   readonly name: string;
+  readonly filePath?: string;
+  readonly diskFingerprint?: PlatformFileFingerprint | null;
 }> {
+  const effectiveHost = opts.host ?? resolvePlatformHost();
+  if (effectiveHost.isDesktop) {
+    let targetPath: string | null;
+    if (
+      opts.forcePicker !== true &&
+      opts.existingPath !== undefined &&
+      opts.existingPath.length > 0
+    ) {
+      targetPath = opts.existingPath;
+    } else {
+      targetPath = await effectiveHost.fs.saveDialog({
+        defaultPath: opts.existingPath ?? opts.suggestedName,
+        filters: DESKTOP_SAVE_FILTERS,
+      });
+    }
+    if (targetPath === null || targetPath.length === 0) {
+      return { saved: false, name: opts.suggestedName };
+    }
+    const payloadBytes = opts.bytes ?? new TextEncoder().encode(text);
+    await effectiveHost.fs.writeFile(targetPath, payloadBytes);
+    let diskFingerprint: PlatformFileFingerprint | null = null;
+    try {
+      diskFingerprint = await effectiveHost.fs.statFingerprint(targetPath);
+    } catch {
+      diskFingerprint = null;
+    }
+    return {
+      saved: true,
+      name: extractBasename(targetPath),
+      filePath: targetPath,
+      diskFingerprint,
+    };
+  }
   const existingHandle = opts.existingHandle;
   if (
     opts.forcePicker !== true &&
@@ -452,6 +561,7 @@ function dataTransferHasFiles(dataTransfer: DataTransfer | null): boolean {
 
 async function resolveDroppedEntries(
   entries: readonly DroppedEntry[],
+  host: PlatformHost,
 ): Promise<PickedFile[]> {
   const picked: PickedFile[] = [];
   for (const entry of entries) {
@@ -466,10 +576,29 @@ async function resolveDroppedEntries(
         handle = undefined;
       }
     }
+    let base: PickedFile;
     try {
-      picked.push(await readFileToPicked(entry.file, handle));
+      base = await readFileToPicked(entry.file, handle);
     } catch {
       // Skip unreadable dropped files without rejecting the whole batch.
+      continue;
+    }
+    let filePath: string | null = null;
+    try {
+      filePath = host.fs.getPathForFile(entry.file);
+    } catch {
+      filePath = null;
+    }
+    if (filePath !== null && filePath.length > 0) {
+      let diskFingerprint: PlatformFileFingerprint | null = null;
+      try {
+        diskFingerprint = await host.fs.statFingerprint(filePath);
+      } catch {
+        diskFingerprint = null;
+      }
+      picked.push({ ...base, filePath, diskFingerprint });
+    } else {
+      picked.push(base);
     }
   }
   return picked;
@@ -479,7 +608,9 @@ export function attachWindowFileDrop(
   target: HTMLElement | Window,
   onDropFiles: (files: readonly PickedFile[]) => void,
   onDragStateChange?: (dragging: boolean) => void,
+  host?: PlatformHost,
 ): () => void {
+  const effectiveHost = host ?? resolvePlatformHost();
   let dragDepth = 0;
 
   const resetDragState = (): void => {
@@ -571,7 +702,7 @@ export function attachWindowFileDrop(
     }
 
     if (entries.length === 0) return;
-    void resolveDroppedEntries(entries).then((files) => {
+    void resolveDroppedEntries(entries, effectiveHost).then((files) => {
       if (files.length > 0) {
         onDropFiles(files);
       }

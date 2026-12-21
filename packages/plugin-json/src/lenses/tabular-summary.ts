@@ -20,22 +20,6 @@ const EXTRA_COL = '_extra';
 const EXACT_INT_RE = /^-?(?:0|[1-9]\d*)$/;
 const COUNT_KEY_RE = /^(?:_?id|uuid|guid)$/i;
 
-const NUMERIC_AGG_CYCLE: readonly TableAggMode[] = [
-  'none',
-  'sum',
-  'avg',
-  'min',
-  'max',
-  'count',
-  'non-empty',
-];
-
-const NON_NUMERIC_AGG_CYCLE: readonly TableAggMode[] = [
-  'none',
-  'non-empty',
-  'count',
-];
-
 export const NEXT_AGG_CYCLE: readonly TableAggMode[] = [
   'none',
   'count',
@@ -44,6 +28,26 @@ export const NEXT_AGG_CYCLE: readonly TableAggMode[] = [
   'avg',
   'min',
   'max',
+];
+
+const NUMERIC_AGG_CYCLE: readonly TableAggMode[] = [
+  'none',
+  ...NEXT_AGG_CYCLE.filter(
+    (mode) =>
+      mode === 'sum' ||
+      mode === 'avg' ||
+      mode === 'min' ||
+      mode === 'max',
+  ),
+  ...NEXT_AGG_CYCLE.filter(
+    (mode) => mode === 'count' || mode === 'non-empty',
+  ),
+];
+
+const NON_NUMERIC_AGG_CYCLE: readonly TableAggMode[] = [
+  'none',
+  ...NEXT_AGG_CYCLE.filter((mode) => mode === 'non-empty'),
+  ...NEXT_AGG_CYCLE.filter((mode) => mode === 'count'),
 ];
 
 export function cycleTableAggMode(

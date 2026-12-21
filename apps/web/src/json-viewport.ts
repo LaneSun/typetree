@@ -5,6 +5,7 @@ import {
   NodeKind,
   ScalarSubKind,
   effect as runEffect,
+  selectionEquals,
   type DocReader,
   type DocStore,
   type FocusKeyEvent,
@@ -23,6 +24,7 @@ import {
   compileSceneIR,
   computeCursorVisual,
   computeRangeVisual,
+  createEmptyStickyFrameState,
   paintOverlayCursor,
   paintOverlayRange,
   paintSearchHighlights,
@@ -34,6 +36,7 @@ import {
   type OverlayRangeVisual,
   type OverlayState,
   type Rect,
+  type StickyFrameState,
   type ThemePaletteSnapshot,
 } from '@typetree/layout-renderer';
 import {
@@ -46,34 +49,47 @@ import {
   buildGhostCellInsertTransaction,
   buildMatrixScaleTransaction,
   buildMatrixStepColumnsTransaction,
+  buildMoveSiblingTransaction,
   buildQuickInsertTransaction,
   buildRestructTransaction,
   buildToggleBooleanTransaction,
+  buildClipboardPayload,
   childIdsOf,
   computeJsonPath,
+  computeJsonPointer,
   createJsonAtomicWidgetSlots,
   createJsonNodeDescriber,
   detectTabularKind,
+  formatScalarForInlineEdit,
   isJsonArray,
+  isJsonObject,
   isJsonError,
-  isValidJsonNumber,
   navigateSelection,
+  navigateWithFoldAction,
+  parseLooseScalar,
+  parseScalarInput,
+  projectSelectionForViewMode,
   readJsonKey,
-  readJsonNumberRaw,
-  readJsonString,
-  selectAllSiblings,
+  selectAllProgressive,
   selectWidgetForSchemaType,
+  serializeClipboardPayload,
+  TYPETREE_CLIPBOARD_MIME,
+  validateKeyInput,
   type JsonQuickInsertKind,
   type JsonViewStateStore,
 } from '@typetree/plugin-json';
-import { SchemaFacet } from '@typetree/plugin-sdk';
+import { CodecFacet, SchemaFacet, WorkbenchServiceKey } from '@typetree/plugin-sdk';
+import { computeRowHeightPx } from './workspace/settings.js';
 import {
   registerAllElements,
   renderIconSvg,
   type PortalHandle,
   type TtCodeEditorElement,
 } from '@typetree/ui-shell';
-import type { JsonWorkbenchState } from './json-workbench-state.js';
+import type {
+  JsonWorkbenchState,
+  UnifiedDiagnostic,
+} from './json-workbench-state.js';
 
 if (typeof customElements !== 'undefined') {
   registerAllElements();
@@ -84,12 +100,19 @@ const WIDGET_STYLE_TAG_ID = 'tt-json-widgets-style';
 export function createEffectiveViewportPalette(
   base: ThemePaletteSnapshot,
   fontSizePx: number,
+  density?: 'compact' | 'comfortable',
 ): ThemePaletteSnapshot {
   const safeFont =
     Number.isFinite(fontSizePx) && fontSizePx > 0
       ? Math.round(fontSizePx)
       : base.fontSizePx;
-  const lineHeightPx = Math.round(safeFont * 1.5);
+  const lineHeightPx =
+    density === undefined
+      ? Math.round(safeFont * 1.5)
+      : computeRowHeightPx({
+          fontSizePx: safeFont as 11 | 12 | 13 | 14,
+          density,
+        });
   if (base.fontSizePx === safeFont && base.lineHeightPx === lineHeightPx) {
     return base;
   }
@@ -129,6 +152,8 @@ function createCanvasTextMeasurer(
   doc: Document,
   fontSizePx: number,
   lineHeightPx: number,
+  fontMono = "'JetBrains Mono', ui-monospace, monospace",
+  fontSans = 'system-ui, -apple-system, sans-serif',
 ): {
   readonly measurer: TextMeasurer;
   readonly resetFontCache: () => void;
@@ -147,9 +172,7 @@ function createCanvasTextMeasurer(
     fontSize: fontSizePx,
     lineHeight: lineHeightPx,
     measureFn: (text: string, mono: boolean, fontSize: number): number => {
-      const family = mono
-        ? "'JetBrains Mono', ui-monospace, monospace"
-        : 'system-ui, -apple-system, sans-serif';
+      const family = mono ? fontMono : fontSans;
       const nextFont = `${fontSize}px ${family}`;
       if (nextFont !== lastFont) {
         ctx.font = nextFont;
@@ -162,7 +185,7 @@ function createCanvasTextMeasurer(
     measurer,
     resetFontCache: () => {
       lastFont = '';
-      ctx.font = `${fontSizePx}px sans-serif`;
+      ctx.font = `${fontSizePx}px ${fontSans}`;
       measurer.clearCache();
     },
   };
@@ -255,6 +278,38 @@ function resolveDrillLabel(reader: DocReader, nodeId: NodeId): string {
   return computeJsonPath(reader, nodeId);
 }
 
+function formatCompletionValue(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === null) return 'null';
+  if (typeof value === 'bigint') return value.toString();
+  if (typeof value === 'object') {
+    try {
+      const text = JSON.stringify(value);
+      return text === undefined ? String(value) : text;
+    } catch {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
+function normalizeCompletionQuery(query: string): string {
+  return query.trim().toLowerCase();
+}
+
+function filterCompletionQuery(
+  items: readonly InlineCompletionItem[],
+  query: string,
+): readonly InlineCompletionItem[] {
+  const needle = normalizeCompletionQuery(query);
+  if (needle.length === 0) return items;
+  return items.filter(
+    (item) =>
+      item.label.toLowerCase().includes(needle) ||
+      item.insertText.toLowerCase().includes(needle),
+  );
+}
+
 export function mountJsonWorkbenchViewport(
   host: HTMLElement,
   wb: JsonWorkbenchState,
@@ -289,6 +344,21 @@ export function mountJsonWorkbenchViewport(
   canvasHost.style.outline = 'none';
   container.appendChild(canvasHost);
 
+  const splitSash = doc.createElement('div');
+  splitSash.className = 'tt-json-split-sash';
+  splitSash.setAttribute('role', 'separator');
+  splitSash.setAttribute('aria-orientation', 'vertical');
+  splitSash.style.display = 'none';
+  splitSash.style.flex = '0 0 5px';
+  splitSash.style.width = '5px';
+  splitSash.style.cursor = 'col-resize';
+  splitSash.style.position = 'relative';
+  splitSash.style.zIndex = '5';
+  splitSash.style.borderRadius = '0px';
+  splitSash.style.userSelect = 'none';
+  splitSash.style.touchAction = 'none';
+  container.appendChild(splitSash);
+
   const rawPane = doc.createElement('div');
   rawPane.className = 'tt-json-raw-pane';
   rawPane.style.position = 'relative';
@@ -320,19 +390,36 @@ export function mountJsonWorkbenchViewport(
 
   const initialSettings = wb.settings.peek();
   const initialFontSizePx = initialSettings.fontSizePx;
+  const initialEffectivePalette = createEffectiveViewportPalette(
+    wb.theme.palette.peek(),
+    initialFontSizePx,
+    initialSettings.density,
+  );
   const initialMeasurer = createCanvasTextMeasurer(
     doc,
     initialFontSizePx,
-    Math.round(initialFontSizePx * 1.5),
+    computeRowHeightPx(initialSettings),
+    initialEffectivePalette.fontMono,
+    initialEffectivePalette.fontSans,
   );
   let measurer: TextMeasurer = initialMeasurer.measurer;
   let resetFontCache: () => void = initialMeasurer.resetFontCache;
 
   const createMeasurerFromSettings = (): void => {
     const settings = wb.settings.peek();
-    const fontSizePx = settings.fontSizePx;
-    const lineHeightPx = Math.round(fontSizePx * 1.5);
-    const created = createCanvasTextMeasurer(doc, fontSizePx, lineHeightPx);
+    const palette = createEffectiveViewportPalette(
+      wb.theme.palette.peek(),
+      settings.fontSizePx,
+      settings.density,
+    );
+    const lineHeightPx = computeRowHeightPx(settings);
+    const created = createCanvasTextMeasurer(
+      doc,
+      settings.fontSizePx,
+      lineHeightPx,
+      palette.fontMono,
+      palette.fontSans,
+    );
     measurer = created.measurer;
     resetFontCache = created.resetFontCache;
   };
@@ -357,6 +444,7 @@ export function mountJsonWorkbenchViewport(
   let activeEditingIsGhost = false;
   let hoveredFoldNodeId: NodeId | null = null;
   let layoutDirty = true;
+  let lastStickyState: StickyFrameState = createEmptyStickyFrameState();
 
   const resolveActiveRootId = (reader: DocReader): NodeId => {
     if (
@@ -380,8 +468,20 @@ export function mountJsonWorkbenchViewport(
   const resolveNodeRect = (nodeId: NodeId): Rect | undefined => {
     const direct = arena.getBox(nodeId)?.rect;
     if (direct !== undefined) return direct;
+    const reader = wb.store.peek().reader;
     const tables = arena.tableRegions();
     for (const tbl of tables) {
+      if (
+        reader.exists(nodeId) &&
+        reader.parent(nodeId) === tbl.tableId &&
+        (reader.flags(nodeId) & FLAG_IS_KEY) !== 0
+      ) {
+        const rowValueId = reader.nextSibling(nodeId);
+        if (rowValueId !== NONE_ID) {
+          const keyRect = tbl.getCellRect(rowValueId, '$key');
+          if (keyRect !== undefined) return keyRect;
+        }
+      }
       let rowIdx = tbl.rowIndexMap.get(nodeId);
       if (rowIdx === undefined && tbl.rowIndexMap.size === 0) {
         const fallbackIdx = tbl.rows.indexOf(nodeId);
@@ -399,7 +499,6 @@ export function mountJsonWorkbenchViewport(
       for (const cell of tbl.cells) {
         if (cell.cellNodeId === nodeId) return cell.rect;
       }
-      const reader = wb.store.peek().reader;
       if (!reader.exists(nodeId)) continue;
       const parentId = reader.parent(nodeId);
       if (parentId === NONE_ID || !tbl.rowIndexMap.has(parentId)) continue;
@@ -709,6 +808,7 @@ export function mountJsonWorkbenchViewport(
       schemaColumnsResolver: (r, nid) => wb.inferSchemaColumns(r, nid),
       showTableSummaryRow: settings.showTableSummaryRow,
       rootViewMode: wb.viewMode.peek() === 'table' ? 'table' : 'auto',
+      isDuplicateKey: (nid) => wb.isDuplicateKey(nid),
     });
 
     arena.compute(reader, describer, {
@@ -720,12 +820,16 @@ export function mountJsonWorkbenchViewport(
     });
   };
 
+  let reportPainterError: (painterId: string, error: unknown) => void = () => {};
   const renderer = new HybridRenderer({
     domSlots,
     overlayHooks: {
       paintRange: paintOverlayRange,
       paintCursor: paintOverlayCursor,
       paintSearch: paintSearchHighlights,
+    },
+    onPainterError: (painterId, err) => {
+      reportPainterError(painterId, err);
     },
   });
   renderer.attach(canvasHost);
@@ -745,19 +849,35 @@ export function mountJsonWorkbenchViewport(
     createEffectiveViewportPalette(
       wb.theme.palette.peek(),
       wb.settings.peek().fontSizePx,
+      wb.settings.peek().density,
     );
   let appliedFontSizePx = initialFontSizePx;
+  let appliedDensity = initialSettings.density;
   const initialPalette = getEffectivePalette();
   renderer.setPalette(initialPalette);
   inlineEditor.setPalette(initialPalette);
 
   let extraPopoverHandle: PortalHandle | null = null;
+  let hoverCardHandle: PortalHandle | null = null;
+  let hoverCardTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoverPointerInPanel = false;
+  let canvasPointerInside = false;
 
-  const clock = new ViewportLayoutController({
+  let clock!: ViewportLayoutController;
+  clock = new ViewportLayoutController({
     renderer,
     overscrollPad: 32,
     onComputeFrame: (camera: FrameCamera) => {
       ensureLayout();
+      const maxScrollX =
+        clock !== undefined ? clock.getScrollBounds().maxScrollX : 0;
+      const zoom =
+        camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+      const footerBottomInset = maxScrollX > 0.5 ? 10 / zoom : 0;
+      arena.setStickyConfig(
+        footerBottomInset > 0 ? { footerBottomInset } : undefined,
+      );
       const store = wb.store.peek();
       const reader = store.reader;
       const rev = store.revSignal.peek();
@@ -779,6 +899,7 @@ export function mountJsonWorkbenchViewport(
           hoveredFoldNodeId: null,
         };
         lastRangeVisual = null;
+        lastStickyState = packet.sticky ?? createEmptyStickyFrameState();
         return { packet, overlay, palette, reader };
       }
       const editingNodeId =
@@ -791,6 +912,7 @@ export function mountJsonWorkbenchViewport(
         editingNodeId,
         editingCellKey,
       });
+      lastStickyState = packet.sticky ?? createEmptyStickyFrameState();
       const selection = store.selection.peek();
       const palette = getEffectivePalette();
       const focused = doc.activeElement === canvasHost && !inlineEditor.isOpen;
@@ -836,9 +958,10 @@ export function mountJsonWorkbenchViewport(
 
       return { packet, overlay, palette, reader };
     },
-    onCameraChange: (camera: FrameCamera) => {
+    onCameraChange: (_camera: FrameCamera) => {
       notifyCameraListeners();
       if (inlineEditor.isOpen && inlineEditor.activeNodeId !== null) {
+        const renderCam = clock.getRenderCamera();
         const dpr = getDevicePixelRatio();
         if (activeInlineCellCtx !== null) {
           const cellRect = arena.getCellRect(
@@ -847,39 +970,54 @@ export function mountJsonWorkbenchViewport(
             activeInlineCellCtx.colKey,
           );
           if (cellRect !== undefined) {
+            const safeInsets = lastStickyState.getSafeInsetsForRect(
+              cellRect,
+              activeInlineCellCtx.tableId,
+            );
             inlineEditor.reposition(
               cellRect,
-              camera,
+              renderCam,
               undefined,
               undefined,
               paddedCellTextRect(cellRect),
               dpr,
+              safeInsets,
             );
             return;
           }
         }
         const box = arena.getBox(inlineEditor.activeNodeId);
-        const textRect = arena.getTextRect(inlineEditor.activeNodeId, camera);
+        const textRect = arena.getTextRect(inlineEditor.activeNodeId, renderCam);
         if (box !== undefined) {
+          const safeInsets = lastStickyState.getSafeInsetsForRect(
+            box.rect,
+            activeInlineCellCtx?.tableId,
+          );
           inlineEditor.reposition(
             box.rect,
-            camera,
+            renderCam,
             box.descriptor.decor,
             undefined,
             textRect,
             dpr,
+            safeInsets,
           );
           return;
         }
         const fallbackRect = resolveNodeRect(inlineEditor.activeNodeId);
         if (fallbackRect !== undefined) {
+          const safeInsets = lastStickyState.getSafeInsetsForRect(
+            fallbackRect,
+            activeInlineCellCtx?.tableId,
+          );
           inlineEditor.reposition(
             fallbackRect,
-            camera,
+            renderCam,
             undefined,
             undefined,
             textRect,
             dpr,
+            safeInsets,
           );
         }
       }
@@ -893,6 +1031,19 @@ export function mountJsonWorkbenchViewport(
     activeInlineCellCtx = null;
     activeEditingIsGhost = false;
     clock.markDirty();
+  };
+
+  reportPainterError = (painterId, error) => {
+    clock.reportPluginCircuitBreak(painterId, error);
+  };
+
+  const ensureRectVisibleWithSticky = (
+    rect: Rect,
+    padPx = 24,
+    tableId?: NodeId,
+  ): void => {
+    const insets = lastStickyState.getSafeInsetsForRect(rect, tableId);
+    clock.ensureVisible(rect, { padPx, insets });
   };
 
   clock.setProfiler({
@@ -918,11 +1069,15 @@ export function mountJsonWorkbenchViewport(
   const unregViewportActions = wb.registerViewportActions({
     zoomIn: () => {
       const b = clock.getScrollBounds();
-      clock.zoomAt(Math.min(4, b.zoom * 1.15), b.viewWidth / 2, b.viewHeight / 2);
+      clock.setZoom(
+        Math.min(4, b.zoom * 1.15),
+        b.viewWidth / 2,
+        b.viewHeight / 2,
+      );
     },
     zoomOut: () => {
       const b = clock.getScrollBounds();
-      clock.zoomAt(
+      clock.setZoom(
         Math.max(0.25, b.zoom / 1.15),
         b.viewWidth / 2,
         b.viewHeight / 2,
@@ -930,8 +1085,8 @@ export function mountJsonWorkbenchViewport(
     },
     zoomReset: () => {
       const b = clock.getScrollBounds();
-      clock.zoomAt(1, 0, b.viewHeight / 2);
-      const cam = clock.getCamera();
+      clock.setZoom(1, 0, b.viewHeight / 2);
+      const cam = clock.getRenderCamera();
       if (cam.x !== 0) {
         clock.scrollTo(0, cam.y);
       }
@@ -945,12 +1100,19 @@ export function mountJsonWorkbenchViewport(
       ensureLayout();
       const rect = resolveNodeRect(nodeId);
       if (rect !== undefined) {
-        clock.ensureVisible(rect, 32);
+        ensureRectVisibleWithSticky(rect, 32);
         clock.markDirty();
       }
     },
+    selectRawRange: (start, end) => {
+      rawEditor.focus();
+      rawEditor.setSelectionRange(start, end);
+    },
     resetMeasurer: () => {
       createMeasurerFromSettings();
+      const settings = wb.settings.peek();
+      appliedFontSizePx = settings.fontSizePx;
+      appliedDensity = settings.density;
       resetFontCache();
       layoutDirty = true;
       clock.markDirty();
@@ -970,7 +1132,7 @@ export function mountJsonWorkbenchViewport(
           : undefined;
       const rect = cellRect ?? resolveNodeRect(nodeId);
       if (rect !== undefined) {
-        clock.ensureVisible(rect, 32);
+        ensureRectVisibleWithSticky(rect, 32, opts?.tableCellCtx?.tableId);
         clock.markDirty();
       }
       openEditorForNode(
@@ -989,6 +1151,7 @@ export function mountJsonWorkbenchViewport(
     options?: { readonly forceMultiline?: boolean },
   ): void {
     if (!wb.hasOpenDocument.peek()) return;
+    closeHoverCard();
     const store = wb.store.peek();
     const reader = store.reader;
     if (!reader.exists(nodeId)) return;
@@ -1014,16 +1177,12 @@ export function mountJsonWorkbenchViewport(
       box?.rect ??
       resolveNodeRect(nodeId);
     if (rect === undefined) return;
+    ensureRectVisibleWithSticky(rect, 32, tableCellCtx?.tableId);
+    clock.flushNow();
 
     const isKey = (reader.flags(nodeId) & FLAG_IS_KEY) !== 0;
     const subKind = reader.subKind(nodeId);
-    const initialText = isKey
-      ? readJsonKey(reader, nodeId)
-      : subKind === ScalarSubKind.String
-        ? readJsonString(reader, nodeId)
-        : subKind === ScalarSubKind.Number || subKind === ScalarSubKind.BigInt
-          ? readJsonNumberRaw(reader, nodeId)
-          : reader.rawText(nodeId);
+    const initialText = formatScalarForInlineEdit(reader, nodeId);
     const forceMultiline =
       options?.forceMultiline === true && !isKey && subKind === ScalarSubKind.String;
     const multiline =
@@ -1043,9 +1202,18 @@ export function mountJsonWorkbenchViewport(
         return;
       }
       if (nextText === committedText) return;
-      if (isNumericValue && !isValidJsonNumber(nextText.trim())) {
-        wb.ui.notify('Invalid JSON number (RFC 8259)', { hue: 'red' });
-        return;
+      if (isKey) {
+        const validation = validateKeyInput(nextText);
+        if (!validation.ok) {
+          wb.ui.notify(validation.error ?? 'Invalid key', { hue: 'red' });
+          return;
+        }
+      } else if (isNumericValue) {
+        const parsed = parseScalarInput(nextText, { mode: 'strict-number' });
+        if (!parsed.ok) {
+          wb.ui.notify(parsed.error, { hue: 'red' });
+          return;
+        }
       }
       const err = wb.editScalar(nodeId, nextText);
       if (err !== null) {
@@ -1075,44 +1243,116 @@ export function mountJsonWorkbenchViewport(
       : undefined;
 
     const hasSchema = wb.activeSchema.peek() !== null;
-    const completions =
-      isKey && hasSchema
-        ? (query: string): readonly InlineCompletionItem[] => {
-            if (wb.store.peek() !== openedStore) return [];
-            if (query === initialText) return [];
-            const needle = query.trim().toLowerCase();
-            if (needle.length === 0) return [];
-            const provider = wb.facets.first(SchemaFacet, NodeKind.Mapping);
-            const raw =
-              provider?.complete?.(openedStore.reader, {
-                type: 'nodes',
-                anchorId: nodeId,
-                focusId: nodeId,
-                nodeIds: [nodeId],
-              }) ?? [];
-            const items: InlineCompletionItem[] = [];
-            for (const item of raw) {
-              if (item.kind !== 'key') continue;
-              if (item.insertText === query) continue;
-              const matchesLabel = item.label.toLowerCase().startsWith(needle);
-              const matchesInsert = item.insertText
-                .toLowerCase()
-                .startsWith(needle);
-              if (!matchesLabel && !matchesInsert) continue;
-              items.push({
-                label: item.label,
-                insertText: item.insertText,
-                ...(item.detail !== undefined ? { detail: item.detail } : {}),
-                kind: 'key',
-                badge: 'KEY',
-              });
-            }
-            return items;
+    let completions:
+      | ((query: string) => readonly InlineCompletionItem[])
+      | undefined;
+    if (isKey && hasSchema) {
+      completions = (query: string): readonly InlineCompletionItem[] => {
+        if (wb.store.peek() !== openedStore) return [];
+        const provider = wb.facets.first(SchemaFacet, NodeKind.Mapping);
+        const raw =
+          provider?.complete?.(openedStore.reader, {
+            type: 'nodes',
+            anchorId: nodeId,
+            focusId: nodeId,
+            nodeIds: [nodeId],
+          }) ?? [];
+        const items: InlineCompletionItem[] = [];
+        for (const item of raw) {
+          if (item.kind !== 'key') continue;
+          if (item.insertText === query) continue;
+          items.push({
+            label: item.label,
+            insertText: item.insertText,
+            ...(item.detail !== undefined ? { detail: item.detail } : {}),
+            kind: 'key',
+            badge: 'KEY',
+          });
+        }
+        return filterCompletionQuery(items, query);
+      };
+    } else if (!isKey) {
+      completions = (query: string): readonly InlineCompletionItem[] => {
+        if (wb.store.peek() !== openedStore) return [];
+        const items: InlineCompletionItem[] = [];
+        const seen = new Set<string>();
+        const pushValue = (
+          value: unknown,
+          badge: string,
+          detail?: string,
+        ): void => {
+          const text = formatCompletionValue(value);
+          if (text.length === 0 && value !== '') return;
+          if (seen.has(text) || text === query) return;
+          seen.add(text);
+          items.push({
+            label: text,
+            insertText: text,
+            ...(detail !== undefined ? { detail } : {}),
+            kind: 'value',
+            badge,
+          });
+        };
+        const resolved = wb.resolveSchemaForNode(
+          openedStore.reader,
+          nodeId,
+        );
+        if (resolved !== null) {
+          for (const value of resolved.enumValues ?? []) {
+            pushValue(value, 'ENUM');
           }
-        : undefined;
+          for (const value of resolved.examples ?? []) {
+            pushValue(value, 'VAL');
+          }
+          if (resolved.defaultValue !== undefined) {
+            pushValue(resolved.defaultValue, 'VAL');
+          }
+          const types = new Set(
+            resolved.types.map((entry) => entry.toLowerCase()),
+          );
+          const isBoolean =
+            types.has('boolean') ||
+            subKind === ScalarSubKind.BoolTrue ||
+            subKind === ScalarSubKind.BoolFalse;
+          const isNull =
+            types.has('null') || subKind === ScalarSubKind.Null;
+          if (isBoolean) {
+            pushValue(true, 'VAL');
+            pushValue(false, 'VAL');
+          }
+          if (isNull) pushValue(null, 'VAL');
+        }
+        const provider = wb.facets.first(SchemaFacet, NodeKind.Mapping);
+        const raw =
+          provider?.complete?.(openedStore.reader, {
+            type: 'nodes',
+            anchorId: nodeId,
+            focusId: nodeId,
+            nodeIds: [nodeId],
+          }) ?? [];
+        for (const item of raw) {
+          if (item.kind === 'key') continue;
+          const text = item.insertText;
+          if (seen.has(text) || text === query) continue;
+          seen.add(text);
+          items.push({
+            label: item.label,
+            insertText: text,
+            ...(item.detail !== undefined ? { detail: item.detail } : {}),
+            kind: item.kind,
+            badge: item.kind === 'value' ? 'VAL' : 'SNIP',
+          });
+        }
+        return filterCompletionQuery(items, query);
+      };
+    }
 
-    const camera = clock.getCamera();
+    const camera = clock.getRenderCamera();
     const dpr = getDevicePixelRatio();
+    const safeInsets = lastStickyState.getSafeInsetsForRect(
+      rect,
+      tableCellCtx?.tableId,
+    );
     const textRect =
       tableCellCtx !== undefined
         ? paddedCellTextRect(rect)
@@ -1128,12 +1368,19 @@ export function mountJsonWorkbenchViewport(
         mono: box?.descriptor.mono ?? true,
         hue,
         align: isNumericValue ? 'right' : 'left',
-        validate: isNumericValue
-          ? (nextText: string): string | null =>
-              isValidJsonNumber(nextText.trim())
-                ? null
-                : 'Invalid JSON number (RFC 8259)'
-          : undefined,
+        validate: isKey
+          ? (nextText: string): string | null => {
+              const res = validateKeyInput(nextText);
+              return res.ok ? null : (res.error ?? 'Invalid key');
+            }
+          : isNumericValue
+            ? (nextText: string): string | null => {
+                const res = parseScalarInput(nextText, {
+                  mode: 'strict-number',
+                });
+                return res.ok ? null : res.error;
+              }
+            : undefined,
         onCommit: (nextText: string) => {
           activeInlineCellCtx = null;
           activeEditingIsGhost = false;
@@ -1172,6 +1419,7 @@ export function mountJsonWorkbenchViewport(
         selectAll: true,
         ...(textRect !== undefined ? { textRect } : {}),
         dpr,
+        safeInsets,
         ...(forceMultiline ? { forceMultiline: true } : {}),
       },
     );
@@ -1189,6 +1437,9 @@ export function mountJsonWorkbenchViewport(
     rect: Rect,
   ): void {
     if (!wb.hasOpenDocument.peek()) return;
+    closeHoverCard();
+    ensureRectVisibleWithSticky(rect, 32, tableId);
+    clock.flushNow();
     const openedStore = wb.store.peek();
     const openedTabId = wb.activeTabId.peek();
     let committedText: string | null = null;
@@ -1202,22 +1453,73 @@ export function mountJsonWorkbenchViewport(
       if (nextText === committedText) return;
       const trimmed = nextText.trim();
       if (trimmed.length === 0) return;
-      let value: unknown = nextText;
-      if (trimmed === 'null') value = null;
-      else if (trimmed === 'true') value = true;
-      else if (trimmed === 'false') value = false;
-      else if (isValidJsonNumber(trimmed)) value = Number(trimmed);
+      const parsed = parseLooseScalar(nextText);
       const tx = buildGhostCellInsertTransaction(
         openedStore,
         rowId,
         colKey,
-        value,
+        parsed.value,
       );
       if (tx !== null) openedStore.dispatch(tx);
       committedText = nextText;
     };
+    const completions = (
+      query: string,
+    ): readonly InlineCompletionItem[] => {
+      if (wb.store.peek() !== openedStore) return [];
+      const evaluated = wb.resolveSchemaForNode(openedStore.reader, rowId);
+      const propSchema = evaluated?.properties?.[colKey];
+      if (propSchema === undefined) return [];
+      const items: InlineCompletionItem[] = [];
+      const seen = new Set<string>();
+      const pushValue = (
+        value: unknown,
+        badge: string,
+        detail?: string,
+      ): void => {
+        const text = formatCompletionValue(value);
+        if (text.length === 0 && value !== '') return;
+        if (seen.has(text) || text === query) return;
+        seen.add(text);
+        items.push({
+          label: text,
+          insertText: text,
+          ...(detail !== undefined ? { detail } : {}),
+          kind: 'value',
+          badge,
+        });
+      };
+      const enumValues = propSchema.enum;
+      if (Array.isArray(enumValues)) {
+        for (const value of enumValues) pushValue(value, 'ENUM');
+      }
+      const examples = propSchema.examples;
+      if (Array.isArray(examples)) {
+        for (const value of examples) pushValue(value, 'VAL');
+      }
+      if (Object.prototype.hasOwnProperty.call(propSchema, 'default')) {
+        pushValue(propSchema.default, 'VAL');
+      }
+      const typesRaw = propSchema.type;
+      const types = new Set<string>();
+      if (typeof typesRaw === 'string') {
+        types.add(typesRaw.toLowerCase());
+      } else if (Array.isArray(typesRaw)) {
+        for (const entry of typesRaw) {
+          if (typeof entry === 'string') types.add(entry.toLowerCase());
+        }
+      }
+      if (types.has('boolean')) {
+        pushValue(true, 'VAL');
+        pushValue(false, 'VAL');
+      }
+      if (types.has('null')) pushValue(null, 'VAL');
+      return filterCompletionQuery(items, query);
+    };
     const textRect = paddedCellTextRect(rect);
     const dpr = getDevicePixelRatio();
+    const camera = clock.getRenderCamera();
+    const safeInsets = lastStickyState.getSafeInsetsForRect(rect, tableId);
     activeInlineCellCtx = { tableId, rowId, colKey };
     activeEditingIsGhost = true;
     inlineEditor.open(
@@ -1229,6 +1531,7 @@ export function mountJsonWorkbenchViewport(
         mono: true,
         hue: 'amber',
         textRect,
+        completions,
         onCommit: (nextText: string) => {
           activeInlineCellCtx = null;
           activeEditingIsGhost = false;
@@ -1258,11 +1561,12 @@ export function mountJsonWorkbenchViewport(
         portalRoot: getInlinePortalRoot(),
       },
       {
-        camera: clock.getCamera(),
+        camera,
         palette: getEffectivePalette(),
         selectAll: true,
         textRect,
         dpr,
+        safeInsets,
       },
     );
     if (inlineEditor.isOpen) {
@@ -1414,6 +1718,359 @@ export function mountJsonWorkbenchViewport(
     });
   }
 
+  function closeHoverCard(): void {
+    if (hoverCardTimer !== null) {
+      clearTimeout(hoverCardTimer);
+      hoverCardTimer = null;
+    }
+    if (hoverLeaveTimer !== null) {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = null;
+    }
+    hoverPointerInPanel = false;
+    const handle = hoverCardHandle;
+    if (handle === null) return;
+    hoverCardHandle = null;
+    handle.close('programmatic');
+  }
+
+  function openCanvasHoverCard(clientX: number, clientY: number): void {
+    if (
+      disposed ||
+      inlineEditor.isOpen ||
+      clock.isPanning() ||
+      !wb.hasOpenDocument.peek()
+    ) {
+      return;
+    }
+    const store = wb.store.peek();
+    const reader = store.reader;
+    const renderCam = clock.getRenderCamera();
+    const zoom = Math.max(0.25, renderCam.zoom > 0 ? renderCam.zoom : 1);
+    const hostRect = canvasHost.getBoundingClientRect();
+    const worldX = renderCam.x + (clientX - hostRect.left) / zoom;
+    const worldY = renderCam.y + (clientY - hostRect.top) / zoom;
+    const hit = arena.hitTest(worldX, worldY, renderCam);
+    let targetNodeId: NodeId | null = null;
+    let footerTooltip: string | null = null;
+    if (hit.kind === 'table-summary') {
+      const region = arena.getTableRegion(hit.tableId);
+      const meta = region?.meta ?? arena.getBox(hit.tableId)?.descriptor.tableMeta;
+      const metaWithSummary = meta as
+        | (typeof meta & {
+            readonly getSummaryCell?: (
+              colKey: string,
+            ) => { readonly tooltip?: string; readonly text?: string } | undefined;
+          })
+        | undefined;
+      const summaryCell =
+        metaWithSummary?.getSummaryCell?.(hit.colKey) ??
+        meta?.footerSummary?.[hit.colKey];
+      if (summaryCell !== undefined) {
+        if (
+          typeof summaryCell.tooltip === 'string' &&
+          summaryCell.tooltip.length > 0
+        ) {
+          footerTooltip = summaryCell.tooltip;
+        } else if (
+          typeof summaryCell.text === 'string' &&
+          summaryCell.text.length > 0
+        ) {
+          footerTooltip = summaryCell.text;
+        }
+      }
+    } else if (hit.kind === 'node') {
+      targetNodeId = hit.nodeId;
+    } else if (hit.kind === 'cell') {
+      if (hit.cellNodeId !== undefined && hit.cellNodeId !== NONE_ID) {
+        targetNodeId = hit.cellNodeId;
+      } else if (!hit.isGhost) {
+        const resolved =
+          arena
+            .getTableRegion(hit.tableId)
+            ?.meta.getCellNodeId?.(hit.rowId, hit.colKey) ?? null;
+        targetNodeId = resolved;
+      }
+    }
+    let diagnostic: UnifiedDiagnostic | null = null;
+    if (targetNodeId !== null) {
+      const rank = (severity: string): number =>
+        severity === 'error' ? 0 : severity === 'warning' ? 1 : 2;
+      let bestRank = Number.POSITIVE_INFINITY;
+      for (const candidate of wb.diagnostics.peek()) {
+        if (candidate.nodeId !== targetNodeId) continue;
+        const nextRank = rank(candidate.severity);
+        if (nextRank < bestRank) {
+          bestRank = nextRank;
+          diagnostic = candidate;
+        }
+      }
+    }
+    const evaluated =
+      targetNodeId !== null
+        ? wb.resolveSchemaForNode(reader, targetNodeId)
+        : null;
+    const schemaTitle = evaluated?.title ?? null;
+    const schemaDescription = evaluated?.description ?? null;
+    const schemaTypes = evaluated?.types ?? [];
+    const hasSchemaInfo =
+      schemaTitle !== null ||
+      schemaDescription !== null ||
+      schemaTypes.length > 0;
+    if (
+      diagnostic === null &&
+      !hasSchemaInfo &&
+      footerTooltip === null
+    ) {
+      closeHoverCard();
+      return;
+    }
+    closeHoverCard();
+    const isEn = wb.locale.peek().toLowerCase().startsWith('en');
+    const diag = diagnostic;
+    const canQuickFix =
+      diag !== null &&
+      (diag.source === 'syntax' ||
+        diag.source === 'duplicate' ||
+        diag.missingKey !== undefined ||
+        diag.additionalKey !== undefined ||
+        diag.allowedValues !== undefined ||
+        diag.expectedType !== undefined);
+    const handle = wb.ui.portal.open({
+      id: 'tt-canvas-hover-card',
+      anchor: {
+        kind: 'rect',
+        rect: {
+          x: Math.round(clientX),
+          y: Math.round(clientY + 14),
+          width: 0,
+          height: 0,
+        },
+      },
+      layer: 'popover',
+      preferredPlacement: 'bottom-start',
+      minWidth: 180,
+      maxWidth: 340,
+      maxHeight: 220,
+      scrollBehavior: 'dismiss',
+      outsideClick: 'passthrough',
+      focusLayer: 'none',
+      onClose: () => {
+        if (hoverCardHandle === handle) hoverCardHandle = null;
+      },
+      render: (panelEl) => {
+        panelEl.classList.add('tt-canvas-hover-card');
+        panelEl.style.borderRadius = '0px';
+        panelEl.style.background = 'var(--tt-bg-elevated)';
+        panelEl.style.border = '1px solid var(--tt-border-strong)';
+        panelEl.style.color = 'var(--tt-fg)';
+        panelEl.style.fontSize = '11px';
+        panelEl.style.lineHeight = '15px';
+        panelEl.style.padding = '6px 8px';
+        panelEl.style.display = 'flex';
+        panelEl.style.flexDirection = 'column';
+        panelEl.style.gap = '4px';
+        panelEl.style.overflow = 'auto';
+        panelEl.style.pointerEvents = 'auto';
+        const onPanelEnter = (): void => {
+          hoverPointerInPanel = true;
+          if (hoverCardTimer !== null) {
+            clearTimeout(hoverCardTimer);
+            hoverCardTimer = null;
+          }
+          if (hoverLeaveTimer !== null) {
+            clearTimeout(hoverLeaveTimer);
+            hoverLeaveTimer = null;
+          }
+        };
+        const onPanelLeave = (): void => {
+          hoverPointerInPanel = false;
+          if (canvasPointerInside) return;
+          if (hoverLeaveTimer !== null) clearTimeout(hoverLeaveTimer);
+          hoverLeaveTimer = setTimeout(() => {
+            hoverLeaveTimer = null;
+            if (!hoverPointerInPanel && !canvasPointerInside) {
+              closeHoverCard();
+            }
+          }, 140);
+        };
+        panelEl.addEventListener('pointerenter', onPanelEnter);
+        panelEl.addEventListener('pointerleave', onPanelLeave);
+        if (diag !== null) {
+          const head = doc.createElement('div');
+          head.className = 'tt-canvas-hover-head';
+          head.style.display = 'flex';
+          head.style.alignItems = 'center';
+          head.style.gap = '6px';
+          const badge = doc.createElement('span');
+          badge.className = 'tt-canvas-hover-badge';
+          badge.textContent =
+            diag.severity === 'error'
+              ? isEn
+                ? 'ERROR'
+                : '错误'
+              : diag.severity === 'warning'
+                ? isEn
+                  ? 'WARN'
+                  : '警告'
+                : isEn
+                  ? 'HINT'
+                  : '提示';
+          badge.style.color =
+            diag.severity === 'error'
+              ? 'var(--tt-hue-red-fg, oklch(0.68 0.19 25))'
+              : diag.severity === 'warning'
+                ? 'var(--tt-hue-amber-fg, oklch(0.84 0.12 75))'
+                : 'var(--tt-fg-muted)';
+          badge.style.fontWeight = '600';
+          const message = doc.createElement('span');
+          message.className = 'tt-canvas-hover-message';
+          message.textContent = diag.message;
+          message.style.whiteSpace = 'pre-wrap';
+          head.append(badge, message);
+          panelEl.append(head);
+          if (canQuickFix) {
+            const fixBtn = doc.createElement('button');
+            fixBtn.type = 'button';
+            fixBtn.className = 'tt-canvas-hover-fix';
+            fixBtn.textContent = isEn ? 'Quick Fix' : '快速修复';
+            fixBtn.style.alignSelf = 'flex-start';
+            fixBtn.style.height = '20px';
+            fixBtn.style.padding = '0 6px';
+            fixBtn.style.borderRadius = '0px';
+            fixBtn.style.cursor = 'pointer';
+            fixBtn.style.fontSize = '11px';
+            fixBtn.addEventListener('click', () => {
+              const applied = wb.applyDiagnosticQuickFix(diag);
+              if (!applied) {
+                wb.ui.notify(
+                  isEn
+                    ? 'No quick fix available'
+                    : '没有可用的快速修复',
+                  { hue: 'amber' },
+                );
+              }
+              closeHoverCard();
+            });
+            panelEl.append(fixBtn);
+          }
+        }
+        if (hasSchemaInfo) {
+          const schemaEl = doc.createElement('div');
+          schemaEl.className = 'tt-canvas-hover-schema';
+          schemaEl.style.display = 'flex';
+          schemaEl.style.flexDirection = 'column';
+          schemaEl.style.gap = '2px';
+          if (schemaTitle !== null) {
+            const titleEl = doc.createElement('div');
+            titleEl.className = 'tt-canvas-hover-schema-title';
+            titleEl.textContent = schemaTitle;
+            titleEl.style.fontWeight = '600';
+            titleEl.style.color = 'var(--tt-fg-bright)';
+            schemaEl.append(titleEl);
+          }
+          if (schemaTypes.length > 0) {
+            const typesEl = doc.createElement('div');
+            typesEl.className = 'tt-canvas-hover-schema-types';
+            typesEl.textContent = schemaTypes.join(' | ');
+            typesEl.style.color = 'var(--tt-fg-muted)';
+            schemaEl.append(typesEl);
+          }
+          if (schemaDescription !== null) {
+            const descEl = doc.createElement('div');
+            descEl.className = 'tt-canvas-hover-schema-description';
+            descEl.textContent = schemaDescription;
+            descEl.style.whiteSpace = 'pre-wrap';
+            schemaEl.append(descEl);
+          }
+          panelEl.append(schemaEl);
+        }
+        if (footerTooltip !== null) {
+          const footerEl = doc.createElement('div');
+          footerEl.className = 'tt-canvas-hover-footer';
+          footerEl.textContent = footerTooltip;
+          footerEl.style.color = 'var(--tt-fg-muted)';
+          footerEl.style.whiteSpace = 'pre-wrap';
+          panelEl.append(footerEl);
+        }
+        return () => {
+          panelEl.removeEventListener('pointerenter', onPanelEnter);
+          panelEl.removeEventListener('pointerleave', onPanelLeave);
+          hoverPointerInPanel = false;
+        };
+      },
+    });
+    hoverCardHandle = handle;
+  }
+
+  const onCanvasPointerMove = (ev: PointerEvent): void => {
+    canvasPointerInside = true;
+    if (hoverLeaveTimer !== null) {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = null;
+    }
+    if (
+      disposed ||
+      inlineEditor.isOpen ||
+      clock.isPanning()
+    ) {
+      closeHoverCard();
+      return;
+    }
+    const target = ev.target as
+      | ({ readonly closest?: (selector: string) => Element | null } | null)
+      | undefined;
+    if (target !== null && target !== undefined && typeof target.closest === 'function') {
+      try {
+        if (
+          target.closest(
+            '[data-tt-inline-editor], [data-tt-scrollbar], [data-tt-widget-control]',
+          ) !== null
+        ) {
+          closeHoverCard();
+          return;
+        }
+      } catch {
+        // Ignore selector failures in synthetic hosts.
+      }
+    }
+    if (hoverCardTimer !== null) clearTimeout(hoverCardTimer);
+    const px = ev.clientX;
+    const py = ev.clientY;
+    hoverCardTimer = setTimeout(() => {
+      hoverCardTimer = null;
+      if (!canvasPointerInside) return;
+      openCanvasHoverCard(px, py);
+    }, 240);
+  };
+  const onCanvasPointerLeave = (): void => {
+    canvasPointerInside = false;
+    if (hoverPointerInPanel) return;
+    if (hoverCardHandle === null) {
+      closeHoverCard();
+      return;
+    }
+    if (hoverLeaveTimer !== null) clearTimeout(hoverLeaveTimer);
+    hoverLeaveTimer = setTimeout(() => {
+      hoverLeaveTimer = null;
+      if (!hoverPointerInPanel && !canvasPointerInside) {
+        closeHoverCard();
+      }
+    }, 180);
+  };
+  const onCanvasHoverCancel = (): void => {
+    closeHoverCard();
+  };
+  const onHoverWindowBlur = (): void => {
+    closeHoverCard();
+  };
+  canvasHost.addEventListener('pointermove', onCanvasPointerMove);
+  canvasHost.addEventListener('pointerleave', onCanvasPointerLeave);
+  canvasHost.addEventListener('pointerdown', onCanvasHoverCancel);
+  canvasHost.addEventListener('wheel', onCanvasHoverCancel, { passive: true });
+  const hoverWindow = doc.defaultView;
+  hoverWindow?.addEventListener('blur', onHoverWindowBlur);
+
   function advanceInlineEdit(
     fromNodeId: NodeId,
     direction: 1 | -1,
@@ -1481,14 +2138,14 @@ export function mountJsonWorkbenchViewport(
             arena.getBox(cellNodeId)?.descriptor.domSlotId !== undefined
           ) {
             wb.setSelection(nextSelection);
-            clock.ensureVisible(rect, 32);
+            ensureRectVisibleWithSticky(rect, 32, tableCellCtx.tableId);
             clock.markDirty();
             if (domSlots.activateWidget(cellNodeId)) return;
             continue;
           }
           if (!isTabTextEditableScalar(reader, cellNodeId)) continue;
           wb.setSelection(nextSelection);
-          clock.ensureVisible(rect, 32);
+          ensureRectVisibleWithSticky(rect, 32, tableCellCtx.tableId);
           clock.markDirty();
           openEditorForNode(cellNodeId, rect, {
             tableId: tableCellCtx.tableId,
@@ -1498,7 +2155,7 @@ export function mountJsonWorkbenchViewport(
           return;
         }
         wb.setSelection(nextSelection);
-        clock.ensureVisible(rect, 32);
+        ensureRectVisibleWithSticky(rect, 32, tableCellCtx.tableId);
         clock.markDirty();
         openGhostCellEditor(tableCellCtx.tableId, nextRowId, nextCol.key, rect);
         return;
@@ -1529,7 +2186,7 @@ export function mountJsonWorkbenchViewport(
           nodeIds: [candidate],
         };
         wb.setSelection(nextSelection);
-        clock.ensureVisible(candidateBox.rect, 32);
+        ensureRectVisibleWithSticky(candidateBox.rect, 32);
         clock.markDirty();
         if (domSlots.activateWidget(candidate)) return;
         continue;
@@ -1543,7 +2200,7 @@ export function mountJsonWorkbenchViewport(
         nodeIds: [candidate],
       };
       wb.setSelection(nextSelection);
-      if (rect !== undefined) clock.ensureVisible(rect, 32);
+      if (rect !== undefined) ensureRectVisibleWithSticky(rect, 32);
       clock.markDirty();
       openEditorForNode(candidate, rect);
       return;
@@ -1552,7 +2209,30 @@ export function mountJsonWorkbenchViewport(
 
   const pointer = new PointerController({
     host: canvasHost,
-    getCamera: () => clock.getCamera(),
+    getCamera: () => clock.getRenderCamera(),
+    isPanning: () => clock.isPanning(),
+    scrollBy: (dxWorld, dyWorld) => clock.scrollBy(dxWorld, dyWorld),
+    getSafeInsets: () => {
+      const renderCam = clock.getRenderCamera();
+      let top = lastStickyState.blockTopInset;
+      let bottom = 0;
+      let left = 0;
+      for (const geom of lastStickyState.tables.values()) {
+        if (geom.isHeaderSticky && geom.headerBandRect !== undefined) {
+          top = Math.max(
+            top,
+            geom.headerBandRect.y + geom.headerBandRect.height - renderCam.y,
+          );
+        }
+        if (geom.isFooterSticky && geom.footerBandRect !== undefined) {
+          bottom = Math.max(bottom, geom.footerBandRect.height);
+        }
+        if (geom.isLeftFrozen && geom.frozenBandRect !== undefined) {
+          left = Math.max(left, geom.frozenBandRect.width);
+        }
+      }
+      return { top, bottom, left, right: 0 };
+    },
     getLayout: () => arena,
     getReader: () => wb.store.peek().reader,
     getSelection: () => wb.store.peek().selection.peek(),
@@ -1787,13 +2467,17 @@ export function mountJsonWorkbenchViewport(
       },
       onExtraBadgeClick: (tableId: NodeId, rowId: NodeId, rect: Rect) => {
         const hostRect = canvasHost.getBoundingClientRect();
-        const cam = clock.getCamera();
+        const cam = clock.getRenderCamera();
         const clientX = hostRect.left + (rect.x + rect.width - cam.x) * cam.zoom;
         const clientY = hostRect.top + (rect.y + rect.height - cam.y) * cam.zoom;
         openExtraPropertiesPopover(tableId, rowId, clientX, clientY);
       },
       onDrillDown: (nodeId: NodeId) => {
         wb.drillInto(nodeId, resolveDrillLabel(wb.store.peek().reader, nodeId));
+      },
+      onStickyAncestorClick: (nodeId: NodeId) => {
+        canvasHost.focus();
+        wb.revealNode(nodeId);
       },
       onFoldToggle: (nodeId: NodeId, _collapsed: boolean, recursive?: boolean) => {
         wb.toggleFold(nodeId, recursive);
@@ -1849,11 +2533,17 @@ export function mountJsonWorkbenchViewport(
     ) {
       return;
     }
-    const text = ev.clipboardData?.getData('text/plain') ?? '';
+    const rich = ev.clipboardData?.getData(TYPETREE_CLIPBOARD_MIME) ?? '';
+    const plain = ev.clipboardData?.getData('text/plain') ?? '';
+    const text = rich.length > 0 ? rich : plain;
     ev.preventDefault();
     if (text.length > 0) {
       const sel = wb.store.peek().selection.peek();
-      if (sel?.type === 'cells' && text.includes('\t')) {
+      if (
+        rich.length === 0 &&
+        sel?.type === 'cells' &&
+        plain.includes('\t')
+      ) {
         ensureLayout();
         const region = arena.getTableRegion(sel.containerId);
         if (region !== undefined) {
@@ -1867,7 +2557,7 @@ export function mountJsonWorkbenchViewport(
             (col) => col.key === sel.focus.colKey,
           );
           if (rowIdx >= 0 && colIdx >= 0) {
-            wb.pasteTableTsv(sel.containerId, rowIdx, colIdx, text);
+            wb.pasteTableTsv(sel.containerId, rowIdx, colIdx, plain);
             return;
           }
         }
@@ -1876,6 +2566,27 @@ export function mountJsonWorkbenchViewport(
     } else {
       void wb.pasteFromClipboard();
     }
+  };
+
+  const writeDualMimeClipboard = (
+    ev: ClipboardEvent,
+    selection: SemanticSelection,
+  ): boolean => {
+    const clipboardData = ev.clipboardData;
+    if (clipboardData === null || clipboardData === undefined) return false;
+    const payload = buildClipboardPayload(
+      wb.store.peek().reader,
+      selection,
+      wb.viewState,
+    );
+    if (payload === null) return false;
+    const plainText = payload.tsv ?? payload.jsonText;
+    clipboardData.setData('text/plain', plainText);
+    clipboardData.setData(
+      TYPETREE_CLIPBOARD_MIME,
+      serializeClipboardPayload(payload),
+    );
+    return true;
   };
 
   const onDocCopy = (ev: ClipboardEvent): void => {
@@ -1887,9 +2598,15 @@ export function mountJsonWorkbenchViewport(
     ) {
       return;
     }
-    if (wb.store.peek().selection.peek() === null) return;
+    const selection = wb.store.peek().selection.peek();
+    if (selection === null) return;
     ev.preventDefault();
-    wb.copySelection();
+    if (writeDualMimeClipboard(ev, selection)) {
+      const isEn = wb.locale.peek().toLowerCase().startsWith('en');
+      wb.ui.notify(isEn ? 'Copied selection' : '已复制选区', { hue: 'cyan' });
+    } else {
+      wb.copySelection();
+    }
   };
 
   const onDocCut = (ev: ClipboardEvent): void => {
@@ -1901,29 +2618,134 @@ export function mountJsonWorkbenchViewport(
     ) {
       return;
     }
-    if (wb.store.peek().selection.peek() === null) return;
+    const selection = wb.store.peek().selection.peek();
+    if (selection === null) return;
     ev.preventDefault();
-    wb.cutSelection();
+    if (writeDualMimeClipboard(ev, selection)) {
+      const store = wb.store.peek();
+      const tx = buildDeleteSelectionTransaction(store, selection);
+      if (tx !== null) store.dispatch(tx);
+      const isEn = wb.locale.peek().toLowerCase().startsWith('en');
+      wb.ui.notify(isEn ? 'Cut selection' : '已剪切选区', { hue: 'cyan' });
+    } else {
+      wb.cutSelection();
+    }
   };
 
   doc.addEventListener('paste', onDocPaste);
   doc.addEventListener('copy', onDocCopy);
   doc.addEventListener('cut', onDocCut);
 
-  const onHostKeyDownCapture = (ev: KeyboardEvent): void => {
-    const mod = ev.ctrlKey || ev.metaKey;
-    if (!mod || ev.altKey || ev.shiftKey) return;
-    if (ev.key.toLowerCase() === 'h' && wb.hasOpenDocument.peek()) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      wb.openReplace();
-    }
-  };
-  host.addEventListener('keydown', onHostKeyDownCapture, { capture: true });
-
   // -------------------------------------------------------------------------
   // Commercial Keyboard Shortcuts wired to FocusStack (CanvasNav Layer)
   // -------------------------------------------------------------------------
+  const unfoldAncestors = (reader: DocReader, nodeId: NodeId): void => {
+    if (nodeId === NONE_ID || !reader.exists(nodeId)) return;
+    let current = reader.parent(nodeId);
+    let guard = 0;
+    while (current !== NONE_ID && guard++ < 100_000) {
+      if (wb.viewState.isCollapsed(current)) {
+        wb.viewState.setCollapsed(current, false);
+      }
+      if (current === reader.rootId) break;
+      const next = reader.parent(current);
+      if (next === NONE_ID || next === current) break;
+      current = next;
+    }
+  };
+
+  const ensureSelectionVisibleWithSticky = (
+    selection: SemanticSelection | null,
+    padPx = 24,
+  ): void => {
+    if (selection === null || !wb.hasOpenDocument.peek()) return;
+    const store = wb.store.peek();
+    const reader = store.reader;
+    if (selection.type === 'cells') {
+      const rect = arena.getCellRect(
+        selection.containerId,
+        selection.focus.rowId,
+        selection.focus.colKey,
+      );
+      if (rect !== undefined) {
+        ensureRectVisibleWithSticky(rect, padPx, selection.containerId);
+      } else {
+        const fallback = resolveNodeRect(selection.focus.rowId);
+        if (fallback !== undefined) {
+          ensureRectVisibleWithSticky(
+            fallback,
+            padPx,
+            selection.containerId,
+          );
+        }
+      }
+      return;
+    }
+    if (selection.type === 'slot') {
+      const cursor = computeCursorVisual(selection, arena, reader, true);
+      let rect: Rect | undefined;
+      if (cursor !== null) {
+        rect =
+          cursor.orientation === 'vertical'
+            ? {
+                x: cursor.x - 1,
+                y: cursor.y,
+                width: 2,
+                height: Math.max(1, cursor.length),
+              }
+            : {
+                x: cursor.x,
+                y: cursor.y - 1,
+                width: Math.max(1, cursor.length),
+                height: 2,
+              };
+      }
+      rect ??= resolveNodeRect(selection.parentId);
+      if (rect !== undefined) {
+        ensureRectVisibleWithSticky(rect, padPx);
+      }
+      return;
+    }
+    const focusId =
+      selection.type === 'nodes' ? selection.focusId : selection.nodeId;
+    const rect = resolveNodeRect(focusId);
+    if (rect !== undefined) {
+      ensureRectVisibleWithSticky(rect, padPx);
+    }
+  };
+
+  const revealRestoredSelection = (padPx = 24): void => {
+    const store = wb.store.peek();
+    const reader = store.reader;
+    const restored = store.selection.peek();
+    let targetId: NodeId | null = null;
+    if (restored !== null) {
+      if (restored.type === 'nodes') targetId = restored.focusId;
+      else if (restored.type === 'cells') {
+        targetId = restored.focus.cellNodeId ?? restored.focus.rowId;
+      } else if (restored.type === 'text') targetId = restored.nodeId;
+      else if (restored.type === 'slot') targetId = restored.parentId;
+    }
+    if (targetId !== null && reader.exists(targetId)) {
+      unfoldAncestors(reader, targetId);
+    }
+    layoutDirty = true;
+    clock.flushNow();
+    ensureSelectionVisibleWithSticky(restored, padPx);
+    clock.markDirty();
+  };
+
+  const looksLikeContainerNode = (
+    reader: DocReader,
+    nodeId: NodeId,
+  ): boolean =>
+    nodeId !== NONE_ID &&
+    reader.exists(nodeId) &&
+    (isJsonObject(reader, nodeId) || isJsonArray(reader, nodeId));
+
+  const isRenderedDataTable = (nodeId: NodeId): boolean =>
+    arena.getTableRegion(nodeId) !== undefined;
+
   const popCanvasFocus = wb.focusStack.push({
     id: 'json-workbench:canvas-nav',
     layer: FocusLayer.CanvasNav,
@@ -1933,135 +2755,15 @@ export function mountJsonWorkbenchViewport(
       const key = ev.key;
       const lowerKey = key.toLowerCase();
 
-      if (activeEl !== null) {
-        const tag = activeEl.tagName.toUpperCase();
-        const inTextInput =
-          tag === 'INPUT' ||
-          tag === 'TEXTAREA' ||
-          tag === 'SELECT' ||
-          tag === 'TT-CODE-EDITOR' ||
-          tag === 'TT-INPUT' ||
-          tag === 'TT-NUMBER-INPUT' ||
-          (activeEl as HTMLElement).isContentEditable === true ||
-          rawPane.contains(activeEl);
-        if (inTextInput) {
-          const inRawPane = rawPane.contains(activeEl);
-          if (!inRawPane) return false;
-          const rawShortcutAllowed =
-            mod &&
-            !ev.altKey &&
-            (lowerKey === 's' ||
-              (!ev.shiftKey && lowerKey === 'k') ||
-              (ev.shiftKey && lowerKey === 'p') ||
-              (!ev.shiftKey && key === ',') ||
-              (ev.shiftKey && lowerKey === 'x') ||
-              (!ev.shiftKey && lowerKey === 'i') ||
-              (!ev.shiftKey && lowerKey === 'b') ||
-              (!ev.shiftKey && lowerKey === 'j') ||
-              (ev.shiftKey && lowerKey === 'v') ||
-              (ev.shiftKey && lowerKey === 'd'));
-          if (!rawShortcutAllowed) return false;
-        }
-      }
-
-      // Global workbench shortcuts (work outside canvas focus unless editing text)
-      if (mod && !ev.shiftKey && lowerKey === 'k') {
-        wb.openCommandPalette();
+      if (
+        ev.shiftKey &&
+        ev.altKey &&
+        !mod &&
+        lowerKey === 'f' &&
+        wb.hasOpenDocument.peek()
+      ) {
+        wb.formatDocument();
         return true;
-      }
-      if (mod && ev.shiftKey && lowerKey === 'p') {
-        wb.openCommandPalette();
-        return true;
-      }
-      if (mod && !ev.shiftKey && lowerKey === 'o') {
-        void wb.openFile();
-        return true;
-      }
-      if (mod && ev.altKey && lowerKey === 'n') {
-        wb.newTab();
-        return true;
-      }
-      if (mod && ev.shiftKey && lowerKey === 'v') {
-        void wb.newFromClipboard();
-        return true;
-      }
-      if (mod && !ev.altKey && key === ',') {
-        wb.openSettingsModal();
-        return true;
-      }
-      if (mod && ev.shiftKey && lowerKey === 'x') {
-        wb.openPluginManagerModal();
-        return true;
-      }
-      if (mod && !ev.shiftKey && lowerKey === 'b') {
-        wb.ui.toggleSidebar();
-        return true;
-      }
-      if (mod && !ev.shiftKey && lowerKey === 'i') {
-        wb.ui.toggleInspector();
-        return true;
-      }
-      if (mod && !ev.shiftKey && lowerKey === 'j') {
-        wb.ui.toggleBottomPanel();
-        return true;
-      }
-      if (!mod && !ev.altKey && key === '?') {
-        wb.openShortcutsModal();
-        return true;
-      }
-
-      // Document-scoped global shortcuts
-      if (wb.hasOpenDocument.peek()) {
-        if (mod && !ev.shiftKey && lowerKey === 'f') {
-          wb.openSearch('text');
-          return true;
-        }
-        if (mod && !ev.shiftKey && lowerKey === 'h') {
-          wb.openReplace();
-          return true;
-        }
-        if (mod && ev.shiftKey && lowerKey === 'd') {
-          wb.openDiffModal();
-          return true;
-        }
-        if (mod && ev.shiftKey && lowerKey === 't') {
-          wb.openJsTransformModal();
-          return true;
-        }
-        if (ev.shiftKey && ev.altKey && lowerKey === 'f') {
-          wb.formatDocument();
-          return true;
-        }
-        if (mod && ev.shiftKey && lowerKey === 's') {
-          if (rawEditorDirty && activeEl !== null && rawPane.contains(activeEl)) {
-            applyRawEditorText();
-          }
-          void wb.saveFile(true);
-          return true;
-        }
-        if (mod && !ev.shiftKey && lowerKey === 's') {
-          if (rawEditorDirty && activeEl !== null && rawPane.contains(activeEl)) {
-            applyRawEditorText();
-          }
-          void wb.saveFile(false);
-          return true;
-        }
-        if (mod && (key === '+' || key === '=')) {
-          wb.zoomIn();
-          return true;
-        }
-        if (mod && key === '-') {
-          wb.zoomOut();
-          return true;
-        }
-        if (mod && key === '0') {
-          wb.zoomReset();
-          return true;
-        }
-        if (!mod && !ev.altKey && !ev.shiftKey && key === 'F8') {
-          wb.jumpToNextProblem();
-          return true;
-        }
       }
 
       // Strict focus gate for all canvas-local keys
@@ -2076,22 +2778,82 @@ export function mountJsonWorkbenchViewport(
       const store = wb.store.peek();
       const sel = store.selection.peek();
 
+      // Priority Escape unwind stack
+      if (key === 'Escape') {
+        if (extraPopoverHandle !== null) {
+          closeExtraPopover();
+          return true;
+        }
+        if (hoverCardHandle !== null) {
+          closeHoverCard();
+          return true;
+        }
+        if (wb.searchOpen.peek()) {
+          wb.closeSearch();
+          return true;
+        }
+        if (sel?.type === 'slot') {
+          wb.selectNode(sel.parentId);
+          return true;
+        }
+        if (sel?.type === 'nodes' && sel.nodeIds.length > 1) {
+          wb.selectNode(sel.focusId);
+          return true;
+        }
+        if (
+          sel?.type === 'cells' &&
+          (sel.anchor.rowId !== sel.focus.rowId ||
+            sel.anchor.colKey !== sel.focus.colKey)
+        ) {
+          const coord = {
+            rowId: sel.focus.rowId,
+            colKey: sel.focus.colKey,
+            ...(sel.focus.cellNodeId !== undefined
+              ? { cellNodeId: sel.focus.cellNodeId }
+              : {}),
+          };
+          wb.setSelection({
+            type: 'cells',
+            containerId: sel.containerId,
+            anchor: coord,
+            focus: coord,
+          });
+          return true;
+        }
+        if (wb.drillStack.canPop) {
+          wb.exitDrill();
+          return true;
+        }
+        if (sel !== null) {
+          wb.setSelection(null);
+          return true;
+        }
+      }
+
       if (mod && lowerKey === 'z') {
         if (ev.shiftKey) store.history.redo();
         else store.history.undo();
         layoutDirty = true;
         clock.flushNow();
+        revealRestoredSelection(24);
         return true;
       }
       if (mod && lowerKey === 'y') {
         store.history.redo();
         layoutDirty = true;
         clock.flushNow();
+        revealRestoredSelection(24);
         return true;
       }
       if (mod && lowerKey === 'a') {
-        const next = selectAllSiblings(store.reader, sel);
-        if (next !== null) wb.setSelection(next);
+        const next = selectAllProgressive(store.reader, sel, {
+          viewState: wb.viewState,
+        });
+        if (next !== null) {
+          wb.setSelection(next);
+          ensureSelectionVisibleWithSticky(next, 24);
+          clock.markDirty();
+        }
         return true;
       }
       if (mod && !ev.shiftKey && lowerKey === 'd') {
@@ -2099,14 +2861,59 @@ export function mountJsonWorkbenchViewport(
         if (tx !== null) store.dispatch(tx);
         return true;
       }
-      if (mod && !ev.shiftKey && lowerKey === 'c') {
-        return wb.copySelection();
+      if (mod && ev.shiftKey && !ev.altKey && lowerKey === 'c') {
+        const focusedId =
+          sel !== null ? focusedNodeIdForSelection(sel) : null;
+        if (focusedId !== null && store.reader.exists(focusedId)) {
+          const path = computeJsonPath(store.reader, focusedId);
+          try {
+            const pending =
+              typeof navigator !== 'undefined'
+                ? navigator.clipboard?.writeText(path)
+                : undefined;
+            if (pending !== undefined && typeof pending.catch === 'function') {
+              void pending.catch(() => {});
+            }
+          } catch {
+            // Ignore clipboard failures.
+          }
+          const isEn = wb.locale.peek().toLowerCase().startsWith('en');
+          wb.ui.notify(
+            isEn ? `Copied ${path}` : `已复制 ${path}`,
+            { hue: 'cyan' },
+          );
+        }
+        return true;
       }
-      if (mod && !ev.shiftKey && lowerKey === 'x') {
-        return wb.cutSelection();
+      if (mod && ev.altKey && !ev.shiftKey && lowerKey === 'c') {
+        const focusedId =
+          sel !== null ? focusedNodeIdForSelection(sel) : null;
+        if (focusedId !== null && store.reader.exists(focusedId)) {
+          const pointer = computeJsonPointer(store.reader, focusedId);
+          try {
+            const pending =
+              typeof navigator !== 'undefined'
+                ? navigator.clipboard?.writeText(pointer)
+                : undefined;
+            if (pending !== undefined && typeof pending.catch === 'function') {
+              void pending.catch(() => {});
+            }
+          } catch {
+            // Ignore clipboard failures.
+          }
+          const isEn = wb.locale.peek().toLowerCase().startsWith('en');
+          wb.ui.notify(
+            isEn ? `Copied ${pointer}` : `已复制 ${pointer}`,
+            { hue: 'cyan' },
+          );
+        }
+        return true;
       }
-      if (mod && !ev.shiftKey && lowerKey === 'v') {
-        return false;
+      // Let native clipboard events fire for copy/cut/paste.
+      if (mod && !ev.shiftKey && !ev.altKey) {
+        if (lowerKey === 'c' || lowerKey === 'x' || lowerKey === 'v') {
+          return false;
+        }
       }
 
       // Space activates armed widget or toggles a selected non-key boolean
@@ -2132,6 +2939,68 @@ export function mountJsonWorkbenchViewport(
           }
         }
         if (sel.type === 'nodes') {
+          const reader = store.reader;
+          const focusId = sel.focusId;
+          if (looksLikeContainerNode(reader, focusId)) {
+            if (reader.childCount(focusId) === 0) {
+              const next: SemanticSelection = {
+                type: 'slot',
+                parentId: focusId,
+                index: 0,
+              };
+              wb.setSelection(next);
+              ensureSelectionVisibleWithSticky(next, 24);
+              clock.markDirty();
+              return true;
+            }
+            const region = arena.getTableRegion(focusId);
+            if (region !== undefined && region.rows.length > 0) {
+              const firstRow = region.rows[0];
+              const firstCol = region.columns.find(
+                (col) => col.isExtra !== true && col.key !== '_extra',
+              );
+              if (firstRow !== undefined && firstCol !== undefined) {
+                const cellNodeId = region.meta.getCellNodeId?.(
+                  firstRow,
+                  firstCol.key,
+                );
+                const coord = {
+                  rowId: firstRow,
+                  colKey: firstCol.key,
+                  ...(cellNodeId !== undefined ? { cellNodeId } : {}),
+                };
+                const next: SemanticSelection = {
+                  type: 'cells',
+                  containerId: focusId,
+                  anchor: coord,
+                  focus: coord,
+                };
+                wb.setSelection(next);
+                ensureSelectionVisibleWithSticky(next, 24);
+                clock.markDirty();
+                return true;
+              }
+            }
+            if (wb.viewState.isCollapsed(focusId)) {
+              wb.viewState.setCollapsed(focusId, false);
+              layoutDirty = true;
+              clock.markDirty();
+              return true;
+            }
+            const firstChild = reader.firstChild(focusId);
+            if (firstChild !== NONE_ID && reader.exists(firstChild)) {
+              const next: SemanticSelection = {
+                type: 'nodes',
+                anchorId: firstChild,
+                focusId: firstChild,
+                nodeIds: [firstChild],
+              };
+              wb.setSelection(next);
+              ensureSelectionVisibleWithSticky(next, 24);
+              clock.markDirty();
+            }
+            return true;
+          }
           openEditorForNode(sel.focusId, undefined, undefined, editorOptions);
           return true;
         }
@@ -2141,6 +3010,25 @@ export function mountJsonWorkbenchViewport(
             sel.focus.rowId,
             sel.focus.colKey,
           );
+          if (
+            sel.focus.colKey === '_extra' &&
+            rect !== undefined
+          ) {
+            const hostRect = canvasHost.getBoundingClientRect();
+            const cam = clock.getRenderCamera();
+            const zoom = Math.max(0.25, cam.zoom > 0 ? cam.zoom : 1);
+            const clientX =
+              hostRect.left + (rect.x + rect.width - cam.x) * zoom;
+            const clientY =
+              hostRect.top + (rect.y + rect.height - cam.y) * zoom;
+            openExtraPropertiesPopover(
+              sel.containerId,
+              sel.focus.rowId,
+              clientX,
+              clientY,
+            );
+            return true;
+          }
           const tableCellCtx: TableCellContext = {
             tableId: sel.containerId,
             rowId: sel.focus.rowId,
@@ -2153,6 +3041,13 @@ export function mountJsonWorkbenchViewport(
             sel.focus.cellNodeId,
           );
           if (cellNodeId !== null) {
+            if (looksLikeContainerNode(store.reader, cellNodeId)) {
+              wb.drillInto(
+                cellNodeId,
+                resolveDrillLabel(store.reader, cellNodeId),
+              );
+              return true;
+            }
             openEditorForNode(
               cellNodeId,
               rect,
@@ -2169,6 +3064,31 @@ export function mountJsonWorkbenchViewport(
           }
           return true;
         }
+      }
+
+      // Sibling reorder (`Alt+ArrowUp` / `Alt+ArrowDown`)
+      if (
+        ev.altKey &&
+        !mod &&
+        (key === 'ArrowUp' || key === 'ArrowDown')
+      ) {
+        const tx = buildMoveSiblingTransaction(
+          store,
+          sel,
+          key === 'ArrowUp' ? 'up' : 'down',
+          wb.viewState,
+        );
+        if (tx !== null) {
+          store.dispatch(tx);
+          layoutDirty = true;
+          clock.flushNow();
+          ensureSelectionVisibleWithSticky(
+            wb.store.peek().selection.peek(),
+            24,
+          );
+          clock.markDirty();
+        }
+        return true;
       }
 
       // Matrix column increment/decrement (`Alt+ArrowRight` / `Alt+ArrowLeft`)
@@ -2193,9 +3113,12 @@ export function mountJsonWorkbenchViewport(
         }
       }
 
-      // 2D Navigation (Arrow keys + WASD when no modifiers)
+      // 2D Navigation (Fold-aware, paged, Arrow keys + WASD when no modifiers)
       const dirMap: Readonly<
-        Record<string, 'up' | 'down' | 'left' | 'right' | 'home' | 'end'>
+        Record<
+          string,
+          'up' | 'down' | 'left' | 'right' | 'home' | 'end' | 'pageUp' | 'pageDown'
+        >
       > = {
         ArrowUp: 'up',
         ArrowDown: 'down',
@@ -2203,6 +3126,8 @@ export function mountJsonWorkbenchViewport(
         ArrowRight: 'right',
         Home: 'home',
         End: 'end',
+        PageUp: 'pageUp',
+        PageDown: 'pageDown',
       };
       let navDir = dirMap[key];
       if (navDir === undefined && !mod && !ev.altKey && !ev.shiftKey) {
@@ -2212,40 +3137,54 @@ export function mountJsonWorkbenchViewport(
         else if (key === 'd') navDir = 'right';
       }
       if (navDir !== undefined) {
-        const nextSel = navigateSelection(store.reader, sel, navDir, {
+        const renderCam = clock.getRenderCamera();
+        const viewportWorldH =
+          renderCam.viewportHeight / Math.max(0.25, renderCam.zoom);
+        const pageStep = Math.max(
+          1,
+          Math.floor(
+            (viewportWorldH - lastStickyState.blockTopInset) /
+              Math.max(14, measurer.lineHeight),
+          ),
+        );
+        const navOpts = {
           extend: ev.shiftKey,
           edgeSlot: mod,
-          columnsOf: (seqId) =>
+          pageSize: pageStep,
+          viewState: wb.viewState,
+          isCollapsed: (nodeId: NodeId) => wb.viewState.isCollapsed(nodeId),
+          isDataTable: (nodeId: NodeId) => isRenderedDataTable(nodeId),
+          columnsOf: (seqId: NodeId) =>
             arena.getBox(seqId)?.columns ??
             wb.viewState.getMatrixColumns(seqId) ??
             1,
-          columnsOfTable: (tableId) => {
+          columnsOfTable: (tableId: NodeId) => {
             const region = arena.getTableRegion(tableId);
             if (region === undefined) return [];
             return region.columns
               .filter((col) => col.isExtra !== true && col.key !== '_extra')
               .map((col) => col.key);
           },
-        });
-        if (nextSel !== null) {
-          wb.setSelection(nextSel);
-          if (nextSel.type === 'cells') {
-            const cellRect = arena.getCellRect(
-              nextSel.containerId,
-              nextSel.focus.rowId,
-              nextSel.focus.colKey,
-            );
-            if (cellRect !== undefined) clock.ensureVisible(cellRect, 24);
-          } else {
-            const focusId =
-              nextSel.type === 'nodes'
-                ? nextSel.focusId
-                : nextSel.type === 'slot'
-                  ? nextSel.parentId
-                  : nextSel.nodeId;
-            const rect = resolveNodeRect(focusId);
-            if (rect !== undefined) clock.ensureVisible(rect, 24);
-          }
+        };
+        const result =
+          ev.shiftKey || mod
+            ? { selection: navigateSelection(store.reader, sel, navDir, navOpts) }
+            : navigateWithFoldAction(store.reader, sel, navDir, navOpts);
+        if (result.foldNodeId !== undefined) {
+          wb.viewState.setCollapsed(result.foldNodeId, true);
+          layoutDirty = true;
+          clock.markDirty();
+          return true;
+        }
+        if (result.unfoldNodeId !== undefined) {
+          wb.viewState.setCollapsed(result.unfoldNodeId, false);
+          layoutDirty = true;
+          clock.markDirty();
+          return true;
+        }
+        if (result.selection !== null) {
+          wb.setSelection(result.selection);
+          ensureSelectionVisibleWithSticky(result.selection, 24);
           clock.markDirty();
           return true;
         }
@@ -2263,7 +3202,7 @@ export function mountJsonWorkbenchViewport(
           const box = arena.getBox(sel.focusId);
           if (box !== undefined) {
             const hostRect = canvasHost.getBoundingClientRect();
-            const cam = clock.getCamera();
+            const cam = clock.getRenderCamera();
             anchor = {
               x: hostRect.left + (box.rect.x - cam.x) * cam.zoom,
               y: hostRect.top + (box.rect.y - cam.y) * cam.zoom,
@@ -2308,6 +3247,18 @@ export function mountJsonWorkbenchViewport(
         }
       }
 
+      // Insert / Shift+Insert quick insert
+      if (key === 'Insert' && !mod && !ev.altKey) {
+        const tx = buildQuickInsertTransaction(
+          store,
+          sel,
+          'string',
+          ev.shiftKey ? { before: true } : undefined,
+        );
+        if (tx !== null) store.dispatch(tx);
+        return true;
+      }
+
       // Quick insert hotkeys (c/n/x/b/[/v/{/h)
       const quickKind = Object.prototype.hasOwnProperty.call(
         QUICK_INSERT_HOTKEYS,
@@ -2323,8 +3274,8 @@ export function mountJsonWorkbenchViewport(
         }
       }
 
-      // Extract (`e`)
-      if (key === 'e' && !mod && !ev.altKey) {
+      // Extract (`e` / `)`)
+      if ((key === 'e' || key === ')') && !mod && !ev.altKey) {
         const tx = buildExtractTransaction(store, sel);
         if (tx !== null) {
           store.dispatch(tx);
@@ -2470,13 +3421,19 @@ export function mountJsonWorkbenchViewport(
   }
 
   function applyRawEditorText(): void {
-    wb.applyRawSourceText(rawEditor.value);
-    rawEditorDirty = false;
+    const ok = wb.applyRawSourceText(rawEditor.value);
+    if (ok) {
+      wb.setRawDraft(null);
+      rawEditorDirty = false;
+    }
     updateRawPaneInfo();
   }
 
   const onRawEditorInput = (): void => {
     rawEditorDirty = true;
+    if (wb.hasOpenDocument.peek()) {
+      wb.setRawDraft(rawEditor.value);
+    }
     updateRawPaneInfo();
   };
 
@@ -2490,6 +3447,59 @@ export function mountJsonWorkbenchViewport(
   updateRawPaneLabels();
   updateRawPaneInfo();
 
+  let sashDragging = false;
+  const onSashPointerDown = (ev: PointerEvent): void => {
+    if (
+      !wb.hasOpenDocument.peek() ||
+      wb.viewMode.peek() !== 'split'
+    ) {
+      return;
+    }
+    ev.preventDefault();
+    sashDragging = true;
+    try {
+      splitSash.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // ignore pointer capture failures
+    }
+  };
+  const onSashPointerMove = (ev: PointerEvent): void => {
+    if (!sashDragging) return;
+    if (!wb.hasOpenDocument.peek() || wb.viewMode.peek() !== 'split') return;
+    const containerRect = container.getBoundingClientRect();
+    if (containerRect.width <= 0) return;
+    const rawRatio =
+      (containerRect.right - ev.clientX) / containerRect.width;
+    const ratio = Math.max(0.2, Math.min(0.8, rawRatio));
+    wb.setSplitPaneRatio(ratio);
+    rawPane.style.flex = `0 0 ${(ratio * 100).toFixed(2)}%`;
+  };
+  const onSashPointerUp = (ev: PointerEvent): void => {
+    if (!sashDragging) return;
+    sashDragging = false;
+    try {
+      splitSash.releasePointerCapture?.(ev.pointerId);
+    } catch {
+      // ignore pointer capture failures
+    }
+  };
+  const onSashDoubleClick = (ev: MouseEvent): void => {
+    if (
+      !wb.hasOpenDocument.peek() ||
+      wb.viewMode.peek() !== 'split'
+    ) {
+      return;
+    }
+    ev.preventDefault();
+    wb.setSplitPaneRatio(0.42);
+    rawPane.style.flex = '0 0 42.00%';
+  };
+  splitSash.addEventListener('pointerdown', onSashPointerDown);
+  splitSash.addEventListener('dblclick', onSashDoubleClick);
+  doc.addEventListener('pointermove', onSashPointerMove);
+  doc.addEventListener('pointerup', onSashPointerUp);
+  doc.addEventListener('pointercancel', onSashPointerUp);
+
   // -------------------------------------------------------------------------
   // P0 Decoupled Reactivity: 3 strictly separate effects
   // -------------------------------------------------------------------------
@@ -2498,6 +3508,11 @@ export function mountJsonWorkbenchViewport(
     { readonly x: number; readonly y: number; readonly zoom: number }
   >();
   let lastViewportTabId = wb.activeTabId.peek();
+  const unsubTabClosed = wb.onTabClosed((tabId) => {
+    cameraByTab.delete(tabId);
+  });
+  let lastProjectedMode: ReturnType<JsonWorkbenchState['viewMode']> =
+    wb.viewMode.peek();
 
   const stopLayoutEffect = runEffect(() => {
     const currentTabId = wb.activeTabId();
@@ -2510,14 +3525,17 @@ export function mountJsonWorkbenchViewport(
     wb.diagnosticMap();
     wb.drillRootId();
     wb.settings();
+    const splitRatio = wb.splitPaneRatio();
     let pendingTabCam:
       | { readonly x: number; readonly y: number; readonly zoom: number }
       | null = null;
-    if (currentTabId !== lastViewportTabId) {
+    const tabSwitched = currentTabId !== lastViewportTabId;
+    if (tabSwitched) {
       cancelInlineEditorProgrammatic();
       closeExtraPopover();
+      closeHoverCard();
       if (lastViewportTabId.length > 0) {
-        const prevCam = clock.getCamera();
+        const prevCam = clock.getRenderCamera();
         cameraByTab.set(lastViewportTabId, {
           x: prevCam.x,
           y: prevCam.y,
@@ -2534,18 +3552,26 @@ export function mountJsonWorkbenchViewport(
     if (!hasOpen) {
       cancelInlineEditorProgrammatic();
       closeExtraPopover();
+      closeHoverCard();
+      lastProjectedMode = mode;
       canvasHost.style.display = 'none';
       rawPane.style.display = 'none';
+      splitSash.style.display = 'none';
       return;
     }
     if (mode === 'raw') {
       cancelInlineEditorProgrammatic();
       closeExtraPopover();
+      closeHoverCard();
     }
     canvasHost.style.display = mode === 'raw' ? 'none' : 'block';
     rawPane.style.display =
       mode === 'raw' || mode === 'split' ? 'flex' : 'none';
-    rawPane.style.flex = mode === 'raw' ? '1 1 100%' : '0 0 42%';
+    splitSash.style.display = mode === 'split' ? 'block' : 'none';
+    rawPane.style.flex =
+      mode === 'raw'
+        ? '1 1 100%'
+        : `0 0 ${(splitRatio * 100).toFixed(2)}%`;
     rawPane.style.borderLeft =
       mode === 'raw' ? 'none' : '1px solid var(--tt-border)';
     layoutDirty = true;
@@ -2557,6 +3583,31 @@ export function mountJsonWorkbenchViewport(
         clock.scrollTo(pendingTabCam.x, pendingTabCam.y);
       } else {
         clock.markDirty();
+      }
+    }
+    if (tabSwitched) {
+      lastProjectedMode = mode;
+    } else if (mode !== lastProjectedMode) {
+      lastProjectedMode = mode;
+      const activeStore = wb.store.peek();
+      const currentSel = activeStore.selection.peek();
+      if (currentSel !== null) {
+        const projected = projectSelectionForViewMode(
+          activeStore.reader,
+          wb.viewState,
+          currentSel,
+          mode,
+        );
+        if (projected !== null && !selectionEquals(currentSel, projected)) {
+          wb.setSelection(projected);
+        }
+        const nextSelection = wb.store.peek().selection.peek();
+        if (mode !== 'raw') {
+          layoutDirty = true;
+          clock.flushNow();
+          ensureSelectionVisibleWithSticky(nextSelection ?? projected, 24);
+          clock.markDirty();
+        }
       }
     }
   });
@@ -2574,15 +3625,26 @@ export function mountJsonWorkbenchViewport(
 
   const stopPaletteSyncEffect = runEffect(() => {
     const basePalette = wb.theme.palette();
-    const nextFontSizePx = wb.settings().fontSizePx;
-    const effective = createEffectiveViewportPalette(basePalette, nextFontSizePx);
+    const settings = wb.settings();
+    const nextFontSizePx = settings.fontSizePx;
+    const nextDensity = settings.density;
+    const effective = createEffectiveViewportPalette(
+      basePalette,
+      nextFontSizePx,
+      nextDensity,
+    );
     renderer.setPalette(effective);
     inlineEditor.setPalette(effective);
-    if (nextFontSizePx !== appliedFontSizePx) {
+    if (
+      nextFontSizePx !== appliedFontSizePx ||
+      nextDensity !== appliedDensity
+    ) {
       appliedFontSizePx = nextFontSizePx;
+      appliedDensity = nextDensity;
       createMeasurerFromSettings();
       resetFontCache();
       layoutDirty = true;
+      clock.markDirty();
     }
     if (wb.viewMode.peek() !== 'raw') {
       clock.markDirty();
@@ -2592,18 +3654,23 @@ export function mountJsonWorkbenchViewport(
   let lastSyncedStore: ReturnType<JsonWorkbenchState['store']> | null = null;
   let lastSyncedRev = -1;
   let lastSyncedMode: ReturnType<JsonWorkbenchState['viewMode']> | null = null;
+  let hadRawDraft = false;
 
   const stopRawPaneEffect = runEffect(() => {
     const hasOpen = wb.hasOpenDocument();
     const mode = wb.viewMode();
     const rev = wb.rev();
     const store = wb.store();
+    const rawDraftText = wb.rawDraftText();
+    const rawDraftDirty = wb.rawDraftDirty();
+    wb.activeTabId();
     wb.locale();
     wb.formatLabel();
     wb.dirty();
     if (!hasOpen) {
       rawEditor.value = '';
       rawEditorDirty = false;
+      hadRawDraft = false;
       lastSyncedStore = null;
       lastSyncedRev = -1;
       updateRawPaneLabels();
@@ -2615,16 +3682,56 @@ export function mountJsonWorkbenchViewport(
       return;
     }
     const label = wb.formatLabel.peek().toUpperCase();
-    rawEditor.language = label === 'CSV' || label === 'TSV' ? 'plain' : 'jsonc';
+    const codecs = wb.facets.query(CodecFacet, NodeKind.Mapping);
+    const activeCodecId = wb.kernelCtx
+      .getService(WorkbenchServiceKey)
+      ?.activeCodecId.peek();
+    const activeCodec =
+      (activeCodecId !== undefined
+        ? codecs.find((codec) => codec.id === activeCodecId)
+        : undefined) ??
+      codecs.find(
+        (codec) => (codec.badgeLabel ?? '').toUpperCase() === label,
+      ) ??
+      (label === 'JSON' || label === 'JSONC'
+        ? codecs.find((codec) => codec.editorLanguage === 'json')
+        : undefined) ??
+      codecs.find(
+        (codec) => (codec.editorLanguage ?? '').toUpperCase() === label,
+      );
+    const editorLanguage = activeCodec?.editorLanguage;
+    if (editorLanguage === 'json') {
+      rawEditor.language = 'jsonc';
+    } else if (editorLanguage === 'plain' || editorLanguage === 'csv') {
+      rawEditor.language = 'plain';
+    } else if (label === 'CSV' || label === 'TSV') {
+      rawEditor.language = 'plain';
+    } else {
+      rawEditor.language = 'jsonc';
+    }
     const docChanged =
       store !== lastSyncedStore ||
       rev !== lastSyncedRev ||
       (lastSyncedMode !== 'split' && lastSyncedMode !== 'raw');
-    if (docChanged) {
-      rawEditor.value = wb.exportPatchedText();
+    if (rawDraftText !== null) {
+      if (rawEditor.value !== rawDraftText) {
+        rawEditor.value = rawDraftText;
+      }
+      rawEditorDirty = rawDraftDirty;
+      lastSyncedStore = store;
+      lastSyncedRev = rev;
+      hadRawDraft = true;
+    } else if (docChanged || hadRawDraft) {
+      const nextText = wb.exportPatchedText();
+      if (rawEditor.value !== nextText) {
+        rawEditor.value = nextText;
+      }
       rawEditorDirty = false;
       lastSyncedStore = store;
       lastSyncedRev = rev;
+      hadRawDraft = false;
+    } else {
+      rawEditorDirty = rawDraftDirty;
     }
     lastSyncedMode = mode;
     updateRawPaneLabels();
@@ -2661,18 +3768,29 @@ export function mountJsonWorkbenchViewport(
     stopOverlayEffect();
     stopPaletteSyncEffect();
     stopRawPaneEffect();
+    closeHoverCard();
     const pendingExtraPopover = extraPopoverHandle;
     extraPopoverHandle = null;
     pendingExtraPopover?.dispose();
     unsubMetrics();
     unregViewportActions();
+    unsubTabClosed();
     scrollbars.dispose();
     canvasHost.removeEventListener('focusin', onCanvasFocusChange);
     canvasHost.removeEventListener('focusout', onCanvasFocusChange);
+    canvasHost.removeEventListener('pointermove', onCanvasPointerMove);
+    canvasHost.removeEventListener('pointerleave', onCanvasPointerLeave);
+    canvasHost.removeEventListener('pointerdown', onCanvasHoverCancel);
+    canvasHost.removeEventListener('wheel', onCanvasHoverCancel);
+    hoverWindow?.removeEventListener('blur', onHoverWindowBlur);
+    splitSash.removeEventListener('pointerdown', onSashPointerDown);
+    splitSash.removeEventListener('dblclick', onSashDoubleClick);
+    doc.removeEventListener('pointermove', onSashPointerMove);
+    doc.removeEventListener('pointerup', onSashPointerUp);
+    doc.removeEventListener('pointercancel', onSashPointerUp);
     doc.removeEventListener('paste', onDocPaste);
     doc.removeEventListener('copy', onDocCopy);
     doc.removeEventListener('cut', onDocCut);
-    host.removeEventListener('keydown', onHostKeyDownCapture, { capture: true });
     rawEditor.removeEventListener('tt-input', onRawEditorInput);
     rawEditor.removeEventListener('tt-submit', onRawEditorSubmit);
     popCanvasFocus();

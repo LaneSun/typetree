@@ -1,0 +1,814 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  attachWindowFileDrop,
+  buildShortcutsCatalog,
+  createElectronPlatformHost,
+  createRecentFilesStore,
+  createWebPlatformHost,
+  createWorkspaceSessionStore,
+  extractBasename,
+  formatShortcutForPlatform,
+  getDefaultWorkbenchLayout,
+  getWindowTypeTreeHost,
+  getWorkbenchShortcuts,
+  loadWorkbenchLayout,
+  MAX_SESSION_SOURCE_CHARS,
+  openFilesFromHostPaths,
+  openFilesWithPicker,
+  resolvePlatformHost,
+  saveFileWithPicker,
+  saveWorkbenchLayout,
+  WORKBENCH_LAYOUT_STORAGE_KEY,
+  type PersistedTabSnapshot,
+  type PersistedWorkbenchLayout,
+  type PlatformHost,
+  type PlatformFileFingerprint,
+  type RecentFileEntry,
+} from '../src/workspace/index.js';
+import type {
+  CommandDefinition,
+  KeymapBinding,
+} from '@typetree/plugin-sdk';
+
+function createMemoryStorage(): Storage {
+  const data = new Map<string, string>();
+  return {
+    get length(): number {
+      return data.size;
+    },
+    clear(): void {
+      data.clear();
+    },
+    getItem(key: string): string | null {
+      return data.has(key) ? (data.get(key) ?? null) : null;
+    },
+    key(index: number): string | null {
+      return Array.from(data.keys())[index] ?? null;
+    },
+    removeItem(key: string): void {
+      data.delete(key);
+    },
+    setItem(key: string, value: string): void {
+      data.set(key, String(value));
+    },
+  } as unknown as Storage;
+}
+
+let memoryStorage: Storage;
+let originalLocalStorageDescriptor: PropertyDescriptor | undefined;
+
+beforeEach(() => {
+  originalLocalStorageDescriptor = Object.getOwnPropertyDescriptor(
+    globalThis,
+    'localStorage',
+  );
+  memoryStorage = createMemoryStorage();
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: memoryStorage,
+    configurable: true,
+    writable: true,
+    enumerable: true,
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  if (originalLocalStorageDescriptor === undefined) {
+    Reflect.deleteProperty(globalThis, 'localStorage');
+  } else {
+    Object.defineProperty(
+      globalThis,
+      'localStorage',
+      originalLocalStorageDescriptor,
+    );
+  }
+});
+
+const encoder = new TextEncoder();
+
+function bytesOf(text: string): Uint8Array {
+  return encoder.encode(text);
+}
+
+function createRawBridge() {
+  let watchListener: ((event: unknown) => void) | null = null;
+  let closeListener: (() => void) | null = null;
+  let openFilesListener: ((paths: readonly string[]) => void) | null = null;
+  let menuListener: ((commandId: string) => void) | null = null;
+  const unwatch = vi.fn(async () => undefined);
+
+  const raw = {
+    fs: {
+      readBytes: vi.fn(async (filePath: string) =>
+        bytesOf(`content:${filePath}`),
+      ),
+      writeAtomic: vi.fn(async () => ({ bytesWritten: 0, reused: false })),
+      statFingerprint: vi.fn(async (filePath: string) => ({
+        size: filePath.length,
+        mtimeMs: 1234,
+        exists: true,
+        ino: 7,
+      })),
+      openDialog: vi.fn(async () => ['/project/a.json', '/project/b.json']),
+      saveDialog: vi.fn(async () => '/project/saved.json'),
+      getPathForFile: vi.fn(() => '/drop/file.json'),
+    },
+    shell: {
+      openExternal: vi.fn(async () => undefined),
+      showItemInFolder: vi.fn(async () => undefined),
+    },
+    watcher: {
+      watch: vi.fn(
+        async (
+          _filePath: string,
+          onChange: (event: unknown) => void,
+        ): Promise<() => Promise<void>> => {
+          watchListener = onChange;
+          return unwatch;
+        },
+      ),
+    },
+    window: {
+      setTitle: vi.fn(async () => undefined),
+      setDocumentEdited: vi.fn(async () => undefined),
+      onRequestClose: vi.fn((callback: () => void) => {
+        closeListener = callback;
+        return () => undefined;
+      }),
+      confirmClose: vi.fn(async () => undefined),
+    },
+    app: {
+      signalReady: vi.fn(async () => undefined),
+      onOpenFiles: vi.fn((callback: (paths: readonly string[]) => void) => {
+        openFilesListener = callback;
+        return () => undefined;
+      }),
+      onMenuCommand: vi.fn((callback: (commandId: string) => void) => {
+        menuListener = callback;
+        return () => undefined;
+      }),
+    },
+    plugins: {
+      list: vi.fn(async () => []),
+      install: vi.fn(async () => ({ id: 'plugin.one' })),
+      remove: vi.fn(async () => true),
+      readFile: vi.fn(async () => bytesOf('plugin-code')),
+    },
+    platform: 'linux',
+  };
+
+  return {
+    raw,
+    unwatch,
+    emitWatch: (event: unknown) => {
+      watchListener?.(event);
+    },
+    emitClose: () => closeListener?.(),
+    emitOpenFiles: (paths: readonly string[]) => openFilesListener?.(paths),
+    emitMenu: (id: string) => menuListener?.(id),
+  };
+}
+
+function createMockHost(
+  overrides: Partial<PlatformHost> & {
+    readonly desktop?: boolean;
+  } = {},
+): {
+  readonly host: PlatformHost;
+  readonly readFile: ReturnType<typeof vi.fn>;
+  readonly writeFile: ReturnType<typeof vi.fn>;
+  readonly statFingerprint: ReturnType<typeof vi.fn>;
+  readonly openDialog: ReturnType<typeof vi.fn>;
+  readonly saveDialog: ReturnType<typeof vi.fn>;
+  readonly getPathForFile: ReturnType<typeof vi.fn>;
+} {
+  const readFile = vi.fn(async (path: string) => bytesOf(`read:${path}`));
+  const writeFile = vi.fn(async () => undefined);
+  const statFingerprint = vi.fn(
+    async (path: string): Promise<PlatformFileFingerprint> => ({
+      size: path.length,
+      mtimeMs: 999,
+      exists: true,
+    }),
+  );
+  const openDialog = vi.fn(async () => ['/dir/one.json']);
+  const saveDialog = vi.fn(async () => '/dir/saved.json');
+  const getPathForFile = vi.fn(() => null as string | null);
+  const host: PlatformHost = {
+    isDesktop: overrides.desktop ?? true,
+    platform: 'linux',
+    fs: {
+      readFile,
+      writeFile,
+      statFingerprint,
+      openDialog,
+      saveDialog,
+      getPathForFile,
+    },
+    watcher: {
+      watch: async () => () => undefined,
+    },
+    shell: {
+      revealInFolder: async () => undefined,
+      openExternal: async () => undefined,
+    },
+    window: {
+      setTitle: async () => undefined,
+      setDocumentEdited: async () => undefined,
+      onRequestClose: () => () => undefined,
+      confirmClose: async () => undefined,
+    },
+    app: {
+      signalReady: async () => undefined,
+      onOpenFiles: () => () => undefined,
+      onMenuCommand: () => () => undefined,
+    },
+    ...overrides,
+  };
+  return {
+    host,
+    readFile,
+    writeFile,
+    statFingerprint,
+    openDialog,
+    saveDialog,
+    getPathForFile,
+  };
+}
+
+describe('PlatformHost abstraction', () => {
+  it('forwards the Electron preload bridge through createElectronPlatformHost', async () => {
+    const bridge = createRawBridge();
+    const host = createElectronPlatformHost(bridge.raw);
+    expect(host.isDesktop).toBe(true);
+    expect(host.platform).toBe('linux');
+
+    expect(
+      Array.from(await host.fs.readFile('/tmp/item.json')),
+    ).toEqual(Array.from(bytesOf('content:/tmp/item.json')));
+    const payload = bytesOf('updated');
+    await host.fs.writeFile('/tmp/item.json', payload);
+    expect(bridge.raw.fs.writeAtomic).toHaveBeenCalledWith(
+      '/tmp/item.json',
+      payload,
+    );
+
+    expect(await host.fs.statFingerprint('/tmp/item.json')).toEqual({
+      size: '/tmp/item.json'.length,
+      mtimeMs: 1234,
+      exists: true,
+    });
+    expect(
+      await host.fs.openDialog({ multiple: true, filters: [] }),
+    ).toEqual(['/project/a.json', '/project/b.json']);
+    expect(
+      await host.fs.saveDialog({ defaultPath: '/project/a.json' }),
+    ).toBe('/project/saved.json');
+    expect(host.fs.getPathForFile({} as File)).toBe('/drop/file.json');
+
+    const events: unknown[] = [];
+    const dispose = await host.watcher.watch('/project/a.json', (event) => {
+      events.push(event);
+    });
+    bridge.emitWatch({
+      path: '/project/a.json',
+      previous: { size: 1, mtimeMs: 1, exists: true, ino: 1 },
+      current: { size: 12, mtimeMs: 34, exists: true, ino: 1 },
+    });
+    expect(events).toEqual([
+      {
+        kind: 'changed',
+        path: '/project/a.json',
+        fingerprint: { size: 12, mtimeMs: 34, exists: true },
+      },
+    ]);
+    dispose();
+    expect(bridge.unwatch).toHaveBeenCalledTimes(1);
+
+    await host.shell.revealInFolder('/project/a.json');
+    expect(bridge.raw.shell.showItemInFolder).toHaveBeenCalledWith(
+      '/project/a.json',
+    );
+    await host.shell.openExternal('https://typetree.dev');
+    expect(bridge.raw.shell.openExternal).toHaveBeenCalledWith(
+      'https://typetree.dev',
+    );
+
+    await host.window.setTitle('Item');
+    expect(bridge.raw.window.setTitle).toHaveBeenCalledWith('Item');
+    await host.window.setDocumentEdited(true);
+    expect(bridge.raw.window.setDocumentEdited).toHaveBeenCalledWith(true);
+    const closeCallback = vi.fn();
+    host.window.onRequestClose(closeCallback);
+    bridge.emitClose();
+    expect(closeCallback).toHaveBeenCalledTimes(1);
+    await host.window.confirmClose(false);
+    expect(bridge.raw.window.confirmClose).toHaveBeenCalledWith(false);
+
+    await host.app.signalReady();
+    expect(bridge.raw.app.signalReady).toHaveBeenCalledTimes(1);
+    const openFilesCallback = vi.fn();
+    host.app.onOpenFiles(openFilesCallback);
+    bridge.emitOpenFiles(['/one.json', '/two.json']);
+    expect(openFilesCallback).toHaveBeenCalledWith(['/one.json', '/two.json']);
+    const menuCallback = vi.fn();
+    host.app.onMenuCommand(menuCallback);
+    bridge.emitMenu('file.save');
+    expect(menuCallback).toHaveBeenCalledWith('file.save');
+
+    expect(host.plugins).toBeDefined();
+    await host.plugins?.list();
+    expect(bridge.raw.plugins.list).toHaveBeenCalledTimes(1);
+    await host.plugins?.install({ id: 'plugin.one' }, { 'index.js': 'code' });
+    expect(bridge.raw.plugins.install).toHaveBeenCalledWith(
+      { id: 'plugin.one' },
+      { 'index.js': 'code' },
+      undefined,
+    );
+    expect(await host.plugins?.remove('plugin.one')).toBe(true);
+    expect(
+      Array.from(
+        (await host.plugins?.readFile('plugin.one', 'index.js')) ?? [],
+      ),
+    ).toEqual(Array.from(bytesOf('plugin-code')));
+  });
+
+  it('degrades gracefully in web browsers and resolves window hosts', async () => {
+    const web = createWebPlatformHost();
+    expect(web.isDesktop).toBe(false);
+    expect(typeof web.platform).toBe('string');
+    expect(web.fs.getPathForFile({} as File)).toBeNull();
+    expect(await web.fs.statFingerprint('/x')).toBeNull();
+    expect(await web.fs.openDialog()).toEqual([]);
+    expect(await web.fs.saveDialog()).toBeNull();
+    await expect(web.fs.readFile('/x')).rejects.toThrow(/desktop/i);
+    await expect(web.fs.writeFile('/x', new Uint8Array())).rejects.toThrow(
+      /desktop/i,
+    );
+    const dispose = await web.watcher.watch('/x', () => undefined);
+    expect(typeof dispose).toBe('function');
+    dispose();
+    await web.app.signalReady();
+    expect(web.app.onOpenFiles(() => undefined)).toBeTypeOf('function');
+    expect(web.app.onMenuCommand(() => undefined)).toBeTypeOf('function');
+    expect(web.window.onRequestClose(() => undefined)).toBeTypeOf('function');
+    await web.shell.openExternal('javascript:alert(1)');
+    await web.window.setTitle('Untitled');
+
+    const bridge = createRawBridge();
+    const fakeWindow = { typetreeHost: bridge.raw };
+    expect(getWindowTypeTreeHost(fakeWindow)).toBe(bridge.raw);
+    expect(getWindowTypeTreeHost({ typetreeHost: { fs: {} } })).toBeUndefined();
+    expect(resolvePlatformHost(fakeWindow).isDesktop).toBe(true);
+    expect(resolvePlatformHost({}).isDesktop).toBe(false);
+  });
+
+  it('extracts basenames for both path separators', () => {
+    expect(extractBasename('/home/user/project/config.json')).toBe(
+      'config.json',
+    );
+    expect(extractBasename('C:\\Users\\dev\\config.json')).toBe('config.json');
+    expect(extractBasename('config.json')).toBe('config.json');
+  });
+
+  it('opens files from desktop picker paths and populates fingerprints', async () => {
+    const mock = createMockHost();
+    mock.host.fs.openDialog = vi.fn(async () => [
+      '/work/a.json',
+      '/work/missing.json',
+      '/work/b.txt',
+    ]);
+    mock.host.fs.readFile = vi.fn(async (path: string) => {
+      if (path.includes('missing')) throw new Error('ENOENT');
+      return bytesOf(path.endsWith('a.json') ? '{"a":1}' : 'plain');
+    });
+    mock.host.fs.statFingerprint = vi.fn(async (path: string) => ({
+      size: path.length,
+      mtimeMs: 42,
+      exists: true,
+    }));
+
+    const picked = await openFilesWithPicker(mock.host);
+    expect(picked).toHaveLength(2);
+    expect(picked[0]).toMatchObject({
+      name: 'a.json',
+      text: '{"a":1}',
+      filePath: '/work/a.json',
+      diskFingerprint: {
+        size: '/work/a.json'.length,
+        mtimeMs: 42,
+        exists: true,
+      },
+    });
+    expect(picked[1]).toMatchObject({
+      name: 'b.txt',
+      text: 'plain',
+      filePath: '/work/b.txt',
+    });
+    expect(mock.host.fs.openDialog).toHaveBeenCalledWith(
+      expect.objectContaining({ multiple: true }),
+    );
+  });
+
+  it('saves directly to existingPath and respects forcePicker/cancel flows', async () => {
+    const direct = createMockHost();
+    const directBytes = bytesOf('{"updated":true}');
+    const directResult = await saveFileWithPicker('{"updated":true}', {
+      suggestedName: 'suggested.json',
+      existingPath: '/work/existing.json',
+      bytes: directBytes,
+      host: direct.host,
+    });
+    expect(direct.openDialog).not.toHaveBeenCalled();
+    expect(direct.saveDialog).not.toHaveBeenCalled();
+    expect(direct.writeFile).toHaveBeenCalledWith(
+      '/work/existing.json',
+      directBytes,
+    );
+    expect(directResult).toMatchObject({
+      saved: true,
+      name: 'existing.json',
+      filePath: '/work/existing.json',
+      diskFingerprint: {
+        size: '/work/existing.json'.length,
+        mtimeMs: 999,
+        exists: true,
+      },
+    });
+
+    const forced = createMockHost();
+    forced.host.fs.saveDialog = vi.fn(async () => '/chosen/location.json');
+    const forcedResult = await saveFileWithPicker('text content', {
+      suggestedName: 'suggested.json',
+      existingPath: '/work/existing.json',
+      forcePicker: true,
+      host: forced.host,
+    });
+    expect(forced.host.fs.saveDialog).toHaveBeenCalledWith(
+      expect.objectContaining({ defaultPath: '/work/existing.json' }),
+    );
+    expect(forced.writeFile).toHaveBeenCalledWith(
+      '/chosen/location.json',
+      bytesOf('text content'),
+    );
+    expect(forcedResult).toMatchObject({
+      saved: true,
+      name: 'location.json',
+      filePath: '/chosen/location.json',
+    });
+
+    const canceled = createMockHost();
+    canceled.host.fs.saveDialog = vi.fn(async () => null);
+    const canceledResult = await saveFileWithPicker('text', {
+      suggestedName: 'untitled.json',
+      host: canceled.host,
+    });
+    expect(canceledResult).toEqual({
+      saved: false,
+      name: 'untitled.json',
+    });
+    expect(canceled.writeFile).not.toHaveBeenCalled();
+  });
+
+  it('reads host paths directly and attaches dropped file paths', async () => {
+    const host = createMockHost();
+    host.host.fs.readFile = vi.fn(async (path: string) =>
+      bytesOf(`body:${path}`),
+    );
+    host.host.fs.statFingerprint = vi.fn(async () => ({
+      size: 5,
+      mtimeMs: 10,
+      exists: true,
+    }));
+    const files = await openFilesFromHostPaths(host.host, [
+      '/a/one.json',
+      '/a/two.json',
+    ]);
+    expect(files.map((file) => [file.name, file.filePath, file.text])).toEqual(
+      [
+        ['one.json', '/a/one.json', 'body:/a/one.json'],
+        ['two.json', '/a/two.json', 'body:/a/two.json'],
+      ],
+    );
+
+    const listeners = new Map<string, (event: unknown) => void>();
+    const target = {
+      addEventListener: (name: string, handler: (event: unknown) => void) => {
+        listeners.set(name, handler);
+      },
+      removeEventListener: (name: string) => {
+        listeners.delete(name);
+      },
+    } as unknown as HTMLElement;
+    const dropPromise = new Promise<readonly { filePath?: string }[]>((resolve) => {
+      attachWindowFileDrop(
+        target,
+        (dropped) => resolve(dropped),
+        undefined,
+        host.host,
+      );
+    });
+    host.host.fs.getPathForFile = vi.fn(() => '/dropped/config.json');
+    const fakeFile = {
+      name: 'config.json',
+      arrayBuffer: async () => bytesOf('{"x":2}').buffer,
+    } as unknown as File;
+    listeners.get('drop')?.({
+      preventDefault: () => undefined,
+      dataTransfer: {
+        types: ['Files'],
+        items: [],
+        files: [fakeFile],
+      },
+    });
+    const dropped = await dropPromise;
+    expect(dropped).toHaveLength(1);
+    expect(dropped[0]).toMatchObject({
+      filePath: '/dropped/config.json',
+      diskFingerprint: { size: 5, mtimeMs: 10, exists: true },
+    });
+  });
+});
+
+describe('Workspace persistence extensions', () => {
+  it('round-trips filePath, baselineText and diskFingerprint and preserves filePath when sanitizing', async () => {
+    const store = createWorkspaceSessionStore(
+      'typetree-wave5d1-session-test',
+    );
+    const tab: PersistedTabSnapshot = {
+      id: 'tab-1',
+      title: 'config.json',
+      formatLabel: 'JSON',
+      sourceText: '{"a":1}',
+      schemaUri: null,
+      viewMode: 'tree',
+      viewStateByPointer: {},
+      active: true,
+      updatedAt: 123,
+      dirty: true,
+      filePath: '/project/config.json',
+      baselineText: '{\n  "a": 1\n}\n',
+      diskFingerprint: { size: 7, mtimeMs: 456 },
+    };
+    await store.save({
+      version: 1,
+      activeTabId: 'tab-1',
+      tabs: [tab],
+      savedAt: 999,
+    });
+    const loaded = await store.load();
+    expect(loaded?.tabs[0]).toEqual(tab);
+
+    const oversized = 'x'.repeat(MAX_SESSION_SOURCE_CHARS + 10);
+    await store.save({
+      version: 1,
+      activeTabId: 'tab-2',
+      tabs: [
+        {
+          id: 'tab-2',
+          title: 'large.json',
+          formatLabel: 'JSON',
+          sourceText: oversized,
+          schemaUri: null,
+          viewMode: 'tree',
+          viewStateByPointer: {},
+          active: true,
+          updatedAt: 124,
+          dirty: false,
+          filePath: '/project/large.json',
+          diskFingerprint: { size: oversized.length, mtimeMs: 789 },
+        },
+      ],
+      savedAt: 1000,
+    });
+    const sanitized = await store.load();
+    const sanitizedTab = sanitized?.tabs[0];
+    expect(sanitizedTab?.sourceText).toBeUndefined();
+    expect(sanitizedTab?.filePath).toBe('/project/large.json');
+    expect(sanitizedTab?.diskFingerprint).toEqual({
+      size: oversized.length,
+      mtimeMs: 789,
+    });
+  });
+
+  it('deduplicates recent files by filePath while preserving same-name paths separately', () => {
+    const store = createRecentFilesStore(
+      'typetree-wave5d1-recent-files',
+      'typetree-wave5d1-recent-handles',
+    );
+    const first: RecentFileEntry[] = store.record({
+      fileName: 'config.json',
+      formatLabel: 'JSON',
+      byteSize: 10,
+      filePath: '/dir-a/config.json',
+    });
+    const second = store.record({
+      fileName: 'config.json',
+      formatLabel: 'JSON',
+      byteSize: 20,
+      filePath: '/dir-b/config.json',
+    });
+    expect(first).toHaveLength(1);
+    expect(second).toHaveLength(2);
+    expect(second.map((entry) => entry.filePath)).toEqual([
+      '/dir-b/config.json',
+      '/dir-a/config.json',
+    ]);
+
+    const idBefore = second.find(
+      (entry) => entry.filePath === '/dir-a/config.json',
+    )?.id;
+    const updated = store.record({
+      fileName: 'config.json',
+      formatLabel: 'JSON',
+      byteSize: 99,
+      filePath: '/dir-a/config.json',
+    });
+    expect(updated).toHaveLength(2);
+    const updatedEntry = updated.find(
+      (entry) => entry.filePath === '/dir-a/config.json',
+    );
+    expect(updatedEntry?.id).toBe(idBefore);
+    expect(updatedEntry?.byteSize).toBe(99);
+    expect(store.load()).toHaveLength(2);
+  });
+
+  it('round-trips extended layout fields, sanitizes them and loads legacy payloads', () => {
+    const defaults = getDefaultWorkbenchLayout();
+    expect(defaults.hiddenViews).toEqual({});
+    expect(defaults.paneWeights).toEqual({});
+    expect(defaults.activeSecondaryContainerId).toBe('');
+    expect(defaults.splitPaneRatio).toBe(0.42);
+
+    const layout: PersistedWorkbenchLayout = {
+      activeActivityId: 'explorer',
+      sidebarOpen: true,
+      sidebarWidth: 250,
+      inspectorOpen: true,
+      inspectorWidth: 300,
+      bottomPanelOpen: true,
+      bottomPanelHeight: 200,
+      activeBottomViewId: 'bottom.output',
+      collapsedPanes: { 'explorer.outline': true },
+      hiddenViews: { 'explorer.outline': false, 'bottom.problems': true },
+      paneWeights: { 'explorer.editors': 2.5, 'inspector.details': 1 },
+      activeSecondaryContainerId: 'secondary.right',
+      splitPaneRatio: 0.65,
+    };
+    saveWorkbenchLayout(layout);
+    expect(loadWorkbenchLayout()).toEqual(layout);
+
+    const rawWeights = {
+      safe: 2,
+      zero: 0,
+      negative: -1,
+      infinite: Number.POSITIVE_INFINITY,
+      nan: Number.NaN,
+      text: '3',
+    };
+    memoryStorage.setItem(
+      WORKBENCH_LAYOUT_STORAGE_KEY,
+      JSON.stringify({
+        ...defaults,
+        hiddenViews: {
+          safe: true,
+          ignored: 'yes',
+          __proto__: true,
+          constructor: true,
+          prototype: true,
+        },
+        paneWeights: rawWeights,
+        splitPaneRatio: 0.99,
+      }),
+    );
+    const sanitized = loadWorkbenchLayout();
+    expect(sanitized.hiddenViews).toEqual({ safe: true });
+    expect(
+      Object.prototype.hasOwnProperty.call(sanitized.hiddenViews, '__proto__'),
+    ).toBe(false);
+    expect(
+      Object.prototype.hasOwnProperty.call(
+        sanitized.hiddenViews,
+        'constructor',
+      ),
+    ).toBe(false);
+    expect(
+      Object.prototype.hasOwnProperty.call(sanitized.hiddenViews, 'prototype'),
+    ).toBe(false);
+    expect(sanitized.paneWeights).toEqual({ safe: 2 });
+    expect(sanitized.splitPaneRatio).toBe(0.8);
+
+    memoryStorage.setItem(
+      WORKBENCH_LAYOUT_STORAGE_KEY,
+      JSON.stringify({
+        ...defaults,
+        splitPaneRatio: 0.01,
+      }),
+    );
+    expect(loadWorkbenchLayout().splitPaneRatio).toBe(0.2);
+
+    const legacyPayload = {
+      activeActivityId: 'explorer',
+      sidebarOpen: true,
+      sidebarWidth: 220,
+      inspectorOpen: true,
+      inspectorWidth: 264,
+      bottomPanelOpen: false,
+      bottomPanelHeight: 180,
+      activeBottomViewId: 'bottom.problems',
+      collapsedPanes: {},
+    };
+    memoryStorage.setItem(
+      WORKBENCH_LAYOUT_STORAGE_KEY,
+      JSON.stringify(legacyPayload),
+    );
+    const legacyLoaded = loadWorkbenchLayout();
+    expect(legacyLoaded.hiddenViews).toEqual({});
+    expect(legacyLoaded.paneWeights).toEqual({});
+    expect(legacyLoaded.activeSecondaryContainerId).toBe('');
+    expect(legacyLoaded.splitPaneRatio).toBe(0.42);
+  });
+
+  it('formats shortcuts per platform and merges live keymap bindings once', () => {
+    expect(formatShortcutForPlatform('Ctrl/⌘ Z', true)).toBe('⌘Z');
+    expect(formatShortcutForPlatform('Ctrl/⌘ Z', false)).toBe('Ctrl+Z');
+    expect(formatShortcutForPlatform('Ctrl+Shift+C', true)).toBe('⇧⌘C');
+    expect(formatShortcutForPlatform('Ctrl+Shift+C', false)).toBe(
+      'Ctrl+Shift+C',
+    );
+    expect(formatShortcutForPlatform('Alt+Up', false)).toBe('Alt+↑');
+    expect(
+      formatShortcutForPlatform('Ctrl/⌘ K / Ctrl/⌘ Shift+P', true),
+    ).toBe('⌘K / ⇧⌘P');
+    expect(
+      formatShortcutForPlatform('Ctrl/⌘ K / Ctrl/⌘ Shift+P', false),
+    ).toBe('Ctrl+K / Ctrl+Shift+P');
+    expect(getWorkbenchShortcuts('en-US').some((e) => e.keys === 'Ctrl/⌘ Z')).toBe(
+      true,
+    );
+    expect(getWorkbenchShortcuts('zh-CN').some((e) => e.keys === 'Ctrl/⌘ Z')).toBe(
+      true,
+    );
+
+    const commands: CommandDefinition[] = [
+      {
+        id: 'plugin.foo',
+        titleKey: 'plugin.foo.title',
+        category: 'Plugin',
+        execute: () => undefined,
+      },
+      {
+        id: 'plugin.extract',
+        titleKey: 'plugin.extract.title',
+        category: 'Editing',
+        execute: () => undefined,
+      },
+    ];
+    const bindings: KeymapBinding[] = [
+      { key: 'Ctrl+Shift+C', commandId: 'plugin.foo' },
+      { key: 'Ctrl+Shift+C', commandId: 'plugin.foo' },
+      { key: 'Ctrl+Alt+C', commandId: 'plugin.foo' },
+      { key: 'e', commandId: 'plugin.extract' },
+      { key: ')', commandId: 'plugin.extract' },
+      { key: 'Ctrl+Z', commandId: 'missing.command' },
+    ];
+    const macCatalog = buildShortcutsCatalog('en-US', {
+      bindings,
+      commands,
+      resolveLabel: (command) => command.titleKey,
+      isMac: true,
+    });
+    const foo = macCatalog.filter(
+      (entry) => entry.description === 'plugin.foo.title',
+    );
+    expect(foo).toHaveLength(1);
+    expect(foo[0]?.keys).toBe('⇧⌘C / ⌥⌘C');
+    expect(foo[0]?.group).toBe('Plugin');
+    const extract = macCatalog.filter(
+      (entry) => entry.description === 'plugin.extract.title',
+    );
+    expect(extract).toHaveLength(1);
+    expect(extract[0]?.keys).toBe('e / )');
+    expect(
+      macCatalog.some((entry) => entry.keys.includes('Ctrl/⌘')),
+    ).toBe(false);
+    expect(macCatalog.some((entry) => entry.keys.includes('⌘'))).toBe(true);
+
+    const winCatalog = buildShortcutsCatalog('en-US', {
+      bindings,
+      commands,
+      isMac: false,
+    });
+    const winFoo = winCatalog.find(
+      (entry) =>
+        entry.keys === 'Ctrl+Shift+C / Ctrl+Alt+C' &&
+        entry.group === 'Plugin',
+    );
+    expect(winFoo).toBeDefined();
+    expect(winCatalog.some((entry) => entry.keys.includes('⌘'))).toBe(false);
+    const winExtract = winCatalog.find(
+      (entry) => entry.keys === 'e / )' && entry.group === 'Editing',
+    );
+    expect(winExtract).toBeDefined();
+  });
+});

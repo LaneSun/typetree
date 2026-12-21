@@ -15,6 +15,7 @@ import {
   parseCsvRows,
   serializeCsv,
   serializeNodeToCsv,
+  type CsvDelimiter,
   type CsvSerializeOptions,
 } from './csv-parser.js';
 
@@ -27,8 +28,31 @@ export interface CsvCodecPlugin extends CodecPlugin {
   serialize(reader: DocReader, options?: CsvSerializeOptions): Uint8Array;
 }
 
+let activeCsvDelimiter: CsvDelimiter = ',';
+
+export function setActiveCsvDelimiter(delimiter: CsvDelimiter): void {
+  activeCsvDelimiter = delimiter;
+}
+
+export function getActiveCsvDelimiter(): CsvDelimiter {
+  return activeCsvDelimiter;
+}
+
 const sharedEncoder = new TextEncoder();
 const sharedDecoder = new TextDecoder('utf-8');
+const rawCsvSourceByTapeBytes = new WeakMap<Uint8Array, string>();
+let pendingReparseRawCsvText: string | undefined;
+
+export function getRawCsvSourceText(
+  sourceBytes: Uint8Array | undefined,
+): string | undefined {
+  if (sourceBytes === undefined) return undefined;
+  return rawCsvSourceByTapeBytes.get(sourceBytes);
+}
+
+export function setPendingReparseRawCsvText(rawText: string | undefined): void {
+  pendingReparseRawCsvText = rawText;
+}
 
 export function parseCsvToTape(
   bytes: Uint8Array,
@@ -101,6 +125,8 @@ export function parseCsvToTape(
   }
 
   const finished = builder.finish(rootId);
+  rawCsvSourceByTapeBytes.set(sourceBytes, pendingReparseRawCsvText ?? text);
+  pendingReparseRawCsvText = undefined;
   return {
     tape: finished.tape,
     rootId: finished.rootId,
@@ -173,24 +199,43 @@ export const csvCodecPlugin: CsvCodecPlugin = {
   name: 'CSV / TSV',
   extensions: ['.csv', '.tsv'],
   mimeTypes: ['text/csv', 'text/tab-separated-values'],
+  badgeLabel: 'CSV',
+  editorLanguage: 'csv',
   detect,
   parse(bytes: Uint8Array, options?: CsvParseOptions): CodecParseResult {
     return parseCsvToTape(bytes, options);
   },
   serialize(reader: DocReader, options?: CsvSerializeOptions): Uint8Array {
-    return sharedEncoder.encode(serializeCsv(reader, options));
+    return sharedEncoder.encode(
+      serializeCsv(reader, {
+        ...options,
+        delimiter: options?.delimiter ?? activeCsvDelimiter,
+      }),
+    );
   },
   formatDocument(
     reader: DocReader,
-    _options?: CodecFormatOptions,
+    options?: CodecFormatOptions,
   ): Uint8Array {
-    return sharedEncoder.encode(serializeCsv(reader));
+    const delimiterOption = (options as { readonly delimiter?: CsvDelimiter } | undefined)
+      ?.delimiter;
+    return sharedEncoder.encode(
+      serializeCsv(reader, {
+        delimiter: delimiterOption ?? activeCsvDelimiter,
+      }),
+    );
   },
   printSubtree(
     reader: DocReader,
     nodeId: NodeId,
-    _options?: CodecFormatOptions,
+    options?: CodecFormatOptions,
   ): Uint8Array {
-    return sharedEncoder.encode(serializeNodeToCsv(reader, nodeId));
+    const delimiterOption = (options as { readonly delimiter?: CsvDelimiter } | undefined)
+      ?.delimiter;
+    return sharedEncoder.encode(
+      serializeNodeToCsv(reader, nodeId, {
+        delimiter: delimiterOption ?? activeCsvDelimiter,
+      }),
+    );
   },
 };

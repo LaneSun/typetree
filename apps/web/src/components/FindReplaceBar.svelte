@@ -19,6 +19,8 @@
     matchCount: number;
     activeIndex: number;
     error: string | null;
+    truncated?: boolean;
+    isRawMode?: boolean;
     focusStack?: FocusStack;
     locale?: string;
     onQueryChange: (q: string) => void;
@@ -46,6 +48,8 @@
     matchCount,
     activeIndex,
     error,
+    truncated = false,
+    isRawMode = false,
     focusStack,
     locale,
     onQueryChange,
@@ -129,9 +133,6 @@
   }
 
   function handleFindShortcut(): void {
-    if (replaceOpen) {
-      onToggleReplace();
-    }
     queueMicrotask(() => {
       focusAndSelectSearch();
     });
@@ -176,6 +177,14 @@
       ev.preventDefault();
       ev.stopPropagation();
       handleFindShortcut();
+      return;
+    }
+    if (ev.key === 'F3' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (matchCount > 0) {
+        onStep(ev.shiftKey ? -1 : 1);
+      }
       return;
     }
     if (ev.key === 'Escape' || ev.key === 'Esc') {
@@ -260,6 +269,12 @@
           handleFindShortcut();
           return true;
         }
+        if (ev.key === 'F3' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+          if (matchCount > 0) {
+            onStep(ev.shiftKey ? -1 : 1);
+          }
+          return true;
+        }
         if (ev.key === 'Escape' || ev.key === 'Esc') {
           onClose();
           return true;
@@ -318,7 +333,14 @@
           type="button"
           class={['fr-btn', 'fr-btn--mode', mode === option.value && 'fr-btn--active']}
           aria-pressed={mode === option.value}
-          title={isEn ? option.titleEn : option.titleZh}
+          disabled={isRawMode && option.value === 'jsonpath'}
+          title={isRawMode && option.value === 'jsonpath'
+            ? isEn
+              ? 'JSONPath is unavailable in Raw mode'
+              : '源码模式下不可用 JSONPath'
+            : isEn
+              ? option.titleEn
+              : option.titleZh}
           onclick={() => onModeChange(option.value)}
         >{isEn ? option.labelEn : option.labelZh}</button>
       {/each}
@@ -326,8 +348,17 @@
       <button
         type="button"
         class={['fr-btn', 'fr-btn--scope', scope !== 'all' && 'fr-btn--active']}
-        title={scopeTitle}
-        aria-label={`${isEn ? 'Scope' : '范围'}: ${scopeTitle}`}
+        disabled={isRawMode}
+        title={isRawMode
+          ? isEn
+            ? 'Field scope is unavailable in Raw mode'
+            : '源码模式下不支持键值范围筛选'
+          : scopeTitle}
+        aria-label={`${isEn ? 'Scope' : '范围'}: ${isRawMode
+          ? isEn
+            ? 'Field scope is unavailable in Raw mode'
+            : '源码模式下不支持键值范围筛选'
+          : scopeTitle}`}
         onclick={cycleScope}
       >{scopeLabel}</button>
 
@@ -346,6 +377,13 @@
           title={error ?? ''}
           aria-label={error ?? ''}
         >ERR</span>
+      {:else if truncated && matchCount > 0}
+        <span
+          class="fr-counter"
+          title={isEn
+            ? `${activeIndex + 1} / ${matchCount}+ (more matches exist; Replace All applies to all)`
+            : `${activeIndex + 1} / ${matchCount}+（存在更多匹配，全部替换将覆盖全部）`}
+        >{matchCount > 0 ? activeIndex + 1 : 0}/{matchCount}+</span>
       {:else}
         <span
           class="fr-counter"
@@ -416,8 +454,15 @@
           type="button"
           class={['fr-btn', 'fr-btn--pill', preserveType && 'fr-btn--active']}
           aria-pressed={preserveType}
+          disabled={isRawMode}
           aria-label={isEn ? 'Preserve Type' : '保留类型'}
-          title={isEn ? 'Preserve Type' : '保留类型'}
+          title={isRawMode
+            ? isEn
+              ? 'Preserve Type is unavailable in Raw mode'
+              : '源码模式下不支持保持类型'
+            : isEn
+              ? 'Preserve Type'
+              : '保留类型'}
           onclick={() => onPreserveTypeChange(!preserveType)}
         >{isEn ? 'Keep Type' : '保持类型'}</button>
 

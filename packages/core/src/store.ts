@@ -6,6 +6,7 @@ import {
   Overlay,
   PagedSlotMap,
   type PatchNode,
+  type TriviaEntry,
 } from './overlay.js';
 import { DocReader } from './reader.js';
 import {
@@ -87,6 +88,146 @@ function maxSubtreeNodeId(sub: SerializedSubtree): number {
     for (const child of current.children) stack.push(child);
   }
   return max;
+}
+
+function singleNodeSelection(id: NodeId): SemanticSelection {
+  return { type: 'nodes', anchorId: id, focusId: id, nodeIds: [id] };
+}
+
+function rootNodeFallback(reader: DocReader): SemanticSelection | null {
+  const rootId = reader.rootId;
+  if (rootId !== NONE_ID && reader.exists(rootId)) {
+    return singleNodeSelection(rootId);
+  }
+  return null;
+}
+
+function findExistingNodeOrAncestor(
+  reader: DocReader,
+  startId: NodeId,
+): NodeId | null {
+  let current = startId;
+  let guard = 0;
+  while (current !== NONE_ID && current >= 0 && guard++ < 1_000_000) {
+    if (reader.exists(current)) return current;
+    const parentId = reader.parent(current);
+    if (parentId === NONE_ID || parentId === current) break;
+    current = parentId;
+  }
+  return null;
+}
+
+function sanitizeCellCoord(reader: DocReader, coord: {
+  readonly rowId: NodeId;
+  readonly colKey: string;
+  readonly cellNodeId?: NodeId;
+}): {
+  readonly rowId: NodeId;
+  readonly colKey: string;
+  readonly cellNodeId?: NodeId;
+} {
+  if (
+    coord.cellNodeId !== undefined &&
+    coord.cellNodeId !== NONE_ID &&
+    !reader.exists(coord.cellNodeId)
+  ) {
+    return { rowId: coord.rowId, colKey: coord.colKey };
+  }
+  return { ...coord };
+}
+
+/**
+ * Repairs a semantic selection against the current reader state. Used when
+ * restoring history snapshots (undo/redo) so a selection can never keep
+ * dangling references to nodes deleted by the restored tree.
+ */
+export function sanitizeSelectionForReader(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+): SemanticSelection | null {
+  if (selection === null) return null;
+
+  switch (selection.type) {
+    case 'nodes': {
+      const nodeIds = selection.nodeIds.filter((id) => reader.exists(id));
+      if (nodeIds.length === 0) {
+        const recovered =
+          findExistingNodeOrAncestor(reader, selection.focusId) ??
+          findExistingNodeOrAncestor(reader, selection.anchorId);
+        if (recovered !== null) return singleNodeSelection(recovered);
+        return rootNodeFallback(reader);
+      }
+      const anchorId = nodeIds.includes(selection.anchorId)
+        ? selection.anchorId
+        : nodeIds[0]!;
+      const focusId = nodeIds.includes(selection.focusId)
+        ? selection.focusId
+        : nodeIds[nodeIds.length - 1]!;
+      return { type: 'nodes', anchorId, focusId, nodeIds };
+    }
+    case 'slot': {
+      if (reader.exists(selection.parentId)) {
+        const maxIndex = reader.childCount(selection.parentId);
+        const rawIndex = Number.isFinite(selection.index)
+          ? Math.trunc(selection.index)
+          : 0;
+        const index = Math.max(0, Math.min(maxIndex, rawIndex));
+        return {
+          type: 'slot',
+          parentId: selection.parentId,
+          index,
+          ...(selection.fieldKey !== undefined
+            ? { fieldKey: selection.fieldKey }
+            : {}),
+        };
+      }
+      return rootNodeFallback(reader);
+    }
+    case 'cells': {
+      if (!reader.exists(selection.containerId)) {
+        return rootNodeFallback(reader);
+      }
+      const anchorRowExists = reader.exists(selection.anchor.rowId);
+      const focusRowExists = reader.exists(selection.focus.rowId);
+      if (anchorRowExists && focusRowExists) {
+        return {
+          type: 'cells',
+          containerId: selection.containerId,
+          anchor: sanitizeCellCoord(reader, selection.anchor),
+          focus: sanitizeCellCoord(reader, selection.focus),
+        };
+      }
+      if (anchorRowExists || focusRowExists) {
+        const survivor = sanitizeCellCoord(
+          reader,
+          anchorRowExists ? selection.anchor : selection.focus,
+        );
+        return {
+          type: 'cells',
+          containerId: selection.containerId,
+          anchor: survivor,
+          focus: { ...survivor },
+        };
+      }
+      return singleNodeSelection(selection.containerId);
+    }
+    case 'text': {
+      if (!reader.exists(selection.nodeId)) {
+        return rootNodeFallback(reader);
+      }
+      const maxOffset = reader.rawText(selection.nodeId).length;
+      const clampOffset = (value: number): number => {
+        if (!Number.isFinite(value)) return 0;
+        return Math.max(0, Math.min(maxOffset, Math.trunc(value)));
+      };
+      return {
+        type: 'text',
+        nodeId: selection.nodeId,
+        anchorOffset: clampOffset(selection.anchorOffset),
+        focusOffset: clampOffset(selection.focusOffset),
+      };
+    }
+  }
 }
 
 class MutationJournal implements StepMutationObserver {
@@ -203,6 +344,7 @@ export interface DocStoreOptions {
   keys?: KeyInternTable;
   context?: Context;
   idToSlot?: PagedSlotMap | null;
+  initialTrivia?: ReadonlyMap<NodeId, TriviaEntry>;
 }
 
 export class DocStore {
@@ -255,8 +397,10 @@ export class DocStore {
 
     this._rev = nextRev;
     this.reader._setRev(nextRev);
-    const nextSelection =
-      execution.selection === null ? null : cloneSelection(execution.selection);
+    const nextSelection = sanitizeSelectionForReader(
+      this.reader,
+      execution.selection,
+    );
     batchSignals(() => {
       this._revSignal.set(nextRev);
       this._selectionSignal.set(nextSelection);
@@ -298,6 +442,7 @@ export class DocStore {
       undefined,
       this._idToSlot,
       0,
+      options.initialTrivia,
     );
     this._overlay = this.reader.overlay;
     this.history = new HistoryStack(this._executeHistory);
@@ -603,12 +748,13 @@ export class DocStore {
 
       const hasRaw = patch.raw !== undefined && !patch.clearRaw;
       const hasAttrs = patch.attrs !== undefined;
-      const hasTrivia = patch.trivia !== undefined;
+      const hasTrivia = patch.trivia !== undefined || patch.clearTrivia === true;
       if (hasRaw || hasAttrs || hasTrivia) {
         const slim: PatchNode = { rev: patch.rev };
         if (hasRaw) slim.raw = patch.raw;
         if (hasAttrs) slim.attrs = patch.attrs;
-        if (hasTrivia) slim.trivia = patch.trivia;
+        if (patch.trivia !== undefined) slim.trivia = patch.trivia;
+        if (patch.clearTrivia === true) slim.clearTrivia = true;
         overlay.setPatch(id, slim);
       } else {
         overlay.deletePatch(id);

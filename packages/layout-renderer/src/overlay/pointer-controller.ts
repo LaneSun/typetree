@@ -21,6 +21,7 @@ import type {
   Rect,
   TableColumnDef,
   ViewportControllerCallbacks,
+  ViewportSafeInsets,
 } from '../contracts.js';
 import {
   collectScalableNodeIds,
@@ -64,6 +65,9 @@ export interface PointerControllerOptions {
   readonly defaultColumnStepPx?: number;
   readonly doubleClickMs?: number;
   readonly isEditing?: () => boolean;
+  readonly isPanning?: () => boolean;
+  readonly scrollBy?: (dxWorld: number, dyWorld: number) => void;
+  readonly getSafeInsets?: () => ViewportSafeInsets;
 }
 
 type PressKind =
@@ -107,6 +111,9 @@ interface TableRegionLike {
   readonly meta?: DataTableMeta;
   readonly rowY?: readonly number[];
   readonly rowHeight?: number;
+  readonly headerHeight?: number;
+  readonly footerRect?: Rect;
+  readonly rect?: Rect;
 }
 
 const MAX_ANCESTOR_DEPTH = 256;
@@ -308,6 +315,15 @@ function hitTargetsSame(a: HitTarget, b: HitTarget): boolean {
       const other = b as Extract<HitTarget, { readonly kind: 'table-summary' }>;
       return a.tableId === other.tableId && a.colKey === other.colKey;
     }
+    case 'sticky-ancestor': {
+      const other = b as Extract<
+        HitTarget,
+        { readonly kind: 'sticky-ancestor' }
+      >;
+      return a.nodeId === other.nodeId;
+    }
+    default:
+      return false;
   }
 }
 
@@ -404,6 +420,11 @@ export class PointerController {
   private readonly _defaultColumnStepPx: number;
   private readonly _doubleClickMs: number;
   private readonly _isEditing: (() => boolean) | undefined;
+  private readonly _isPanning: (() => boolean) | undefined;
+  private readonly _scrollBy:
+    | ((dxWorld: number, dyWorld: number) => void)
+    | undefined;
+  private readonly _getSafeInsets: (() => ViewportSafeInsets) | undefined;
 
   private _mode: PointerMode = 'idle';
   private _hoveredHandle: HandleKind | null = null;
@@ -416,6 +437,7 @@ export class PointerController {
   private _pressKind: PressKind | null = null;
   private _pressStartX = 0;
   private _pressStartY = 0;
+  private _pressStartWorld = { x: 0, y: 0 };
 
   private _colResizeState: ColResizeState | null = null;
   private _colResizeGuide: ColResizeGuide | null = null;
@@ -437,12 +459,19 @@ export class PointerController {
 
   private _lastClick: LastClickRecord | null = null;
   private _lastDblClickHandledAt = -Infinity;
+  private _lastPointerClientX = 0;
+  private _lastPointerClientY = 0;
+  private _edgeScrollRaf: number | null = null;
+  private _edgeScrollUsingTimeout = false;
+  private _edgeScrollActive = false;
 
   private readonly _onPointerMove = (e: PointerEvent): void => {
+    this._lastPointerClientX = e.clientX;
+    this._lastPointerClientY = e.clientY;
     if (this._mode === 'idle') {
       if (isIgnoredControlTarget(e.target)) return;
       if (
-        this._host.style.cursor === 'grabbing' ||
+        this._isPanning?.() === true ||
         ((e.buttons ?? 0) & 4) !== 0
       ) {
         return;
@@ -455,14 +484,17 @@ export class PointerController {
     const dy = e.clientY - this._pressStartY;
     if (this._pressKind === 'scaler') {
       this._handleScalerMove(dx, dy);
+      this._updateEdgeScroll();
       return;
     }
     if (this._pressKind === 'col-resize') {
       this._handleColResizeMove(dx, dy);
+      this._updateEdgeScroll();
       return;
     }
     if (this._pressKind === 'node' || this._pressKind === 'cell') {
       this._handleSelectionDragMove(e, dx, dy);
+      this._updateEdgeScroll();
     }
   };
 
@@ -474,6 +506,9 @@ export class PointerController {
     const world = this.clientToWorld(e.clientX, e.clientY);
     this._pressStartX = e.clientX;
     this._pressStartY = e.clientY;
+    this._pressStartWorld = { x: world.x, y: world.y };
+    this._lastPointerClientX = e.clientX;
+    this._lastPointerClientY = e.clientY;
 
     const range = this._getRangeVisual();
     const layout = this._getLayout();
@@ -530,7 +565,26 @@ export class PointerController {
     switch (target.kind) {
       case 'table-col-resize': {
         const tableBox = layout.getBox(target.tableId);
-        const guideRect = tableBox?.rect ?? target.rect;
+        const region = this._getTableRegionLike(layout, target.tableId);
+        let guideY1: number;
+        let guideY2: number;
+        if (region !== undefined) {
+          guideY1 = target.rect.y;
+          const dataBottom =
+            region.visibleRowCount > 0
+              ? region.rowsStartY +
+                Math.max(0, region.visibleRowCount - 1) * region.rowStepY +
+                (region.rowHeight ?? region.rowStepY)
+              : (region.rect?.y ?? guideY1) +
+                (region.headerHeight ?? target.rect.height);
+          guideY2 = region.footerRect
+            ? region.footerRect.y + region.footerRect.height
+            : dataBottom;
+        } else {
+          const guideRect = tableBox?.rect ?? target.rect;
+          guideY1 = guideRect.y;
+          guideY2 = guideRect.y + guideRect.height;
+        }
         this._mode = 'pressing';
         this._pressKind = 'col-resize';
         this._pressTarget = target;
@@ -543,8 +597,8 @@ export class PointerController {
           maxWidth: target.maxWidth,
           previewWidth: target.currentWidth,
           startEdgeX: target.rect.x + target.rect.width / 2,
-          guideY1: guideRect.y,
-          guideY2: guideRect.y + guideRect.height,
+          guideY1,
+          guideY2,
         };
         this._host.style.cursor = 'col-resize';
         this._capturePointer(e.pointerId);
@@ -555,7 +609,8 @@ export class PointerController {
       case 'extra-badge':
       case 'drill-down':
       case 'fold-toggle':
-      case 'table-summary': {
+      case 'table-summary':
+      case 'sticky-ancestor': {
         this._mode = 'pressing';
         this._pressKind = 'action';
         this._actionTarget = target;
@@ -646,6 +701,7 @@ export class PointerController {
 
   private readonly _onPointerUp = (e: PointerEvent): void => {
     if (this._mode === 'idle') return;
+    this._stopEdgeScroll();
     this._releasePointer(e.pointerId);
 
     const modeAtUp = this._mode;
@@ -740,6 +796,11 @@ export class PointerController {
                 action.colKey,
                 action.rect,
               );
+            } else if (action.kind === 'sticky-ancestor') {
+              this._callbacks.onStickyAncestorClick?.(
+                action.nodeId,
+                action.rect,
+              );
             }
           }
           break;
@@ -767,6 +828,7 @@ export class PointerController {
   };
 
   private readonly _onPointerCancel = (e: PointerEvent): void => {
+    this._stopEdgeScroll();
     this._releasePointer(e.pointerId);
 
     this._mode = 'idle';
@@ -777,8 +839,12 @@ export class PointerController {
     this._host.style.cursor = 'default';
   };
 
+  private readonly _onLostPointerCapture = (): void => {
+    this._stopEdgeScroll();
+  };
+
   private readonly _onPointerLeave = (): void => {
-    if (this._mode !== 'idle' || this._host.style.cursor === 'grabbing') return;
+    if (this._mode !== 'idle' || this._isPanning?.() === true) return;
     this._setHoveredHandle(null);
     this._setHoveredFoldNodeId(null);
     this._host.style.cursor = 'default';
@@ -901,11 +967,18 @@ export class PointerController {
       options.defaultColumnStepPx ?? DEFAULT_COLUMN_STEP_PX;
     this._doubleClickMs = options.doubleClickMs ?? DEFAULT_DOUBLE_CLICK_MS;
     this._isEditing = options.isEditing;
+    this._isPanning = options.isPanning;
+    this._scrollBy = options.scrollBy;
+    this._getSafeInsets = options.getSafeInsets;
 
     this._host.addEventListener('pointermove', this._onPointerMove);
     this._host.addEventListener('pointerdown', this._onPointerDown);
     this._host.addEventListener('pointerup', this._onPointerUp);
     this._host.addEventListener('pointercancel', this._onPointerCancel);
+    this._host.addEventListener(
+      'lostpointercapture',
+      this._onLostPointerCapture,
+    );
     this._host.addEventListener('pointerleave', this._onPointerLeave);
     this._host.addEventListener('dblclick', this._onDblClick);
     this._host.addEventListener('contextmenu', this._onContextMenu);
@@ -938,11 +1011,16 @@ export class PointerController {
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
+    this._stopEdgeScroll();
 
     this._host.removeEventListener('pointermove', this._onPointerMove);
     this._host.removeEventListener('pointerdown', this._onPointerDown);
     this._host.removeEventListener('pointerup', this._onPointerUp);
     this._host.removeEventListener('pointercancel', this._onPointerCancel);
+    this._host.removeEventListener(
+      'lostpointercapture',
+      this._onLostPointerCapture,
+    );
     this._host.removeEventListener('pointerleave', this._onPointerLeave);
     this._host.removeEventListener('dblclick', this._onDblClick);
     this._host.removeEventListener('contextmenu', this._onContextMenu);
@@ -1046,7 +1124,8 @@ export class PointerController {
         target.kind === 'table-header' ||
         target.kind === 'extra-badge' ||
         target.kind === 'drill-down' ||
-        target.kind === 'table-summary'
+        target.kind === 'table-summary' ||
+        target.kind === 'sticky-ancestor'
       ) {
         this._host.style.cursor = 'pointer';
       } else {
@@ -1175,6 +1254,283 @@ export class PointerController {
       }
     }
     return fallback;
+  }
+
+  private _getTableRegionLike(
+    layout: LayoutReader,
+    tableId: NodeId,
+  ): TableRegionLike | undefined {
+    const candidate = layout as unknown as {
+      getTableRegion?: (id: NodeId) => unknown;
+    };
+    if (
+      typeof candidate !== 'object' ||
+      candidate === null ||
+      typeof candidate.getTableRegion !== 'function'
+    ) {
+      return undefined;
+    }
+    try {
+      const raw = candidate.getTableRegion(tableId);
+      if (raw === null || typeof raw !== 'object') return undefined;
+      const maybe = raw as Partial<TableRegionLike>;
+      if (
+        typeof maybe.visibleRowCount === 'number' &&
+        typeof maybe.rowsStartY === 'number' &&
+        typeof maybe.rowStepY === 'number' &&
+        Array.isArray(maybe.columns) &&
+        Array.isArray(maybe.colX) &&
+        Array.isArray(maybe.colWidths)
+      ) {
+        return raw as TableRegionLike;
+      }
+    } catch {
+      // Fall back to box rect bounds.
+    }
+    return undefined;
+  }
+
+  private _isDraggingForEdgeScroll(): boolean {
+    if (this._disposed) return false;
+    if (
+      this._pressKind !== 'node' &&
+      this._pressKind !== 'cell' &&
+      this._pressKind !== 'col-resize' &&
+      this._pressKind !== 'scaler'
+    ) {
+      return false;
+    }
+    return (
+      this._mode === 'dragging-select' ||
+      this._mode === 'dragging-col-resize' ||
+      this._mode === 'dragging-scaler'
+    );
+  }
+
+  private _computeEdgeScrollVelocity(): { readonly vx: number; readonly vy: number } {
+    if (!this._isDraggingForEdgeScroll()) return { vx: 0, vy: 0 };
+    if (this._scrollBy === undefined) return { vx: 0, vy: 0 };
+    const camera = this._getCamera();
+    const zoom = safeZoom(camera);
+    const hostRect = this._host.getBoundingClientRect();
+    const width = hostRect.width > 0 ? hostRect.width : camera.viewportWidth;
+    const height =
+      hostRect.height > 0 ? hostRect.height : camera.viewportHeight;
+    if (!(width > 0) || !(height > 0)) return { vx: 0, vy: 0 };
+    const insets = this._getSafeInsets?.() ?? {
+      top: 0,
+      bottom: 0,
+      left: 0,
+      right: 0,
+    };
+    const leftPx = Math.max(0, (insets.left ?? 0) * zoom);
+    const rightPx = Math.max(0, (insets.right ?? 0) * zoom);
+    const topPx = Math.max(0, (insets.top ?? 0) * zoom);
+    const bottomPx = Math.max(0, (insets.bottom ?? 0) * zoom);
+    const px = this._lastPointerClientX - hostRect.left;
+    const py = this._lastPointerClientY - hostRect.top;
+    const zone = 28;
+    const maxSpeed = 18 / zoom;
+    const computeAxis = (
+      pos: number,
+      safeStart: number,
+      safeEnd: number,
+    ): number => {
+      if (safeEnd <= safeStart) return 0;
+      if (pos < safeStart + zone) {
+        const overshoot = (safeStart + zone - pos) / zone;
+        return -Math.min(1, Math.max(0, overshoot)) * maxSpeed;
+      }
+      if (pos > safeEnd - zone) {
+        const overshoot = (pos - (safeEnd - zone)) / zone;
+        return Math.min(1, Math.max(0, overshoot)) * maxSpeed;
+      }
+      return 0;
+    };
+    const vx = computeAxis(px, leftPx, width - rightPx);
+    const vy = computeAxis(py, topPx, height - bottomPx);
+    return { vx, vy };
+  }
+
+  private _updateEdgeScroll(): void {
+    if (this._scrollBy === undefined) return;
+    if (!this._isDraggingForEdgeScroll()) {
+      this._stopEdgeScroll();
+      return;
+    }
+    const velocity = this._computeEdgeScrollVelocity();
+    if (velocity.vx === 0 && velocity.vy === 0) {
+      this._stopEdgeScroll();
+      return;
+    }
+    if (this._edgeScrollRaf !== null && this._edgeScrollActive) return;
+    this._edgeScrollActive = true;
+    const raf = (
+      globalThis as unknown as {
+        requestAnimationFrame?: (cb: (time: number) => void) => number;
+      }
+    ).requestAnimationFrame;
+    if (typeof raf === 'function') {
+      this._edgeScrollUsingTimeout = false;
+      this._edgeScrollRaf = raf(() => this._tickEdgeScroll());
+    } else {
+      this._edgeScrollUsingTimeout = true;
+      this._edgeScrollRaf = setTimeout(
+        () => this._tickEdgeScroll(),
+        16,
+      ) as unknown as number;
+    }
+  }
+
+  private _tickEdgeScroll(): void {
+    this._edgeScrollRaf = null;
+    if (
+      !this._edgeScrollActive ||
+      this._disposed ||
+      !this._isDraggingForEdgeScroll()
+    ) {
+      this._edgeScrollActive = false;
+      return;
+    }
+    const velocity = this._computeEdgeScrollVelocity();
+    if (velocity.vx === 0 && velocity.vy === 0) {
+      this._edgeScrollActive = false;
+      return;
+    }
+    this._scrollBy?.(velocity.vx, velocity.vy);
+
+    if (this._pressKind === 'node' || this._pressKind === 'cell') {
+      const world = this.clientToWorld(
+        this._lastPointerClientX,
+        this._lastPointerClientY,
+      );
+      this._applySelectionDragAtWorld(world.x, world.y);
+    } else if (this._pressKind === 'col-resize') {
+      const state = this._colResizeState;
+      if (state !== null) {
+        const world = this.clientToWorld(
+          this._lastPointerClientX,
+          this._lastPointerClientY,
+        );
+        const previewWidth = Math.max(
+          state.minWidth,
+          Math.min(
+            state.maxWidth,
+            Math.round(state.startWidth + (world.x - state.startEdgeX)),
+          ),
+        );
+        const guideX =
+          state.startEdgeX + (previewWidth - state.startWidth);
+        this._setColResizeGuide({
+          x: guideX,
+          y1: state.guideY1,
+          y2: state.guideY2,
+        });
+        if (previewWidth !== state.previewWidth) {
+          state.previewWidth = previewWidth;
+          this._callbacks.onTableColumnResize?.(
+            state.tableId,
+            state.colKey,
+            previewWidth,
+          );
+        }
+      }
+    } else if (this._pressKind === 'scaler') {
+      const camera = this._getCamera();
+      const zoom = safeZoom(camera);
+      const world = this.clientToWorld(
+        this._lastPointerClientX,
+        this._lastPointerClientY,
+      );
+      this._handleScalerMove(
+        (world.x - this._pressStartWorld.x) * zoom,
+        (world.y - this._pressStartWorld.y) * zoom,
+      );
+    }
+
+    if (
+      !this._edgeScrollActive ||
+      this._disposed ||
+      !this._isDraggingForEdgeScroll()
+    ) {
+      this._edgeScrollActive = false;
+      return;
+    }
+    const raf = (
+      globalThis as unknown as {
+        requestAnimationFrame?: (cb: (time: number) => void) => number;
+      }
+    ).requestAnimationFrame;
+    if (typeof raf === 'function') {
+      this._edgeScrollUsingTimeout = false;
+      this._edgeScrollRaf = raf(() => this._tickEdgeScroll());
+    } else {
+      this._edgeScrollUsingTimeout = true;
+      this._edgeScrollRaf = setTimeout(
+        () => this._tickEdgeScroll(),
+        16,
+      ) as unknown as number;
+    }
+  }
+
+  private _stopEdgeScroll(): void {
+    this._edgeScrollActive = false;
+    const id = this._edgeScrollRaf;
+    if (id === null) return;
+    this._edgeScrollRaf = null;
+    if (this._edgeScrollUsingTimeout) {
+      clearTimeout(id);
+      return;
+    }
+    const caf = (
+      globalThis as unknown as { cancelAnimationFrame?: (id: number) => void }
+    ).cancelAnimationFrame;
+    if (typeof caf === 'function') {
+      caf(id);
+    }
+  }
+
+  private _applySelectionDragAtWorld(worldX: number, worldY: number): void {
+    const layout = this._getLayout();
+    const camera = this._getCamera();
+    if (this._pressKind === 'node' && this._anchorNodeId !== null) {
+      const cur = layout.hitTest(worldX, worldY, camera);
+      if (cur.kind === 'node') {
+        const nextSel = computeCommonAncestorNodeSelection(
+          this._getReader(),
+          this._anchorNodeId,
+          cur.nodeId,
+        );
+        this._emitSelection(nextSel);
+      }
+      return;
+    }
+    if (
+      this._pressKind === 'cell' &&
+      this._anchorTableId !== null &&
+      this._anchorCell !== null
+    ) {
+      const cur = layout.hitTest(worldX, worldY, camera);
+      let focusCoord: CellCoord | null = null;
+      if (cur.kind === 'cell' && cur.tableId === this._anchorTableId) {
+        focusCoord = cellCoordFromTarget(cur);
+      } else {
+        focusCoord = this._findNearestCell(
+          this._anchorTableId,
+          worldX,
+          worldY,
+        );
+      }
+      if (focusCoord !== null) {
+        const nextSel: CellSelection = {
+          type: 'cells',
+          containerId: this._anchorTableId,
+          anchor: this._anchorCell,
+          focus: focusCoord,
+        };
+        this._emitSelection(nextSel);
+      }
+    }
   }
 
   private _handleScalerMove(dx: number, dy: number): void {
@@ -1739,6 +2095,7 @@ export class PointerController {
   }
 
   private _clearPressState(): void {
+    this._stopEdgeScroll();
     this._setColResizeGuide(null);
     this._colResizeState = null;
     this._scalableIds = [];

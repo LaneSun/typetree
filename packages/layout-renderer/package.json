@@ -13,7 +13,7 @@
   "files": ["dist", "src/theme/tokens.css"],
   "scripts": {
     "build": "tsc -b",
-    "typecheck": "tsc -b --noEmit"
+    "typecheck": "tsc -b"
   },
   "dependencies": {
     "@typetree/core": "workspace:*",

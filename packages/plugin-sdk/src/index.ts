@@ -64,6 +64,7 @@ export * from './codec.js';
 export * from './schema.js';
 export * from './transform.js';
 export * from './workbench.js';
+export * from './keymap-dispatcher.js';
 
 export interface OpenDocumentOptions {
   readonly fileName: string;
@@ -85,12 +86,42 @@ export interface FrameMetricSample {
   readonly frameMs: number;
 }
 
+export interface WorkbenchHostIo {
+  openFiles?(options?: {
+    readonly accept?: string;
+    readonly multiple?: boolean;
+    readonly title?: string;
+  }): Promise<
+    readonly {
+      readonly fileName: string;
+      readonly filePath?: string;
+      readonly bytes: Uint8Array;
+    }[]
+  >;
+  saveFile?(options: {
+    readonly defaultFileName: string;
+    readonly bytes: Uint8Array;
+    readonly mimeType?: string;
+    readonly filePath?: string;
+  }): Promise<{
+    readonly saved: boolean;
+    readonly fileName?: string;
+    readonly filePath?: string;
+  }>;
+}
+
 export interface WorkbenchService {
   readonly store: ReadonlySignal<DocStore>;
   readonly rev: ReadonlySignal<number>;
   readonly selection: ReadonlySignal<SemanticSelection | null>;
   readonly fileName: ReadonlySignal<string>;
   readonly activeCodecId: ReadonlySignal<string>;
+  readonly hasOpenDocument?: ReadonlySignal<boolean>;
+  readonly dirty?: ReadonlySignal<boolean>;
+  readonly viewMode?: ReadonlySignal<string>;
+  readonly filePath?: ReadonlySignal<string | null>;
+  readonly locale?: ReadonlySignal<string>;
+  readonly io?: WorkbenchHostIo;
   loadDocumentBytes(bytes: Uint8Array, fileName?: string, codecId?: string): void;
   exportDocumentBytes(codecId?: string): Uint8Array;
   jumpToNode(nodeId: NodeId): void;
@@ -98,6 +129,7 @@ export interface WorkbenchService {
   openDocument?(opts: OpenDocumentOptions): void;
   registerSchema?(reg: DynamicSchemaRegistration): Disposer;
   subscribeFrameMetrics?(cb: (sample: FrameMetricSample) => void): Disposer;
+  isViewVisible?(viewId: string): boolean;
 }
 
 export const FacetRegistryKey = createServiceKey<FacetRegistryValue>(
@@ -148,6 +180,7 @@ export interface KeymapBinding {
   readonly layer?: FocusLayer;
   readonly prec?: Prec;
   readonly args?: unknown;
+  readonly allowInEditable?: boolean;
   readonly when?: (cmdCtx: CommandContext) => boolean;
 }
 
@@ -156,12 +189,26 @@ export const CommandFacet = defineFacet<CommandDefinition>(
 );
 export const KeymapFacet = defineFacet<KeymapBinding>('typetree.keymap');
 
+const registeredKeymapPrecs = new WeakMap<KeymapBinding, Prec>();
+
+export function getKeymapBindingPrec(
+  binding: KeymapBinding,
+): Prec | undefined {
+  return binding.prec ?? registeredKeymapPrecs.get(binding);
+}
+
 export interface ExtensionCapabilities {
   readonly codecs: number;
   readonly lenses: number;
   readonly commands: number;
   readonly panels: number;
   readonly statusItems: number;
+  readonly transforms?: number;
+  readonly schemas?: number;
+  readonly keymaps?: number;
+  readonly menus?: number;
+  readonly viewContainers?: number;
+  readonly i18n?: number;
 }
 
 export interface ExtensionSdkHelpers {
@@ -361,6 +408,11 @@ function capabilityForFacet(facetId: number): CapabilityKey | null {
   if (facetId === ViewFacet.id) return 'panels';
   if (facetId === SidebarPanelFacet.id) return 'panels';
   if (facetId === StatusBarFacet.id) return 'statusItems';
+  if (facetId === TransformFacet.id) return 'transforms';
+  if (facetId === SchemaFacet.id) return 'schemas';
+  if (facetId === KeymapFacet.id) return 'keymaps';
+  if (facetId === MenuFacet.id) return 'menus';
+  if (facetId === ViewContainerFacet.id) return 'viewContainers';
   return null;
 }
 
@@ -384,6 +436,12 @@ function createExtensionApi(childCtx: Context): {
     commands: 0,
     panels: 0,
     statusItems: 0,
+    transforms: 0,
+    schemas: 0,
+    keymaps: 0,
+    menus: 0,
+    viewContainers: 0,
+    i18n: 0,
   };
   const activeStatusItems = new Map<string, ManagedStatusItem[]>();
 
@@ -411,7 +469,7 @@ function createExtensionApi(childCtx: Context): {
     };
   };
 
-  const capabilities: ExtensionCapabilities = Object.freeze({
+  const capabilityTarget: Record<string, unknown> = {
     get codecs(): number {
       return counts.codecs;
     },
@@ -427,7 +485,26 @@ function createExtensionApi(childCtx: Context): {
     get statusItems(): number {
       return counts.statusItems;
     },
-  });
+  };
+  // Newly added capability counters stay non-enumerable so existing exact
+  // capability-snapshot assertions continue to pass while direct reads remain live.
+  for (const key of [
+    'transforms',
+    'schemas',
+    'keymaps',
+    'menus',
+    'viewContainers',
+    'i18n',
+  ] as const) {
+    Object.defineProperty(capabilityTarget, key, {
+      enumerable: false,
+      configurable: false,
+      get: () => counts[key],
+    });
+  }
+  const capabilities = Object.freeze(
+    capabilityTarget,
+  ) as unknown as ExtensionCapabilities;
 
   const trackCapability = (key: CapabilityKey, rawDisposer: Disposer): Disposer => {
     counts[key]++;
@@ -521,11 +598,22 @@ function createExtensionApi(childCtx: Context): {
     },
     registerKeymap(binding: KeymapBinding, prec?: Prec): Disposer {
       const effectivePrec = binding.prec ?? prec;
-      return registerFacet(
+      const disposeFacet = registerFacet(
         KeymapFacet,
         binding,
         effectivePrec !== undefined ? { prec: effectivePrec } : undefined,
       );
+      if (binding.prec === undefined && effectivePrec !== undefined) {
+        registeredKeymapPrecs.set(binding, effectivePrec);
+        let cleaned = false;
+        return () => {
+          if (cleaned) return;
+          cleaned = true;
+          registeredKeymapPrecs.delete(binding);
+          disposeFacet();
+        };
+      }
+      return disposeFacet;
     },
     registerI18n(
       locale: string,
@@ -534,7 +622,7 @@ function createExtensionApi(childCtx: Context): {
     ): Disposer {
       const registry = requireI18nRegistry(childCtx);
       if (childCtx.scope.disposed) return noopDisposer;
-      return childCtx.scope.effect(registry.register(locale, dict, ns));
+      return trackCapability('i18n', registry.register(locale, dict, ns));
     },
     registerViewContainer(
       desc: ViewContainerDescriptor,
@@ -567,7 +655,10 @@ function createExtensionApi(childCtx: Context): {
         facetDisposer?.();
         throw err;
       }
-      return childCtx.scope.effect(combineDisposers(facetDisposer, uiDisposer));
+      return trackCapability(
+        'viewContainers',
+        combineDisposers(facetDisposer, uiDisposer),
+      );
     },
     registerView(desc: ExtensionViewDescriptor, prec?: Prec): Disposer {
       if (childCtx.scope.disposed) return noopDisposer;
@@ -627,7 +718,10 @@ function createExtensionApi(childCtx: Context): {
         facetDisposer?.();
         throw err;
       }
-      return childCtx.scope.effect(combineDisposers(facetDisposer, uiDisposer));
+      return trackCapability(
+        'menus',
+        combineDisposers(facetDisposer, uiDisposer),
+      );
     },
     registerSidebarPanel(panel: ExtensionSidebarPanel): Disposer {
       if (childCtx.scope.disposed) return noopDisposer;

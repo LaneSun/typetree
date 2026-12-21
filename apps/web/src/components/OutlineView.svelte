@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import type { IconName } from '@typetree/ui-shell';
   import { renderIconSvg } from '@typetree/ui-shell';
   import type { DocumentOutlineItem } from '../json-workbench-state.js';
@@ -7,6 +8,7 @@
     items: readonly DocumentOutlineItem[];
     hasOpenDocument: boolean;
     selectedNodeId?: number | null;
+    selectedPath?: string | null;
     locale?: string;
     onRevealNode: (nodeId: number) => void;
     onDrillInto: (nodeId: number, label: string) => void;
@@ -16,6 +18,7 @@
     items,
     hasOpenDocument,
     selectedNodeId = null,
+    selectedPath = null,
     locale,
     onRevealNode,
     onDrillInto,
@@ -25,15 +28,150 @@
 
   let query = $state('');
   let filterInputEl = $state<HTMLInputElement | null>(null);
+  let listEl = $state<HTMLDivElement | null>(null);
+  let expandedOverrides = $state<Record<number, boolean>>({});
 
-  const filteredItems = $derived.by((): readonly DocumentOutlineItem[] => {
+  const byId = $derived.by(() => {
+    const map = new Map<number, DocumentOutlineItem>();
+    for (const item of items) {
+      map.set(item.nodeId, item);
+    }
+    return map;
+  });
+
+  function ancestorsOf(nodeId: number): number[] {
+    const result: number[] = [];
+    const seen = new Set<number>();
+    let current = byId.get(nodeId)?.parentId ?? null;
+    while (current !== null && !seen.has(current)) {
+      seen.add(current);
+      result.push(current);
+      current = byId.get(current)?.parentId ?? null;
+    }
+    return result;
+  }
+
+  const selectedAncestorSet = $derived.by(
+    () =>
+      new Set<number>(
+        selectedNodeId !== null && byId.has(selectedNodeId)
+          ? ancestorsOf(selectedNodeId)
+          : [],
+      ),
+  );
+
+  function isExpanded(item: DocumentOutlineItem): boolean {
+    if (query.trim().length > 0) return true;
+    const override = expandedOverrides[item.nodeId];
+    if (override !== undefined) return override;
+    if (selectedAncestorSet.has(item.nodeId)) return true;
+    return item.depth < 2;
+  }
+
+  function setExpanded(nodeId: number, expanded: boolean): void {
+    expandedOverrides = { ...expandedOverrides, [nodeId]: expanded };
+  }
+
+  function toggleExpand(nodeId: number): void {
+    const item = byId.get(nodeId);
+    if (item === undefined) return;
+    setExpanded(nodeId, !isExpanded(item));
+  }
+
+  // Revealing a deep selected node clears explicit collapse on its ancestors.
+  $effect(() => {
+    const selected = selectedNodeId;
+    if (selected === null) return;
+    const ancestors = ancestorsOf(selected);
+    if (ancestors.length === 0) return;
+    untrack(() => {
+      let changed = false;
+      const next = { ...expandedOverrides };
+      for (const id of ancestors) {
+        if (next[id] === false) {
+          delete next[id];
+          changed = true;
+        }
+      }
+      if (changed) expandedOverrides = next;
+    });
+  });
+
+  const visibleItems = $derived.by((): readonly DocumentOutlineItem[] => {
     const needle = query.trim().toLowerCase();
-    if (needle.length === 0) return items;
-    return items.filter(
-      (item) =>
-        item.label.toLowerCase().includes(needle) ||
-        item.path.toLowerCase().includes(needle),
-    );
+    if (needle.length > 0) {
+      const visibleIds = new Set<number>();
+      for (const item of items) {
+        if (
+          item.label.toLowerCase().includes(needle) ||
+          item.path.toLowerCase().includes(needle)
+        ) {
+          visibleIds.add(item.nodeId);
+          let current = item.parentId;
+          const seen = new Set<number>();
+          while (current !== null && !seen.has(current)) {
+            seen.add(current);
+            visibleIds.add(current);
+            current = byId.get(current)?.parentId ?? null;
+          }
+        }
+      }
+      return items.filter((item) => visibleIds.has(item.nodeId));
+    }
+    return items.filter((item) => {
+      let current = item.parentId;
+      const seen = new Set<number>();
+      while (current !== null) {
+        if (seen.has(current)) break;
+        seen.add(current);
+        const parent = byId.get(current);
+        if (parent === undefined) return false;
+        if (!isExpanded(parent)) return false;
+        current = parent.parentId;
+      }
+      return true;
+    });
+  });
+
+  const visibleIdSet = $derived(
+    new Set<number>(visibleItems.map((item) => item.nodeId)),
+  );
+
+  const highlightedNodeId = $derived.by((): number | null => {
+    if (selectedNodeId === null) return null;
+    if (visibleIdSet.has(selectedNodeId)) return selectedNodeId;
+    if (!byId.has(selectedNodeId)) {
+      if (selectedPath === null || selectedPath.length === 0) return null;
+      let best: DocumentOutlineItem | null = null;
+      for (const item of visibleItems) {
+        const matches =
+          item.path === selectedPath ||
+          selectedPath.startsWith(`${item.path}.`) ||
+          selectedPath.startsWith(`${item.path}[`) ||
+          (item.path === '$' && selectedPath.startsWith('$'));
+        if (matches && (best === null || item.path.length > best.path.length)) {
+          best = item;
+        }
+      }
+      return best?.nodeId ?? null;
+    }
+    let current = byId.get(selectedNodeId)?.parentId ?? null;
+    const seen = new Set<number>();
+    while (current !== null && !seen.has(current)) {
+      seen.add(current);
+      if (visibleIdSet.has(current)) return current;
+      current = byId.get(current)?.parentId ?? null;
+    }
+    return null;
+  });
+
+  $effect(() => {
+    const id = highlightedNodeId;
+    if (id === null || listEl === null) return;
+    const el = listEl.querySelector<HTMLElement>(`[data-node-id="${id}"]`);
+    if (el !== null && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
   });
 
   function iconForKind(kind: DocumentOutlineItem['kind']): IconName {
@@ -55,6 +193,14 @@
   }
 
   function handleFilterKeyDown(event: KeyboardEvent): void {
+    if (
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      /^F\d+$/.test(event.key)
+    ) {
+      return;
+    }
     event.stopPropagation();
     if (event.key === 'Escape') {
       event.preventDefault();
@@ -80,18 +226,75 @@
     onRevealNode(item.nodeId);
   }
 
+  function focusRow(nodeId: number): void {
+    if (listEl === null) return;
+    const el = listEl.querySelector<HTMLElement>(`[data-node-id="${nodeId}"]`);
+    el?.focus();
+  }
+
+  function focusAdjacentRow(
+    currentTarget: EventTarget | null,
+    delta: number,
+  ): void {
+    if (listEl === null) return;
+    const rows = Array.from(
+      listEl.querySelectorAll<HTMLElement>('.tt-ov-row'),
+    );
+    const index = rows.findIndex((row) => row === currentTarget);
+    const next = index >= 0 ? rows[index + delta] : undefined;
+    next?.focus();
+  }
+
   function handleRowKeyDown(
     event: KeyboardEvent,
     item: DocumentOutlineItem,
   ): void {
     if (event.target !== event.currentTarget) return;
-    if (event.key !== 'Enter') return;
-    event.preventDefault();
-    if (event.shiftKey && isContainer(item)) {
-      onDrillInto(item.nodeId, item.label);
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusAdjacentRow(event.currentTarget, 1);
       return;
     }
-    onRevealNode(item.nodeId);
+    if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusAdjacentRow(event.currentTarget, -1);
+      return;
+    }
+    if (event.key === 'ArrowRight') {
+      if (!item.hasChildren) return;
+      event.preventDefault();
+      if (!isExpanded(item)) {
+        setExpanded(item.nodeId, true);
+        return;
+      }
+      const index = visibleItems.findIndex(
+        (candidate) => candidate.nodeId === item.nodeId,
+      );
+      const next = index >= 0 ? visibleItems[index + 1] : undefined;
+      if (next !== undefined && next.parentId === item.nodeId) {
+        focusRow(next.nodeId);
+      }
+      return;
+    }
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      if (item.hasChildren && isExpanded(item)) {
+        setExpanded(item.nodeId, false);
+        return;
+      }
+      if (item.parentId !== null) {
+        focusRow(item.parentId);
+      }
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      if (event.key === 'Enter' && event.shiftKey && isContainer(item)) {
+        onDrillInto(item.nodeId, item.label);
+        return;
+      }
+      onRevealNode(item.nodeId);
+    }
   }
 </script>
 
@@ -130,7 +333,7 @@
     </div>
   </div>
 
-  <div class="tt-ov-list tt-scrollbar">
+  <div class="tt-ov-list tt-scrollbar" bind:this={listEl}>
     {#if !hasOpenDocument}
       <div class="tt-ov-empty">
         {isEn ? 'No open document' : '未打开文档'}
@@ -139,22 +342,48 @@
       <div class="tt-ov-empty">
         {isEn ? 'No outline items' : '暂无大纲条目'}
       </div>
-    {:else if filteredItems.length === 0}
+    {:else if visibleItems.length === 0}
       <div class="tt-ov-empty">
         {isEn ? 'No matching outline items' : '无匹配的大纲项'}
       </div>
     {:else}
-      {#each filteredItems as item (item.nodeId)}
+      {#each visibleItems as item (item.nodeId)}
         <div
-          class={`tt-ov-row${selectedNodeId === item.nodeId ? ' tt-ov-row--active' : ''}`}
+          class={`tt-ov-row${highlightedNodeId === item.nodeId ? ' tt-ov-row--active' : ''}`}
           role="button"
           tabindex="0"
+          data-node-id={item.nodeId}
           style={`padding-left: calc(6px + ${Math.max(0, item.depth - 1) * 12}px);`}
           title={item.path}
           onclick={() => handleRowClick(item)}
           ondblclick={() => handleRowDoubleClick(item)}
           onkeydown={(event) => handleRowKeyDown(event, item)}
         >
+          {#if item.hasChildren}
+            <button
+              type="button"
+              class="tt-ov-twist"
+              aria-label={isExpanded(item)
+                ? isEn
+                  ? 'Collapse'
+                  : '折叠'
+                : isEn
+                  ? 'Expand'
+                  : '展开'}
+              aria-expanded={isExpanded(item)}
+              onclick={(event) => {
+                event.stopPropagation();
+                toggleExpand(item.nodeId);
+              }}
+            >
+              {@html renderIconSvg(
+                isExpanded(item) ? 'chevron-down' : 'chevron-right',
+                10,
+              )}
+            </button>
+          {:else}
+            <span class="tt-ov-twist-spacer" aria-hidden="true"></span>
+          {/if}
           <span
             class={`tt-ov-icon ${iconClassForKind(item.kind)}`}
             aria-hidden="true"
@@ -333,6 +562,45 @@
     border-left-color: var(--tt-cursor-accent);
     background: var(--tt-selection-fill);
     color: var(--tt-fg-bright);
+  }
+
+  .tt-ov-twist,
+  .tt-ov-twist-spacer {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 14px;
+    width: 14px;
+    height: 14px;
+    box-sizing: border-box;
+  }
+
+  .tt-ov-twist {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0px;
+    background: transparent;
+    color: var(--tt-fg-muted);
+    box-shadow: none;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .tt-ov-twist:hover {
+    color: var(--tt-fg-bright);
+    background: var(--tt-bg-hover);
+  }
+
+  .tt-ov-twist:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
+  }
+
+  .tt-ov-twist :global(svg) {
+    display: block;
+    width: 10px;
+    height: 10px;
   }
 
   .tt-ov-icon {

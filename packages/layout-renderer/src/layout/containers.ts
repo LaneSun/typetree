@@ -56,6 +56,21 @@ export function computeVirtualStickyY(
   return desired;
 }
 
+export function computeVirtualStickyX(
+  camX: number,
+  colLeft: number,
+  colRight: number,
+  stickyWidth: number,
+  leftInset = 0,
+): number {
+  const desired = camX + leftInset;
+  const min = colLeft;
+  const max = Math.max(colLeft, colRight - stickyWidth);
+  if (desired < min) return min;
+  if (desired > max) return max;
+  return desired;
+}
+
 // ---------------------------------------------------------------------------
 // KV Grid
 // ---------------------------------------------------------------------------

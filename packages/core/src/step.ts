@@ -975,8 +975,10 @@ function applySetTrivia(
   updatePatch(reader, step.nodeId, rev, observer, (patch) => {
     if (step.trivia !== undefined) {
       patch.trivia = cloneTrivia(step.trivia);
+      patch.clearTrivia = false;
     } else {
       patch.trivia = undefined;
+      patch.clearTrivia = true;
     }
     patch.flags = nextFlags & META_FLAGS_MASK;
   });

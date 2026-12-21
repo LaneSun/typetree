@@ -3,47 +3,69 @@
 
   export function resolveItemIcon(item: CommanderItemContract): string {
     if (item.icon !== undefined && item.icon.length > 0) return item.icon;
-    const category = (item.category ?? '').trim().toLowerCase();
+    const category = (item.categoryKey ?? item.category ?? '')
+      .trim()
+      .toLowerCase();
     switch (category) {
       case 'file':
+      case '文件':
         return 'file';
       case 'edit':
+      case '编辑':
         return 'edit';
       case 'view':
+      case '视图':
         return 'eye';
       case 'layout':
         return 'panel-left';
       case 'navigation':
       case 'nav':
+      case '导航':
         return 'search';
       case 'search':
+      case '搜索':
         return 'search';
       case 'transform':
+      case '转换':
         return 'sparkles';
       case 'table':
+      case 'matrix':
+      case '表格':
         return 'table';
       case 'plugin':
       case 'plugins':
       case 'extension':
       case 'extensions':
+      case '扩展':
         return 'extensions';
       case 'schema':
         return 'brackets';
       case 'settings':
       case 'preferences':
+      case 'workspace':
+      case '设置':
         return 'settings';
       case 'help':
+      case '帮助':
         return 'help';
       case 'history':
       case 'timeline':
+      case '历史':
         return 'history';
       case 'node':
       case 'data':
+      case '节点':
+      case '数据':
         return 'blocks';
       case 'diff':
+      case '差异':
         return 'diff';
       case 'panel':
+      case '面板':
         return 'panel-bottom';
+      case 'tools':
+      case '工具':
+        return 'sliders';
       default:
         return 'terminal';
     }
@@ -471,8 +493,8 @@
                   {/if}
                 {/each}
               </span>
-              {#if result.item.category}
-                <span class="tt-commander-cat">{formatCategory(result.item.category)}</span>
+              {#if result.item.category ?? result.item.categoryKey}
+                <span class="tt-commander-cat">{formatCategory(result.item.category ?? result.item.categoryKey ?? '')}</span>
               {/if}
               {#if result.item.shortcut}
                 <kbd class="tt-commander-kbd">{result.item.shortcut}</kbd>

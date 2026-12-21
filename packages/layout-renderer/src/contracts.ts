@@ -1,7 +1,6 @@
 import type {
   DocReader,
   DocStore,
-  FocusStack,
   NodeId,
   SemanticSelection,
 } from '@typetree/core';
@@ -96,6 +95,23 @@ export type ContainerKind =
 
 export type TextAlign = 'left' | 'right' | 'center';
 
+export type SceneRenderLayer =
+  | 'body'
+  | 'sticky-1d'
+  | 'sticky-2d'
+  | 'sticky-ancestor';
+
+export const Z_LAYERS = {
+  bgCanvas: 1,
+  bodyDom: 2,
+  bodyOverlay: 3,
+  stickyCanvas: 4,
+  stickyDom: 5,
+  scrollbars: 15,
+  inlineEditor: 20,
+  completionPopup: 30,
+} as const;
+
 // ---------------------------------------------------------------------------
 // Level A / B / C Plugin Rendering Descriptors (Main-Thread Zero-Copy)
 // ---------------------------------------------------------------------------
@@ -108,6 +124,7 @@ export interface TableColumnDef {
   readonly maxWidth?: number;
   readonly align?: TextAlign;
   readonly isExtra?: boolean;
+  readonly pinned?: 'left';
 }
 
 export interface TableFooterCell {
@@ -132,6 +149,13 @@ export interface DataTableMeta {
   readonly isGhostCell?: (rowId: NodeId, colKey: string) => boolean;
   readonly footerSummary?: Readonly<Record<string, TableFooterCell>>;
   readonly footerHeight?: number;
+  readonly frozenLeftCols?: number;
+  readonly stickyHeader?: boolean;
+  readonly stickyFooter?: boolean;
+  readonly getCellDiagnostic?: (
+    rowId: NodeId,
+    colKey: string,
+  ) => 'error' | 'warning' | undefined;
 }
 
 export interface PrimitiveDescriptor {
@@ -162,6 +186,8 @@ export interface PrimitiveDescriptor {
   readonly collapsedSummary?: string;
   readonly collapsedPreview?: string;
   readonly booleanPill?: boolean;
+  readonly stickyTitle?: string;
+  readonly stickySummary?: string;
 }
 
 export type NodeDescriber = (
@@ -214,6 +240,7 @@ export interface SceneFrameRect {
   readonly rect: Rect;
   readonly surface: FrameSurface;
   readonly hue: HueRef;
+  readonly layer?: SceneRenderLayer;
   readonly isGhost?: boolean;
   readonly isHeader?: boolean;
   readonly isFooter?: boolean;
@@ -233,6 +260,7 @@ export interface SceneDecor {
   readonly kind: FrameDecorKind;
   readonly rect: Rect;
   readonly hue: HueRef;
+  readonly layer?: SceneRenderLayer;
   /** For multiline paired quotes: exact end x/y of last text line. */
   readonly lastLineEndX?: number;
   readonly lastLineBaselineY?: number;
@@ -250,6 +278,7 @@ export interface SceneTextRun {
   readonly mono: boolean;
   readonly align: TextAlign;
   readonly multiline: boolean;
+  readonly layer?: SceneRenderLayer;
   readonly isPlaceholder?: boolean;
   readonly isGhost?: boolean;
   readonly isSticky?: boolean;
@@ -274,6 +303,70 @@ export interface SceneGridLine {
   readonly x2: number;
   readonly y2: number;
   readonly color: string;
+  readonly layer?: SceneRenderLayer;
+}
+
+export interface StickyBlockHeader {
+  readonly nodeId: NodeId;
+  readonly depth: number;
+  readonly label: string;
+  readonly summary?: string;
+  readonly hue: HueRef;
+  readonly decor: FrameDecorKind;
+  readonly rect: Rect;
+  readonly foldRect?: Rect;
+  readonly blockRect: Rect;
+}
+
+export interface StickyTableGeometry {
+  readonly tableId: NodeId;
+  readonly headerY: number;
+  readonly isHeaderSticky: boolean;
+  readonly footerY?: number;
+  readonly isFooterSticky: boolean;
+  readonly frozenColCount: number;
+  readonly frozenOriginX: number;
+  readonly frozenWidth: number;
+  readonly isLeftFrozen: boolean;
+  readonly headerBandRect?: Rect;
+  readonly footerBandRect?: Rect;
+  readonly frozenBandRect?: Rect;
+  readonly topLeftCornerRect?: Rect;
+  readonly bottomLeftCornerRect?: Rect;
+}
+
+export interface StickyKvKeyGeometry {
+  readonly nodeId: NodeId;
+  readonly stickyY: number;
+  readonly deltaY: number;
+  readonly isSticky: boolean;
+  readonly visualRect: Rect;
+  readonly foldRect?: Rect;
+}
+
+export interface ViewportSafeInsets {
+  readonly top: number;
+  readonly bottom: number;
+  readonly left: number;
+  readonly right: number;
+}
+
+export interface StickyOcclusionRect {
+  readonly rect: Rect;
+  readonly layer: SceneRenderLayer;
+}
+
+export interface StickyFrameState {
+  readonly blockHeaders: readonly StickyBlockHeader[];
+  readonly blockTopInset: number;
+  readonly tables: ReadonlyMap<NodeId, StickyTableGeometry>;
+  readonly kvKeys: ReadonlyMap<NodeId, StickyKvKeyGeometry>;
+  readonly occlusionRects: readonly StickyOcclusionRect[];
+  readonly hasActiveSticky: boolean;
+  getSafeInsetsForRect(
+    targetWorldRect: Rect,
+    tableId?: NodeId,
+  ): ViewportSafeInsets;
 }
 
 export interface SceneIRPacket {
@@ -284,6 +377,7 @@ export interface SceneIRPacket {
   readonly textRuns: readonly SceneTextRun[];
   readonly widgetSlots: readonly SceneWidgetSlot[];
   readonly gridLines: readonly SceneGridLine[];
+  readonly sticky?: StickyFrameState;
 }
 
 // ---------------------------------------------------------------------------
@@ -328,7 +422,8 @@ export type HitTarget =
       readonly maxWidth: number;
       readonly rect: Rect;
     }
-  | { readonly kind: 'table-summary'; readonly tableId: NodeId; readonly colKey: string; readonly rect: Rect };
+  | { readonly kind: 'table-summary'; readonly tableId: NodeId; readonly colKey: string; readonly rect: Rect }
+  | { readonly kind: 'sticky-ancestor'; readonly nodeId: NodeId; readonly rect: Rect };
 
 export interface LayoutNodeBox {
   readonly nodeId: NodeId;
@@ -516,7 +611,7 @@ export interface ViewportControllerCallbacks {
   onTableColumnAutoFit?(tableId: NodeId, colKey: string): void;
   onTableSummaryClick?(tableId: NodeId, colKey: string, rect: Rect): void;
   onArmedClick?(target: HitTarget): void;
-  onFocusStack?: FocusStack;
+  onStickyAncestorClick?(nodeId: NodeId, rect: Rect): void;
 }
 
 export const RendererServiceKey = createServiceKey<IRenderer>('typetree.renderer');

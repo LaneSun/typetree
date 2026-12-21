@@ -11,6 +11,10 @@ export interface PersistedWorkbenchLayout {
   readonly bottomPanelHeight: number;
   readonly activeBottomViewId: string;
   readonly collapsedPanes: Readonly<Record<string, boolean>>;
+  readonly hiddenViews?: Readonly<Record<string, boolean>>;
+  readonly paneWeights?: Readonly<Record<string, number>>;
+  readonly activeSecondaryContainerId?: string;
+  readonly splitPaneRatio?: number;
 }
 
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -37,10 +41,11 @@ function setSafeRecordValue<T>(
   });
 }
 
-function serializeCollapsedPanes(
-  panes: Readonly<Record<string, boolean>>,
+function serializeBooleanRecord(
+  panes: Readonly<Record<string, boolean>> | undefined,
 ): Record<string, boolean> {
   const result: Record<string, boolean> = {};
+  if (!isPlainRecord(panes)) return result;
   for (const key of Object.keys(panes)) {
     const value = panes[key];
     if (typeof value === 'boolean') {
@@ -50,7 +55,7 @@ function serializeCollapsedPanes(
   return result;
 }
 
-function parseCollapsedPanes(
+function parseBooleanRecord(
   value: unknown,
 ): Readonly<Record<string, boolean>> {
   const result: Record<string, boolean> = {};
@@ -59,6 +64,35 @@ function parseCollapsedPanes(
     if (DANGEROUS_KEYS.has(key)) continue;
     const entry = value[key];
     if (typeof entry === 'boolean') {
+      setSafeRecordValue(result, key, entry);
+    }
+  }
+  return result;
+}
+
+function serializeWeightRecord(
+  weights: Readonly<Record<string, number>> | undefined,
+): Record<string, number> {
+  const result: Record<string, number> = {};
+  if (!isPlainRecord(weights)) return result;
+  for (const key of Object.keys(weights)) {
+    const value = weights[key];
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      setSafeRecordValue(result, key, value);
+    }
+  }
+  return result;
+}
+
+function parseWeightRecord(
+  value: unknown,
+): Readonly<Record<string, number>> {
+  const result: Record<string, number> = {};
+  if (!isPlainRecord(value)) return result;
+  for (const key of Object.keys(value)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
+    const entry = value[key];
+    if (typeof entry === 'number' && Number.isFinite(entry) && entry > 0) {
       setSafeRecordValue(result, key, entry);
     }
   }
@@ -75,7 +109,7 @@ function clampNumber(
   return Math.min(max, Math.max(min, value));
 }
 
-export function getDefaultWorkbenchLayout(): PersistedWorkbenchLayout {
+export function getDefaultWorkbenchLayout(): Required<PersistedWorkbenchLayout> {
   return {
     activeActivityId: 'explorer',
     sidebarOpen: true,
@@ -86,6 +120,10 @@ export function getDefaultWorkbenchLayout(): PersistedWorkbenchLayout {
     bottomPanelHeight: 180,
     activeBottomViewId: 'bottom.problems',
     collapsedPanes: {},
+    hiddenViews: {},
+    paneWeights: {},
+    activeSecondaryContainerId: '',
+    splitPaneRatio: 0.42,
   };
 }
 
@@ -98,7 +136,7 @@ function getStorage(): Storage | null {
   }
 }
 
-function parseLayout(value: unknown): PersistedWorkbenchLayout {
+function parseLayout(value: unknown): Required<PersistedWorkbenchLayout> {
   const defaults = getDefaultWorkbenchLayout();
   if (!isPlainRecord(value)) return defaults;
   const rawActivityId = value['activeActivityId'];
@@ -117,6 +155,12 @@ function parseLayout(value: unknown): PersistedWorkbenchLayout {
           ? 'bottom.output'
           : rawBottomViewId
       : defaults.activeBottomViewId;
+  const rawSecondaryContainerId = value['activeSecondaryContainerId'];
+  const activeSecondaryContainerId =
+    typeof rawSecondaryContainerId === 'string' &&
+    rawSecondaryContainerId.trim().length > 0
+      ? rawSecondaryContainerId
+      : defaults.activeSecondaryContainerId;
   return {
     activeActivityId,
     sidebarOpen:
@@ -150,11 +194,20 @@ function parseLayout(value: unknown): PersistedWorkbenchLayout {
       defaults.bottomPanelHeight,
     ),
     activeBottomViewId,
-    collapsedPanes: parseCollapsedPanes(value['collapsedPanes']),
+    collapsedPanes: parseBooleanRecord(value['collapsedPanes']),
+    hiddenViews: parseBooleanRecord(value['hiddenViews']),
+    paneWeights: parseWeightRecord(value['paneWeights']),
+    activeSecondaryContainerId,
+    splitPaneRatio: clampNumber(
+      value['splitPaneRatio'],
+      0.2,
+      0.8,
+      defaults.splitPaneRatio,
+    ),
   };
 }
 
-export function loadWorkbenchLayout(): PersistedWorkbenchLayout {
+export function loadWorkbenchLayout(): Required<PersistedWorkbenchLayout> {
   const storage = getStorage();
   if (storage === null) return getDefaultWorkbenchLayout();
   try {
@@ -168,6 +221,20 @@ export function loadWorkbenchLayout(): PersistedWorkbenchLayout {
 }
 
 export function saveWorkbenchLayout(layout: PersistedWorkbenchLayout): void {
+  const defaults = getDefaultWorkbenchLayout();
+  const hiddenViews = serializeBooleanRecord(layout.hiddenViews);
+  const paneWeights = serializeWeightRecord(layout.paneWeights);
+  const activeSecondaryContainerId =
+    typeof layout.activeSecondaryContainerId === 'string' &&
+    layout.activeSecondaryContainerId.trim().length > 0
+      ? layout.activeSecondaryContainerId
+      : defaults.activeSecondaryContainerId;
+  const splitPaneRatio = clampNumber(
+    layout.splitPaneRatio,
+    0.2,
+    0.8,
+    0.42,
+  );
   const storage = getStorage();
   if (storage === null) return;
   const payload: PersistedWorkbenchLayout = {
@@ -179,7 +246,11 @@ export function saveWorkbenchLayout(layout: PersistedWorkbenchLayout): void {
     bottomPanelOpen: layout.bottomPanelOpen,
     bottomPanelHeight: layout.bottomPanelHeight,
     activeBottomViewId: layout.activeBottomViewId,
-    collapsedPanes: serializeCollapsedPanes(layout.collapsedPanes),
+    collapsedPanes: serializeBooleanRecord(layout.collapsedPanes),
+    hiddenViews,
+    paneWeights,
+    activeSecondaryContainerId,
+    splitPaneRatio,
   };
   try {
     storage.setItem(WORKBENCH_LAYOUT_STORAGE_KEY, JSON.stringify(payload));

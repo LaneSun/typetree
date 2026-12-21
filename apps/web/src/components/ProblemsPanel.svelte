@@ -21,6 +21,7 @@
   interface Props {
     problems: readonly ProblemItemView[];
     locale?: string;
+    selectedNodeId?: number | null;
     onJump: (nodeId: number) => void;
     onQuickFix?: (item: ProblemItemView) => void;
   }
@@ -28,6 +29,7 @@
   let {
     problems,
     locale,
+    selectedNodeId = null,
     onJump,
     onQuickFix,
   }: Props = $props();
@@ -36,8 +38,9 @@
     (locale ?? 'zh-CN').toLowerCase().startsWith('en'),
   );
 
-  let filterMode = $state<'all' | 'error' | 'warning'>('all');
+  let filterMode = $state<'all' | 'error' | 'warning' | 'hint'>('all');
   let query = $state('');
+  let listEl = $state<HTMLDivElement | null>(null);
 
   const errorCount = $derived.by(() => {
     let count = 0;
@@ -55,12 +58,31 @@
     return count;
   });
 
+  const hintCount = $derived.by(() => {
+    let count = 0;
+    for (const item of problems) {
+      if (item.severity === 'hint') count += 1;
+    }
+    return count;
+  });
+
+  $effect(() => {
+    if (selectedNodeId === null || listEl === null) return;
+    const el = listEl.querySelector<HTMLElement>(
+      `[data-node-id="${selectedNodeId}"]`,
+    );
+    if (el !== null && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  });
+
   const filteredProblems = $derived.by(() => {
     const needle = query.trim().toLowerCase();
     const result: ProblemItemView[] = [];
     for (const item of problems) {
       if (filterMode === 'error' && item.severity !== 'error') continue;
       if (filterMode === 'warning' && item.severity !== 'warning') continue;
+      if (filterMode === 'hint' && item.severity !== 'hint') continue;
       if (needle.length > 0) {
         const haystack =
           `${item.message}\n${item.path}\n${item.code ?? ''}\n${item.source}`.toLowerCase();
@@ -101,6 +123,8 @@
 
   function hasQuickFix(item: ProblemItemView): boolean {
     return (
+      item.source === 'syntax' ||
+      item.source === 'duplicate' ||
       (item.missingKey !== undefined && item.missingKey.length > 0) ||
       (item.additionalKey !== undefined && item.additionalKey.length > 0) ||
       (item.allowedValues !== undefined && item.allowedValues.length > 0) ||
@@ -109,12 +133,20 @@
   }
 
   function quickFixLabel(item: ProblemItemView): string {
+    if (item.source === 'syntax') return isEn ? 'Repair' : '修复';
+    if (item.source === 'duplicate') return isEn ? 'Remove dup' : '移除重复';
     if (item.missingKey) return `+ ${item.missingKey}`;
     if (item.additionalKey) return isEn ? 'Remove' : '移除';
     return isEn ? 'Fix' : '修复';
   }
 
   function quickFixTitle(item: ProblemItemView): string {
+    if (item.source === 'syntax') {
+      return isEn ? 'Repair syntax error node' : '修复语法错误节点';
+    }
+    if (item.source === 'duplicate') {
+      return isEn ? 'Remove duplicate key entry' : '移除重复键条目';
+    }
     if (item.missingKey) {
       return isEn
         ? `Insert missing key "${item.missingKey}"`
@@ -138,6 +170,14 @@
   }
 
   function handleFilterKeyDown(event: KeyboardEvent): void {
+    if (
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      /^F\d+$/.test(event.key)
+    ) {
+      return;
+    }
     event.stopPropagation();
     if ((event.key === 'Escape' || event.key === 'Esc') && query.length > 0) {
       event.preventDefault();
@@ -150,6 +190,18 @@
   }
 
   function handleRowKeyDown(event: KeyboardEvent, item: ProblemItemView): void {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      if (listEl === null) return;
+      const rows = Array.from(
+        listEl.querySelectorAll<HTMLElement>('.tt-prob-row'),
+      );
+      const index = rows.findIndex((row) => row === event.currentTarget);
+      if (index < 0) return;
+      const next = rows[index + (event.key === 'ArrowDown' ? 1 : -1)];
+      next?.focus();
+      return;
+    }
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       onJump(item.nodeId);
@@ -190,6 +242,16 @@
       >
         {isEn ? 'Warnings' : '警告'} ({warningCount})
       </button>
+      <button
+        type="button"
+        class={['tt-prob-pill', filterMode === 'hint' && 'tt-prob-pill-active']}
+        aria-pressed={filterMode === 'hint'}
+        onclick={() => {
+          filterMode = 'hint';
+        }}
+      >
+        {isEn ? 'Hints' : '提示'} ({hintCount})
+      </button>
     </div>
 
     <div class="tt-prob-search">
@@ -225,6 +287,7 @@
     class="tt-prob-list tt-scrollbar"
     role="table"
     aria-label={isEn ? 'Problems' : '问题'}
+    bind:this={listEl}
   >
     <div class="tt-prob-head" role="row">
       <span class="tt-prob-head-cell tt-prob-head-sev" role="columnheader" aria-label={isEn ? 'Severity' : '级别'}></span>
@@ -248,9 +311,10 @@
     {:else}
       {#each filteredProblems as item, index (`${item.nodeId}:${item.source}:${index}`)}
         <div
-          class="tt-prob-row"
+          class={`tt-prob-row${selectedNodeId !== null && item.nodeId === selectedNodeId ? ' tt-prob-row--active' : ''}`}
           role="row"
           tabindex="0"
+          data-node-id={item.nodeId}
           title={`${item.path} — ${item.message}`}
           onclick={() => onJump(item.nodeId)}
           onkeydown={(event) => handleRowKeyDown(event, item)}
@@ -499,6 +563,7 @@
     min-height: 21px;
     padding: 0 4px;
     border-bottom: 1px solid var(--tt-border);
+    border-left: 2px solid transparent;
     color: var(--tt-fg);
     cursor: pointer;
     outline: none;
@@ -513,6 +578,12 @@
   .tt-prob-row:focus-visible {
     outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
     outline-offset: -1px;
+  }
+
+  .tt-prob-row--active {
+    border-left: 2px solid var(--tt-cursor-accent);
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
   }
 
   .tt-prob-sev {

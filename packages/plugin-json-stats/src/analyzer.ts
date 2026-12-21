@@ -147,6 +147,103 @@ interface ContainerRecord {
   readonly visitIdx: number;
 }
 
+export interface DocumentStatsSummary {
+  readonly totalNodes: number;
+  readonly maxDepth: number;
+  readonly estimatedBytes: number;
+  readonly hasDuplicateKeys: boolean;
+}
+
+export function computeDocumentSummary(reader: DocReader): DocumentStatsSummary {
+  if (reader.rootId === NONE_ID || !reader.exists(reader.rootId)) {
+    return {
+      totalNodes: 0,
+      maxDepth: 0,
+      estimatedBytes: 0,
+      hasDuplicateKeys: false,
+    };
+  }
+
+  const stack: Array<{ readonly nodeId: NodeId; readonly depth: number }> = [
+    { nodeId: reader.rootId, depth: 0 },
+  ];
+  let totalNodes = 0;
+  let maxDepth = 0;
+  let accumulatedBytes = 0;
+  let hasDuplicateKeys = false;
+
+  while (stack.length > 0) {
+    const entry = stack.pop()!;
+    const { nodeId, depth } = entry;
+    if (nodeId === NONE_ID || !reader.exists(nodeId)) continue;
+
+    const flags = reader.flags(nodeId);
+    if ((flags & FLAG_IS_KEY) !== 0) continue;
+
+    totalNodes++;
+    if (depth > maxDepth) maxDepth = depth;
+
+    const kind = reader.kind(nodeId);
+    if (kind !== NodeKind.Mapping && kind !== NodeKind.Sequence) {
+      const spanStart = reader.spanStart(nodeId);
+      const spanEnd = reader.spanEnd(nodeId);
+      if (!reader.hasRawOverride(nodeId) && spanEnd > spanStart) {
+        accumulatedBytes += spanEnd - spanStart;
+      } else {
+        accumulatedBytes += utf8ByteLength(reader.rawText(nodeId));
+      }
+    }
+
+    if (kind === NodeKind.Mapping) {
+      const children: NodeId[] = [];
+      for (const child of reader.childrenOf(nodeId)) children.push(child);
+      const pairCount = Math.floor(children.length / 2);
+      const seenKeys = new Set<string>();
+      for (let i = 0; i < pairCount; i++) {
+        const keyNodeId = children[i * 2] ?? NONE_ID;
+        const valNodeId = children[i * 2 + 1] ?? NONE_ID;
+        const key =
+          reader.keyOf(keyNodeId) ?? unquote(reader.rawText(keyNodeId));
+        const keyFlags = reader.flags(keyNodeId);
+        const valFlags = valNodeId !== NONE_ID ? reader.flags(valNodeId) : 0;
+        if (
+          (keyFlags & FLAG_HAS_DUP_KEY) !== 0 ||
+          (valFlags & FLAG_HAS_DUP_KEY) !== 0 ||
+          seenKeys.has(key)
+        ) {
+          hasDuplicateKeys = true;
+        }
+        seenKeys.add(key);
+        accumulatedBytes += utf8ByteLength(key) + 3;
+      }
+      accumulatedBytes += 2 + Math.max(0, pairCount - 1);
+      for (let i = pairCount - 1; i >= 0; i--) {
+        const childId = children[i * 2 + 1] ?? NONE_ID;
+        if (childId === NONE_ID) continue;
+        stack.push({ nodeId: childId, depth: depth + 1 });
+      }
+    } else if (kind === NodeKind.Sequence) {
+      const children: NodeId[] = [];
+      for (const child of reader.childrenOf(nodeId)) children.push(child);
+      const childCount = children.length;
+      accumulatedBytes += 2 + Math.max(0, childCount - 1);
+      for (let i = childCount - 1; i >= 0; i--) {
+        const childId = children[i]!;
+        if (childId === NONE_ID) continue;
+        stack.push({ nodeId: childId, depth: depth + 1 });
+      }
+    }
+  }
+
+  const sourceByteLength = reader.sourceBytes.byteLength;
+  const estimatedBytes =
+    reader.overlay.patches.size === 0 && sourceByteLength > 0
+      ? sourceByteLength
+      : accumulatedBytes;
+
+  return { totalNodes, maxDepth, estimatedBytes, hasDuplicateKeys };
+}
+
 export function computeDocumentStats(reader: DocReader): DocumentStats {
   if (reader.rootId === NONE_ID || !reader.exists(reader.rootId)) {
     return zeroStats();

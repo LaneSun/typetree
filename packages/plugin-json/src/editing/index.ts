@@ -5,3 +5,4 @@ export * from './replace.js';
 export * from './clipboard.js';
 export * from './js-transform.js';
 export * from './keymap.js';
+export * from './duplicate-key-index.js';

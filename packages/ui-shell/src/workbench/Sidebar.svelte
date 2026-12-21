@@ -201,6 +201,7 @@
           <TimelinePanel
             items={timeline}
             emptyText={timelineEmptyText}
+            locale={locale}
             onJump={onJumpHistory}
           />
         </div>

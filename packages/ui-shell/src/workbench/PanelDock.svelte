@@ -255,6 +255,9 @@
     const el = dockEl;
     const renderedHeight = el?.getBoundingClientRect().height ?? height;
     const parentHeight = measureParentHeight();
+    if (maximized === true) {
+      onToggleMaximize?.();
+    }
     capturePointer(ev);
     ev.preventDefault();
     heightDrag = {
@@ -282,12 +285,21 @@
   }
 
   function handleHeightDoubleClick(): void {
+    if (maximized === true) {
+      onToggleMaximize?.();
+    }
     onHeightChange?.(
       clampHeight(resolvedDefaultHeight, measureParentHeight()),
     );
   }
 
   function handleHeightKeyDown(ev: KeyboardEvent): void {
+    if (
+      maximized === true &&
+      (ev.key === 'ArrowUp' || ev.key === 'ArrowDown' || ev.key === 'Home')
+    ) {
+      onToggleMaximize?.();
+    }
     const parentHeight = measureParentHeight();
     switch (ev.key) {
       case 'ArrowUp':
@@ -515,8 +527,8 @@
     display: flex;
     align-items: stretch;
     flex: 0 0 auto;
-    height: 23px;
-    min-height: 23px;
+    height: calc(var(--tt-row-height, 21px) + 2px);
+    min-height: calc(var(--tt-row-height, 21px) + 2px);
     box-sizing: border-box;
     border-bottom: 1px solid var(--tt-border);
     background: var(--tt-bg-sunken);
@@ -545,7 +557,7 @@
     gap: 4px;
     flex: 0 0 auto;
     height: calc(100% - 1px);
-    line-height: 22px;
+    line-height: calc(var(--tt-row-height, 21px) + 1px);
     padding: 0 6px;
     margin: 0;
     box-sizing: border-box;

@@ -41,12 +41,44 @@ export interface WebPluginHostAdapterOptions {
   readonly storageKey?: string;
 }
 
+export type PluginInstallSource =
+  | {
+      readonly type: 'index';
+      readonly indexUrl?: string;
+      readonly pluginId?: string;
+      readonly catalogId?: string;
+      readonly version?: string;
+    }
+  | {
+      readonly type: 'npm';
+      readonly packageName: string;
+      readonly version?: string;
+      readonly subpath?: string;
+    }
+  | {
+      readonly type: 'github';
+      readonly owner: string;
+      readonly repo: string;
+      readonly ref?: string;
+      readonly entry?: string;
+    }
+  | {
+      readonly type: 'url';
+      readonly url: string;
+    }
+  | {
+      readonly type: 'local';
+      readonly id?: string;
+      readonly path?: string;
+    };
+
 export interface ElectronHostPluginManifest {
   readonly id: string;
   readonly name: string;
   readonly version: string;
   readonly description?: string;
   readonly entry: string;
+  readonly installSource?: PluginInstallSource;
   readonly [key: string]: unknown;
 }
 
@@ -56,6 +88,7 @@ export interface ElectronHostPluginEntry {
   readonly dirName: string;
   readonly installedAt: number;
   readonly updatedAt: number;
+  readonly installSource?: unknown;
 }
 
 export interface ElectronHostPluginsBridge {
@@ -738,6 +771,162 @@ function toIsoTimestamp(value: number): string {
   return new Date(0).toISOString();
 }
 
+function pluginSourceToInstallSource(
+  source: PluginSourceSpec,
+): PluginInstallSource {
+  switch (source.kind) {
+    case 'index':
+      return {
+        type: 'index',
+        indexUrl: source.indexUrl,
+        pluginId: source.pluginId,
+        catalogId: source.pluginId,
+        ...(source.version !== undefined ? { version: source.version } : {}),
+      };
+    case 'npm':
+      return {
+        type: 'npm',
+        packageName: source.packageName,
+        ...(source.version !== undefined ? { version: source.version } : {}),
+        ...(source.subpath !== undefined ? { subpath: source.subpath } : {}),
+      };
+    case 'github':
+      return {
+        type: 'github',
+        owner: source.owner,
+        repo: source.repo,
+        ...(source.ref !== undefined ? { ref: source.ref } : {}),
+        ...(source.entry !== undefined ? { entry: source.entry } : {}),
+      };
+    case 'url':
+      return { type: 'url', url: source.url };
+    case 'inline':
+      return { type: 'local', id: source.id };
+  }
+}
+
+function parseInstallSource(raw: unknown): PluginInstallSource | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const type = raw['type'];
+  switch (type) {
+    case 'index': {
+      const indexUrl = pickNonEmptyString(raw['indexUrl']);
+      const pluginId = pickNonEmptyString(raw['pluginId']);
+      const catalogId = pickNonEmptyString(raw['catalogId']);
+      if (
+        indexUrl === undefined &&
+        pluginId === undefined &&
+        catalogId === undefined
+      ) {
+        return undefined;
+      }
+      const version = pickNonEmptyString(raw['version']);
+      return {
+        type: 'index',
+        ...(indexUrl !== undefined ? { indexUrl } : {}),
+        ...(pluginId !== undefined ? { pluginId } : {}),
+        ...(catalogId !== undefined ? { catalogId } : {}),
+        ...(version !== undefined ? { version } : {}),
+      };
+    }
+    case 'npm': {
+      const packageName = pickNonEmptyString(raw['packageName']);
+      if (packageName === undefined) return undefined;
+      const version = pickNonEmptyString(raw['version']);
+      const subpath = pickNonEmptyString(raw['subpath']);
+      return {
+        type: 'npm',
+        packageName,
+        ...(version !== undefined ? { version } : {}),
+        ...(subpath !== undefined ? { subpath } : {}),
+      };
+    }
+    case 'github': {
+      const owner = pickNonEmptyString(raw['owner']);
+      const repo = pickNonEmptyString(raw['repo']);
+      if (owner === undefined || repo === undefined) return undefined;
+      const ref = pickNonEmptyString(raw['ref']);
+      const entry = pickNonEmptyString(raw['entry']);
+      return {
+        type: 'github',
+        owner,
+        repo,
+        ...(ref !== undefined ? { ref } : {}),
+        ...(entry !== undefined ? { entry } : {}),
+      };
+    }
+    case 'url': {
+      const url = pickNonEmptyString(raw['url']);
+      if (url === undefined) return undefined;
+      return { type: 'url', url };
+    }
+    case 'local': {
+      const id = pickNonEmptyString(raw['id']);
+      const path = pickNonEmptyString(raw['path']);
+      return {
+        type: 'local',
+        ...(id !== undefined ? { id } : {}),
+        ...(path !== undefined ? { path } : {}),
+      };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function installSourceToSourceSpec(
+  raw: unknown,
+  fallbackId: string,
+): PluginSourceSpec | undefined {
+  if (isPlainRecord(raw) && typeof raw['kind'] === 'string') {
+    const direct = validatePluginSourceSpec(raw);
+    if (direct.ok) return direct.source;
+  }
+  const source = parseInstallSource(raw);
+  if (source === undefined) return undefined;
+  let candidate: unknown;
+  switch (source.type) {
+    case 'index':
+      candidate = {
+        kind: 'index',
+        indexUrl: source.indexUrl ?? BUILTIN_OFFICIAL_INDEX_URL,
+        pluginId: source.pluginId ?? source.catalogId ?? fallbackId,
+        ...(source.version !== undefined ? { version: source.version } : {}),
+      };
+      break;
+    case 'npm':
+      candidate = {
+        kind: 'npm',
+        packageName: source.packageName,
+        ...(source.version !== undefined ? { version: source.version } : {}),
+        ...(source.subpath !== undefined ? { subpath: source.subpath } : {}),
+      };
+      break;
+    case 'github':
+      candidate = {
+        kind: 'github',
+        owner: source.owner,
+        repo: source.repo,
+        ...(source.ref !== undefined ? { ref: source.ref } : {}),
+        ...(source.entry !== undefined ? { entry: source.entry } : {}),
+      };
+      break;
+    case 'url':
+      candidate = { kind: 'url', url: source.url };
+      break;
+    case 'local':
+      candidate = {
+        kind: 'inline',
+        id: source.id ?? fallbackId,
+        ...(source.path !== undefined ? { name: source.path } : {}),
+        code: '',
+      };
+      break;
+  }
+  const validated = validatePluginSourceSpec(candidate);
+  return validated.ok ? validated.source : undefined;
+}
+
 export function createElectronPluginHostAdapter(
   hostPluginsBridge: ElectronHostPluginsBridge,
   fallbackWebAdapter?: PluginHostAdapter,
@@ -750,6 +939,7 @@ export function createElectronPluginHostAdapter(
   ): Promise<ResolvedPluginSource> {
     const resolved = await fallback.resolveSource(source, indexes);
     if (resolved.code !== undefined && resolved.builtinId === undefined) {
+      const installSource = pluginSourceToInstallSource(source);
       await hostPluginsBridge.install(
         {
           id: resolved.manifest.id,
@@ -757,6 +947,7 @@ export function createElectronPluginHostAdapter(
           version: resolved.manifest.version,
           description: resolved.manifest.description,
           entry: 'index.js',
+          installSource,
         },
         { 'index.js': resolved.code },
       );
@@ -808,14 +999,18 @@ export function createElectronPluginHostAdapter(
         },
         `Electron plugin "${entry.id}"`,
       );
+      const source = installSourceToSourceSpec(
+        entry.installSource,
+        entry.id,
+      ) ?? {
+        kind: 'index' as const,
+        indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
+        pluginId: entry.id,
+      };
       plugins.push({
         id: entry.id,
         manifest,
-        source: {
-          kind: 'index',
-          indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
-          pluginId: entry.id,
-        },
+        source,
         enabled: true,
         status: 'disabled',
         installedAt: toIsoTimestamp(entry.installedAt),

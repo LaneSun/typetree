@@ -4,6 +4,7 @@
   import type { WorkbenchTabView } from '@typetree/ui-shell';
   import {
     MenuSurface,
+    buildTabContextMenuEntries,
     fromSignal,
     renderIconSvg,
     resolveMenuEntries,
@@ -25,6 +26,10 @@
     onCloseAllTabs?: () => void;
     onDuplicateTab?: (tabId: string) => void;
     onCopyTabPath?: (tabId: string) => void;
+    onSaveTab?: (tabId: string) => void;
+    onCloseTabsToRight?: (tabId: string) => void;
+    onCloseSavedTabs?: () => void;
+    onRevealInFolder?: (tabId: string) => void;
   }
 
   let {
@@ -40,6 +45,10 @@
     onCloseAllTabs,
     onDuplicateTab,
     onCopyTabPath,
+    onSaveTab,
+    onCloseTabsToRight,
+    onCloseSavedTabs,
+    onRevealInFolder,
   }: Props = $props();
 
   const isEn = $derived((locale ?? 'zh-CN').toLowerCase().startsWith('en'));
@@ -50,6 +59,7 @@
   }
 
   let tabMenu = $state<TabContextMenuState | null>(null);
+  let listEl = $state<HTMLDivElement | null>(null);
 
   const registryReaders = new WeakMap<
     MenuRegistry,
@@ -94,71 +104,28 @@
     if (current === null) return [];
     const tab = current.tab;
     const ctx = buildTabContext(tab);
-    const builtins: ExtensionMenuItemDescriptor[] = [
+    const builtins = buildTabContextMenuEntries(
+      tab,
+      tabs,
       {
-        id: 'tt-tab-close',
-        location: 'tab/context',
-        group: '1_close',
-        order: 0,
-        label: isEn ? 'Close' : '关闭',
-        icon: 'x',
-        run: () => {
-          onCloseTab(tab.id);
-        },
+        onSaveTab,
+        onCloseTab,
+        onCloseOtherTabs,
+        onCloseTabsToRight,
+        onCloseSavedTabs,
+        onCloseAllTabs,
+        onDuplicateTab,
+        onCopyTabPath:
+          onCopyTabPath ??
+          (() => {
+            void navigator.clipboard
+              ?.writeText(tab.filePath ?? tab.title)
+              .catch(() => {});
+          }),
+        onRevealInFolder,
       },
-      {
-        id: 'tt-tab-close-others',
-        location: 'tab/context',
-        group: '1_close',
-        order: 1,
-        label: isEn ? 'Close Others' : '关闭其他',
-        icon: 'x',
-        disabled: () => onCloseOtherTabs === undefined || tabs.length <= 1,
-        run: () => {
-          onCloseOtherTabs?.(tab.id);
-        },
-      },
-      {
-        id: 'tt-tab-close-all',
-        location: 'tab/context',
-        group: '1_close',
-        order: 2,
-        label: isEn ? 'Close All' : '关闭全部',
-        icon: 'trash',
-        disabled: () => onCloseAllTabs === undefined || tabs.length === 0,
-        run: () => {
-          onCloseAllTabs?.();
-        },
-      },
-    ];
-    if (onDuplicateTab !== undefined) {
-      builtins.push({
-        id: 'tt-tab-duplicate',
-        location: 'tab/context',
-        group: '2_actions',
-        order: 0,
-        label: isEn ? 'Duplicate' : '复制标签页',
-        icon: 'copy',
-        run: () => {
-          onDuplicateTab?.(tab.id);
-        },
-      });
-    }
-    builtins.push({
-      id: 'tt-tab-copy-path',
-      location: 'tab/context',
-      group: '2_actions',
-      order: 1,
-      label: isEn ? 'Copy Path' : '复制路径',
-      icon: 'clipboard',
-      run: () => {
-        if (onCopyTabPath !== undefined) {
-          onCopyTabPath(tab.id);
-        } else {
-          void navigator.clipboard?.writeText(tab.title).catch(() => {});
-        }
-      },
-    });
+      isEn,
+    );
     const registryDescriptors =
       menuRegistry !== undefined ? readRegistryItems(menuRegistry) : [];
     return resolveMenuEntries(
@@ -180,8 +147,29 @@
     tabMenu = null;
   }
 
+  function focusAdjacentRow(
+    currentTarget: EventTarget | null,
+    delta: number,
+  ): void {
+    if (listEl === null) return;
+    const rows = Array.from(
+      listEl.querySelectorAll<HTMLElement>('.tt-ed-row'),
+    );
+    const index = rows.findIndex((row) => row === currentTarget);
+    const next = index >= 0 ? rows[index + delta] : undefined;
+    next?.focus();
+  }
+
   function handleRowKeyDown(event: KeyboardEvent, tabId: string): void {
     if (event.target !== event.currentTarget) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusAdjacentRow(
+        event.currentTarget,
+        event.key === 'ArrowDown' ? 1 : -1,
+      );
+      return;
+    }
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
       onSelectTab(tabId);
@@ -194,6 +182,7 @@
     class="tt-ed-list tt-scrollbar"
     role="tablist"
     aria-label={isEn ? 'Open editors' : '打开的编辑器'}
+    bind:this={listEl}
   >
     {#if tabs.length === 0}
       <div class="tt-ed-empty">
@@ -209,12 +198,20 @@
           data-tab-id={tab.id}
           onclick={() => onSelectTab(tab.id)}
           onkeydown={(event) => handleRowKeyDown(event, tab.id)}
+          onauxclick={(event) => {
+            if (event.button === 1) {
+              event.preventDefault();
+              onCloseTab(tab.id);
+            }
+          }}
           oncontextmenu={(event) => handleRowContextMenu(event, tab)}
         >
           {#if tab.formatBadge}
             <span class="tt-ed-badge">{tab.formatBadge}</span>
           {/if}
-          <span class="tt-ed-title" title={tab.title}>{tab.title}</span>
+          <span class="tt-ed-title" title={tab.filePath ?? tab.title}
+            >{tab.title}</span
+          >
           {#if tab.diagnosticCount !== undefined && tab.diagnosticCount > 0}
             <span
               class="tt-ed-diag"

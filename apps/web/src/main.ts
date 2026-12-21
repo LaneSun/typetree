@@ -3,9 +3,11 @@ import { mount } from 'svelte';
 import * as kernel from '@typetree/kernel';
 import * as core from '@typetree/core';
 import * as pluginSdk from '@typetree/plugin-sdk';
+import * as uiShell from '@typetree/ui-shell';
 import * as uiShellControls from '@typetree/ui-shell/controls';
 import { createThemeService, registerAllElements } from '@typetree/ui-shell';
 import { installTypeTreeRuntimeBridge } from '@typetree/plugin-manager';
+import { loadWorkbenchSettings } from './workspace/settings.js';
 import JsonWorkbenchApp from './JsonWorkbenchApp.svelte';
 
 installTypeTreeRuntimeBridge({
@@ -13,7 +15,8 @@ installTypeTreeRuntimeBridge({
   kernel,
   core,
   pluginSdk,
-  uiShell: uiShellControls,
+  uiShell: { ...uiShellControls, ...uiShell },
+  uiShellControls,
 });
 
 registerAllElements();
@@ -25,7 +28,8 @@ if (target === null) {
   );
 }
 
-const theme = createThemeService('dark');
+const initialSettings = loadWorkbenchSettings();
+const theme = createThemeService(initialSettings.themeMode);
 
 mount(JsonWorkbenchApp, {
   target,

@@ -15,7 +15,14 @@ import type {
   SceneIRPacket,
   Size,
   ThemePaletteSnapshot,
+  ViewportSafeInsets,
 } from '../contracts.js';
+import { snapCameraToDevicePixels } from '../render/pixel-snap.js';
+
+export interface EnsureVisibleOptions {
+  readonly padPx?: number;
+  readonly insets?: Partial<ViewportSafeInsets>;
+}
 
 export interface ComputedFrame {
   readonly packet: SceneIRPacket;
@@ -31,6 +38,8 @@ export interface ScrollBounds {
   readonly maxScrollY: number;
   readonly viewWidth: number;
   readonly viewHeight: number;
+  readonly worldViewWidth: number;
+  readonly worldViewHeight: number;
   readonly contentWidth: number;
   readonly contentHeight: number;
   readonly viewportWidth: number;
@@ -51,6 +60,7 @@ export interface ViewportClockOptions {
   readonly requestFrame?: (cb: FrameRequestCallback) => number;
   readonly cancelFrame?: (handle: number) => void;
   readonly now?: () => number;
+  readonly stickyInsetsProvider?: () => Partial<ViewportSafeInsets>;
 }
 
 function hasDomPoolActiveCount(
@@ -81,6 +91,9 @@ export class ViewportLayoutController {
   private readonly now: () => number;
   private readonly requestFrame: (cb: FrameRequestCallback) => number;
   private readonly cancelFrame: (handle: number) => void;
+  private readonly stickyInsetsProvider:
+    | (() => Partial<ViewportSafeInsets>)
+    | undefined;
 
   private readonly camera: Float64Array = new Float64Array(5);
 
@@ -111,6 +124,8 @@ export class ViewportLayoutController {
   private panLastX = 0;
   private panLastY = 0;
   private panPrevCursor = '';
+  private spaceHeld = false;
+  private blurTarget: Window | null = null;
 
   constructor(options: ViewportClockOptions) {
     this.renderer = options.renderer;
@@ -122,6 +137,7 @@ export class ViewportLayoutController {
     this.wheelZoomSensitivity = options.wheelZoomSensitivity ?? 0.0015;
     this.scrollLinePx = options.scrollLinePx ?? 20;
     this.now = options.now ?? nowMs;
+    this.stickyInsetsProvider = options.stickyInsetsProvider;
 
     let fallbackNextId = 1;
     const fallbackTimers = new Map<number, ReturnType<typeof setTimeout>>();
@@ -184,6 +200,10 @@ export class ViewportLayoutController {
     };
   }
 
+  getRenderCamera(): FrameCamera {
+    return snapCameraToDevicePixels(this.getCamera(), this.getDpr());
+  }
+
   getContentSize(): Size {
     return {
       width: this.contentSize.width,
@@ -199,11 +219,15 @@ export class ViewportLayoutController {
     const scrollY = this.camera[1] ?? 0;
     const viewWidth = zoom > 0 ? viewportWidth / zoom : viewportWidth;
     const viewHeight = zoom > 0 ? viewportHeight / zoom : viewportHeight;
+    const effOverscrollX =
+      this.contentSize.width > viewWidth ? this.overscrollPad : 0;
+    const effOverscrollY =
+      this.contentSize.height > viewHeight ? this.overscrollPad : 0;
     const contentWidth = this.hasContentSize
-      ? this.contentSize.width + this.overscrollPad
+      ? this.contentSize.width + effOverscrollX
       : Math.max(viewWidth, scrollX + viewWidth);
     const contentHeight = this.hasContentSize
-      ? this.contentSize.height + this.overscrollPad
+      ? this.contentSize.height + effOverscrollY
       : Math.max(viewHeight, scrollY + viewHeight);
     const maxScrollX = Math.max(0, contentWidth - viewWidth);
     const maxScrollY = Math.max(0, contentHeight - viewHeight);
@@ -214,6 +238,8 @@ export class ViewportLayoutController {
       maxScrollY,
       viewWidth,
       viewHeight,
+      worldViewWidth: viewWidth,
+      worldViewHeight: viewHeight,
       contentWidth,
       contentHeight,
       viewportWidth,
@@ -350,7 +376,11 @@ export class ViewportLayoutController {
       // Phase 1 — Camera & Layout Pass
       this.dirty = false;
       let layoutStart = this.now();
-      let computed = this.onComputeFrame(this.getCamera());
+      let renderCamera = snapCameraToDevicePixels(
+        this.getCamera(),
+        this.getDpr(),
+      );
+      let computed = this.onComputeFrame(renderCamera);
       layoutMs += this.now() - layoutStart;
 
       const nextContentSize = computed.packet.contentSize;
@@ -363,6 +393,7 @@ export class ViewportLayoutController {
       if (this.clampCamera()) {
         this.notifyCameraChange();
         this.dirty = true;
+        renderCamera = snapCameraToDevicePixels(this.getCamera(), this.getDpr());
       } else if (phase1SizeChanged) {
         this.notifyMetrics();
       }
@@ -381,8 +412,12 @@ export class ViewportLayoutController {
       while (this.dirty && recomputePasses < 2) {
         recomputePasses += 1;
         this.dirty = false;
+        renderCamera = snapCameraToDevicePixels(
+          this.getCamera(),
+          this.getDpr(),
+        );
         layoutStart = this.now();
-        computed = this.onComputeFrame(this.getCamera());
+        computed = this.onComputeFrame(renderCamera);
         layoutMs += this.now() - layoutStart;
         const recomputedSize = computed.packet.contentSize;
         const recomputeSizeChanged =
@@ -394,6 +429,10 @@ export class ViewportLayoutController {
         if (this.clampCamera()) {
           this.notifyCameraChange();
           this.dirty = true;
+          renderCamera = snapCameraToDevicePixels(
+            this.getCamera(),
+            this.getDpr(),
+          );
         } else if (recomputeSizeChanged) {
           this.notifyMetrics();
         }
@@ -405,8 +444,9 @@ export class ViewportLayoutController {
       for (const fn of mutateBatch) fn();
 
       const paintStart = this.now();
+      renderCamera = snapCameraToDevicePixels(this.getCamera(), this.getDpr());
       this.renderer.commitFrame(
-        this.getCamera(),
+        renderCamera,
         computed.packet,
         computed.overlay,
         computed.palette,
@@ -519,7 +559,10 @@ export class ViewportLayoutController {
     this.zoomAt(zoom, ax, ay);
   }
 
-  ensureVisible(rect: Rect, pad = 16): void {
+  ensureVisible(
+    rect: Rect,
+    padOrOptions: number | EnsureVisibleOptions = 16,
+  ): void {
     const zoom = this.camera[2] ?? 1;
     const x = this.camera[0] ?? 0;
     const y = this.camera[1] ?? 0;
@@ -527,60 +570,136 @@ export class ViewportLayoutController {
     const viewH = (this.camera[4] ?? 0) / zoom;
     if (viewW <= 0 || viewH <= 0) return;
 
-    const padX = Math.max(0, Math.min(pad, viewW * 0.45));
-    const padY = Math.max(0, Math.min(pad, viewH * 0.45));
+    let padPx = 16;
+    let rawInsets: Partial<ViewportSafeInsets> | undefined;
+    if (typeof padOrOptions === 'number') {
+      padPx = padOrOptions;
+    } else if (padOrOptions !== null && typeof padOrOptions === 'object') {
+      padPx = padOrOptions.padPx ?? 16;
+      rawInsets = padOrOptions.insets;
+    }
+
+    const safeNumber = (value: number | undefined): number =>
+      value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
+    let insetTop = safeNumber(rawInsets?.top);
+    let insetBottom = safeNumber(rawInsets?.bottom);
+    let insetLeft = safeNumber(rawInsets?.left);
+    let insetRight = safeNumber(rawInsets?.right);
+
+    const maxInsetV = viewH * 0.7;
+    const insetSumV = insetTop + insetBottom;
+    if (insetSumV > maxInsetV && insetSumV > 0) {
+      const scale = maxInsetV / insetSumV;
+      insetTop *= scale;
+      insetBottom *= scale;
+    }
+    const maxInsetH = viewW * 0.7;
+    const insetSumH = insetLeft + insetRight;
+    if (insetSumH > maxInsetH && insetSumH > 0) {
+      const scale = maxInsetH / insetSumH;
+      insetLeft *= scale;
+      insetRight *= scale;
+    }
+
+    const padWorld =
+      Math.max(0, Number.isFinite(padPx) ? padPx : 0) / zoom;
+    const availW = Math.max(1, viewW - insetLeft - insetRight);
+    const availH = Math.max(1, viewH - insetTop - insetBottom);
+    const padX = Math.min(padWorld, availW * 0.35);
+    const padY = Math.min(padWorld, availH * 0.35);
+
+    const safeLeft = x + insetLeft + padX;
+    const safeRight = x + viewW - insetRight - padX;
+    const safeTop = y + insetTop + padY;
+    const safeBottom = y + viewH - insetBottom - padY;
+    const safeSpanW = Math.max(0, safeRight - safeLeft);
+    const safeSpanH = Math.max(0, safeBottom - safeTop);
 
     let nextX = x;
-    if (rect.x < x + padX) {
-      nextX = rect.x - padX;
-    } else if (rect.x + rect.width > x + viewW - padX) {
+    if (rect.x < safeLeft) {
+      nextX = rect.x - insetLeft - padX;
+    } else if (rect.x + rect.width > safeRight) {
       nextX =
-        rect.width + 2 * padX > viewW
-          ? rect.x - padX
-          : rect.x + rect.width + padX - viewW;
+        rect.width > safeSpanW
+          ? rect.x - insetLeft - padX
+          : rect.x + rect.width + insetRight + padX - viewW;
     }
 
     let nextY = y;
-    if (rect.y < y + padY) {
-      nextY = rect.y - padY;
-    } else if (rect.y + rect.height > y + viewH - padY) {
+    if (rect.y < safeTop) {
+      nextY = rect.y - insetTop - padY;
+    } else if (rect.y + rect.height > safeBottom) {
       nextY =
-        rect.height + 2 * padY > viewH
-          ? rect.y - padY
-          : rect.y + rect.height + padY - viewH;
+        rect.height > safeSpanH
+          ? rect.y - insetTop - padY
+          : rect.y + rect.height + insetBottom + padY - viewH;
     }
 
     this.scrollTo(nextX, nextY);
   }
 
-  handleKeyDown(e: KeyboardEvent): boolean {
+  handleKeyDown(
+    e: KeyboardEvent,
+    insets?: Partial<ViewportSafeInsets>,
+  ): boolean {
     if (e.defaultPrevented) return false;
-    const target = e.target;
-    if (target !== null && typeof target === 'object') {
-      const element = target as { tagName?: unknown; isContentEditable?: unknown };
-      const tagName =
-        typeof element.tagName === 'string' ? element.tagName.toUpperCase() : '';
-      if (
-        tagName === 'INPUT' ||
-        tagName === 'TEXTAREA' ||
-        element.isContentEditable === true
-      ) {
-        return false;
-      }
-    }
+    if (this.isEditableTarget(e.target)) return false;
 
     const zoom = this.camera[2] ?? 1;
     const viewportHeight = this.camera[4] ?? 0;
+    const viewportWidth = this.camera[3] ?? 0;
     const key = e.key;
     const mod = e.ctrlKey || e.metaKey;
+    const effectiveInsets = insets ?? this.stickyInsetsProvider?.() ?? {};
+    const safeInset = (value: number | undefined): number =>
+      value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
+    const insetTop = safeInset(effectiveInsets.top);
+    const insetBottom = safeInset(effectiveInsets.bottom);
+    const insetLeft = safeInset(effectiveInsets.left);
+    const insetRight = safeInset(effectiveInsets.right);
 
     if (key === 'PageDown') {
-      this.scrollBy(0, (viewportHeight / zoom) * 0.85);
+      if (e.shiftKey) {
+        const pageW = Math.max(
+          40,
+          viewportWidth / zoom - insetLeft - insetRight,
+        );
+        this.scrollBy(pageW * 0.85, 0);
+      } else {
+        const pageH = Math.max(
+          40,
+          viewportHeight / zoom - insetTop - insetBottom,
+        );
+        this.scrollBy(0, pageH * 0.85);
+      }
       e.preventDefault();
       return true;
     }
     if (key === 'PageUp') {
-      this.scrollBy(0, -(viewportHeight / zoom) * 0.85);
+      if (e.shiftKey) {
+        const pageW = Math.max(
+          40,
+          viewportWidth / zoom - insetLeft - insetRight,
+        );
+        this.scrollBy(-pageW * 0.85, 0);
+      } else {
+        const pageH = Math.max(
+          40,
+          viewportHeight / zoom - insetTop - insetBottom,
+        );
+        this.scrollBy(0, -pageH * 0.85);
+      }
+      e.preventDefault();
+      return true;
+    }
+    if (mod && key === 'Home') {
+      this.scrollTo(0, 0);
+      e.preventDefault();
+      return true;
+    }
+    if (mod && key === 'End') {
+      const bounds = this.getScrollBounds();
+      this.scrollTo(0, bounds.maxScrollY);
       e.preventDefault();
       return true;
     }
@@ -602,6 +721,27 @@ export class ViewportLayoutController {
     return false;
   }
 
+  isPanning(): boolean {
+    return this.panning || this.spaceHeld;
+  }
+
+  private isEditableTarget(target: EventTarget | null | undefined): boolean {
+    if (target === null || target === undefined || typeof target !== 'object') {
+      return false;
+    }
+    const element = target as {
+      tagName?: unknown;
+      isContentEditable?: unknown;
+    };
+    const tagName =
+      typeof element.tagName === 'string' ? element.tagName.toUpperCase() : '';
+    return (
+      tagName === 'INPUT' ||
+      tagName === 'TEXTAREA' ||
+      element.isContentEditable === true
+    );
+  }
+
   attach(host: HTMLElement): void {
     if (this.host) this.detach();
     this.host = host;
@@ -614,6 +754,12 @@ export class ViewportLayoutController {
     host.addEventListener('lostpointercapture', this.onLostPointerCapture);
     host.addEventListener('auxclick', this.onAuxClick);
     host.addEventListener('keydown', this.onKeyDown);
+    host.addEventListener('keyup', this.onKeyUp);
+    const docWin = host.ownerDocument?.defaultView ?? null;
+    if (docWin !== null) {
+      docWin.addEventListener('blur', this.onWindowBlur);
+      this.blurTarget = docWin;
+    }
 
     if (typeof ResizeObserver !== 'undefined') {
       const observer = new ResizeObserver((entries: ResizeObserverEntry[]): void => {
@@ -667,6 +813,10 @@ export class ViewportLayoutController {
 
   detach(): void {
     this.unwatchDpr();
+    if (this.blurTarget !== null) {
+      this.blurTarget.removeEventListener('blur', this.onWindowBlur);
+      this.blurTarget = null;
+    }
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
@@ -692,10 +842,12 @@ export class ViewportLayoutController {
       host.removeEventListener('lostpointercapture', this.onLostPointerCapture);
       host.removeEventListener('auxclick', this.onAuxClick);
       host.removeEventListener('keydown', this.onKeyDown);
+      host.removeEventListener('keyup', this.onKeyUp);
     }
 
     this.panning = false;
     this.panPointerId = null;
+    this.spaceHeld = false;
     this.host = null;
   }
 
@@ -743,9 +895,19 @@ export class ViewportLayoutController {
   }
 
   private getDpr(): number {
+    const ownerDpr = this.host?.ownerDocument?.defaultView?.devicePixelRatio;
+    if (
+      typeof ownerDpr === 'number' &&
+      Number.isFinite(ownerDpr) &&
+      ownerDpr > 0
+    ) {
+      return ownerDpr;
+    }
     if (typeof window === 'undefined') return 1;
     const dpr = window.devicePixelRatio;
-    return typeof dpr === 'number' && dpr > 0 ? dpr : 1;
+    return typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0
+      ? dpr
+      : 1;
   }
 
   private watchDpr(): void {
@@ -852,13 +1014,17 @@ export class ViewportLayoutController {
     if (this.hasContentSize) {
       const viewW = (this.camera[3] ?? 0) / zoom;
       const viewH = (this.camera[4] ?? 0) / zoom;
+      const effOverscrollX =
+        this.contentSize.width > viewW ? this.overscrollPad : 0;
+      const effOverscrollY =
+        this.contentSize.height > viewH ? this.overscrollPad : 0;
       const maxX = Math.max(
         0,
-        this.contentSize.width - viewW + this.overscrollPad,
+        this.contentSize.width - viewW + effOverscrollX,
       );
       const maxY = Math.max(
         0,
-        this.contentSize.height - viewH + this.overscrollPad,
+        this.contentSize.height - viewH + effOverscrollY,
       );
       return {
         x: Math.min(Math.max(0, x), maxX),
@@ -887,31 +1053,53 @@ export class ViewportLayoutController {
       const localX = e.clientX - rect.left;
       const localY = e.clientY - rect.top;
       const zoom = this.camera[2] ?? 1;
-      this.zoomAt(
-        zoom * Math.exp(-dy * this.wheelZoomSensitivity),
-        localX,
-        localY,
-      );
+      const isPinch =
+        e.ctrlKey &&
+        e.deltaMode === 0 &&
+        ((Math.abs(e.deltaY) < 40 && !Number.isInteger(e.deltaY)) ||
+          Math.abs(e.deltaY) <= 20);
+      const sensitivity = isPinch
+        ? this.wheelZoomSensitivity * 4
+        : this.wheelZoomSensitivity;
+      const clampedDy = Math.max(-240, Math.min(240, dy));
+      const rawFactor = Math.exp(-clampedDy * sensitivity);
+      const zoomFactor = Math.max(0.75, Math.min(1.33, rawFactor));
+      this.zoomAt(zoom * zoomFactor, localX, localY);
       return;
     }
 
     e.preventDefault();
     const zoom = this.camera[2] ?? 1;
     if (e.shiftKey) {
-      if (Math.abs(dx) < Math.abs(dy)) {
-        this.scrollBy(dy / zoom, 0);
-      } else {
-        this.scrollBy(dx / zoom, dy / zoom);
-      }
+      const horizontalDelta =
+        Math.abs(dx) >= Math.abs(dy) ? dx : dy;
+      this.scrollBy(horizontalDelta / zoom, 0);
     } else {
       this.scrollBy(dx / zoom, dy / zoom);
     }
   };
 
   private readonly onPointerDown = (e: PointerEvent): void => {
-    if (e.button !== 1) return;
+    const isMiddle = e.button === 1;
+    const isSpaceLeft = e.button === 0 && this.spaceHeld;
+    if (!isMiddle && !isSpaceLeft) return;
     const host = this.host;
     if (!host) return;
+    const target = e.target as
+      | (EventTarget & { closest?: (selector: string) => Element | null })
+      | null
+      | undefined;
+    if (target !== null && target !== undefined && typeof target.closest === 'function') {
+      let controlHit: Element | null = null;
+      try {
+        controlHit = target.closest(
+          '[data-tt-widget-control], [data-tt-scrollbar], [data-tt-inline-editor]',
+        );
+      } catch {
+        controlHit = null;
+      }
+      if (controlHit !== null) return;
+    }
     e.preventDefault();
     this.panning = true;
     this.panPointerId = e.pointerId;
@@ -956,7 +1144,26 @@ export class ViewportLayoutController {
   };
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
+    if (
+      e.code === 'Space' &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !this.isEditableTarget(e.target)
+    ) {
+      this.spaceHeld = true;
+    }
     this.handleKeyDown(e);
+  };
+
+  private readonly onKeyUp = (e: KeyboardEvent): void => {
+    if (e.code === 'Space') {
+      this.spaceHeld = false;
+    }
+  };
+
+  private readonly onWindowBlur = (): void => {
+    this.spaceHeld = false;
   };
 
   private finishPan(e: PointerEvent): void {

@@ -19,6 +19,11 @@ export interface LocalPluginEntry {
   readonly dirName: string;
   readonly installedAt: number;
   readonly updatedAt: number;
+  readonly installSource?: Record<string, unknown>;
+}
+
+export interface LocalPluginInstallOptions {
+  readonly installSource?: Record<string, unknown>;
 }
 
 export interface LocalPluginRegistryFile {
@@ -38,11 +43,15 @@ export interface LocalPluginStore {
     files:
       | Readonly<Record<string, string | Uint8Array>>
       | ReadonlyMap<string, string | Uint8Array>,
+    options?: LocalPluginInstallOptions,
   ): Promise<LocalPluginEntry>;
   installTarGz(
     manifest: LocalPluginManifest,
     tgzBytes: Uint8Array,
-    options?: { readonly stripComponents?: number },
+    options?: {
+      readonly stripComponents?: number;
+      readonly installSource?: Record<string, unknown>;
+    },
   ): Promise<LocalPluginEntry>;
   remove(id: string): Promise<boolean>;
 }
@@ -428,6 +437,38 @@ function collectFileEntries(
   return Object.entries(files);
 }
 
+function cloneInstallSource(
+  value: unknown,
+): Record<string, unknown> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return undefined;
+  }
+  try {
+    const cloned: unknown = JSON.parse(JSON.stringify(value));
+    if (typeof cloned === 'object' && cloned !== null && !Array.isArray(cloned)) {
+      return cloned as Record<string, unknown>;
+    }
+  } catch {
+    // Fall through to a shallow copy for non-JSON values.
+  }
+  return { ...(value as Record<string, unknown>) };
+}
+
+function resolveInstallSource(
+  explicit: Record<string, unknown> | undefined,
+  manifest: LocalPluginManifest,
+  existing: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  const fromOptions = cloneInstallSource(explicit);
+  if (fromOptions !== undefined) return fromOptions;
+  const manifestRecord = manifest as Record<string, unknown>;
+  const fromManifest = cloneInstallSource(manifestRecord.installSource);
+  if (fromManifest !== undefined) return fromManifest;
+  const fromHidden = cloneInstallSource(manifestRecord.__installSource);
+  if (fromHidden !== undefined) return fromHidden;
+  return cloneInstallSource(existing);
+}
+
 function getRegistryPath(pluginsDir: string): string {
   return join(pluginsDir, 'registry.json');
 }
@@ -504,6 +545,7 @@ export function createLocalPluginStore(rootDir: string): LocalPluginStore {
     files:
       | Readonly<Record<string, string | Uint8Array>>
       | ReadonlyMap<string, string | Uint8Array>,
+    options?: LocalPluginInstallOptions,
   ): Promise<LocalPluginEntry> =>
     withLock(async () => {
       const validatedManifest = validateManifest(manifest);
@@ -531,12 +573,18 @@ export function createLocalPluginStore(rootDir: string): LocalPluginStore {
         (plugin) => plugin.id === validatedManifest.id,
       );
       const now = Date.now();
+      const installSource = resolveInstallSource(
+        options?.installSource,
+        validatedManifest,
+        existing?.installSource,
+      );
       const entry: LocalPluginEntry = {
         id: validatedManifest.id,
         manifest: validatedManifest,
         dirName: encodeURIComponent(validatedManifest.id),
         installedAt: existing?.installedAt ?? now,
         updatedAt: now,
+        ...(installSource !== undefined ? { installSource } : {}),
       };
 
       const finalDir = getPluginDir(validatedManifest.id);
@@ -651,7 +699,10 @@ export function createLocalPluginStore(rootDir: string): LocalPluginStore {
     async installTarGz(
       manifest: LocalPluginManifest,
       tgzBytes: Uint8Array,
-      options?: { readonly stripComponents?: number },
+      options?: {
+        readonly stripComponents?: number;
+        readonly installSource?: Record<string, unknown>;
+      },
     ): Promise<LocalPluginEntry> {
       const extracted = extractTarGz(tgzBytes);
       let stripComponents = options?.stripComponents;
@@ -685,7 +736,13 @@ export function createLocalPluginStore(rootDir: string): LocalPluginStore {
           files.set(path, bytes);
         }
       }
-      return installFiles(manifest, files);
+      return installFiles(
+        manifest,
+        files,
+        options?.installSource !== undefined
+          ? { installSource: options.installSource }
+          : undefined,
+      );
     },
 
     remove(id: string): Promise<boolean> {

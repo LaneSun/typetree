@@ -24,6 +24,7 @@ export default defineConfig({
     include: [
       'packages/*/test/**/*.test.ts',
       'packages/*/src/**/*.test.ts',
+      'apps/desktop-electron/test/**/*.test.ts',
     ],
     environment: 'node',
   },

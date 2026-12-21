@@ -33,6 +33,7 @@
     visibleRows: number;
     totalRows: number;
     filterQuery: string;
+    filterColKey?: string;
     sort?: { readonly colKey: string; readonly dir: 'asc' | 'desc' } | null;
     columns: readonly TableColumnOption[];
     showSummaryRow: boolean;
@@ -43,7 +44,14 @@
     focusStack?: FocusStack;
     locale?: string;
     onFilterChange: (query: string) => void;
+    onFilterColumnChange?: (colKey: string | undefined, query: string) => void;
+    onAddColumn?: (colKey: string) => void;
+    onDeleteColumn?: (colKey: string) => void;
     onAddRow: () => void;
+    onInsertRowAbove?: () => void;
+    onInsertRowBelow?: () => void;
+    onDuplicateRows?: () => void;
+    onDeleteRows?: () => void;
     onToggleColumnHidden: (colKey: string) => void;
     onMoveColumn: (colKey: string, dir: -1 | 1) => void;
     onResetColumnWidths: () => void;
@@ -58,6 +66,7 @@
     visibleRows,
     totalRows,
     filterQuery,
+    filterColKey,
     sort = null,
     columns,
     showSummaryRow,
@@ -68,7 +77,14 @@
     focusStack,
     locale,
     onFilterChange,
+    onFilterColumnChange,
+    onAddColumn,
+    onDeleteColumn,
     onAddRow,
+    onInsertRowAbove,
+    onInsertRowBelow,
+    onDuplicateRows,
+    onDeleteRows,
     onToggleColumnHidden,
     onMoveColumn,
     onResetColumnWidths,
@@ -83,6 +99,12 @@
     columns.reduce((count, col) => count + (col.hidden ? 1 : 0), 0),
   );
   const isFiltered = $derived(visibleRows < totalRows);
+  const hasRowActions = $derived(
+    onInsertRowAbove !== undefined ||
+      onInsertRowBelow !== undefined ||
+      onDuplicateRows !== undefined ||
+      onDeleteRows !== undefined,
+  );
 
   let colsOpen = $state(false);
   let colsBtnEl = $state<HTMLButtonElement | null>(null);
@@ -91,6 +113,12 @@
   let exportOpen = $state(false);
   let exportBtnEl = $state<HTMLButtonElement | null>(null);
   let exportAnchor = $state<AnchorRect | null>(null);
+  let filterColOpen = $state(false);
+  let filterColBtnEl = $state<HTMLButtonElement | null>(null);
+  let filterColAnchor = $state<AnchorRect | null>(null);
+  let rowMenuOpen = $state(false);
+  let rowMenuBtnEl = $state<HTMLButtonElement | null>(null);
+  let rowMenuAnchor = $state<AnchorRect | null>(null);
 
   let colsHandle: PortalHandle | null = null;
   let unmounted = false;
@@ -102,12 +130,16 @@
     widthEl: HTMLSpanElement | null;
     upBtn: HTMLButtonElement;
     downBtn: HTMLButtonElement;
+    deleteBtn: HTMLButtonElement;
   }
 
   interface ColsPanelDom {
     titleEl: HTMLSpanElement;
     resetBtnEl: HTMLButtonElement;
     listEl: HTMLDivElement;
+    addEl: HTMLDivElement;
+    addInputEl: HTMLInputElement;
+    addBtnEl: HTMLButtonElement;
     rowsByKey: Map<string, ColsRowDom>;
   }
 
@@ -210,14 +242,121 @@
     );
   });
 
+  const filterColEntries = $derived.by((): readonly ResolvedMenuEntry[] => {
+    const en = isEn;
+    const descriptorBase = {
+      location: 'table/toolbar' as const,
+      group: '1_columns',
+    };
+    const entries: ExtensionMenuItemDescriptor[] = [
+      {
+        ...descriptorBase,
+        id: 'table.filter-col.all',
+        order: 0,
+        label: en ? 'All columns' : '全部列',
+        checked: () => filterColKey === undefined,
+        run: () => {
+          onFilterColumnChange?.(undefined, filterQuery);
+          closeFilterColMenu();
+        },
+      },
+      ...columns
+        .filter((col) => col.key !== '_extra')
+        .map((col, index): ExtensionMenuItemDescriptor => ({
+          ...descriptorBase,
+          id: `table.filter-col.${col.key}`,
+          order: index + 1,
+          label: col.title.length > 0 ? col.title : col.key,
+          checked: () => filterColKey === col.key,
+          run: () => {
+            onFilterColumnChange?.(col.key, filterQuery);
+            closeFilterColMenu();
+          },
+        })),
+    ];
+    return resolveMenuEntries(entries, 'table/toolbar', exportMenuContext);
+  });
+
+  const rowMenuEntries = $derived.by((): readonly ResolvedMenuEntry[] => {
+    const en = isEn;
+    const entries: ExtensionMenuItemDescriptor[] = [];
+    if (onInsertRowAbove !== undefined) {
+      entries.push({
+        id: 'table.row.insert-above',
+        location: 'table/toolbar',
+        group: '1_row',
+        order: 10,
+        label: en ? 'Insert Row Above' : '在上方插入行',
+        icon: 'plus',
+        run: () => {
+          onInsertRowAbove();
+          closeRowMenu();
+        },
+      });
+    }
+    if (onInsertRowBelow !== undefined) {
+      entries.push({
+        id: 'table.row.insert-below',
+        location: 'table/toolbar',
+        group: '1_row',
+        order: 20,
+        label: en ? 'Insert Row Below' : '在下方插入行',
+        icon: 'plus',
+        run: () => {
+          onInsertRowBelow();
+          closeRowMenu();
+        },
+      });
+    }
+    if (onDuplicateRows !== undefined) {
+      entries.push({
+        id: 'table.row.duplicate',
+        location: 'table/toolbar',
+        group: '1_row',
+        order: 30,
+        label: en ? 'Duplicate Selected Rows' : '复制选中行',
+        icon: 'copy',
+        run: () => {
+          onDuplicateRows();
+          closeRowMenu();
+        },
+      });
+    }
+    if (onDeleteRows !== undefined) {
+      entries.push({
+        id: 'table.row.delete',
+        location: 'table/toolbar',
+        group: '1_row',
+        order: 40,
+        label: en ? 'Delete Selected Rows' : '删除选中行',
+        icon: 'trash',
+        danger: true,
+        run: () => {
+          onDeleteRows();
+          closeRowMenu();
+        },
+      });
+    }
+    return resolveMenuEntries(entries, 'table/toolbar', exportMenuContext);
+  });
+
+  function applyFilterValue(value: string): void {
+    if (onFilterColumnChange !== undefined) {
+      onFilterColumnChange(filterColKey, value);
+    } else {
+      onFilterChange(value);
+    }
+  }
+
   function onFilterKeydown(ev: KeyboardEvent): void {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || /^F\d+$/.test(ev.key)) return;
     ev.stopPropagation();
     if (ev.key === 'Escape' || ev.key === 'Esc') {
       ev.preventDefault();
       const input = ev.currentTarget as HTMLInputElement;
       if (input.value.length > 0) {
         input.value = '';
-        onFilterChange('');
+        applyFilterValue('');
       } else {
         input.blur();
       }
@@ -226,7 +365,7 @@
 
   function onFilterInput(ev: Event): void {
     const input = ev.currentTarget as HTMLInputElement;
-    onFilterChange(input.value);
+    applyFilterValue(input.value);
   }
 
   function makeColsIcon(
@@ -239,6 +378,13 @@
     span.setAttribute('aria-hidden', 'true');
     span.innerHTML = renderIconSvg(name, size);
     return span;
+  }
+
+  function submitAddColumn(input: HTMLInputElement): void {
+    const key = input.value.trim();
+    if (key.length === 0 || onAddColumn === undefined) return;
+    onAddColumn?.(key);
+    input.value = '';
   }
 
   function createColsRow(doc: Document, key: string): ColsRowDom {
@@ -270,6 +416,13 @@
     down.addEventListener('click', () => onMoveColumn(key, 1));
     row.appendChild(down);
 
+    const del = doc.createElement('button');
+    del.type = 'button';
+    del.className = 'tt-tbl-col-del';
+    del.appendChild(makeColsIcon(doc, 'trash', 11));
+    del.addEventListener('click', () => onDeleteColumn?.(key));
+    row.appendChild(del);
+
     return {
       rowEl: row,
       toggleBtn: toggle,
@@ -277,6 +430,7 @@
       widthEl: null,
       upBtn: up,
       downBtn: down,
+      deleteBtn: del,
     };
   }
 
@@ -309,11 +463,43 @@
       const listEl = doc.createElement('div');
       listEl.className = 'tt-tbl-cols-list tt-scrollbar';
 
-      panelEl.append(head, listEl);
+      const addEl = doc.createElement('div');
+      addEl.className = 'tt-tbl-cols-add';
+      const addInputEl = doc.createElement('input');
+      addInputEl.type = 'text';
+      addInputEl.className = 'tt-tbl-cols-add-input';
+      addInputEl.setAttribute('data-tt-text-input', 'true');
+      addInputEl.addEventListener('keydown', (ev) => {
+        if (
+          ev.ctrlKey ||
+          ev.metaKey ||
+          ev.altKey ||
+          /^F\d+$/.test(ev.key) ||
+          ev.key === 'Escape' ||
+          ev.key === 'Esc'
+        ) {
+          return;
+        }
+        ev.stopPropagation();
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          submitAddColumn(addInputEl);
+        }
+      });
+      const addBtnEl = doc.createElement('button');
+      addBtnEl.type = 'button';
+      addBtnEl.className = 'tt-tbl-cols-add-btn';
+      addBtnEl.addEventListener('click', () => submitAddColumn(addInputEl));
+      addEl.append(addInputEl, addBtnEl);
+
+      panelEl.append(head, listEl, addEl);
       dom = {
         titleEl,
         resetBtnEl,
         listEl,
+        addEl,
+        addInputEl,
+        addBtnEl,
         rowsByKey: new Map<string, ColsRowDom>(),
       };
       colsDomCache.set(panelEl, dom);
@@ -323,10 +509,13 @@
       ? `Columns (${visible}/${cols.length})`
       : `列 (${visible}/${cols.length})`;
     dom.resetBtnEl.textContent = en ? 'Reset widths' : '重置列宽';
+    dom.addEl.style.display = onAddColumn !== undefined ? '' : 'none';
+    dom.addInputEl.placeholder = en ? 'New column…' : '新增列名…';
+    dom.addBtnEl.textContent = en ? '+ Add' : '+ 添加';
 
     const activeEl = doc.activeElement;
     let focusedKey: string | null = null;
-    let focusedPart: 'toggle' | 'up' | 'down' | null = null;
+    let focusedPart: 'toggle' | 'up' | 'down' | 'delete' | null = null;
     for (const [key, row] of dom.rowsByKey) {
       if (row.toggleBtn === activeEl) {
         focusedKey = key;
@@ -341,6 +530,11 @@
       if (row.downBtn === activeEl) {
         focusedKey = key;
         focusedPart = 'down';
+        break;
+      }
+      if (row.deleteBtn === activeEl) {
+        focusedKey = key;
+        focusedPart = 'delete';
         break;
       }
     }
@@ -402,6 +596,24 @@
       );
       row.downBtn.setAttribute('title', en ? 'Move down' : '下移');
 
+      if (onDeleteColumn === undefined || col.key === '_extra') {
+        row.deleteBtn.style.display = 'none';
+        row.deleteBtn.disabled = true;
+      } else {
+        row.deleteBtn.style.display = '';
+        const isPrimary = col.key === '$key';
+        row.deleteBtn.disabled = isPrimary;
+        const delTitle = isPrimary
+          ? en
+            ? 'Primary key column cannot be deleted'
+            : '主键列不可删除'
+          : en
+            ? `Delete column ${col.title}`
+            : `删除列 ${col.title}`;
+        row.deleteBtn.setAttribute('title', delTitle);
+        row.deleteBtn.setAttribute('aria-label', delTitle);
+      }
+
       const currentAt = dom.listEl.children[index] ?? null;
       if (currentAt !== row.rowEl) {
         dom.listEl.insertBefore(row.rowEl, currentAt);
@@ -420,6 +632,10 @@
             : !row.downBtn.disabled
               ? row.downBtn
               : row.toggleBtn;
+        } else if (focusedPart === 'delete') {
+          target = !row.deleteBtn.disabled
+            ? row.deleteBtn
+            : row.toggleBtn;
         } else {
           target = !row.downBtn.disabled
             ? row.downBtn
@@ -506,11 +722,57 @@
     exportOpen = true;
   }
 
+  function closeFilterColMenu(): void {
+    filterColOpen = false;
+    filterColAnchor = null;
+  }
+
+  function toggleFilterColMenu(): void {
+    if (filterColOpen) {
+      closeFilterColMenu();
+      return;
+    }
+    const btn = filterColBtnEl;
+    if (btn === null) return;
+    const rect = btn.getBoundingClientRect();
+    filterColAnchor = {
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    filterColOpen = true;
+  }
+
+  function closeRowMenu(): void {
+    rowMenuOpen = false;
+    rowMenuAnchor = null;
+  }
+
+  function toggleRowMenu(): void {
+    if (rowMenuOpen) {
+      closeRowMenu();
+      return;
+    }
+    const btn = rowMenuBtnEl;
+    if (btn === null) return;
+    const rect = btn.getBoundingClientRect();
+    rowMenuAnchor = {
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    rowMenuOpen = true;
+  }
+
   // Keep the portal/local column panel in sync in place with reactive props.
   $effect(() => {
     if (!colsOpen) return;
     void columns;
     void isEn;
+    void onAddColumn;
+    void onDeleteColumn;
     const portalPanel = colsPortalPanel;
     const localPanel = colsPopEl;
     if (portalPanel !== null) {
@@ -572,6 +834,33 @@
       title={`${visibleRows} / ${totalRows}`}
     >{visibleRows}/{totalRows}</span>
     <span class="tt-toolbar-filter">
+      {#if onFilterColumnChange !== undefined && columns.length > 0}
+        <button
+          type="button"
+          class={`tt-toolbar-filter-col${filterColOpen ? ' tt-toolbar-filter-col--active' : ''}`}
+          bind:this={filterColBtnEl}
+          aria-haspopup="menu"
+          aria-expanded={filterColOpen}
+          aria-label={isEn ? 'Filter column' : '筛选列'}
+          title={filterColKey !== undefined
+            ? filterColKey
+            : isEn
+              ? 'All columns'
+              : '全部列'}
+          onclick={toggleFilterColMenu}
+        >
+          <span class="tt-toolbar-filter-col-label"
+            >{filterColKey !== undefined
+              ? filterColKey
+              : isEn
+                ? 'All'
+                : '全部'}</span
+          >
+          <span class="tt-toolbar-filter-col-chevron" aria-hidden="true">
+            {@html renderIconSvg('chevron-down', 9)}
+          </span>
+        </button>
+      {/if}
       <span class="tt-toolbar-filter-icon" aria-hidden="true">
         {@html renderIconSvg('search', 12)}
       </span>
@@ -593,7 +882,7 @@
           class="tt-toolbar-filter-clear"
           aria-label={isEn ? 'Clear filter' : '清除过滤'}
           title={isEn ? 'Clear filter' : '清除过滤'}
-          onclick={() => onFilterChange('')}
+          onclick={() => applyFilterValue('')}
         >×</button>
       {/if}
     </span>
@@ -638,6 +927,23 @@
       </span>
       <span class="tt-toolbar-btn-text">{isEn ? 'Row' : '行'}</span>
     </button>
+
+    {#if hasRowActions}
+      <button
+        type="button"
+        class={`tt-toolbar-btn tt-toolbar-btn--row-menu${rowMenuOpen ? ' tt-toolbar-btn--active' : ''}`}
+        bind:this={rowMenuBtnEl}
+        aria-haspopup="menu"
+        aria-expanded={rowMenuOpen}
+        aria-label={isEn ? 'Row actions' : '行操作'}
+        title={isEn ? 'Row actions' : '行操作'}
+        onclick={toggleRowMenu}
+      >
+        <span class="tt-toolbar-chevron" aria-hidden="true">
+          {@html renderIconSvg('chevron-down', 10)}
+        </span>
+      </button>
+    {/if}
 
     <button
       type="button"
@@ -712,6 +1018,36 @@
     ignoreElements={[exportBtnEl]}
     onClose={closeExportMenu}
     onCloseAll={closeExportMenu}
+  />
+
+  <MenuSurface
+    open={filterColOpen}
+    entries={filterColEntries}
+    anchor={filterColAnchor}
+    placement="bottom-start"
+    minWidth={180}
+    maxWidth={280}
+    ariaLabel={isEn ? 'Filter column' : '筛选列'}
+    context={exportMenuContext}
+    {focusStack}
+    ignoreElements={[filterColBtnEl]}
+    onClose={closeFilterColMenu}
+    onCloseAll={closeFilterColMenu}
+  />
+
+  <MenuSurface
+    open={rowMenuOpen}
+    entries={rowMenuEntries}
+    anchor={rowMenuAnchor}
+    placement="bottom-end"
+    minWidth={180}
+    maxWidth={280}
+    ariaLabel={isEn ? 'Row actions' : '行操作'}
+    context={exportMenuContext}
+    {focusStack}
+    ignoreElements={[rowMenuBtnEl]}
+    onClose={closeRowMenu}
+    onCloseAll={closeRowMenu}
   />
 </div>
 
@@ -818,9 +1154,9 @@
   .tt-toolbar-filter {
     display: inline-flex;
     align-items: center;
-    flex: 1 1 88px;
-    min-width: 90px;
-    max-width: 148px;
+    flex: 1 1 130px;
+    min-width: 110px;
+    max-width: 220px;
     width: auto;
     height: 18px;
     min-height: 18px;
@@ -833,6 +1169,63 @@
 
   .tt-toolbar-filter:focus-within {
     border-color: var(--tt-focus-ring, var(--tt-cursor-accent));
+  }
+
+  .tt-toolbar-filter-col {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    flex: 0 1 auto;
+    max-width: 58px;
+    height: 100%;
+    margin: 0;
+    padding: 0 3px;
+    box-sizing: border-box;
+    border: 0;
+    border-right: 1px solid var(--tt-border);
+    border-radius: 0px;
+    background: transparent;
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 9px;
+    line-height: 16px;
+    box-shadow: none;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .tt-toolbar-filter-col:hover,
+  .tt-toolbar-filter-col--active {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-toolbar-filter-col:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
+  }
+
+  .tt-toolbar-filter-col-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tt-toolbar-filter-col-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 9px;
+    width: 9px;
+    height: 9px;
+  }
+
+  .tt-toolbar-filter-col-chevron :global(svg) {
+    display: block;
+    width: 9px;
+    height: 9px;
   }
 
   .tt-toolbar-filter-icon {
@@ -855,7 +1248,7 @@
 
   .tt-toolbar-filter-input {
     flex: 1 1 auto;
-    min-width: 72px;
+    min-width: 56px;
     width: 100%;
     height: 100%;
     margin: 0;
@@ -1039,6 +1432,14 @@
   .tt-toolbar-btn--primary:hover:not(:disabled) {
     background: var(--tt-bg-active);
     color: var(--tt-fg-bright);
+  }
+
+  .tt-toolbar-btn--row-menu {
+    width: 16px;
+    min-width: 16px;
+    padding: 0;
+    border-radius: 0px;
+    box-shadow: none;
   }
 
   .tt-toolbar-btn--active,
@@ -1280,6 +1681,113 @@
     color: var(--tt-fg-disabled);
     opacity: 0.28;
     cursor: not-allowed;
+  }
+
+  :global(.tt-tbl-col-del) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 18px;
+    width: 18px;
+    height: 18px;
+    min-height: 18px;
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: 0px;
+    background: transparent;
+    color: var(--tt-fg-muted);
+    cursor: pointer;
+    outline: none;
+  }
+
+  :global(.tt-tbl-col-del:hover:not(:disabled)) {
+    background: var(--tt-hue-red-bg);
+    color: var(--tt-hue-red-fg);
+  }
+
+  :global(.tt-tbl-col-del:focus-visible) {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
+  }
+
+  :global(.tt-tbl-col-del:disabled) {
+    color: var(--tt-fg-disabled);
+    opacity: 0.28;
+    cursor: not-allowed;
+  }
+
+  :global(.tt-tbl-cols-add) {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex: 0 0 auto;
+    padding: 3px 4px;
+    box-sizing: border-box;
+    border-top: 1px solid var(--tt-border);
+    background: var(--tt-bg-sunken);
+    box-shadow: none;
+  }
+
+  :global(.tt-tbl-cols-add-input) {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 18px;
+    min-height: 18px;
+    margin: 0;
+    padding: 0 4px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: 0px;
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg-bright);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    line-height: 16px;
+    outline: none;
+    box-shadow: none;
+  }
+
+  :global(.tt-tbl-cols-add-input:focus) {
+    border-color: var(--tt-focus-ring, var(--tt-cursor-accent));
+  }
+
+  :global(.tt-tbl-cols-add-input::placeholder) {
+    color: var(--tt-fg-muted);
+  }
+
+  :global(.tt-tbl-cols-add-btn) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    height: 18px;
+    min-height: 18px;
+    margin: 0;
+    padding: 0 5px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: 0px;
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg);
+    font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 10px;
+    line-height: 16px;
+    white-space: nowrap;
+    cursor: pointer;
+    outline: none;
+    box-shadow: none;
+  }
+
+  :global(.tt-tbl-cols-add-btn:hover) {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  :global(.tt-tbl-cols-add-btn:focus-visible) {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
   }
 
   @media (max-width: 1080px) {

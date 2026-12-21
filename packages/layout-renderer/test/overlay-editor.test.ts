@@ -708,6 +708,9 @@ interface ControllerHarnessOptions {
   readonly defaultColumnStepPx?: number;
   readonly doubleClickMs?: number;
   readonly isEditing?: () => boolean;
+  readonly isPanning?: () => boolean;
+  readonly scrollBy?: (dxWorld: number, dyWorld: number) => void;
+  readonly getSafeInsets?: () => import('../src/contracts.js').ViewportSafeInsets;
 }
 
 function createControllerHarness(options: ControllerHarnessOptions) {
@@ -780,6 +783,13 @@ function createControllerHarness(options: ControllerHarnessOptions) {
       : {}),
     ...(options.isEditing !== undefined
       ? { isEditing: options.isEditing }
+      : {}),
+    ...(options.isPanning !== undefined
+      ? { isPanning: options.isPanning }
+      : {}),
+    ...(options.scrollBy !== undefined ? { scrollBy: options.scrollBy } : {}),
+    ...(options.getSafeInsets !== undefined
+      ? { getSafeInsets: options.getSafeInsets }
       : {}),
   });
 
@@ -3403,10 +3413,25 @@ describe('Inline editor vNext — event firewall & lifecycle', () => {
       expect(popupEv.preventDefault).toHaveBeenCalledTimes(1);
     }
 
-    // wheel while open stops propagation, and is inert after close.
-    const wheelOpen = { stopPropagation: vi.fn(), preventDefault: vi.fn() };
-    wrapper.dispatch('wheel', wheelOpen);
-    expect(wheelOpen.stopPropagation).toHaveBeenCalledTimes(1);
+    // Single-line non-scrollable editor lets wheel events pass through to the canvas.
+    const wheelSingle = { stopPropagation: vi.fn(), preventDefault: vi.fn() };
+    wrapper.dispatch('wheel', wheelSingle);
+    expect(wheelSingle.stopPropagation).not.toHaveBeenCalled();
+    expect(wheelSingle.preventDefault).not.toHaveBeenCalled();
+
+    // Multiline editor consumes wheel events so internal scrolling works.
+    editor.open(
+      makeEditRequest({
+        nodeId: ids.a0,
+        initialText: 'line1',
+        multiline: true,
+      }),
+      { palette: createThemePalette('dark') },
+    );
+    const wheelMulti = { stopPropagation: vi.fn(), preventDefault: vi.fn() };
+    wrapper.dispatch('wheel', wheelMulti);
+    expect(wheelMulti.stopPropagation).toHaveBeenCalledTimes(1);
+
     editor.cancel('programmatic');
     const wheelClosed = { stopPropagation: vi.fn(), preventDefault: vi.fn() };
     wrapper.dispatch('wheel', wheelClosed);
@@ -3844,13 +3869,14 @@ describe('PointerController vNext — firewall, editing bypass, pan & two-stage 
     });
   });
 
-  it('preserves the grabbing pan cursor across pointermove and pointerleave', () => {
+  it('preserves the grabbing pan cursor across pointermove and pointerleave via explicit isPanning', () => {
     const { layout, selection, scaler } = controllerWithScalable();
     const point = centerOf(scaler.rect);
     const h = createControllerHarness({
       reader,
       layout,
       initialSelection: selection,
+      isPanning: () => true,
     });
     h.host.style.cursor = 'grabbing';
     h.host.dispatch('pointermove', makePointerEvent(point.x, point.y));

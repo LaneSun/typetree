@@ -16,12 +16,15 @@ import {
 } from '../layout/measure.js';
 import { DEFAULT_GRID_LINE_COLOR } from '../layout/scene-compiler.js';
 import type {
+  ColResizeGuide,
   CustomPainter,
   FrameCamera,
   ResolvedHueColors,
   SceneDecor,
   SceneFrameRect,
+  SceneGridLine,
   SceneIRPacket,
+  SceneRenderLayer,
   SceneTextRun,
   ThemePaletteSnapshot,
 } from '../contracts.js';
@@ -1104,6 +1107,105 @@ function paintDecor(
   }
 }
 
+function isStickyLayer(layer: SceneRenderLayer | undefined): boolean {
+  return layer !== undefined && layer !== 'body';
+}
+
+function hasAnyStickyPrimitives(packet: SceneIRPacket): boolean {
+  return (
+    packet.frames.some((frame) => isStickyLayer(frame.layer)) ||
+    packet.decors.some((decor) => isStickyLayer(decor.layer)) ||
+    packet.gridLines.some((line) => isStickyLayer(line.layer)) ||
+    packet.textRuns.some((run) => isStickyLayer(run.layer))
+  );
+}
+
+function matchesLayerFilter(
+  layer: SceneRenderLayer | undefined,
+  filter: ((layer: SceneRenderLayer) => boolean) | undefined,
+): boolean {
+  if (filter === undefined) return true;
+  return filter(layer ?? 'body');
+}
+
+function paintGridLinePass(
+  ctx: CanvasRenderingContext2D,
+  camera: FrameCamera,
+  lines: readonly SceneGridLine[],
+  palette: ThemePaletteSnapshot,
+  zoom: number,
+  safeDpr: number,
+  strokeW: number,
+  strokeDevPx: number,
+): void {
+  const gridGroups = new Map<
+    string,
+    Array<{
+      readonly x1: number;
+      readonly y1: number;
+      readonly x2: number;
+      readonly y2: number;
+    }>
+  >();
+  for (const line of lines) {
+    const x1 = (line.x1 - camera.x) * zoom;
+    const y1 = (line.y1 - camera.y) * zoom;
+    const x2 = (line.x2 - camera.x) * zoom;
+    const y2 = (line.y2 - camera.y) * zoom;
+    if (
+      isSegmentOutsideViewport(
+        x1,
+        y1,
+        x2,
+        y2,
+        camera.viewportWidth,
+        camera.viewportHeight,
+      )
+    ) {
+      continue;
+    }
+    const resolvedColor =
+      !line.color ||
+      line.color === DEFAULT_GRID_LINE_COLOR ||
+      line.color === 'rgba(128, 128, 128, 0.22)'
+        ? palette.border
+        : line.color;
+    let group = gridGroups.get(resolvedColor);
+    if (group === undefined) {
+      group = [];
+      gridGroups.set(resolvedColor, group);
+    }
+    group.push({ x1, y1, x2, y2 });
+  }
+  for (const [color, segments] of gridGroups) {
+    ctx.globalAlpha = 1;
+    ctx.lineWidth = strokeW;
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    for (const seg of segments) {
+      if (Math.abs(seg.x1 - seg.x2) <= 1e-6) {
+        const gx = snapStrokePx(seg.x1, strokeDevPx, safeDpr);
+        ctx.moveTo(gx, snapFillPx(seg.y1, safeDpr));
+        ctx.lineTo(gx, snapFillPx(seg.y2, safeDpr));
+      } else if (Math.abs(seg.y1 - seg.y2) <= 1e-6) {
+        const gy = snapStrokePx(seg.y1, strokeDevPx, safeDpr);
+        ctx.moveTo(snapFillPx(seg.x1, safeDpr), gy);
+        ctx.lineTo(snapFillPx(seg.x2, safeDpr), gy);
+      } else {
+        ctx.moveTo(
+          snapStrokePx(seg.x1, strokeDevPx, safeDpr),
+          snapStrokePx(seg.y1, strokeDevPx, safeDpr),
+        );
+        ctx.lineTo(
+          snapStrokePx(seg.x2, strokeDevPx, safeDpr),
+          snapStrokePx(seg.y2, strokeDevPx, safeDpr),
+        );
+      }
+    }
+    ctx.stroke();
+  }
+}
+
 export function paintBackgroundCanvas(
   ctx: CanvasRenderingContext2D,
   camera: FrameCamera,
@@ -1114,6 +1216,7 @@ export function paintBackgroundCanvas(
   onPainterError?: PainterErrorCallback,
   dpr?: number,
   hoveredFoldNodeId?: number | null,
+  layerFilter?: (layer: SceneRenderLayer) => boolean,
 ): void {
   const zoom = normalizeZoom(camera);
   const safeDpr = resolveContextDpr(ctx, dpr);
@@ -1122,6 +1225,11 @@ export function paintBackgroundCanvas(
     safeDpr,
   );
   const halfStroke = strokeW / 2;
+  const effectiveFilter =
+    layerFilter ??
+    (packet.sticky?.hasActiveSticky === true
+      ? (layer: SceneRenderLayer): boolean => layer === 'body'
+      : undefined);
 
   ctx.save();
   ctx.shadowBlur = 0;
@@ -1135,6 +1243,7 @@ export function paintBackgroundCanvas(
     ctx.fillRect(0, 0, camera.viewportWidth, camera.viewportHeight);
 
     for (const frame of packet.frames) {
+      if (!matchesLayerFilter(frame.layer, effectiveFilter)) continue;
       paintFrame(
         ctx,
         camera,
@@ -1152,74 +1261,21 @@ export function paintBackgroundCanvas(
       );
     }
 
-    const gridGroups = new Map<
-      string,
-      Array<{
-        readonly x1: number;
-        readonly y1: number;
-        readonly x2: number;
-        readonly y2: number;
-      }>
-    >();
-    for (const line of packet.gridLines) {
-      const x1 = (line.x1 - camera.x) * zoom;
-      const y1 = (line.y1 - camera.y) * zoom;
-      const x2 = (line.x2 - camera.x) * zoom;
-      const y2 = (line.y2 - camera.y) * zoom;
-      if (
-        isSegmentOutsideViewport(
-          x1,
-          y1,
-          x2,
-          y2,
-          camera.viewportWidth,
-          camera.viewportHeight,
-        )
-      ) {
-        continue;
-      }
-      const resolvedColor =
-        !line.color ||
-        line.color === DEFAULT_GRID_LINE_COLOR ||
-        line.color === 'rgba(128, 128, 128, 0.22)'
-          ? palette.border
-          : line.color;
-      let group = gridGroups.get(resolvedColor);
-      if (group === undefined) {
-        group = [];
-        gridGroups.set(resolvedColor, group);
-      }
-      group.push({ x1, y1, x2, y2 });
-    }
-    for (const [color, segments] of gridGroups) {
-      ctx.globalAlpha = 1;
-      ctx.lineWidth = strokeW;
-      ctx.strokeStyle = color;
-      ctx.beginPath();
-      for (const seg of segments) {
-        if (Math.abs(seg.x1 - seg.x2) <= 1e-6) {
-          const gx = snapStrokePx(seg.x1, strokeDevPx, safeDpr);
-          ctx.moveTo(gx, snapFillPx(seg.y1, safeDpr));
-          ctx.lineTo(gx, snapFillPx(seg.y2, safeDpr));
-        } else if (Math.abs(seg.y1 - seg.y2) <= 1e-6) {
-          const gy = snapStrokePx(seg.y1, strokeDevPx, safeDpr);
-          ctx.moveTo(snapFillPx(seg.x1, safeDpr), gy);
-          ctx.lineTo(snapFillPx(seg.x2, safeDpr), gy);
-        } else {
-          ctx.moveTo(
-            snapStrokePx(seg.x1, strokeDevPx, safeDpr),
-            snapStrokePx(seg.y1, strokeDevPx, safeDpr),
-          );
-          ctx.lineTo(
-            snapStrokePx(seg.x2, strokeDevPx, safeDpr),
-            snapStrokePx(seg.y2, strokeDevPx, safeDpr),
-          );
-        }
-      }
-      ctx.stroke();
-    }
+    paintGridLinePass(
+      ctx,
+      camera,
+      packet.gridLines.filter((line) =>
+        matchesLayerFilter(line.layer, effectiveFilter),
+      ),
+      palette,
+      zoom,
+      safeDpr,
+      strokeW,
+      strokeDevPx,
+    );
 
     for (const decor of packet.decors) {
+      if (!matchesLayerFilter(decor.layer, effectiveFilter)) continue;
       paintDecor(
         ctx,
         camera,
@@ -1238,6 +1294,447 @@ export function paintBackgroundCanvas(
   }
 }
 
+function fillStickyWorldRect(
+  ctx: CanvasRenderingContext2D,
+  camera: FrameCamera,
+  rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+  zoom: number,
+  safeDpr: number,
+  color: string,
+): void {
+  const snapped = snapRectEdges(
+    (rect.x - camera.x) * zoom,
+    (rect.y - camera.y) * zoom,
+    rect.width * zoom,
+    rect.height * zoom,
+    safeDpr,
+  );
+  if (snapped.width <= 0 || snapped.height <= 0) return;
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = color;
+  ctx.fillRect(snapped.x, snapped.y, snapped.width, snapped.height);
+}
+
+function paintStickyBorderRect(
+  ctx: CanvasRenderingContext2D,
+  camera: FrameCamera,
+  rect: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+  zoom: number,
+  safeDpr: number,
+  color: string,
+  strokeW: number,
+  edges: { readonly top?: boolean; readonly right?: boolean; readonly bottom?: boolean; readonly left?: boolean },
+): void {
+  const snapped = snapRectEdges(
+    (rect.x - camera.x) * zoom,
+    (rect.y - camera.y) * zoom,
+    rect.width * zoom,
+    rect.height * zoom,
+    safeDpr,
+  );
+  if (snapped.width <= 0 || snapped.height <= 0) return;
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = color;
+  if (edges.top === true) {
+    ctx.fillRect(
+      snapped.x,
+      snapFillPx(snapped.y, safeDpr),
+      snapped.width,
+      strokeW,
+    );
+  }
+  if (edges.bottom === true) {
+    ctx.fillRect(
+      snapped.x,
+      snapFillPx(snapped.y + snapped.height - strokeW, safeDpr),
+      snapped.width,
+      strokeW,
+    );
+  }
+  if (edges.left === true) {
+    ctx.fillRect(
+      snapFillPx(snapped.x, safeDpr),
+      snapped.y,
+      strokeW,
+      snapped.height,
+    );
+  }
+  if (edges.right === true) {
+    ctx.fillRect(
+      snapFillPx(snapped.x + snapped.width - strokeW, safeDpr),
+      snapped.y,
+      strokeW,
+      snapped.height,
+    );
+  }
+}
+
+function paintStickyColResizeGuide(
+  ctx: CanvasRenderingContext2D,
+  camera: FrameCamera,
+  guide: ColResizeGuide,
+  palette: ThemePaletteSnapshot,
+  safeDpr: number,
+): void {
+  const zoom = normalizeZoom(camera);
+  const { lineWidth, devPx } = strokeWidthForCssPx(1, safeDpr);
+  const x = snapStrokePx((guide.x - camera.x) * zoom, devPx, safeDpr);
+  const y1 = snapFillPx((guide.y1 - camera.y) * zoom, safeDpr);
+  const y2 = snapFillPx((guide.y2 - camera.y) * zoom, safeDpr);
+  ctx.save();
+  try {
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = palette.selection;
+    ctx.lineWidth = lineWidth;
+    ctx.setLineDash?.([3, 2]);
+    ctx.beginPath();
+    ctx.moveTo(x, y1);
+    ctx.lineTo(x, y2);
+    ctx.stroke();
+  } finally {
+    ctx.setLineDash?.([]);
+    ctx.restore();
+  }
+}
+
+function paintStickyLayerPrimitives(
+  ctx: CanvasRenderingContext2D,
+  camera: FrameCamera,
+  packet: SceneIRPacket,
+  palette: ThemePaletteSnapshot,
+  layer: SceneRenderLayer,
+  zoom: number,
+  customPainters: ReadonlyMap<string, CustomPainter> | undefined,
+  reader: DocReader | undefined,
+  onPainterError: PainterErrorCallback | undefined,
+  safeDpr: number,
+  strokeW: number,
+  strokeDevPx: number,
+  halfStroke: number,
+  hoveredFoldNodeId: number | null | undefined,
+): void {
+  for (const frame of packet.frames) {
+    if ((frame.layer ?? 'body') !== layer) continue;
+    paintFrame(
+      ctx,
+      camera,
+      frame,
+      palette,
+      zoom,
+      customPainters,
+      reader,
+      onPainterError,
+      safeDpr,
+      strokeW,
+      strokeDevPx,
+      halfStroke,
+      hoveredFoldNodeId,
+    );
+  }
+  paintGridLinePass(
+    ctx,
+    camera,
+    packet.gridLines.filter((line) => (line.layer ?? 'body') === layer),
+    palette,
+    zoom,
+    safeDpr,
+    strokeW,
+    strokeDevPx,
+  );
+  for (const decor of packet.decors) {
+    if ((decor.layer ?? 'body') !== layer) continue;
+    paintDecor(
+      ctx,
+      camera,
+      decor,
+      palette,
+      zoom,
+      safeDpr,
+      strokeW,
+      strokeDevPx,
+      halfStroke,
+      hoveredFoldNodeId,
+    );
+  }
+}
+
+export function paintStickyCanvas(
+  ctx: CanvasRenderingContext2D,
+  camera: FrameCamera,
+  packet: SceneIRPacket,
+  palette: ThemePaletteSnapshot,
+  customPainters?: ReadonlyMap<string, CustomPainter>,
+  reader?: DocReader,
+  onPainterError?: PainterErrorCallback,
+  dpr?: number,
+  hoveredFoldNodeId?: number | null,
+  colResizeGuide?: ColResizeGuide | null,
+): void {
+  const zoom = normalizeZoom(camera);
+  const safeDpr = resolveContextDpr(ctx, dpr);
+  const { lineWidth: strokeW, devPx: strokeDevPx } = strokeWidthForCssPx(
+    1,
+    safeDpr,
+  );
+  const halfStroke = strokeW / 2;
+
+  ctx.save();
+  ctx.shadowBlur = 0;
+  ctx.shadowColor = 'transparent';
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 0;
+
+  try {
+    ctx.clearRect(0, 0, camera.viewportWidth, camera.viewportHeight);
+
+    if (
+      packet.sticky?.hasActiveSticky !== true &&
+      !hasAnyStickyPrimitives(packet) &&
+      (colResizeGuide === undefined || colResizeGuide === null)
+    ) {
+      return;
+    }
+
+    const sticky = packet.sticky;
+
+    // Pass 1 — sticky-1d occlusion backdrops and primitives.
+    if (sticky !== undefined) {
+      for (const geom of sticky.tables.values()) {
+        if (geom.headerBandRect !== undefined) {
+          fillStickyWorldRect(
+            ctx,
+            camera,
+            geom.headerBandRect,
+            zoom,
+            safeDpr,
+            palette.bgElevated,
+          );
+        }
+        if (geom.footerBandRect !== undefined) {
+          fillStickyWorldRect(
+            ctx,
+            camera,
+            geom.footerBandRect,
+            zoom,
+            safeDpr,
+            palette.bgElevated,
+          );
+        }
+        if (geom.frozenBandRect !== undefined) {
+          fillStickyWorldRect(
+            ctx,
+            camera,
+            geom.frozenBandRect,
+            zoom,
+            safeDpr,
+            palette.bg,
+          );
+        }
+      }
+    }
+    paintStickyLayerPrimitives(
+      ctx,
+      camera,
+      packet,
+      palette,
+      'sticky-1d',
+      zoom,
+      customPainters,
+      reader,
+      onPainterError,
+      safeDpr,
+      strokeW,
+      strokeDevPx,
+      halfStroke,
+      hoveredFoldNodeId,
+    );
+    if (sticky !== undefined) {
+      for (const geom of sticky.tables.values()) {
+        if (geom.headerBandRect !== undefined) {
+          paintStickyBorderRect(
+            ctx,
+            camera,
+            geom.headerBandRect,
+            zoom,
+            safeDpr,
+            palette.borderStrong,
+            strokeW,
+            { bottom: true },
+          );
+        }
+        if (geom.footerBandRect !== undefined) {
+          paintStickyBorderRect(
+            ctx,
+            camera,
+            geom.footerBandRect,
+            zoom,
+            safeDpr,
+            palette.borderStrong,
+            strokeW,
+            { top: true },
+          );
+        }
+        if (geom.frozenBandRect !== undefined) {
+          paintStickyBorderRect(
+            ctx,
+            camera,
+            geom.frozenBandRect,
+            zoom,
+            safeDpr,
+            palette.borderStrong,
+            strokeW,
+            { right: true },
+          );
+          if (!geom.isHeaderSticky && geom.frozenWidth > 0) {
+            const frozenHeaderH = Math.max(
+              0,
+              geom.frozenBandRect.y - geom.headerY,
+            );
+            if (frozenHeaderH > 0) {
+              paintStickyBorderRect(
+                ctx,
+                camera,
+                {
+                  x: geom.frozenOriginX,
+                  y: geom.headerY,
+                  width: geom.frozenWidth,
+                  height: frozenHeaderH,
+                },
+                zoom,
+                safeDpr,
+                palette.borderStrong,
+                strokeW,
+                { right: true },
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // Pass 2 — sticky-2d 2D corners.
+    if (sticky !== undefined) {
+      for (const geom of sticky.tables.values()) {
+        if (geom.topLeftCornerRect !== undefined) {
+          fillStickyWorldRect(
+            ctx,
+            camera,
+            geom.topLeftCornerRect,
+            zoom,
+            safeDpr,
+            palette.bgElevated,
+          );
+        }
+        if (geom.bottomLeftCornerRect !== undefined) {
+          fillStickyWorldRect(
+            ctx,
+            camera,
+            geom.bottomLeftCornerRect,
+            zoom,
+            safeDpr,
+            palette.bgElevated,
+          );
+        }
+      }
+    }
+    paintStickyLayerPrimitives(
+      ctx,
+      camera,
+      packet,
+      palette,
+      'sticky-2d',
+      zoom,
+      customPainters,
+      reader,
+      onPainterError,
+      safeDpr,
+      strokeW,
+      strokeDevPx,
+      halfStroke,
+      hoveredFoldNodeId,
+    );
+    if (sticky !== undefined) {
+      for (const geom of sticky.tables.values()) {
+        if (geom.topLeftCornerRect !== undefined) {
+          paintStickyBorderRect(
+            ctx,
+            camera,
+            geom.topLeftCornerRect,
+            zoom,
+            safeDpr,
+            palette.borderStrong,
+            strokeW,
+            { right: true, bottom: true },
+          );
+        }
+        if (geom.bottomLeftCornerRect !== undefined) {
+          paintStickyBorderRect(
+            ctx,
+            camera,
+            geom.bottomLeftCornerRect,
+            zoom,
+            safeDpr,
+            palette.borderStrong,
+            strokeW,
+            { right: true, top: true },
+          );
+        }
+      }
+    }
+
+    // Pass 3 — ancestor sticky block headers.
+    if (sticky !== undefined) {
+      for (const bh of sticky.blockHeaders) {
+        fillStickyWorldRect(
+          ctx,
+          camera,
+          bh.rect,
+          zoom,
+          safeDpr,
+          palette.bgElevated,
+        );
+      }
+    }
+    paintStickyLayerPrimitives(
+      ctx,
+      camera,
+      packet,
+      palette,
+      'sticky-ancestor',
+      zoom,
+      customPainters,
+      reader,
+      onPainterError,
+      safeDpr,
+      strokeW,
+      strokeDevPx,
+      halfStroke,
+      hoveredFoldNodeId,
+    );
+    if (sticky !== undefined) {
+      for (const bh of sticky.blockHeaders) {
+        paintStickyBorderRect(
+          ctx,
+          camera,
+          bh.rect,
+          zoom,
+          safeDpr,
+          palette.borderStrong,
+          strokeW,
+          { bottom: true },
+        );
+      }
+    }
+
+    // Pass 4 — column resize guide on top.
+    if (colResizeGuide !== undefined && colResizeGuide !== null) {
+      paintStickyColResizeGuide(ctx, camera, colResizeGuide, palette, safeDpr);
+    }
+  } finally {
+    ctx.restore();
+  }
+}
+
 function paintOverflowRunColor(
   run: SceneTextRun,
   colors: ResolvedHueColors,
@@ -1246,6 +1743,52 @@ function paintOverflowRunColor(
   if (run.isError) return resolveErrorMessageColor(palette);
   if (run.isPlaceholder || run.isGhost) return palette.fgMuted;
   return colors.fg;
+}
+
+function measureOverflowText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  fontPx: number,
+): number {
+  if (typeof ctx.measureText === 'function') {
+    try {
+      const measured = ctx.measureText(text);
+      if (measured !== undefined && Number.isFinite(measured.width)) {
+        return measured.width;
+      }
+    } catch {
+      // Fall through to deterministic estimate.
+    }
+  }
+  return text.length * Math.max(1, fontPx) * 0.6;
+}
+
+function truncateOverflowLine(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  fontPx: number,
+): string {
+  if (maxWidth <= 0) return '';
+  if (measureOverflowText(ctx, text, fontPx) <= maxWidth) return text;
+  const ellipsis = '…';
+  if (measureOverflowText(ctx, ellipsis, fontPx) > maxWidth) {
+    // Too narrow to even show the ellipsis; keep the original text and let
+    // the canvas clip rect handle overflow.
+    return text;
+  }
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = text.slice(0, mid) + ellipsis;
+    if (measureOverflowText(ctx, candidate, fontPx) <= maxWidth) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return text.slice(0, lo) + ellipsis;
 }
 
 export function paintOverflowTextRuns(
@@ -1303,8 +1846,8 @@ export function paintOverflowTextRuns(
             ? 0.62
             : 1;
       const family = run.mono ? palette.fontMono : palette.fontSans;
-      const fontPx = Math.max(8, Math.round(palette.fontSizePx * zoom));
-      const baseLineH = Math.max(10, Math.round(palette.lineHeightPx * zoom));
+      const fontPx = Math.max(3, Math.round(palette.fontSizePx * zoom));
+      const baseLineH = Math.max(4, Math.round(palette.lineHeightPx * zoom));
       const font = fontPx + 'px ' + family;
       const lines = run.text.split(/\r\n|\r|\n/);
       const lineH = run.multiline ? baseLineH : Math.max(1, fh);
@@ -1335,30 +1878,50 @@ export function paintOverflowTextRuns(
         if (isCollapsedChip) {
           ctx.fillStyle = colors.fg;
           const summary = run.text;
-          ctx.fillText(summary, textX, firstBaseline);
           const preview = run.collapsedPreview;
+          const gap = Math.max(4, Math.round(COLLAPSED_PREVIEW_GAP * zoom));
           if (preview !== undefined && preview.length > 0) {
-            const summaryW =
-              typeof ctx.measureText === 'function'
-                ? ctx.measureText(summary).width
-                : summary.length * fontPx * 0.6;
-            const gap = Math.max(4, Math.round(COLLAPSED_PREVIEW_GAP * zoom));
-            const previewX =
-              run.align === 'left'
-                ? textX + summaryW + gap
-                : run.align === 'right'
-                  ? textX + gap
-                  : textX + summaryW / 2 + gap;
-            ctx.fillStyle = palette.fgMuted;
+            const summaryW = measureOverflowText(ctx, summary, fontPx);
+            const previewW = measureOverflowText(ctx, preview, fontPx);
+            const totalW = summaryW + gap + previewW;
+            let startX: number;
+            if (run.align === 'right') {
+              startX = fx + fw - totalW;
+            } else if (run.align === 'center') {
+              startX = fx + (fw - totalW) / 2;
+            } else {
+              startX = fx;
+            }
             ctx.textAlign = 'left';
-            ctx.fillText(preview, snapFillPx(previewX, safeDpr), firstBaseline);
+            ctx.fillStyle = colors.fg;
+            ctx.fillText(
+              summary,
+              snapFillPx(startX, safeDpr),
+              firstBaseline,
+            );
+            ctx.fillStyle = palette.fgMuted;
+            ctx.fillText(
+              preview,
+              snapFillPx(startX + summaryW + gap, safeDpr),
+              firstBaseline,
+            );
+          } else {
+            ctx.fillText(summary, textX, firstBaseline);
           }
         } else {
           ctx.fillStyle = paintOverflowRunColor(run, colors, palette);
-          for (let i = 0; i < lines.length; i++) {
-            const line = lines[i];
-            if (line === undefined) continue;
-            ctx.fillText(line, textX, firstBaseline + i * lineH);
+          if (!run.multiline) {
+            const line = lines[0] ?? '';
+            const fitted = truncateOverflowLine(ctx, line, fw, fontPx);
+            if (fitted.length > 0) {
+              ctx.fillText(fitted, textX, firstBaseline);
+            }
+          } else {
+            for (let i = 0; i < lines.length; i++) {
+              const line = lines[i];
+              if (line === undefined) continue;
+              ctx.fillText(line, textX, firstBaseline + i * lineH);
+            }
           }
         }
       } finally {

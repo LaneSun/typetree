@@ -902,14 +902,15 @@ describe('KV-grid spanning and virtual sticky', () => {
       (run) => run.nodeId === key1,
       'key1 mid text run',
     );
-    expect(runMid.rect.y).toBe(midCameraY);
+    // Default kvTopInset is 2px, matching the unified sticky solver.
+    expect(runMid.rect.y).toBe(midCameraY + 2);
     expect(runMid.isSticky).toBe(true);
     const decorMid = findOrThrow(
       packetMid.decors,
       (decor) => decor.nodeId === key1 && decor.kind === 'arrow',
       'key1 mid arrow decor',
     );
-    expect(decorMid.rect.y).toBe(midCameraY);
+    expect(decorMid.rect.y).toBe(midCameraY + 2);
     const frameMid = findOrThrow(
       packetMid.frames,
       (frame) => frame.nodeId === key1 && frame.surface === 'fill',

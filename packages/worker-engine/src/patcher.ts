@@ -31,7 +31,10 @@ export function defaultPrintDirtySubtree(
 
   const firstTraits = reader.traits(id);
   if ((firstTraits & TraitBit.Container) === 0) {
-    return sharedEncoder.encode(reader.rawText(id));
+    const trivia = reader.triviaOf(id);
+    return sharedEncoder.encode(
+      `${trivia?.leading ?? ''}${reader.rawText(id)}${trivia?.trailing ?? ''}`,
+    );
   }
 
   const parts: string[] = [];
@@ -47,9 +50,12 @@ export function defaultPrintDirtySubtree(
     const nodeId = task.id;
     if (!reader.exists(nodeId)) continue;
 
+    const trivia = reader.triviaOf(nodeId);
     const traits = reader.traits(nodeId);
     if ((traits & TraitBit.Container) === 0) {
-      parts.push(reader.rawText(nodeId));
+      parts.push(
+        `${trivia?.leading ?? ''}${reader.rawText(nodeId)}${trivia?.trailing ?? ''}`,
+      );
       continue;
     }
 
@@ -71,9 +77,10 @@ export function defaultPrintDirtySubtree(
         if (pair > 0) contentTasks.push({ kind: 'text', text: ', ' });
         const keyId = children[pair * 2]!;
         const valueId = children[pair * 2 + 1]!;
+        const keyTrivia = reader.triviaOf(keyId);
         contentTasks.push({
           kind: 'text',
-          text: `${reader.rawText(keyId)}: `,
+          text: `${keyTrivia?.leading ?? ''}${reader.rawText(keyId)}${keyTrivia?.trailing ?? ''}: `,
         });
         contentTasks.push({ kind: 'node', id: valueId });
       }
@@ -91,14 +98,61 @@ export function defaultPrintDirtySubtree(
       }
     }
 
-    parts.push(open);
-    stack.push({ kind: 'text', text: close });
+    parts.push(`${trivia?.leading ?? ''}${open}`);
+    stack.push({ kind: 'text', text: `${close}${trivia?.trailing ?? ''}` });
     for (let i = contentTasks.length - 1; i >= 0; i--) {
       stack.push(contentTasks[i]!);
     }
   }
 
   return sharedEncoder.encode(parts.join(''));
+}
+
+function bytesStartWith(bytes: Uint8Array, prefix: Uint8Array): boolean {
+  if (bytes.byteLength < prefix.byteLength) return false;
+  for (let i = 0; i < prefix.byteLength; i++) {
+    if (bytes[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+function bytesEndWith(bytes: Uint8Array, suffix: Uint8Array): boolean {
+  if (bytes.byteLength < suffix.byteLength) return false;
+  const offset = bytes.byteLength - suffix.byteLength;
+  for (let i = 0; i < suffix.byteLength; i++) {
+    if (bytes[offset + i] !== suffix[i]) return false;
+  }
+  return true;
+}
+
+function emitPrintedWithTrivia(
+  chunks: Uint8Array[],
+  reader: DocReader,
+  id: NodeId,
+  printed: Uint8Array,
+): void {
+  if (!reader.hasTriviaOverride(id)) {
+    if (printed.byteLength > 0) chunks.push(printed);
+    return;
+  }
+  const trivia = reader.triviaOf(id);
+  if (trivia === undefined) {
+    if (printed.byteLength > 0) chunks.push(printed);
+    return;
+  }
+  const leading = trivia.leading ?? '';
+  const trailing = trivia.trailing ?? '';
+  const leadingBytes =
+    leading.length > 0 ? sharedEncoder.encode(leading) : null;
+  const trailingBytes =
+    trailing.length > 0 ? sharedEncoder.encode(trailing) : null;
+  const alreadyLeading =
+    leadingBytes !== null && bytesStartWith(printed, leadingBytes);
+  const alreadyTrailing =
+    trailingBytes !== null && bytesEndWith(printed, trailingBytes);
+  if (leadingBytes !== null && !alreadyLeading) chunks.push(leadingBytes);
+  if (printed.byteLength > 0) chunks.push(printed);
+  if (trailingBytes !== null && !alreadyTrailing) chunks.push(trailingBytes);
 }
 
 type PatchTask =
@@ -123,7 +177,8 @@ export function patchDocumentBytes(
   }
 
   const source = reader.sourceBytes;
-  if (!reader.isDirty(rootId)) {
+  const hasRootTrivia = reader.hasTriviaOverride(rootId);
+  if (!reader.isDirty(rootId) && !hasRootTrivia) {
     return source.slice();
   }
 
@@ -136,7 +191,7 @@ export function patchDocumentBytes(
     rootEnd <= source.length &&
     (rootEnd > 0 || source.length === 0);
 
-  if (hasOuterTrivia) {
+  if (hasOuterTrivia && !hasRootTrivia) {
     chunks.push(source.subarray(0, rootStart));
   }
 
@@ -150,7 +205,9 @@ export function patchDocumentBytes(
     }
 
     const id = task.id;
-    if (!reader.isDirty(id)) {
+    const hasOverrideTrivia = reader.hasTriviaOverride(id);
+    const trivia = hasOverrideTrivia ? reader.triviaOf(id) : undefined;
+    if (!reader.isDirty(id) && !hasOverrideTrivia) {
       chunks.push(
         source.subarray(reader.spanStart(id), reader.spanEnd(id)),
       );
@@ -164,8 +221,7 @@ export function patchDocumentBytes(
 
     if (
       (reader.traits(id) & TraitBit.Container) !== 0 &&
-      !reader.isStructureDirty(id) &&
-      reader.triviaOf(id) === undefined
+      !reader.isStructureDirty(id)
     ) {
       idStart = reader.spanStart(id);
       idEnd = reader.spanEnd(id);
@@ -207,7 +263,18 @@ export function patchDocumentBytes(
       const count = kids.length;
       const firstChild = kids[0]!;
       const lastChild = kids[count - 1]!;
+      const leadingTrivia =
+        trivia?.leading !== undefined && trivia.leading.length > 0
+          ? sharedEncoder.encode(trivia.leading)
+          : null;
+      const trailingTrivia =
+        trivia?.trailing !== undefined && trivia.trailing.length > 0
+          ? sharedEncoder.encode(trivia.trailing)
+          : null;
 
+      if (trailingTrivia !== null) {
+        stack.push({ kind: 'bytes', bytes: trailingTrivia });
+      }
       stack.push({
         kind: 'bytes',
         bytes: source.subarray(reader.spanEnd(lastChild), idEnd),
@@ -230,13 +297,24 @@ export function patchDocumentBytes(
         kind: 'bytes',
         bytes: source.subarray(idStart, reader.spanStart(firstChild)),
       });
+      if (leadingTrivia !== null) {
+        stack.push({ kind: 'bytes', bytes: leadingTrivia });
+      }
     } else {
       const printed = printDirtySubtree(reader, id);
-      if (printed.byteLength > 0) chunks.push(printed);
+      if (printDirtySubtree === defaultPrintDirtySubtree) {
+        // defaultPrintDirtySubtree already emits reader.triviaOf() for the
+        // node and every descendant it prints; avoid wrapping it twice.
+        if (printed.byteLength > 0) chunks.push(printed);
+      } else {
+        // Custom printers return the node body only; patchDocumentBytes wraps
+        // it with reader.triviaOf(id), detecting printers that already did.
+        emitPrintedWithTrivia(chunks, reader, id, printed);
+      }
     }
   }
 
-  if (hasOuterTrivia) {
+  if (hasOuterTrivia && !hasRootTrivia) {
     chunks.push(source.subarray(rootEnd, source.length));
   }
 

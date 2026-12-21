@@ -29,12 +29,22 @@ import {
   readJsonKey,
   unquoteJsonString,
   type JsonClipboardPayload,
+  type JsonTableConfig,
+  type JsonViewStateStore,
 } from '../contracts.js';
+import {
+  TABLE_EXTRA_COL,
+  TABLE_MAP_KEY_COL,
+  buildProjectedTableModel,
+} from '../lenses/projected-table.js';
+import {
+  parseLooseScalar,
+  validateKeyInput,
+} from '../codec/scalar-codec.js';
 import { deriveTableColumns } from './navigation.js';
 import {
   filterTopLevelNodes,
   generateUniqueKey,
-  resolveCellSelectionNodeIds,
 } from './operations.js';
 
 export const TYPETREE_CLIPBOARD_MIME = 'application/x-typetree-ir+json' as const;
@@ -264,11 +274,13 @@ function formatTsvCell(val: unknown): string {
 function buildCellsPayload(
   reader: DocReader,
   sel: CellSelection,
+  viewState?: JsonViewStateStore | JsonTableConfig,
 ): JsonClipboardPayload | null {
-  const rowIds = childIdsOf(reader, sel.containerId).filter(
+  const model = buildProjectedTableModel(reader, sel.containerId, viewState);
+  const rowIds = [...model.rowIds].filter(
     (id) => reader.exists(id) && isJsonObject(reader, id),
   );
-  const colKeys = deriveTableColumns(reader, sel.containerId);
+  const colKeys = model.columns.map((column) => column.key);
 
   const rowStart = rowIds.indexOf(sel.anchor.rowId);
   const rowEnd = rowIds.indexOf(sel.focus.rowId);
@@ -289,22 +301,27 @@ function buildCellsPayload(
   for (let r = rMin; r <= rMax; r++) {
     const rowId = rowIds[r];
     if (rowId === undefined) continue;
-    const pairs = mappingPairsOf(reader, rowId);
     const rowValues: unknown[] = [];
     for (let c = cMin; c <= cMax; c++) {
       const colKey = colKeys[c];
-      if (colKey === undefined) {
+      if (colKey === undefined || colKey === TABLE_EXTRA_COL) {
         rowValues.push(null);
         continue;
       }
-      const pair = pairs.find((p) => p.key === colKey);
+      const cellNodeId = model.getCellNodeId(rowId, colKey);
       if (
-        pair !== undefined &&
-        pair.valueId !== NONE_ID &&
-        reader.exists(pair.valueId)
+        cellNodeId !== undefined &&
+        cellNodeId !== NONE_ID &&
+        reader.exists(cellNodeId)
       ) {
-        rowValues.push(materializeJsonValue(reader, pair.valueId));
-        subtrees.push(serializeSubtreePortable(reader, pair.valueId));
+        let value: unknown;
+        if (colKey === TABLE_MAP_KEY_COL) {
+          value = readJsonKey(reader, cellNodeId);
+        } else {
+          value = materializeJsonValue(reader, cellNodeId);
+        }
+        rowValues.push(value);
+        subtrees.push(serializeSubtreePortable(reader, cellNodeId));
       } else {
         rowValues.push(null);
       }
@@ -523,12 +540,13 @@ function buildNodesPayload(
 export function buildClipboardPayload(
   reader: DocReader,
   selection: SemanticSelection | null,
+  viewState?: JsonViewStateStore | JsonTableConfig,
 ): JsonClipboardPayload | null {
   if (selection === null) return null;
   if (selection.type === 'slot') return null;
 
   if (selection.type === 'cells') {
-    return buildCellsPayload(reader, selection);
+    return buildCellsPayload(reader, selection, viewState);
   }
 
   let nodeIds: readonly NodeId[];
@@ -877,14 +895,187 @@ function buildSlotPasteTransaction(
   };
 }
 
-function remapCellCoord(
-  coord: CellCoord,
-  replacedIds: ReadonlyMap<NodeId, NodeId>,
-): CellCoord {
-  if (coord.cellNodeId === undefined) return { ...coord };
-  const next = replacedIds.get(coord.cellNodeId);
-  if (next === undefined) return { ...coord };
-  return { ...coord, cellNodeId: next };
+interface CellPasteTarget {
+  readonly rowId: NodeId;
+  readonly colKey: string;
+}
+
+function cellCoordKey(rowId: NodeId, colKey: string): string {
+  return `${rowId}:${colKey}`;
+}
+
+function keyTextFromSubtree(sub: SerializedSubtree): string {
+  if ((sub.flags & FLAG_IS_KEY) !== 0) return sub.raw ?? '';
+  if (sub.kind === NodeKind.Scalar) {
+    if (sub.subKind === ScalarSubKind.String) {
+      return unquoteJsonString(sub.raw ?? '');
+    }
+    return sub.raw ?? '';
+  }
+  return '';
+}
+
+function isTypeTreeIrEnvelopeText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{')) return false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed)
+    ) {
+      return false;
+    }
+    const rec = parsed as Record<string, unknown>;
+    return (
+      rec.mime === TYPETREE_CLIPBOARD_MIME &&
+      rec.version === 1 &&
+      Array.isArray(rec.subtrees)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isJsonContainerLiteralText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return false;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed !== null && typeof parsed === 'object';
+  } catch {
+    return false;
+  }
+}
+
+function parseDelimitedGrid(text: string, delimiter: '\t' | ','): string[][] {
+  if (text.length === 0) return [];
+  let src = text;
+  if (src.endsWith('\r\n')) {
+    src = src.slice(0, -2);
+  } else if (src.endsWith('\n') || src.endsWith('\r')) {
+    src = src.slice(0, -1);
+  }
+  if (src.length === 0) return [['']];
+
+  const grid: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let rawField = '';
+  let wasQuoted = false;
+  let inQuotes = false;
+  let atFieldStart = true;
+
+  const pushField = (): void => {
+    if (wasQuoted) {
+      try {
+        const parsed: unknown = JSON.parse(rawField);
+        if (typeof parsed === 'string') {
+          row.push(rawField);
+        } else {
+          row.push(JSON.stringify(field));
+        }
+      } catch {
+        row.push(JSON.stringify(field));
+      }
+    } else {
+      row.push(field);
+    }
+    field = '';
+    rawField = '';
+    wasQuoted = false;
+    inQuotes = false;
+    atFieldStart = true;
+  };
+
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (i + 1 < src.length && src[i + 1] === '"') {
+          field += '"';
+          rawField += '""';
+          i += 2;
+          continue;
+        }
+        rawField += '"';
+        inQuotes = false;
+        i += 1;
+        continue;
+      }
+      field += ch;
+      rawField += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"' && atFieldStart) {
+      inQuotes = true;
+      wasQuoted = true;
+      atFieldStart = false;
+      rawField += '"';
+      i += 1;
+      continue;
+    }
+
+    if (ch === delimiter) {
+      pushField();
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && i + 1 < src.length && src[i + 1] === '\n') {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      pushField();
+      grid.push(row);
+      row = [];
+      continue;
+    }
+
+    field += ch;
+    rawField += ch;
+    atFieldStart = false;
+    i += 1;
+  }
+
+  pushField();
+  grid.push(row);
+  return grid;
+}
+
+function detectTabularGrid(
+  text: string,
+  selection: CellSelection,
+): string[][] | null {
+  if (text.length === 0) return null;
+  if (isTypeTreeIrEnvelopeText(text)) return null;
+  if (isJsonContainerLiteralText(text)) return null;
+
+  if (text.includes('\t')) {
+    return parseDelimitedGrid(text, '\t');
+  }
+  if (text.includes('\n') || text.includes('\r')) {
+    const csv = parseDelimitedGrid(text, ',');
+    const firstWidth = csv[0]?.length ?? 0;
+    if (
+      csv.length >= 2 &&
+      firstWidth >= 2 &&
+      csv.every((row) => row.length === firstWidth)
+    ) {
+      return csv;
+    }
+    return parseDelimitedGrid(text, '\t');
+  }
+  if (selection.anchor.colKey !== selection.focus.colKey && text.includes(',')) {
+    return parseDelimitedGrid(text, ',');
+  }
+  return null;
 }
 
 function buildCellsPasteTransaction(
@@ -892,18 +1083,93 @@ function buildCellsPasteTransaction(
   selection: CellSelection,
   subtrees: readonly SerializedSubtree[],
   isMappingEntries: boolean,
+  viewState?: JsonViewStateStore | JsonTableConfig,
 ): Transaction | null {
   const reader = store.reader;
-  const cellIds = resolveCellSelectionNodeIds(reader, selection);
-  if (cellIds.length === 0) return null;
+  const containerId = selection.containerId;
+  if (containerId === NONE_ID || !reader.exists(containerId)) return null;
+  const model = buildProjectedTableModel(reader, containerId, viewState);
+  const rows = [...model.rowIds];
+  const cols = model.columns.map((column) => column.key);
+  const rowStart = rows.indexOf(selection.anchor.rowId);
+  const rowEnd = rows.indexOf(selection.focus.rowId);
+  const colStart = cols.indexOf(selection.anchor.colKey);
+  const colEnd = cols.indexOf(selection.focus.colKey);
+  if (rowStart < 0 || rowEnd < 0 || colStart < 0 || colEnd < 0) {
+    return null;
+  }
+  const rMin = Math.min(rowStart, rowEnd);
+  const rMax = Math.max(rowStart, rowEnd);
+  const cMin = Math.min(colStart, colEnd);
+  const cMax = Math.max(colStart, colEnd);
+
+  const targetList: CellPasteTarget[] = [];
+  for (let r = rMin; r <= rMax; r++) {
+    const rowId = rows[r];
+    if (rowId === undefined) continue;
+    for (let c = cMin; c <= cMax; c++) {
+      const colKey = cols[c];
+      if (colKey === undefined || colKey === TABLE_EXTRA_COL) continue;
+      targetList.push({ rowId, colKey });
+    }
+  }
+  if (targetList.length === 0) return null;
 
   const steps: Step[] = [];
   const replacedIds = new Map<NodeId, NodeId>();
+  const newCellIds = new Map<string, NodeId>();
+  const pendingGhosts = new Map<NodeId, SerializedSubtree[]>();
+  const mapPairsForPaste = isJsonObject(reader, containerId)
+    ? mappingPairsOf(reader, containerId)
+    : [];
+  const usedMapKeysForPaste = new Set(
+    mapPairsForPaste.map((entry) => entry.key),
+  );
 
-  for (let i = 0; i < cellIds.length; i++) {
-    const cellId = cellIds[i]!;
+  for (let i = 0; i < targetList.length; i++) {
+    const target = targetList[i]!;
+
+    if (target.colKey === TABLE_MAP_KEY_COL) {
+      if (!isJsonObject(reader, containerId) || isMappingEntries) continue;
+      const keyNodeId = model.getCellNodeId(
+        target.rowId,
+        TABLE_MAP_KEY_COL,
+      );
+      if (
+        keyNodeId === undefined ||
+        keyNodeId === NONE_ID ||
+        !reader.exists(keyNodeId)
+      ) {
+        continue;
+      }
+      const pair = mapPairsForPaste.find((entry) => entry.keyId === keyNodeId);
+      if (pair === undefined) continue;
+      const base =
+        subtrees.length === targetList.length
+          ? subtrees[i]!
+          : subtrees[0]!;
+      const keyText = keyTextFromSubtree(base);
+      const validation = validateKeyInput(keyText, usedMapKeysForPaste, {
+        allowEmpty: false,
+        allowDuplicate: false,
+        currentKey: pair.key,
+      });
+      if (!validation.ok) continue;
+      if (keyText !== pair.key) {
+        usedMapKeysForPaste.delete(pair.key);
+        usedMapKeysForPaste.add(keyText);
+        steps.push({
+          type: 'SetScalar',
+          nodeId: keyNodeId,
+          value: keyText,
+          subKind: ScalarSubKind.String,
+        });
+      }
+      newCellIds.set(cellCoordKey(target.rowId, target.colKey), keyNodeId);
+      continue;
+    }
+
     let freshSub: SerializedSubtree;
-
     if (isMappingEntries) {
       const children = subtrees.map((sub) =>
         cloneSerializedWithFreshIds(store, sub),
@@ -911,35 +1177,244 @@ function buildCellsPasteTransaction(
       freshSub = allocJsonContainerSubtree(store, NodeKind.Mapping, children);
     } else {
       const base =
-        subtrees.length === cellIds.length
+        subtrees.length === targetList.length
           ? subtrees[i]!
           : subtrees[0]!;
       freshSub = cloneSerializedWithFreshIds(store, base);
     }
 
-    const parentId = reader.parent(cellId);
-    if (parentId === NONE_ID || !reader.exists(parentId)) continue;
-    const kids = childIdsOf(reader, parentId);
-    const childIdx = kids.indexOf(cellId);
-    if (childIdx < 0) continue;
+    const existingCellId = model.getCellNodeId(target.rowId, target.colKey);
+    if (
+      existingCellId !== undefined &&
+      existingCellId !== NONE_ID &&
+      reader.exists(existingCellId)
+    ) {
+      const parentId = reader.parent(existingCellId);
+      if (parentId === NONE_ID || !reader.exists(parentId)) continue;
+      const kids = childIdsOf(reader, parentId);
+      const childIdx = kids.indexOf(existingCellId);
+      if (childIdx < 0) continue;
+      steps.push({
+        type: 'SpliceChildren',
+        parentId,
+        index: childIdx,
+        deleteCount: 1,
+        insert: [freshSub],
+      });
+      replacedIds.set(existingCellId, freshSub.id);
+      newCellIds.set(cellCoordKey(target.rowId, target.colKey), freshSub.id);
+    } else if (isJsonObject(reader, target.rowId)) {
+      const keySub = allocJsonKeySubtree(store, target.colKey);
+      const list = pendingGhosts.get(target.rowId) ?? [];
+      list.push(keySub, freshSub);
+      pendingGhosts.set(target.rowId, list);
+      newCellIds.set(cellCoordKey(target.rowId, target.colKey), freshSub.id);
+    }
+  }
 
+  for (const [rowId, insert] of pendingGhosts) {
     steps.push({
       type: 'SpliceChildren',
-      parentId,
-      index: childIdx,
-      deleteCount: 1,
-      insert: [freshSub],
+      parentId: rowId,
+      index: reader.childCount(rowId),
+      deleteCount: 0,
+      insert,
     });
-    replacedIds.set(cellId, freshSub.id);
   }
 
   if (steps.length === 0) return null;
 
+  const remapCoord = (coord: CellCoord): CellCoord => {
+    if (coord.colKey === TABLE_EXTRA_COL) {
+      return { rowId: coord.rowId, colKey: coord.colKey };
+    }
+    const freshlyInserted = newCellIds.get(
+      cellCoordKey(coord.rowId, coord.colKey),
+    );
+    if (freshlyInserted !== undefined) {
+      return {
+        rowId: coord.rowId,
+        colKey: coord.colKey,
+        cellNodeId: freshlyInserted,
+      };
+    }
+    if (coord.cellNodeId !== undefined) {
+      const next = replacedIds.get(coord.cellNodeId);
+      if (next !== undefined) {
+        return { ...coord, cellNodeId: next };
+      }
+    }
+    return { ...coord };
+  };
+
   const selectionAfter: CellSelection = {
     type: 'cells',
-    containerId: selection.containerId,
-    anchor: remapCellCoord(selection.anchor, replacedIds),
-    focus: remapCellCoord(selection.focus, replacedIds),
+    containerId,
+    anchor: remapCoord(selection.anchor),
+    focus: remapCoord(selection.focus),
+  };
+
+  return {
+    steps,
+    selectionBefore: selection,
+    selectionAfter,
+    label: 'Paste',
+  };
+}
+
+function buildTabularCellsPasteTransaction(
+  store: DocStore,
+  selection: CellSelection,
+  grid: readonly (readonly string[])[],
+  viewState?: JsonViewStateStore | JsonTableConfig,
+): Transaction | null {
+  if (grid.length === 0) return null;
+  const reader = store.reader;
+  const containerId = selection.containerId;
+  if (
+    containerId === NONE_ID ||
+    !reader.exists(containerId) ||
+    (!isJsonObject(reader, containerId) && !isJsonArray(reader, containerId))
+  ) {
+    return null;
+  }
+  const model = buildProjectedTableModel(reader, containerId, viewState);
+  const rows = [...model.rowIds];
+  const cols = model.columns.map((column) => column.key);
+  const anchorRow = rows.indexOf(selection.anchor.rowId);
+  const focusRow = rows.indexOf(selection.focus.rowId);
+  const anchorCol = cols.indexOf(selection.anchor.colKey);
+  const focusCol = cols.indexOf(selection.focus.colKey);
+  if (anchorRow < 0 || focusRow < 0 || anchorCol < 0 || focusCol < 0) {
+    return null;
+  }
+  const rMin = Math.min(anchorRow, focusRow);
+  const cMin = Math.min(anchorCol, focusCol);
+  const isMap = isJsonObject(reader, containerId);
+  const mapPairs = isMap ? mappingPairsOf(reader, containerId) : [];
+  const existingMapKeys = new Set(mapPairs.map((pair) => pair.key));
+
+  const steps: Step[] = [];
+  const newCellIds = new Map<string, NodeId>();
+  const pendingGhosts = new Map<NodeId, SerializedSubtree[]>();
+  let firstWritten: CellPasteTarget | undefined;
+  let lastWritten: CellPasteTarget | undefined;
+
+  const recordWritten = (target: CellPasteTarget): void => {
+    if (firstWritten === undefined) firstWritten = target;
+    lastWritten = target;
+  };
+
+  const maxRows = Math.min(grid.length, rows.length - rMin);
+  for (let dr = 0; dr < maxRows; dr++) {
+    const rowCells = grid[dr]!;
+    const rowId = rows[rMin + dr]!;
+    const maxCols = Math.min(rowCells.length, cols.length - cMin);
+    for (let dc = 0; dc < maxCols; dc++) {
+      const colKey = cols[cMin + dc]!;
+      if (colKey === TABLE_EXTRA_COL) continue;
+      const cellText = rowCells[dc]!;
+      const target: CellPasteTarget = { rowId, colKey };
+
+      if (colKey === TABLE_MAP_KEY_COL) {
+        if (!isMap) continue;
+        const keyNodeId = model.getCellNodeId(rowId, TABLE_MAP_KEY_COL);
+        if (
+          keyNodeId === undefined ||
+          keyNodeId === NONE_ID ||
+          !reader.exists(keyNodeId)
+        ) {
+          continue;
+        }
+        const pair = mapPairs.find((entry) => entry.keyId === keyNodeId);
+        if (pair === undefined) continue;
+        const parsedKey = parseLooseScalar(cellText);
+        const keyText =
+          typeof parsedKey.value === 'string'
+            ? parsedKey.value
+            : String(parsedKey.value);
+        const validation = validateKeyInput(keyText, existingMapKeys, {
+          allowEmpty: false,
+          allowDuplicate: false,
+          currentKey: pair.key,
+        });
+        if (!validation.ok) continue;
+        if (keyText !== pair.key) {
+          existingMapKeys.delete(pair.key);
+          existingMapKeys.add(keyText);
+          steps.push({
+            type: 'SetScalar',
+            nodeId: keyNodeId,
+            value: keyText,
+            subKind: ScalarSubKind.String,
+          });
+        }
+        newCellIds.set(cellCoordKey(rowId, colKey), keyNodeId);
+        recordWritten(target);
+        continue;
+      }
+
+      const parsed = parseLooseScalar(cellText);
+      const fresh = allocJsonScalarSubtree(
+        store,
+        parsed.subKind,
+        parsed.raw,
+        true,
+      );
+      const existingCellId = model.getCellNodeId(rowId, colKey);
+      if (
+        existingCellId !== undefined &&
+        existingCellId !== NONE_ID &&
+        reader.exists(existingCellId)
+      ) {
+        const parentId = reader.parent(existingCellId);
+        if (parentId === NONE_ID || !reader.exists(parentId)) continue;
+        const kids = childIdsOf(reader, parentId);
+        const childIdx = kids.indexOf(existingCellId);
+        if (childIdx < 0) continue;
+        steps.push({
+          type: 'SpliceChildren',
+          parentId,
+          index: childIdx,
+          deleteCount: 1,
+          insert: [fresh],
+        });
+        newCellIds.set(cellCoordKey(rowId, colKey), fresh.id);
+        recordWritten(target);
+      } else if (isJsonObject(reader, rowId)) {
+        const keySub = allocJsonKeySubtree(store, colKey);
+        const list = pendingGhosts.get(rowId) ?? [];
+        list.push(keySub, fresh);
+        pendingGhosts.set(rowId, list);
+        newCellIds.set(cellCoordKey(rowId, colKey), fresh.id);
+        recordWritten(target);
+      }
+    }
+  }
+
+  for (const [rowId, insert] of pendingGhosts) {
+    steps.push({
+      type: 'SpliceChildren',
+      parentId: rowId,
+      index: reader.childCount(rowId),
+      deleteCount: 0,
+      insert,
+    });
+  }
+
+  if (steps.length === 0 || firstWritten === undefined) return null;
+  const endWritten = lastWritten ?? firstWritten;
+  const coordAt = (target: CellPasteTarget): CellCoord => {
+    const cellNodeId = newCellIds.get(cellCoordKey(target.rowId, target.colKey));
+    return cellNodeId !== undefined
+      ? { rowId: target.rowId, colKey: target.colKey, cellNodeId }
+      : { rowId: target.rowId, colKey: target.colKey };
+  };
+  const selectionAfter: CellSelection = {
+    type: 'cells',
+    containerId,
+    anchor: coordAt(firstWritten),
+    focus: coordAt(endWritten),
   };
 
   return {
@@ -1186,13 +1661,26 @@ export function buildPasteTransaction(
   store: DocStore,
   selection: SemanticSelection | null,
   clipboardText: string,
+  viewState?: JsonViewStateStore | JsonTableConfig,
 ): Transaction | null {
+  const reader = store.reader;
+
+  if (selection !== null && selection.type === 'cells') {
+    const grid = detectTabularGrid(clipboardText, selection);
+    if (grid !== null && grid.length > 0) {
+      return buildTabularCellsPasteTransaction(
+        store,
+        selection,
+        grid,
+        viewState,
+      );
+    }
+  }
+
   const parsed = parseClipboardWithMeta(store, clipboardText);
   if (parsed === null) return null;
   const { subtrees, isMappingEntries } = parsed;
   if (subtrees.length === 0) return null;
-
-  const reader = store.reader;
 
   if (selection === null) {
     const rootId = reader.rootId;
@@ -1232,6 +1720,7 @@ export function buildPasteTransaction(
       selection,
       subtrees,
       isMappingEntries,
+      viewState,
     );
   }
 

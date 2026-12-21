@@ -47,6 +47,7 @@ export interface CommanderItem {
   readonly id: string;
   readonly label: string;
   readonly category?: string;
+  readonly categoryKey?: string;
   readonly icon?: string;
   readonly shortcut?: string;
   readonly keywords?: readonly string[];
@@ -267,6 +268,7 @@ export interface ComboboxOption<T = string> {
 export interface WorkbenchTabView {
   readonly id: string;
   readonly title: string;
+  readonly filePath?: string;
   readonly dirty: boolean;
   readonly formatBadge?: string; // e.g. '{}', '[]', 'CSV'
   readonly isActive: boolean;
@@ -288,6 +290,28 @@ export interface BreadcrumbSegmentView {
   readonly childCount?: number;
 }
 
+export interface BreadcrumbSiblingView {
+  readonly id: string;
+  readonly label: string;
+  readonly active?: boolean;
+}
+
+export interface WorkbenchLayoutSnapshot {
+  readonly activeActivityId: string;
+  readonly sidebarOpen: boolean;
+  readonly sidebarWidth: number;
+  readonly inspectorOpen: boolean;
+  readonly inspectorWidth: number;
+  readonly bottomPanelOpen: boolean;
+  readonly bottomPanelHeight: number;
+  readonly bottomPanelMaximized: boolean;
+  readonly activeBottomViewId: string;
+  readonly activeSecondaryContainerId: string;
+  readonly collapsedPanes: Readonly<Record<string, boolean>>;
+  readonly hiddenViews: Readonly<Record<string, boolean>>;
+  readonly paneWeights: Readonly<Record<string, number>>;
+}
+
 export interface UiShellService {
   readonly focusStack: FocusStack;
   readonly theme: ThemeService;
@@ -298,6 +322,10 @@ export interface UiShellService {
   readonly inspectorWidth: ReadonlySignal<number>;
   readonly inspectorActiveTab: ReadonlySignal<string>;
   readonly activeActivityId: ReadonlySignal<string>;
+  readonly activeSecondaryContainerId: ReadonlySignal<string>;
+  readonly collapsedPanes: ReadonlySignal<Readonly<Record<string, boolean>>>;
+  readonly hiddenViews: ReadonlySignal<Readonly<Record<string, boolean>>>;
+  readonly paneWeights: ReadonlySignal<Readonly<Record<string, number>>>;
   readonly bottomPanelOpen: ReadonlySignal<boolean>;
   readonly bottomPanelHeight: ReadonlySignal<number>;
   readonly bottomPanelMaximized: ReadonlySignal<boolean>;
@@ -316,6 +344,11 @@ export interface UiShellService {
   setInspectorActiveTab(tabId: string): void;
   setActiveActivityId(id: string): void;
   selectActivity(id: string): void;
+  setActiveSecondaryContainer(id: string): void;
+  setPaneCollapsed(viewId: string, collapsed: boolean): void;
+  setViewHidden(viewId: string, hidden: boolean): void;
+  setPaneWeight(viewId: string, weight: number): void;
+  restoreAllViewsInContainer(containerId: string): void;
   setBottomPanelOpen(open: boolean): void;
   toggleBottomPanel(): void;
   setBottomPanelHeight(height: number): void;

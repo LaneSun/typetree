@@ -45,9 +45,9 @@
     align-items: center;
     gap: 6px;
     width: 100%;
-    height: 22px;
-    min-height: 22px;
-    padding: 0 6px;
+    height: calc(var(--tt-row-height, 21px) + 1px);
+    min-height: calc(var(--tt-row-height, 21px) + 1px);
+    padding: 0 var(--tt-density-pad-x, 6px);
     margin: 0;
     box-sizing: border-box;
     border: 0;
@@ -56,7 +56,7 @@
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: var(--tt-font-size, 12px);
-    line-height: 22px;
+    line-height: calc(var(--tt-row-height, 21px) + 1px);
     text-align: left;
     cursor: pointer;
     box-shadow: none;
@@ -119,7 +119,7 @@
     color: var(--tt-fg-muted);
     font-family: var(--tt-font-mono, ui-monospace, monospace);
     font-size: 10px;
-    line-height: 22px;
+    line-height: calc(var(--tt-row-height, 21px) + 1px);
     text-align: right;
     white-space: nowrap;
   }

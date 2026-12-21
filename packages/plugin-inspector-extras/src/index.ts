@@ -52,6 +52,7 @@ export const INSPECTOR_EXTRAS_I18N_EN: Readonly<
   Record<string, string>
 > = Object.freeze({
   'inspectorExtras.panel.title': 'Inspector Extras',
+  'inspectorExtras.category': 'Inspector',
   'inspectorExtras.transform.base64Decode': 'Decode Base64',
   'inspectorExtras.transform.base64Encode': 'Encode Base64',
   'inspectorExtras.transform.timestampToggle': 'Toggle Timestamp',
@@ -134,6 +135,7 @@ export const INSPECTOR_EXTRAS_I18N_ZH: Readonly<
   Record<string, string>
 > = Object.freeze({
   'inspectorExtras.panel.title': '检查器扩展',
+  'inspectorExtras.category': '检查器',
   'inspectorExtras.transform.base64Decode': '解码 Base64',
   'inspectorExtras.transform.base64Encode': '编码 Base64',
   'inspectorExtras.transform.timestampToggle': '切换时间戳',
@@ -1354,6 +1356,24 @@ function translate(
   return value === key ? fallback : value;
 }
 
+type LocalizedCategory = (() => string) & {
+  trim(): string;
+  toLowerCase(): string;
+  toString(): string;
+  valueOf(): string;
+};
+
+function localizedCategory(api: ExtensionAPI): string {
+  const resolve = (): string =>
+    translate(api, 'inspectorExtras.category', 'Inspector');
+  const category = (() => resolve()) as unknown as LocalizedCategory;
+  category.trim = () => resolve().trim();
+  category.toLowerCase = () => resolve().toLowerCase();
+  category.toString = () => resolve();
+  category.valueOf = () => resolve();
+  return category as unknown as string;
+}
+
 function resolveCommandTarget(
   cmdCtx: CommandContext,
 ): { store: DocStore; selection: SemanticSelection | null } | null {
@@ -1834,8 +1854,17 @@ function mountInspectorExtrasPanel(
     if (root !== undefined) {
       root.replaceChildren();
     }
+    style = undefined;
+    root = undefined;
     el.replaceChildren();
     el.innerHTML = '';
+    currentStore = undefined;
+    currentSelection = null;
+    lastStore = undefined;
+    lastRev = -1;
+    lastSelection = null;
+    lastLocale = '';
+    hasRendered = false;
   };
 
   unhookScope = api.effect(dispose);
@@ -1860,10 +1889,12 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
         api.registerTransform(transform);
       }
 
+      const category = localizedCategory(api);
+
       api.registerCommand({
         id: 'inspectorExtras.decodeBase64',
         titleKey: 'inspectorExtras.command.decodeBase64',
-        category: 'Inspector',
+        category,
         execute: (cmdCtx: CommandContext) =>
           executeTransformCommand(
             api,
@@ -1876,7 +1907,7 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
       api.registerCommand({
         id: 'inspectorExtras.encodeBase64',
         titleKey: 'inspectorExtras.command.encodeBase64',
-        category: 'Inspector',
+        category,
         execute: (cmdCtx: CommandContext) =>
           executeTransformCommand(
             api,
@@ -1889,7 +1920,7 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
       api.registerCommand({
         id: 'inspectorExtras.toggleTimestamp',
         titleKey: 'inspectorExtras.command.toggleTimestamp',
-        category: 'Inspector',
+        category,
         execute: (cmdCtx: CommandContext) =>
           executeTransformCommand(
             api,
@@ -1902,7 +1933,7 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
       api.registerCommand({
         id: 'inspectorExtras.uppercase',
         titleKey: 'inspectorExtras.command.uppercase',
-        category: 'Inspector',
+        category,
         execute: (cmdCtx: CommandContext) =>
           executeTransformCommand(
             api,
@@ -1915,7 +1946,7 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
       api.registerCommand({
         id: 'inspectorExtras.lowercase',
         titleKey: 'inspectorExtras.command.lowercase',
-        category: 'Inspector',
+        category,
         execute: (cmdCtx: CommandContext) =>
           executeTransformCommand(
             api,
@@ -1928,7 +1959,7 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
       api.registerCommand({
         id: 'inspectorExtras.trimWhitespace',
         titleKey: 'inspectorExtras.command.trimWhitespace',
-        category: 'Inspector',
+        category,
         execute: (cmdCtx: CommandContext) =>
           executeTransformCommand(
             api,
@@ -1941,7 +1972,7 @@ export function createInspectorExtrasExtension(): ExtensionDefinition {
       api.registerCommand({
         id: 'inspectorExtras.copyNodeJson',
         titleKey: 'inspectorExtras.command.copyNodeJson',
-        category: 'Inspector',
+        category,
         execute: (cmdCtx: CommandContext) =>
           executeCopyNodeJsonCommand(api, cmdCtx),
       });

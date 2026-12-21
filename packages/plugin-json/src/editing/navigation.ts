@@ -15,7 +15,19 @@ import {
   isJsonArray,
   isJsonObject,
   mappingPairsOf,
+  type JsonTableConfig,
+  type JsonViewStateStore,
 } from '../contracts.js';
+import {
+  TABLE_EXTRA_COL,
+  TABLE_MAP_KEY_COL,
+  buildProjectedTableModel,
+  type ProjectedTableModel,
+} from '../lenses/projected-table.js';
+import {
+  detectTabularKind,
+  shouldRecommendTable,
+} from '../lenses/tabular-lens.js';
 
 export type NavigationDirection =
   | 'up'
@@ -24,6 +36,8 @@ export type NavigationDirection =
   | 'right'
   | 'home'
   | 'end'
+  | 'pageUp'
+  | 'pageDown'
   | 'parent'
   | 'child';
 
@@ -32,6 +46,11 @@ export interface NavigateOptions {
   readonly edgeSlot?: boolean;
   readonly columnsOf?: (seqId: NodeId) => number;
   readonly columnsOfTable?: (containerId: NodeId) => readonly string[];
+  readonly viewState?: JsonViewStateStore;
+  readonly tableConfig?: JsonTableConfig;
+  readonly isCollapsed?: (nodeId: NodeId) => boolean;
+  readonly isDataTable?: (nodeId: NodeId) => boolean;
+  readonly pageSize?: number;
 }
 
 function singleNode(id: NodeId): NodeSelection {
@@ -47,6 +66,12 @@ function rangeNodes(nodeIds: readonly NodeId[]): NodeSelection | null {
 
 function slot(parentId: NodeId, index: number): SlotSelection {
   return { type: 'slot', parentId, index };
+}
+
+function pageStep(opts?: NavigateOptions): number {
+  const raw = opts?.pageSize ?? 20;
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 20;
+  return Math.max(1, Math.floor(raw));
 }
 
 function findCellNodeId(
@@ -65,7 +90,15 @@ function makeCellCoord(
   reader: DocReader,
   rowId: NodeId,
   colKey: string,
+  model?: ProjectedTableModel,
 ): CellCoord {
+  if (colKey === TABLE_EXTRA_COL) return { rowId, colKey };
+  if (model !== undefined) {
+    const cellNodeId = model.getCellNodeId(rowId, colKey);
+    return cellNodeId !== undefined
+      ? { rowId, colKey, cellNodeId }
+      : { rowId, colKey };
+  }
   const cellNodeId = findCellNodeId(reader, rowId, colKey);
   return cellNodeId !== undefined
     ? { rowId, colKey, cellNodeId }
@@ -90,14 +123,37 @@ function firstChildOf(
 function enterContainer(
   reader: DocReader,
   containerId: NodeId,
+  opts?: NavigateOptions,
 ): SemanticSelection | null {
+  if (opts?.isCollapsed?.(containerId) === true) return null;
+
+  if (opts?.isDataTable?.(containerId) === true) {
+    const model = buildProjectedTableModel(
+      reader,
+      containerId,
+      opts.tableConfig ?? opts.viewState,
+    );
+    const firstRow = model.rowIds[0];
+    const firstCol = model.columns[0];
+    if (firstRow !== undefined && firstCol !== undefined) {
+      return {
+        type: 'cells',
+        containerId,
+        anchor: makeCellCoord(reader, firstRow, firstCol.key, model),
+        focus: makeCellCoord(reader, firstRow, firstCol.key, model),
+      };
+    }
+  }
+
   if (isJsonObject(reader, containerId)) {
+    if (reader.childCount(containerId) === 0) return slot(containerId, 0);
     const first = mappingPairsOf(reader, containerId)[0];
     return first !== undefined
       ? singleNode(first.keyId)
       : slot(containerId, 0);
   }
   if (isJsonArray(reader, containerId)) {
+    if (reader.childCount(containerId) === 0) return slot(containerId, 0);
     const first = childIdsOf(reader, containerId)[0];
     return first !== undefined ? singleNode(first) : slot(containerId, 0);
   }
@@ -107,18 +163,14 @@ function enterContainer(
 export function deriveTableColumns(
   reader: DocReader,
   containerId: NodeId,
+  viewStateOrConfig?: JsonViewStateStore | JsonTableConfig | null,
 ): string[] {
-  const columns: string[] = [];
-  const seen = new Set<string>();
-  for (const rowId of childIdsOf(reader, containerId)) {
-    if (!isJsonObject(reader, rowId)) continue;
-    for (const pair of mappingPairsOf(reader, rowId)) {
-      if (seen.has(pair.key)) continue;
-      seen.add(pair.key);
-      columns.push(pair.key);
-    }
-  }
-  return columns;
+  const model = buildProjectedTableModel(
+    reader,
+    containerId,
+    viewStateOrConfig,
+  );
+  return model.columns.map((column) => column.key);
 }
 
 function navigateNodes(
@@ -215,6 +267,18 @@ function navigateNodes(
         case 'end':
           nextPairIdx = pairs.length - 1;
           break;
+        case 'pageUp':
+          nextPairIdx = Math.max(
+            0,
+            focusPairIdx - pageStep(opts),
+          );
+          break;
+        case 'pageDown':
+          nextPairIdx = Math.min(
+            pairs.length - 1,
+            focusPairIdx + pageStep(opts),
+          );
+          break;
         case 'left':
         case 'right':
           return selection;
@@ -266,6 +330,18 @@ function navigateNodes(
         case 'end':
           nextIdx = kids.length - 1;
           break;
+        case 'pageUp':
+          nextIdx = Math.max(
+            0,
+            focusIdx - pageStep(opts) * cols,
+          );
+          break;
+        case 'pageDown':
+          nextIdx = Math.min(
+            kids.length - 1,
+            focusIdx + pageStep(opts) * cols,
+          );
+          break;
         default:
           return selection;
       }
@@ -284,6 +360,15 @@ function navigateNodes(
           break;
         case 'end':
           nextIdx = kids.length - 1;
+          break;
+        case 'pageUp':
+          nextIdx = Math.max(0, focusIdx - pageStep(opts));
+          break;
+        case 'pageDown':
+          nextIdx = Math.min(
+            kids.length - 1,
+            focusIdx + pageStep(opts),
+          );
           break;
         default:
           return selection;
@@ -316,11 +401,11 @@ function navigateNodes(
       const p = pairs.find((pair) => pair.keyId === focusId);
       if (p !== undefined) return singleNode(p.valueId);
     }
-    return enterContainer(reader, focusId) ?? selection;
+    return enterContainer(reader, focusId, opts) ?? selection;
   }
   if (parentId === NONE_ID) {
     if (direction === 'down' || direction === 'right') {
-      return enterContainer(reader, focusId) ?? selection;
+      return enterContainer(reader, focusId, opts) ?? selection;
     }
     return selection;
   }
@@ -336,6 +421,9 @@ function navigateNodes(
     switch (direction) {
       case 'right':
         if (isKey) return singleNode(current.valueId);
+        if (isJsonObject(reader, focusId) || isJsonArray(reader, focusId)) {
+          return enterContainer(reader, focusId, opts) ?? selection;
+        }
         return firstChildOf(reader, focusId) ?? selection;
       case 'left':
         if (!isKey) return singleNode(current.keyId);
@@ -366,6 +454,17 @@ function navigateNodes(
         if (last === undefined) return selection;
         return singleNode(isKey ? last.keyId : last.valueId);
       }
+      case 'pageUp':
+      case 'pageDown': {
+        const jump = pageStep(opts);
+        const nextPairIdx =
+          direction === 'pageUp'
+            ? Math.max(0, pIdx - jump)
+            : Math.min(pairs.length - 1, pIdx + jump);
+        const next = pairs[nextPairIdx];
+        if (next === undefined) return selection;
+        return singleNode(isKey ? next.keyId : next.valueId);
+      }
       default:
         return selection;
     }
@@ -393,6 +492,16 @@ function navigateNodes(
         return pick(0);
       case 'end':
         return pick(kids.length - 1);
+      case 'pageUp': {
+        const step = pageStep(opts) * cols;
+        return idx - step >= 0 ? pick(idx - step) : pick(0);
+      }
+      case 'pageDown': {
+        const step = pageStep(opts) * cols;
+        return idx + step < kids.length
+          ? pick(idx + step)
+          : pick(kids.length - 1);
+      }
       default:
         return selection;
     }
@@ -405,11 +514,24 @@ function navigateNodes(
     case 'left':
       return idx > 0 ? pick(idx - 1) : singleNode(parentId);
     case 'right':
+      if (isJsonObject(reader, focusId) || isJsonArray(reader, focusId)) {
+        return enterContainer(reader, focusId, opts) ?? selection;
+      }
       return idx + 1 < kids.length ? pick(idx + 1) : selection;
     case 'home':
       return pick(0);
     case 'end':
       return pick(kids.length - 1);
+    case 'pageUp': {
+      const jump = pageStep(opts);
+      return idx - jump >= 0 ? pick(idx - jump) : pick(0);
+    }
+    case 'pageDown': {
+      const jump = pageStep(opts);
+      return idx + jump < kids.length
+        ? pick(idx + jump)
+        : pick(kids.length - 1);
+    }
     default:
       return selection;
   }
@@ -494,10 +616,15 @@ function navigateCells(
   if (!reader.exists(selection.containerId)) {
     return singleNode(reader.rootId);
   }
-  const rows = childIdsOf(reader, selection.containerId);
+  const model = buildProjectedTableModel(
+    reader,
+    selection.containerId,
+    opts?.tableConfig ?? opts?.viewState,
+  );
+  const rows = [...model.rowIds];
   const cols = opts?.columnsOfTable
     ? [...opts.columnsOfTable(selection.containerId)]
-    : deriveTableColumns(reader, selection.containerId);
+    : model.columns.map((column) => column.key);
   if (rows.length === 0 || cols.length === 0) {
     return singleNode(selection.containerId);
   }
@@ -507,18 +634,28 @@ function navigateCells(
     if (preferred !== undefined && reader.exists(preferred)) {
       return singleNode(preferred);
     }
-    const lookedUp = findCellNodeId(
-      reader,
-      selection.focus.rowId,
-      selection.focus.colKey,
-    );
-    if (lookedUp !== undefined) return singleNode(lookedUp);
+    const lookedUp =
+      selection.focus.colKey === TABLE_EXTRA_COL
+        ? undefined
+        : model.getCellNodeId(
+            selection.focus.rowId,
+            selection.focus.colKey,
+          ) ??
+          findCellNodeId(
+            reader,
+            selection.focus.rowId,
+            selection.focus.colKey,
+          );
+    if (lookedUp !== undefined && lookedUp !== NONE_ID) {
+      return singleNode(lookedUp);
+    }
     return selection;
   }
 
   const r = rows.indexOf(selection.focus.rowId);
   const c = cols.indexOf(selection.focus.colKey);
   if (r < 0 || c < 0) return singleNode(selection.containerId);
+  const jump = pageStep(opts);
   let nr = r;
   let nc = c;
   switch (direction) {
@@ -540,6 +677,12 @@ function navigateCells(
     case 'end':
       nc = cols.length - 1;
       break;
+    case 'pageUp':
+      nr = Math.max(0, r - jump);
+      break;
+    case 'pageDown':
+      nr = Math.min(rows.length - 1, r + jump);
+      break;
     default:
       return selection;
   }
@@ -548,7 +691,12 @@ function navigateCells(
   if (nextRowId === undefined || nextColKey === undefined) {
     return singleNode(selection.containerId);
   }
-  const nextFocus: CellCoord = makeCellCoord(reader, nextRowId, nextColKey);
+  const nextFocus: CellCoord = makeCellCoord(
+    reader,
+    nextRowId,
+    nextColKey,
+    model,
+  );
   return {
     type: 'cells',
     containerId: selection.containerId,
@@ -618,9 +766,70 @@ export function navigateSelection(
   return navigateCells(reader, selection, direction, opts);
 }
 
+export interface FoldAwareNavigationResult {
+  readonly selection: SemanticSelection | null;
+  readonly foldNodeId?: NodeId;
+  readonly unfoldNodeId?: NodeId;
+}
+
+export function navigateWithFoldAction(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+  direction: NavigationDirection,
+  opts?: NavigateOptions,
+): FoldAwareNavigationResult {
+  if (selection?.type === 'nodes' && direction === 'right') {
+    const focusId = selection.focusId;
+    if (
+      opts?.isCollapsed?.(focusId) === true &&
+      (isJsonObject(reader, focusId) || isJsonArray(reader, focusId))
+    ) {
+      return { selection, unfoldNodeId: focusId };
+    }
+  }
+  if (selection?.type === 'nodes' && direction === 'left') {
+    const focusId = selection.focusId;
+    if (
+      (isJsonObject(reader, focusId) || isJsonArray(reader, focusId)) &&
+      reader.childCount(focusId) > 0 &&
+      opts?.isCollapsed?.(focusId) !== true
+    ) {
+      return { selection, foldNodeId: focusId };
+    }
+  }
+  return {
+    selection: navigateSelection(reader, selection, direction, opts),
+  };
+}
+
+function siblingsOf(
+  reader: DocReader,
+  focusId: NodeId,
+): { readonly parentId: NodeId; readonly ids: readonly NodeId[] } | null {
+  if (!reader.exists(focusId)) return null;
+  const parentId = reader.parent(focusId);
+  if (parentId === NONE_ID) return null;
+  if (isJsonObject(reader, parentId)) {
+    const pairs = mappingPairsOf(reader, parentId);
+    const isKey = (reader.flags(focusId) & FLAG_IS_KEY) !== 0;
+    return {
+      parentId,
+      ids: pairs.map((p) => (isKey ? p.keyId : p.valueId)),
+    };
+  }
+  if (isJsonArray(reader, parentId)) {
+    return { parentId, ids: childIdsOf(reader, parentId) };
+  }
+  return null;
+}
+
 export function selectAllSiblings(
   reader: DocReader,
   selection: SemanticSelection | null,
+  opts?: Pick<
+    NavigateOptions,
+    'viewState' | 'tableConfig' | 'columnsOfTable'
+  >,
 ): SemanticSelection | null {
   if (reader.rootId === NONE_ID || !reader.exists(reader.rootId)) {
     return null;
@@ -641,8 +850,15 @@ export function selectAllSiblings(
   }
   if (selection.type === 'cells') {
     const containerId = selection.containerId;
-    const rows = childIdsOf(reader, containerId);
-    const cols = deriveTableColumns(reader, containerId);
+    const model = buildProjectedTableModel(
+      reader,
+      containerId,
+      opts?.tableConfig ?? opts?.viewState,
+    );
+    const rows = [...model.rowIds];
+    const cols = opts?.columnsOfTable
+      ? [...opts.columnsOfTable(containerId)]
+      : model.columns.map((column) => column.key);
     if (rows.length === 0 || cols.length === 0) return selection;
     const firstRow = rows[0];
     const lastRow = rows[rows.length - 1];
@@ -663,12 +879,323 @@ export function selectAllSiblings(
         (selection.anchor.rowId === lastRow &&
           selection.focus.rowId === firstRow));
     const anchor = wholeColumnSelected
-      ? makeCellCoord(reader, firstRow, firstCol)
-      : makeCellCoord(reader, firstRow, selection.focus.colKey);
+      ? makeCellCoord(reader, firstRow, firstCol, model)
+      : makeCellCoord(reader, firstRow, selection.focus.colKey, model);
     const focus = wholeColumnSelected
-      ? makeCellCoord(reader, lastRow, lastCol)
-      : makeCellCoord(reader, lastRow, selection.focus.colKey);
+      ? makeCellCoord(reader, lastRow, lastCol, model)
+      : makeCellCoord(reader, lastRow, selection.focus.colKey, model);
     return { type: 'cells', containerId, anchor, focus };
   }
   return selectAllNodes(reader, selection.focusId);
+}
+
+export function selectAllProgressive(
+  reader: DocReader,
+  selection: SemanticSelection | null,
+  opts?: Pick<
+    NavigateOptions,
+    'viewState' | 'tableConfig' | 'columnsOfTable'
+  >,
+): SemanticSelection | null {
+  if (reader.rootId === NONE_ID || !reader.exists(reader.rootId)) {
+    return null;
+  }
+  if (selection === null) return selectAllOfRoot(reader, reader.rootId);
+
+  if (selection.type === 'cells') {
+    const containerId = selection.containerId;
+    if (!reader.exists(containerId)) return selection;
+    const model = buildProjectedTableModel(
+      reader,
+      containerId,
+      opts?.tableConfig ?? opts?.viewState,
+    );
+    const rows = [...model.rowIds];
+    const cols = opts?.columnsOfTable
+      ? [...opts.columnsOfTable(containerId)]
+      : model.columns.map((column) => column.key);
+    if (rows.length === 0 || cols.length === 0) return selection;
+
+    const anchorRow = rows.indexOf(selection.anchor.rowId);
+    const focusRow = rows.indexOf(selection.focus.rowId);
+    const anchorCol = cols.indexOf(selection.anchor.colKey);
+    const focusCol = cols.indexOf(selection.focus.colKey);
+    if (anchorRow < 0 || focusRow < 0 || anchorCol < 0 || focusCol < 0) {
+      return selection;
+    }
+    const firstRow = rows[0]!;
+    const lastRow = rows[rows.length - 1]!;
+    const firstCol = cols[0]!;
+    const lastCol = cols[cols.length - 1]!;
+
+    const singleCell =
+      selection.anchor.rowId === selection.focus.rowId &&
+      selection.anchor.colKey === selection.focus.colKey;
+    if (singleCell && cols.length > 1) {
+      const rowId = selection.focus.rowId;
+      return {
+        type: 'cells',
+        containerId,
+        anchor: makeCellCoord(reader, rowId, firstCol, model),
+        focus: makeCellCoord(reader, rowId, lastCol, model),
+      };
+    }
+
+    const rMin = Math.min(anchorRow, focusRow);
+    const rMax = Math.max(anchorRow, focusRow);
+    const cMin = Math.min(anchorCol, focusCol);
+    const cMax = Math.max(anchorCol, focusCol);
+    const entireTable =
+      rMin === 0 &&
+      rMax === rows.length - 1 &&
+      cMin === 0 &&
+      cMax === cols.length - 1;
+    if (entireTable) return singleNode(containerId);
+
+    return {
+      type: 'cells',
+      containerId,
+      anchor: makeCellCoord(reader, firstRow, firstCol, model),
+      focus: makeCellCoord(reader, lastRow, lastCol, model),
+    };
+  }
+
+  if (selection.type === 'nodes') {
+    const focusId = selection.focusId;
+    if (!reader.exists(focusId)) return singleNode(reader.rootId);
+    const parentId = reader.parent(focusId);
+    if (parentId === NONE_ID) return singleNode(reader.rootId);
+    const siblings = siblingsOf(reader, focusId);
+    if (siblings !== null) {
+      const selected = new Set(selection.nodeIds);
+      const allSiblingsSelected =
+        selection.nodeIds.length === siblings.ids.length &&
+        siblings.ids.every((id) => selected.has(id));
+      if (allSiblingsSelected) return singleNode(parentId);
+    }
+    return selectAllNodes(reader, focusId);
+  }
+
+  return selectAllSiblings(reader, selection, opts);
+}
+
+export type JsonProjectionTargetMode = 'tree' | 'table' | 'split' | 'raw';
+
+function resolvedLensMode(
+  viewState: JsonViewStateStore | undefined,
+  nodeId: NodeId,
+): 'auto' | 'block' | 'table' | 'matrix' | 'raw' | undefined {
+  if (viewState === undefined) return undefined;
+  const maybeGetter = viewState as JsonViewStateStore & {
+    readonly getLensMode?: (
+      id: NodeId,
+    ) => 'auto' | 'block' | 'table' | 'matrix' | 'raw' | undefined;
+  };
+  if (typeof maybeGetter.getLensMode === 'function') {
+    return maybeGetter.getLensMode(nodeId);
+  }
+  return viewState.get(nodeId)?.lensMode;
+}
+
+function projectNodeSelectionToTableCell(
+  reader: DocReader,
+  viewState: JsonViewStateStore | undefined,
+  focusId: NodeId,
+): CellSelection | null {
+  if (focusId === NONE_ID || !reader.exists(focusId)) return null;
+
+  let tableId: NodeId | undefined;
+  let current = focusId;
+  let guard = 0;
+  while (current !== NONE_ID && reader.exists(current) && guard++ < 100_000) {
+    if (detectTabularKind(reader, current) !== null) {
+      tableId = current;
+      break;
+    }
+    current = reader.parent(current);
+  }
+  if (tableId === undefined) return null;
+
+  const model = buildProjectedTableModel(reader, tableId, viewState);
+  const firstColumn = model.columns[0];
+  if (firstColumn === undefined) return null;
+
+  const cellSelection = (
+    rowId: NodeId,
+    colKey: string,
+    cellNodeId?: NodeId,
+  ): CellSelection => {
+    const coord: CellCoord =
+      cellNodeId !== undefined
+        ? { rowId, colKey, cellNodeId }
+        : { rowId, colKey };
+    return { type: 'cells', containerId: tableId!, anchor: coord, focus: coord };
+  };
+
+  if (focusId === tableId) {
+    const firstRow = model.rowIds[0];
+    if (firstRow === undefined) return null;
+    const colKey = firstColumn.key;
+    const cellNodeId =
+      colKey === TABLE_EXTRA_COL
+        ? undefined
+        : model.getCellNodeId(firstRow, colKey);
+    return cellSelection(firstRow, colKey, cellNodeId);
+  }
+
+  let node = focusId;
+  guard = 0;
+  while (
+    node !== NONE_ID &&
+    reader.exists(node) &&
+    reader.parent(node) !== tableId &&
+    guard++ < 100_000
+  ) {
+    node = reader.parent(node);
+  }
+  if (node === NONE_ID || reader.parent(node) !== tableId) return null;
+
+  const isMap = isJsonObject(reader, tableId);
+  if (isMap && (reader.flags(node) & FLAG_IS_KEY) !== 0) {
+    const pair = mappingPairsOf(reader, tableId).find(
+      (entry) => entry.keyId === node,
+    );
+    if (pair === undefined) return null;
+    return cellSelection(pair.valueId, TABLE_MAP_KEY_COL, node);
+  }
+
+  const rowId = node;
+  if (focusId === rowId) {
+    const colKey = firstColumn.key;
+    const cellNodeId =
+      colKey === TABLE_EXTRA_COL
+        ? undefined
+        : model.getCellNodeId(rowId, colKey);
+    return cellSelection(rowId, colKey, cellNodeId);
+  }
+
+  if (!isJsonObject(reader, rowId)) return null;
+  let cellNode = focusId;
+  guard = 0;
+  while (
+    cellNode !== NONE_ID &&
+    reader.exists(cellNode) &&
+    reader.parent(cellNode) !== rowId &&
+    guard++ < 100_000
+  ) {
+    cellNode = reader.parent(cellNode);
+  }
+  if (cellNode === NONE_ID || reader.parent(cellNode) !== rowId) {
+    return null;
+  }
+
+  const pairs = mappingPairsOf(reader, rowId);
+  if ((reader.flags(cellNode) & FLAG_IS_KEY) !== 0) {
+    const pair = pairs.find((entry) => entry.keyId === cellNode);
+    if (pair === undefined) return null;
+    return cellSelection(rowId, pair.key, pair.valueId);
+  }
+  const pair = pairs.find((entry) => entry.valueId === cellNode);
+  if (pair === undefined) return null;
+  return cellSelection(rowId, pair.key, pair.valueId);
+}
+
+function sanitizeCellCoord(
+  model: ProjectedTableModel,
+  coord: CellCoord,
+): CellCoord {
+  if (coord.colKey === TABLE_EXTRA_COL) {
+    return { rowId: coord.rowId, colKey: coord.colKey };
+  }
+  const cellNodeId = model.getCellNodeId(coord.rowId, coord.colKey);
+  return cellNodeId !== undefined
+    ? { rowId: coord.rowId, colKey: coord.colKey, cellNodeId }
+    : { rowId: coord.rowId, colKey: coord.colKey };
+}
+
+export function projectSelectionForViewMode(
+  reader: DocReader,
+  viewState: JsonViewStateStore | undefined,
+  selection: SemanticSelection | null,
+  targetMode: JsonProjectionTargetMode,
+): SemanticSelection | null {
+  if (selection === null) return null;
+
+  if (targetMode === 'table') {
+    if (selection.type === 'cells') {
+      const containerId = selection.containerId;
+      if (
+        containerId === NONE_ID ||
+        !reader.exists(containerId) ||
+        (!isJsonObject(reader, containerId) &&
+          !isJsonArray(reader, containerId))
+      ) {
+        return selection;
+      }
+      const model = buildProjectedTableModel(reader, containerId, viewState);
+      return {
+        type: 'cells',
+        containerId,
+        anchor: sanitizeCellCoord(model, selection.anchor),
+        focus: sanitizeCellCoord(model, selection.focus),
+      };
+    }
+    if (selection.type === 'nodes') {
+      return (
+        projectNodeSelectionToTableCell(
+          reader,
+          viewState,
+          selection.focusId,
+        ) ?? selection
+      );
+    }
+    if (selection.type === 'text') {
+      return (
+        projectNodeSelectionToTableCell(reader, viewState, selection.nodeId) ??
+        selection
+      );
+    }
+    return selection;
+  }
+
+  if (selection.type !== 'cells') return selection;
+  const containerId = selection.containerId;
+  const lensMode = resolvedLensMode(viewState, containerId) ?? 'auto';
+
+  if (targetMode === 'raw') {
+    // Raw mode always projects cells back to the focused node.
+  } else if (
+    lensMode === 'block' ||
+    lensMode === 'matrix' ||
+    lensMode === 'raw'
+  ) {
+    // Not rendered as an inline DataTable.
+  } else if (targetMode === 'tree' || targetMode === 'split') {
+    const inlineTable =
+      lensMode === 'table' ||
+      (lensMode === 'auto' && shouldRecommendTable(reader, containerId));
+    if (inlineTable) return selection;
+  } else {
+    return selection;
+  }
+
+  if (!reader.exists(containerId)) return selection;
+  const model = buildProjectedTableModel(reader, containerId, viewState);
+  const focus = selection.focus;
+  const candidates: NodeId[] = [];
+  if (focus.cellNodeId !== undefined) candidates.push(focus.cellNodeId);
+  if (focus.colKey !== TABLE_EXTRA_COL) {
+    const fromModel = model.getCellNodeId(focus.rowId, focus.colKey);
+    if (fromModel !== undefined) candidates.push(fromModel);
+  }
+  candidates.push(focus.rowId, containerId);
+  for (const candidate of candidates) {
+    if (
+      candidate !== NONE_ID &&
+      reader.exists(candidate)
+    ) {
+      return singleNode(candidate);
+    }
+  }
+  return selection;
 }

@@ -19,6 +19,7 @@ import {
 import {
   WorkerEngine,
   compactDocument,
+  defaultPrintDirtySubtree,
   handleWorkerRequest,
   hydrateDocReader,
   patchDocumentBytes,
@@ -1136,6 +1137,143 @@ describe('WorkerEngine sync fallback and async RPC', () => {
     expect(slowState.listenerCount).toBe(0);
     await expect(pending).rejects.toThrow(/disposed/);
     await Promise.resolve();
+  });
+
+  it('emits reader.triviaOf around dirty nodes and stitched/reprinted containers', () => {
+    const fixture = buildJsoncFixture();
+    const store = new DocStore({
+      tape: fixture.tape,
+      rootId: fixture.rootId,
+      sourceBytes: fixture.sourceBytes,
+      keys: fixture.keys,
+    });
+    store.dispatch({
+      label: 'set trivia on dirty scalar',
+      steps: [
+        {
+          type: 'SetTrivia',
+          nodeId: fixture.nodes.innerValue,
+          trivia: { leading: '/* lead */', trailing: ' /* trail */' },
+        },
+      ],
+    });
+
+    const customPrinter: DirtySubtreePrinter = (reader, id) =>
+      sharedEncoder.encode(reader.rawText(id));
+    const triviaPrinter: DirtySubtreePrinter = (reader, id) => {
+      const trivia = reader.triviaOf(id);
+      return sharedEncoder.encode(
+        `${trivia?.leading ?? ''}${reader.rawText(id)}${trivia?.trailing ?? ''}`,
+      );
+    };
+
+    for (const printer of [undefined, customPrinter, triviaPrinter]) {
+      const bytes = patchDocumentBytes(store.reader, printer);
+      const text = sharedDecoder.decode(bytes);
+      expect(text.split('/* lead */').length - 1).toBe(1);
+      expect(text.split(' /* trail */').length - 1).toBe(1);
+      expect(text).toContain('/* lead */"value" /* trail */');
+      expect(text).toContain('"inner" : /* lead */"value" /* trail */,');
+      expect(text).toContain('// top-level comment');
+    }
+
+    const direct = sharedDecoder.decode(
+      defaultPrintDirtySubtree(store.reader, fixture.nodes.innerValue),
+    );
+    expect(direct).toBe('/* lead */"value" /* trail */');
+
+    // A structurally dirty container with its own trivia is re-printed rather
+    // than stitched, and still emits its trivia exactly once.
+    store.dispatch({
+      label: 'structural container trivia',
+      steps: [
+        {
+          type: 'SetTrivia',
+          nodeId: fixture.nodes.flagsSequence,
+          trivia: { leading: '/* seq lead */', trailing: ' /* seq trail */' },
+        },
+        {
+          type: 'SpliceChildren',
+          parentId: fixture.nodes.flagsSequence,
+          index: 3,
+          deleteCount: 0,
+          insert: [
+            {
+              id: store.allocId(),
+              kind: NodeKind.Scalar,
+              subKind: ScalarSubKind.String,
+              flags: 0,
+              typeExt: 0,
+              raw: '"y"',
+              spanStart: 0,
+              spanEnd: 0,
+              children: [],
+            },
+          ],
+        },
+      ],
+    });
+    const containerText = sharedDecoder.decode(
+      patchDocumentBytes(store.reader),
+    );
+    expect(containerText.split('/* seq lead */').length - 1).toBe(1);
+    expect(containerText.split(' /* seq trail */').length - 1).toBe(1);
+    expect(containerText).toContain(
+      '/* seq lead */[true, false, "x", "y"] /* seq trail */',
+    );
+  });
+
+  it('replaces stale outer source slices with root trivia updates', () => {
+    const source = '/* stale lead */\n{"a":1}\n/* stale trail */';
+    const sourceBytes = sharedEncoder.encode(source);
+    const openIndex = source.indexOf('{');
+    const closeIndex = source.indexOf('}');
+    const keyStart = source.indexOf('"a"');
+    const valueStart = source.indexOf('1');
+    const keys = new KeyInternTable();
+    const builder = new TapeBuilder(8);
+    const rootId = builder.addContainer(
+      NodeKind.Mapping,
+      openIndex,
+      closeIndex + 1,
+    );
+    const keyId = builder.addKey(keys.intern('a'), keyStart, keyStart + 3);
+    const valueId = builder.addScalar(ScalarSubKind.Number, valueStart, valueStart + 1);
+    builder.appendChild(rootId, keyId);
+    builder.appendChild(rootId, valueId);
+    const finished = builder.finish(rootId);
+    const store = new DocStore({
+      tape: finished.tape,
+      rootId,
+      sourceBytes,
+      keys,
+    });
+
+    store.dispatch({
+      label: 'root trivia',
+      steps: [
+        {
+          type: 'SetTrivia',
+          nodeId: rootId,
+          trivia: {
+            leading: '/* new lead */\n',
+            trailing: '\n/* new trail */',
+          },
+        },
+      ],
+    });
+
+    const patchedBytes = patchDocumentBytes(store.reader);
+    const patchedText = sharedDecoder.decode(patchedBytes);
+    expect(patchedText).toBe('/* new lead */\n{"a":1}\n/* new trail */');
+    expect(patchedText).not.toContain('stale');
+
+    const customBytes = patchDocumentBytes(store.reader, (reader, id) =>
+      sharedEncoder.encode(reader.rawText(id)),
+    );
+    expect(sharedDecoder.decode(customBytes)).toBe(
+      '/* new lead */\n{"a":1}\n/* new trail */',
+    );
   });
 
   it('serializes and hydrates overlay patches, dirty bits, and compacted slot pages', () => {

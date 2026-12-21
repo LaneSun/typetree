@@ -138,6 +138,7 @@ export interface PatchNode {
   keyId?: number;
   attrs?: Record<string, unknown>;
   trivia?: TriviaEntry;
+  clearTrivia?: boolean;
   spanStart?: number;
   spanEnd?: number;
   deleted?: boolean;
@@ -215,6 +216,7 @@ export function clonePatchNode(p: PatchNode): PatchNode {
   if (p.keyId !== undefined) out.keyId = p.keyId;
   if (p.attrs !== undefined) out.attrs = cloneAttrsSafe(p.attrs);
   if (p.trivia !== undefined) out.trivia = { ...p.trivia };
+  if (p.clearTrivia !== undefined) out.clearTrivia = p.clearTrivia;
   if (p.spanStart !== undefined) out.spanStart = p.spanStart;
   if (p.spanEnd !== undefined) out.spanEnd = p.spanEnd;
   if (p.deleted !== undefined) out.deleted = p.deleted;

@@ -1,5 +1,8 @@
 import {
+  CodecFacet,
+  FacetRegistryKey,
   I18nRegistryKey,
+  NodeKind,
   WorkbenchServiceKey,
   defineExtension,
   effect,
@@ -54,6 +57,8 @@ export const DEV_FIXTURES_I18N_EN: Readonly<Record<string, string>> =
     'devFixtures.toast.opened': 'Opened {fileName}',
     'devFixtures.toast.unavailable':
       'Workbench is unavailable; cannot open {fileName}',
+    'devFixtures.toast.csvPluginRequired':
+      'Cannot open {fileName}: enable the @typetree/plugin-csv plugin to use CSV fixtures',
     'devFixtures.status.frameHud.waiting':
       'Frame Timing HUD — awaiting samples, click to toggle',
     'devFixtures.status.frameHud.tooltip':
@@ -86,6 +91,8 @@ export const DEV_FIXTURES_I18N_ZH: Readonly<Record<string, string>> =
     'devFixtures.command.toggleFrameHud': '切换帧耗时 HUD',
     'devFixtures.toast.opened': '已打开 {fileName}',
     'devFixtures.toast.unavailable': '工作台不可用，无法打开 {fileName}',
+    'devFixtures.toast.csvPluginRequired':
+      '无法打开 {fileName}：请启用 @typetree/plugin-csv 插件以使用 CSV 示例',
     'devFixtures.status.frameHud.waiting':
       '帧耗时 HUD — 等待采样，点击切换',
     'devFixtures.status.frameHud.tooltip':
@@ -371,8 +378,36 @@ export function createDevFixturesPluginExtension(): ExtensionDefinition {
         );
       };
 
+      const isCodecAvailable = (codecId: string): boolean => {
+        const facets = api.ctx.getService(FacetRegistryKey);
+        if (facets === undefined || typeof facets.query !== 'function') {
+          return false;
+        }
+        try {
+          return facets
+            .query(CodecFacet, NodeKind.None)
+            .some((codec) => codec.id === codecId);
+        } catch {
+          return false;
+        }
+      };
+
       const openFixtureDocument = (spec: FixtureDocumentSpec): void => {
         if (disposed || api.scope.disposed) return;
+        if (
+          spec.codecId !== undefined &&
+          !isCodecAvailable(spec.codecId)
+        ) {
+          api.notify(
+            t(
+              'devFixtures.toast.csvPluginRequired',
+              'Cannot open {fileName}: enable the @typetree/plugin-csv plugin to use CSV fixtures',
+              { fileName: spec.fileName },
+            ),
+            { hue: 'amber' },
+          );
+          return;
+        }
         const workbench = api.ctx.getService(WorkbenchServiceKey);
         if (workbench === undefined) {
           api.notify(

@@ -1,13 +1,21 @@
 <script lang="ts">
   import type { Snippet } from 'svelte';
-  import type { BreadcrumbSegmentView } from '../contracts.js';
+  import type {
+    BreadcrumbSegmentView,
+    BreadcrumbSiblingView,
+    OverlayPortalManager,
+    PortalHandle,
+  } from '../contracts.js';
   import { renderIconSvg } from '../tokens/icons.js';
 
   interface Props {
     segments: readonly BreadcrumbSegmentView[];
     drillLabel?: string | null;
     locale?: string;
+    portal?: OverlayPortalManager;
     onSelectSegment?: (id: string) => void;
+    onGetSiblings?: (segmentId: string) => readonly BreadcrumbSiblingView[];
+    onSelectSibling?: (segmentId: string, siblingId: string) => void;
     onExitDrill?: () => void;
     onCopyPath?: () => void;
     rightActions?: Snippet;
@@ -18,7 +26,10 @@
     segments,
     drillLabel,
     locale,
+    portal,
     onSelectSegment,
+    onGetSiblings,
+    onSelectSibling,
     onExitDrill,
     onCopyPath,
     rightActions,
@@ -28,12 +39,17 @@
   let copied = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
   let trailEl: HTMLDivElement | undefined = $state();
+  let pickerHandle: PortalHandle | null = null;
+  let pickerSeq = 0;
 
   const isZh = $derived(
     locale !== undefined && locale.toLowerCase().startsWith('zh'),
   );
   const navLabel = $derived(isZh ? '路径' : 'Breadcrumb');
   const drillTitle = $derived(isZh ? '退出聚焦视图' : 'Exit focus view');
+  const siblingLabel = $derived(
+    isZh ? '选择同级节点' : 'Select sibling',
+  );
   const copyLabel = $derived(
     copied ? (isZh ? '已复制路径' : 'Path copied') : isZh ? '复制路径' : 'Copy path',
   );
@@ -64,10 +80,129 @@
 
   $effect(() => {
     void segments;
+    void drillLabel;
     const el = trailEl;
-    if (el !== undefined) {
+    if (el === undefined) return;
+    const scrollToEnd = (): void => {
       el.scrollLeft = el.scrollWidth;
+    };
+    scrollToEnd();
+    const view =
+      el.ownerDocument?.defaultView ??
+      (typeof window !== 'undefined' ? window : null);
+    view?.addEventListener('resize', scrollToEnd);
+    return () => {
+      view?.removeEventListener('resize', scrollToEnd);
+    };
+  });
+
+  function openSiblingPicker(
+    ev: MouseEvent,
+    segment: BreadcrumbSegmentView,
+  ): void {
+    ev.stopPropagation();
+    const siblings = onGetSiblings?.(segment.id) ?? [];
+    if (siblings.length === 0 || portal === undefined) {
+      onSelectSegment?.(segment.id);
+      return;
     }
+    const anchorEl = ev.currentTarget;
+    if (!(anchorEl instanceof HTMLElement)) return;
+    pickerHandle?.close('programmatic');
+    pickerHandle = null;
+    const pickerId = `tt-bc-siblings:${segment.id}:${++pickerSeq}`;
+    let handle: PortalHandle | null = null;
+    handle = portal.open({
+      id: pickerId,
+      anchor: { kind: 'dom', el: anchorEl },
+      layer: 'popover',
+      preferredPlacement: 'bottom-start',
+      offset: 2,
+      minWidth: 120,
+      maxWidth: 320,
+      maxHeight: 280,
+      scrollBehavior: 'dismiss',
+      outsideClick: 'passthrough',
+      restoreFocusEl: anchorEl,
+      onClose: () => {
+        if (pickerHandle === handle) pickerHandle = null;
+      },
+      render: (panelEl, close) => {
+        panelEl.classList.add('tt-bc-siblings-popover');
+        const doc = panelEl.ownerDocument;
+        const list = doc.createElement('div');
+        list.className = 'tt-bc-siblings-list';
+        list.setAttribute('role', 'menu');
+        list.setAttribute(
+          'aria-label',
+          isZh ? '同级节点' : 'Siblings',
+        );
+        for (const sibling of siblings) {
+          const option = doc.createElement('button');
+          option.type = 'button';
+          option.className = `tt-bc-sibling-option${sibling.active === true ? ' tt-bc-sibling-option--active' : ''}`;
+          option.textContent = sibling.label;
+          option.title = sibling.label;
+          option.setAttribute('role', 'menuitemradio');
+          option.setAttribute(
+            'aria-checked',
+            sibling.active === true ? 'true' : 'false',
+          );
+          option.addEventListener('click', () => {
+            onSelectSibling?.(segment.id, sibling.id);
+            close('commit');
+          });
+          list.appendChild(option);
+        }
+        list.addEventListener('keydown', (keyEv) => {
+          const items = Array.from(
+            list.querySelectorAll<HTMLButtonElement>('.tt-bc-sibling-option'),
+          );
+          if (items.length === 0) return;
+          const currentIdx = items.indexOf(
+            doc.activeElement as HTMLButtonElement,
+          );
+          if (keyEv.key === 'ArrowDown') {
+            keyEv.preventDefault();
+            items[(currentIdx + 1 + items.length) % items.length]?.focus();
+          } else if (keyEv.key === 'ArrowUp') {
+            keyEv.preventDefault();
+            items[(currentIdx - 1 + items.length) % items.length]?.focus();
+          } else if (keyEv.key === 'Home') {
+            keyEv.preventDefault();
+            items[0]?.focus();
+          } else if (keyEv.key === 'End') {
+            keyEv.preventDefault();
+            items[items.length - 1]?.focus();
+          }
+        });
+        panelEl.appendChild(list);
+        queueMicrotask(() => {
+          const active =
+            panelEl.querySelector<HTMLElement>(
+              '.tt-bc-sibling-option--active',
+            ) ??
+            panelEl.querySelector<HTMLElement>('.tt-bc-sibling-option');
+          active?.focus?.();
+        });
+        return () => {
+          panelEl.replaceChildren();
+        };
+      },
+    });
+    pickerHandle = handle;
+  }
+
+  $effect(() => {
+    void segments;
+    pickerHandle?.close('programmatic');
+  });
+
+  $effect(() => {
+    return () => {
+      pickerHandle?.close('unmount');
+      pickerHandle = null;
+    };
   });
 
   function segmentClass(
@@ -132,18 +267,32 @@
         {#if index > 0}
           <span class="tt-bc-sep" aria-hidden="true">›</span>
         {/if}
-        <button
-          type="button"
-          class={segmentClass(segment, index === segments.length - 1)}
-          aria-current={index === segments.length - 1 ? 'location' : undefined}
-          title={segment.label}
-          onclick={() => onSelectSegment?.(segment.id)}
-        >
-          <span class="tt-bc-seg-label">{segment.label}</span>
-          {#if segment.childCount !== undefined}
-            <span class="tt-bc-seg-count">({segment.childCount})</span>
+        <span class="tt-bc-seg-group">
+          <button
+            type="button"
+            class={segmentClass(segment, index === segments.length - 1)}
+            aria-current={index === segments.length - 1 ? 'location' : undefined}
+            title={segment.label}
+            onclick={() => onSelectSegment?.(segment.id)}
+          >
+            <span class="tt-bc-seg-label">{segment.label}</span>
+            {#if segment.childCount !== undefined}
+              <span class="tt-bc-seg-count">({segment.childCount})</span>
+            {/if}
+          </button>
+          {#if onGetSiblings !== undefined}
+            <button
+              type="button"
+              class="tt-bc-seg-chev"
+              aria-label={siblingLabel}
+              aria-haspopup="menu"
+              title={siblingLabel}
+              onclick={(ev) => openSiblingPicker(ev, segment)}
+            >
+              {@html renderIconSvg('chevron-down', 10)}
+            </button>
           {/if}
-        </button>
+        </span>
       {/each}
     </div>
 
@@ -261,6 +410,13 @@
     user-select: none;
   }
 
+  .tt-bc-seg-group {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    gap: 0;
+  }
+
   .tt-bc-seg {
     display: inline-flex;
     align-items: center;
@@ -280,6 +436,40 @@
     white-space: nowrap;
     cursor: pointer;
     box-shadow: none;
+  }
+
+  .tt-bc-seg-chev {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    width: 14px;
+    height: 18px;
+    padding: 0;
+    margin: 0;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: var(--tt-radius, 0px);
+    background: transparent;
+    color: var(--tt-fg-muted);
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-bc-seg-chev:hover {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-bc-seg-chev:focus-visible {
+    outline: 1px solid var(--tt-focus-ring);
+    outline-offset: -1px;
+  }
+
+  .tt-bc-seg-chev :global(svg) {
+    display: block;
+    width: 10px;
+    height: 10px;
   }
 
   .tt-bc-seg:hover {
@@ -371,5 +561,68 @@
     display: block;
     width: 12px;
     height: 12px;
+  }
+
+  :global(.tt-bc-siblings-popover) {
+    display: flex;
+    flex-direction: column;
+    padding: 2px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: var(--tt-radius, 0px);
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg);
+    box-shadow: none;
+    font-family: var(--tt-font-sans, system-ui, sans-serif);
+    font-size: var(--tt-font-size-xs, 11px);
+  }
+
+  :global(.tt-bc-siblings-list) {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    max-height: 276px;
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+
+  :global(.tt-bc-sibling-option) {
+    display: flex;
+    align-items: center;
+    flex: 0 0 auto;
+    width: 100%;
+    height: var(--tt-row-height, 21px);
+    min-height: var(--tt-row-height, 21px);
+    padding: 0 8px;
+    margin: 0;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: var(--tt-radius, 0px);
+    background: transparent;
+    color: var(--tt-fg);
+    font-family: var(--tt-font-sans, system-ui, sans-serif);
+    font-size: var(--tt-font-size-xs, 11px);
+    line-height: var(--tt-row-height, 21px);
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  :global(.tt-bc-sibling-option:hover) {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  :global(.tt-bc-sibling-option:focus-visible) {
+    outline: 1px solid var(--tt-focus-ring);
+    outline-offset: -1px;
+  }
+
+  :global(.tt-bc-sibling-option--active) {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
   }
 </style>

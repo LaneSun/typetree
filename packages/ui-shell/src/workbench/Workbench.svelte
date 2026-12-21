@@ -1,14 +1,16 @@
 <script lang="ts">
   import { untrack, type Snippet } from 'svelte';
   import type { Disposer } from '@typetree/kernel';
-  import type {
-    ExtensionViewDescriptor,
-    PluginContext,
-    WorkbenchExtensionHost,
+  import {
+    resolveLocalizedText,
+    type ExtensionViewDescriptor,
+    type PluginContext,
+    type WorkbenchExtensionHost,
   } from '@typetree/plugin-sdk';
   import type {
     AnchorRect,
     BreadcrumbSegmentView,
+    BreadcrumbSiblingView,
     FileMenuAction,
     TimelineItemView,
     UiShellService,
@@ -45,6 +47,8 @@
     selectedPath?: string;
     selectionSummary?: string;
     diagnosticCount?: number;
+    errorCount?: number;
+    warningCount?: number;
     frameMs?: number;
     slowPlugin?: { readonly id: string; readonly ms: number } | null;
     locale?: string;
@@ -67,9 +71,23 @@
     onOpenFile?: () => void;
     onSelectPreset?: (presetId: string) => void;
     onClickTabDirty?: (tabId: string) => void;
+    onSaveTab?: (tabId: string) => void;
+    onCloseTabsToRight?: (tabId: string) => void;
+    onCloseSavedTabs?: () => void;
+    onRevealInFolder?: (tabId: string) => void;
+    onReorderTab?: (
+      fromTabId: string,
+      toTabId: string,
+      position?: 'before' | 'after',
+    ) => void;
     breadcrumbs?: readonly BreadcrumbSegmentView[];
     drillLabel?: string | null;
     onSelectBreadcrumb?: (id: string) => void;
+    onGetBreadcrumbSiblings?: (segmentId: string) => readonly BreadcrumbSiblingView[];
+    onSelectBreadcrumbSibling?: (
+      segmentId: string,
+      siblingId: string,
+    ) => void;
     onExitDrill?: () => void;
     onCopyBreadcrumbPath?: () => void;
     breadcrumbRightActions?: Snippet;
@@ -114,6 +132,8 @@
     selectedPath,
     selectionSummary,
     diagnosticCount = 0,
+    errorCount,
+    warningCount,
     frameMs = 0,
     slowPlugin = null,
     locale,
@@ -136,9 +156,16 @@
     onOpenFile,
     onSelectPreset,
     onClickTabDirty,
+    onSaveTab,
+    onCloseTabsToRight,
+    onCloseSavedTabs,
+    onRevealInFolder,
+    onReorderTab,
     breadcrumbs,
     drillLabel,
     onSelectBreadcrumb,
+    onGetBreadcrumbSiblings,
+    onSelectBreadcrumbSibling,
     onExitDrill,
     onCopyBreadcrumbPath,
     breadcrumbRightActions,
@@ -191,6 +218,9 @@
   const sidebarPanels = fromSignal(internal.sidebarPanels);
   const statusItems = fromSignal(internal.statusItems);
   const activeActivityId = fromSignal(internal.activeActivityId);
+  const activeSecondaryContainerId = fromSignal(
+    internal.activeSecondaryContainerId,
+  );
   const bottomPanelOpen = fromSignal(internal.bottomPanelOpen);
   const bottomPanelHeight = fromSignal(internal.bottomPanelHeight);
   const bottomPanelMaximized = fromSignal(internal.bottomPanelMaximized);
@@ -228,12 +258,23 @@
       ? views().filter((v) => v.containerId === activeSidebarContainer.id)
       : [],
   );
-  const activeSecondaryContainer = $derived(secondaryContainers[0] ?? null);
+  const activeSecondaryContainer = $derived(
+    secondaryContainers.find((c) => c.id === activeSecondaryContainerId()) ??
+      secondaryContainers[0] ??
+      null,
+  );
   const activeSecondaryViews = $derived(
     activeSecondaryContainer !== null
       ? views().filter((v) => v.containerId === activeSecondaryContainer.id)
       : [],
   );
+  const secondarySwitcherItems = $derived.by(() => {
+    void locale;
+    return secondaryContainers.map((container) => ({
+      id: container.id,
+      title: resolveLocalizedText(container.title),
+    }));
+  });
   const bottomViews = $derived(
     views().filter(
       (v) => v.containerId === 'bottom' || bottomContainerIds.has(v.containerId),
@@ -256,7 +297,99 @@
     resolveMenuEntries(menuItems(), 'editor/title', resolvedMenuCtx),
   );
 
+  const MIN_VIEWPORT_WIDTH = 320;
+  const activityBarVisible = $derived(
+    activityBar !== undefined ||
+      showActivityBar === true ||
+      sidebarContainers.length > 0,
+  );
+
   let viewportEl: HTMLElement | undefined = $state();
+  let bodyEl: HTMLDivElement | undefined = $state();
+  let bodyWidth = $state(0);
+
+  const clampedPaneWidths = $derived.by(() => {
+    const wantedSidebar = sidebarOpen() ? sidebarWidth() : 0;
+    const wantedInspector =
+      hasRightSidebar && inspectorOpen() ? inspectorWidth() : 0;
+    const total = bodyWidth;
+    if (!(total > 0) || wantedSidebar + wantedInspector <= 0) {
+      return {
+        sidebar: sidebarWidth(),
+        inspector: inspectorWidth(),
+      };
+    }
+    const activityWidth = activityBarVisible ? 32 : 0;
+    const budget = Math.max(
+      0,
+      total - activityWidth - MIN_VIEWPORT_WIDTH,
+    );
+    const combined = wantedSidebar + wantedInspector;
+    if (combined <= budget) {
+      return {
+        sidebar: sidebarWidth(),
+        inspector: inspectorWidth(),
+      };
+    }
+    const ratio = budget / combined;
+    let nextSidebar = Math.floor(wantedSidebar * ratio);
+    let nextInspector = Math.floor(wantedInspector * ratio);
+    const used = nextSidebar + nextInspector;
+    if (used < budget) {
+      if (wantedInspector >= wantedSidebar) nextInspector += budget - used;
+      else nextSidebar += budget - used;
+    }
+    return {
+      sidebar: Math.max(0, nextSidebar),
+      inspector: Math.max(0, nextInspector),
+    };
+  });
+
+  const effectiveSidebarWidth = $derived(
+    sidebarOpen() ? clampedPaneWidths.sidebar : sidebarWidth(),
+  );
+  const effectiveInspectorWidth = $derived(
+    hasRightSidebar && inspectorOpen()
+      ? clampedPaneWidths.inspector
+      : inspectorWidth(),
+  );
+
+  $effect(() => {
+    const el = bodyEl;
+    if (el === undefined) return;
+    const measure = (): void => {
+      const rectWidth = el.getBoundingClientRect().width;
+      const nextWidth = rectWidth > 0 ? rectWidth : el.clientWidth;
+      if (Number.isFinite(nextWidth) && nextWidth > 0) {
+        bodyWidth = nextWidth;
+      }
+    };
+    measure();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver((entries) => {
+        const entryWidth = entries[0]?.contentRect.width;
+        if (
+          typeof entryWidth === 'number' &&
+          Number.isFinite(entryWidth) &&
+          entryWidth > 0
+        ) {
+          bodyWidth = entryWidth;
+        } else {
+          measure();
+        }
+      });
+      observer.observe(el);
+    }
+    const view =
+      el.ownerDocument?.defaultView ??
+      (typeof window !== 'undefined' ? window : null);
+    view?.addEventListener('resize', measure);
+    return () => {
+      observer?.disconnect();
+      view?.removeEventListener('resize', measure);
+    };
+  });
 
   $effect(() => {
     const dispose = bindGlobalKeyboardToFocusStack(service.focusStack);
@@ -315,6 +448,27 @@
   />
 {/snippet}
 
+{#snippet secondarySwitcher()}
+  <div
+    class="tt-wb-secondary-switcher"
+    role="tablist"
+    aria-label={locale !== undefined && locale.toLowerCase().startsWith('zh')
+      ? '右侧视图容器'
+      : 'Secondary view containers'}
+  >
+    {#each secondarySwitcherItems as item (item.id)}
+      <button
+        type="button"
+        role="tab"
+        class={`tt-wb-sec-switch-btn${item.id === activeSecondaryContainer?.id ? ' tt-wb-sec-switch-btn--active' : ''}`}
+        aria-selected={item.id === activeSecondaryContainer?.id}
+        title={item.title}
+        onclick={() => service.setActiveSecondaryContainer(item.id)}
+      >{item.title}</button>
+    {/each}
+  </div>
+{/snippet}
+
 <div class="tt-workbench">
   <Header
     {fileName}
@@ -345,7 +499,7 @@
         : undefined)}
   />
 
-  <div class="tt-wb-body">
+  <div class="tt-wb-body" bind:this={bodyEl}>
     {#if activityBar !== undefined}
       {@render activityBar()}
     {:else if showActivityBar === true || sidebarContainers.length > 0}
@@ -366,8 +520,9 @@
       <ViewContainerHost
         side="left"
         {locale}
+        {service}
         open={sidebarOpen()}
-        width={sidebarWidth()}
+        width={effectiveSidebarWidth}
         container={activeSidebarContainer}
         views={activeSidebarViews}
         menuRegistry={service.menuRegistry}
@@ -381,7 +536,7 @@
     {:else}
       <Sidebar
         open={sidebarOpen()}
-        width={sidebarWidth()}
+        width={effectiveSidebarWidth}
         {locale}
         {timeline}
         {timelineEmptyText}
@@ -408,10 +563,15 @@
           {onSelectPreset}
           onClickDirty={onClickTabDirty}
           {onTabContextMenu}
+          {onSaveTab}
           {onCloseOtherTabs}
           {onCloseAllTabs}
+          {onCloseTabsToRight}
+          {onCloseSavedTabs}
           {onDuplicateTab}
           {onCopyTabPath}
+          {onRevealInFolder}
+          {onReorderTab}
         />
       {/if}
 
@@ -420,7 +580,10 @@
           segments={breadcrumbs ?? []}
           {drillLabel}
           {locale}
+          portal={service.portal}
           onSelectSegment={onSelectBreadcrumb}
+          onGetSiblings={onGetBreadcrumbSiblings}
+          onSelectSibling={onSelectBreadcrumbSibling}
           {onExitDrill}
           onCopyPath={onCopyBreadcrumbPath}
           rightActions={breadcrumbRightActions}
@@ -466,14 +629,18 @@
       <ViewContainerHost
         side="right"
         {locale}
+        {service}
         open={inspectorOpen()}
-        width={inspectorWidth()}
+        width={effectiveInspectorWidth}
         container={activeSecondaryContainer}
         views={activeSecondaryViews}
         menuRegistry={service.menuRegistry}
         {menuContext}
         focusStack={service.focusStack}
         {pluginContext}
+        switcher={secondaryContainers.length > 1
+          ? secondarySwitcher
+          : undefined}
         revealedViewId={lastRevealedViewId()}
         onWidthChange={(w) => service.setInspectorWidth(w)}
         onClose={() => service.setInspectorOpen(false)}
@@ -482,7 +649,7 @@
     {:else if inspectorTabs().length > 0}
       <InspectorDock
         open={inspectorOpen()}
-        width={inspectorWidth()}
+        width={effectiveInspectorWidth}
         tabs={inspectorTabs()}
         activeTabId={inspectorActiveTab()}
         {locale}
@@ -498,6 +665,8 @@
     {selectedPath}
     {selectionSummary}
     {diagnosticCount}
+    {errorCount}
+    {warningCount}
     {frameMs}
     {slowPlugin}
     resolvedTheme={resolvedTheme()}

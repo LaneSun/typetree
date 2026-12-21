@@ -2487,7 +2487,8 @@ describe('Wave 3 visual polish — FloatingInlineEditor geometry & clamping', ()
     expect(left + width).toBe(596);
     expect(left).toBeGreaterThanOrEqual(4);
 
-    // Shift+Enter promotes single-line to multiline with \n inserted at cursor.
+    // Strict multiline:false guard: Shift+Enter must never insert a newline or
+    // promote a single-line editor; it commits like plain Enter.
     const onCommit3 = vi.fn();
     editor.open(
       makeEditRequest({
@@ -2508,22 +2509,12 @@ describe('Wave 3 visual polish — FloatingInlineEditor geometry & clamping', ()
     input.dispatch('keydown', shiftEnter);
     expect(shiftEnter.preventDefault).toHaveBeenCalledTimes(1);
     expect(shiftEnter.stopPropagation).toHaveBeenCalledTimes(1);
-    expect(onCommit3).not.toHaveBeenCalled();
-    expect(editor.isOpen).toBe(true);
-    expect(input.value).toBe('ab\ncd');
-    expect(input.selectionStart).toBe(3);
-    expect(input.selectionEnd).toBe(3);
-    expect(input.className).toContain('tt-inline-multi');
-    expect(input.className).not.toContain('tt-inline-single');
-    expect(input.style.whiteSpace).toBe('pre-wrap');
-    // Multiline minHeight = 18*3 + chromeH(6) = 60px; left = tx0 - 1 - padL(4)
-    // = 15px; top = ty0 - 1 - padT(2) = 27px.
-    expect(wrapper.style.height).toBe('60px');
-    expect(wrapper.style.width).toBe('220px');
-    expect(wrapper.style.left).toBe('15px');
-    expect(wrapper.style.top).toBe('27px');
-    expect(wrapper.style.padding).toBe('2px 4px 2px 4px');
-    expect(input.style.lineHeight).toBe('18px');
+    expect(onCommit3).toHaveBeenCalledTimes(1);
+    expect(onCommit3).toHaveBeenLastCalledWith('abcd');
+    expect(editor.isOpen).toBe(false);
+    expect(input.value).toBe('abcd');
+    expect(input.className).toContain('tt-inline-single');
+    expect(input.style.whiteSpace).toBe('nowrap');
     editor.dispose();
   });
 
@@ -3498,7 +3489,8 @@ describe('Wave 4A-2 — Sharp 0px Swiss geometry, zero alpha-stacking & semantic
       'key1 mid run',
     );
     expect(key1MidRun.isSticky).toBe(true);
-    expect(key1MidRun.rect.y).toBe(midY);
+    // Unified sticky solver applies a 2px default top inset.
+    expect(key1MidRun.rect.y).toBe(midY + 2);
     expect(kvArena.getTextRect(key1, midCamera)).toEqual(key1MidRun.rect);
 
     const bottomCamera = makeCamera({
@@ -3844,8 +3836,11 @@ describe('Wave 4A-2 — Sharp 0px Swiss geometry, zero alpha-stacking & semantic
     ]) {
       expect(css, `tokens.css missing ${token}`).toContain(token);
     }
+    expect(css).toMatch(/\.tt-sticky-canvas\b/s);
+    expect(css).toMatch(/\.tt-sticky-dom-layer\s*\{[^}]*overflow:\s*clip/s);
     expect(css).toMatch(
-      /\.tt-dom-leaf\.tt-error\s*\{[^}]*color:\s*var\(--tt-hue-red-fg\)/s,
+      /\.tt-dom-leaf\s*\{[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis/s,
     );
+    expect(css).toContain(".tt-dom-leaf[data-multiline='true']");
   });
 });

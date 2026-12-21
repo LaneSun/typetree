@@ -11,6 +11,7 @@ export interface RecentFileEntry {
   readonly codecId?: string;
   readonly schemaUri?: string | null;
   readonly hasHandle: boolean;
+  readonly filePath?: string;
 }
 
 export interface RecordRecentFileInput {
@@ -21,6 +22,7 @@ export interface RecordRecentFileInput {
   readonly schemaUri?: string | null;
   readonly handle?: FileSystemFileHandle;
   readonly text?: string;
+  readonly filePath?: string;
 }
 
 export interface RecentFilesStore {
@@ -44,6 +46,15 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return prototype === Object.prototype || prototype === null;
 }
 
+function canonicalRecentFileKey(
+  fileName: string,
+  filePath: string | undefined,
+): string {
+  return filePath !== undefined && filePath.length > 0
+    ? `path:${filePath}`
+    : `name:${fileName}`;
+}
+
 function parseRecentFileEntry(value: unknown): RecentFileEntry | null {
   if (!isPlainRecord(value)) return null;
   const id = value['id'];
@@ -54,6 +65,7 @@ function parseRecentFileEntry(value: unknown): RecentFileEntry | null {
   const hasHandle = value['hasHandle'];
   const codecId = value['codecId'];
   const schemaUri = value['schemaUri'];
+  const filePath = value['filePath'];
 
   if (typeof id !== 'string' || id.length === 0) return null;
   if (typeof fileName !== 'string' || fileName.length === 0) return null;
@@ -69,6 +81,7 @@ function parseRecentFileEntry(value: unknown): RecentFileEntry | null {
   ) {
     return null;
   }
+  if (filePath !== undefined && typeof filePath !== 'string') return null;
 
   return {
     id,
@@ -79,6 +92,7 @@ function parseRecentFileEntry(value: unknown): RecentFileEntry | null {
     hasHandle,
     ...(typeof codecId === 'string' ? { codecId } : {}),
     ...(schemaUri === undefined ? {} : { schemaUri }),
+    ...(filePath !== undefined ? { filePath } : {}),
   };
 }
 
@@ -86,13 +100,14 @@ function parseRecentEntries(value: unknown): RecentFileEntry[] | null {
   if (!Array.isArray(value)) return null;
   const entries: RecentFileEntry[] = [];
   const seenIds = new Set<string>();
-  const seenFileNames = new Set<string>();
+  const seenKeys = new Set<string>();
   for (const item of value) {
     const entry = parseRecentFileEntry(item);
     if (entry === null) continue;
-    if (seenIds.has(entry.id) || seenFileNames.has(entry.fileName)) continue;
+    const key = canonicalRecentFileKey(entry.fileName, entry.filePath);
+    if (seenIds.has(entry.id) || seenKeys.has(key)) continue;
     seenIds.add(entry.id);
-    seenFileNames.add(entry.fileName);
+    seenKeys.add(key);
     entries.push(entry);
     if (entries.length >= MAX_RECENT_FILES) break;
   }
@@ -489,8 +504,10 @@ export function createRecentFilesStore(
 
     record(input: RecordRecentFileInput): readonly RecentFileEntry[] {
       const current = readEntries();
+      const inputKey = canonicalRecentFileKey(input.fileName, input.filePath);
       const existing = current.find(
-        (entry) => entry.fileName === input.fileName,
+        (entry) =>
+          canonicalRecentFileKey(entry.fileName, entry.filePath) === inputKey,
       );
       let id = existing !== undefined ? existing.id : createRecentFileId();
       if (existing === undefined) {
@@ -499,7 +516,8 @@ export function createRecentFilesStore(
         }
       }
       const rest = current.filter(
-        (entry) => entry.fileName !== input.fileName,
+        (entry) =>
+          canonicalRecentFileKey(entry.fileName, entry.filePath) !== inputKey,
       );
 
       if (existing !== undefined) {
@@ -544,6 +562,7 @@ export function createRecentFilesStore(
         ...(input.schemaUri !== undefined
           ? { schemaUri: input.schemaUri }
           : {}),
+        ...(input.filePath !== undefined ? { filePath: input.filePath } : {}),
       };
 
       const combined = [entry, ...rest];

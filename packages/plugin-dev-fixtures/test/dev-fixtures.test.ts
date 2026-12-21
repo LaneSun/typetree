@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  CodecFacet,
   CommandFacet,
   Context,
   FacetRegistry,
   FacetRegistryKey,
   I18nRegistry,
   I18nRegistryKey,
+  KeyInternTable,
   NodeKind,
   UiShellHostKey,
   WorkbenchServiceKey,
@@ -477,6 +479,7 @@ interface HostHarness {
 interface HostOptions {
   readonly workbench?: WorkbenchService | null;
   readonly locale?: string;
+  readonly withCsvCodec?: boolean;
 }
 
 function createHost(options: HostOptions = {}): HostHarness {
@@ -485,6 +488,26 @@ function createHost(options: HostOptions = {}): HostHarness {
   const i18n = new I18nRegistry(options.locale ?? 'en-US');
   rootCtx.provideService(FacetRegistryKey, facets);
   rootCtx.provideService(I18nRegistryKey, i18n);
+  if (options.withCsvCodec !== false) {
+    facets.register(CodecFacet, {
+      id: 'typetree.csv.codec',
+      name: 'CSV / TSV',
+      extensions: ['.csv', '.tsv'],
+      mimeTypes: ['text/csv', 'text/tab-separated-values'],
+      parse() {
+        return {
+          tape: new Uint32Array(0),
+          rootId: 0,
+          keys: new KeyInternTable(),
+          sourceBytes: new Uint8Array(0),
+          diagnostics: [],
+        };
+      },
+      printSubtree() {
+        return new Uint8Array(0);
+      },
+    });
+  }
   if (options.workbench !== null && options.workbench !== undefined) {
     rootCtx.provideService(WorkbenchServiceKey, options.workbench);
   }
@@ -936,6 +959,41 @@ describe('document actions', () => {
     );
     expect(wb.loaded[2]?.fileName).toBe('stress-5000-rows.json');
     expect(wb.viewModes).toEqual(['tree', 'table', 'table']);
+    mounted.dispose();
+  });
+
+  it('guards the CSV fixture when typetree.csv.codec is not registered and localizes the toast', () => {
+    const wb = createWorkbench();
+    const host = createHost({ workbench: wb.service, withCsvCodec: false });
+    const mounted = devFixturesPluginExtension.mount(host.rootCtx);
+    const csvCommand = host.facets
+      .query(CommandFacet, NodeKind.None)
+      .find((cmd) => cmd.id === 'dev.openSample.csv');
+    expect(csvCommand).toBeDefined();
+
+    csvCommand?.execute({ ctx: host.rootCtx });
+    expect(wb.opened).toHaveLength(0);
+    expect(host.ui.notifications).toHaveLength(1);
+    expect(host.ui.notifications[0]?.message).toContain('@typetree/plugin-csv');
+    expect(host.ui.notifications[0]?.message).toContain(
+      'api-metrics-sample.csv',
+    );
+    expect(host.ui.notifications[0]?.message).toContain('enable');
+    expect(host.ui.notifications[0]?.opts).toEqual({ hue: 'amber' });
+
+    host.i18n.setLocale('zh-CN');
+    csvCommand?.execute({ ctx: host.rootCtx });
+    expect(wb.opened).toHaveLength(0);
+    expect(host.ui.notifications).toHaveLength(2);
+    expect(host.ui.notifications[1]?.message).toContain('@typetree/plugin-csv');
+    expect(host.ui.notifications[1]?.message).toContain('启用');
+
+    // Other fixtures remain available even without the CSV codec.
+    host.facets
+      .query(CommandFacet, NodeKind.None)
+      .find((cmd) => cmd.id === 'dev.openSample.packageJson')
+      ?.execute({ ctx: host.rootCtx });
+    expect(wb.opened).toHaveLength(1);
     mounted.dispose();
   });
 });

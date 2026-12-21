@@ -24,9 +24,12 @@ import {
   isJsonArray,
   isJsonObject,
   mappingPairsOf,
+  type JsonViewStateStore,
 } from '../contracts.js';
+import { detectTabularKind } from '../lenses/tabular-lens.js';
 import {
   navigateSelection,
+  navigateWithFoldAction,
   selectAllSiblings,
   type NavigationDirection,
   type NavigateOptions,
@@ -36,6 +39,7 @@ import {
   buildDeleteSelectionTransaction,
   buildDuplicateSelectionTransaction,
   buildExtractTransaction,
+  buildMoveSiblingTransaction,
   buildQuickInsertTransaction,
   buildRestructRowsTransaction,
   buildRestructTransaction,
@@ -76,6 +80,8 @@ export const JSON_I18N_ZH: Readonly<Record<string, string>> = {
   'json.cmd.navRight': '向右移动',
   'json.cmd.navHome': '移到行首',
   'json.cmd.navEnd': '移到行尾',
+  'json.cmd.navPageUp': '向上翻页',
+  'json.cmd.navPageDown': '向下翻页',
   'json.cmd.navParent': '选择父节点',
   'json.cmd.navChild': '进入子节点',
   'json.cmd.navExtendUp': '向上扩展选择',
@@ -107,6 +113,8 @@ export const JSON_I18N_ZH: Readonly<Record<string, string>> = {
   'json.cmd.toggleBoolean': '切换布尔值',
   'json.cmd.delete': '删除',
   'json.cmd.duplicate': '创建副本',
+  'json.cmd.moveUp': '上移项',
+  'json.cmd.moveDown': '下移项',
   'json.cmd.copy': '复制',
   'json.cmd.cut': '剪切',
   'json.cmd.paste': '粘贴',
@@ -170,6 +178,8 @@ export const JSON_I18N_EN: Readonly<Record<string, string>> = {
   'json.cmd.navRight': 'Move Right',
   'json.cmd.navHome': 'Move to Start',
   'json.cmd.navEnd': 'Move to End',
+  'json.cmd.navPageUp': 'Page Up',
+  'json.cmd.navPageDown': 'Page Down',
   'json.cmd.navParent': 'Select Parent',
   'json.cmd.navChild': 'Enter Child',
   'json.cmd.navExtendUp': 'Extend Selection Up',
@@ -201,6 +211,8 @@ export const JSON_I18N_EN: Readonly<Record<string, string>> = {
   'json.cmd.toggleBoolean': 'Toggle Boolean',
   'json.cmd.delete': 'Delete',
   'json.cmd.duplicate': 'Duplicate',
+  'json.cmd.moveUp': 'Move Item Up',
+  'json.cmd.moveDown': 'Move Item Down',
   'json.cmd.copy': 'Copy',
   'json.cmd.cut': 'Cut',
   'json.cmd.paste': 'Paste',
@@ -541,14 +553,57 @@ export function createJsonCommands(
     execute: (cmdCtx) => {
       const store = resolveStore(deps, cmdCtx);
       if (store === undefined) return false;
+      const viewState = cmdCtx.ctx.getService(JsonViewStateKey);
+      const isDataTable = (nodeId: NodeId): boolean => {
+        const mode = viewState?.get(nodeId)?.lensMode;
+        if (mode === 'table') return true;
+        if (mode === 'block' || mode === 'matrix' || mode === 'raw') {
+          return false;
+        }
+        return detectTabularKind(store.reader, nodeId) !== null;
+      };
       const navigateOptions: NavigateOptions = {
         ...(opts?.extend === true ? { extend: true } : {}),
         ...(opts?.edgeSlot === true ? { edgeSlot: true } : {}),
         columnsOf: (seqId) => columnsOf(deps, cmdCtx, store, seqId),
+        isDataTable,
+        ...(viewState !== undefined
+          ? {
+              viewState,
+              isCollapsed: (nodeId: NodeId) => viewState.isCollapsed(nodeId),
+            }
+          : {}),
       };
+      const current = store.selection.peek();
+      if (
+        viewState !== undefined &&
+        opts?.extend !== true &&
+        opts?.edgeSlot !== true &&
+        (direction === 'left' || direction === 'right')
+      ) {
+        const result = navigateWithFoldAction(
+          store.reader,
+          current,
+          direction,
+          navigateOptions,
+        );
+        if (result.foldNodeId !== undefined) {
+          viewState.setCollapsed(result.foldNodeId, true);
+          if (result.selection !== null) store.setSelection(result.selection);
+          return true;
+        }
+        if (result.unfoldNodeId !== undefined) {
+          viewState.setCollapsed(result.unfoldNodeId, false);
+          if (result.selection !== null) store.setSelection(result.selection);
+          return true;
+        }
+        if (result.selection === null) return false;
+        store.setSelection(result.selection);
+        return true;
+      }
       const next = navigateSelection(
         store.reader,
-        store.selection.peek(),
+        current,
         direction,
         navigateOptions,
       );
@@ -579,6 +634,7 @@ export function createJsonCommands(
     build: (
       store: DocStore,
       selection: SemanticSelection | null,
+      viewState: JsonViewStateStore | undefined,
     ) => Transaction | null,
     when?: (cmdCtx: CommandContext) => boolean,
   ): CommandDefinition => ({
@@ -589,7 +645,8 @@ export function createJsonCommands(
     execute: (cmdCtx) => {
       const store = resolveStore(deps, cmdCtx);
       if (store === undefined) return false;
-      const tx = build(store, store.selection.peek());
+      const viewState = cmdCtx.ctx.getService(JsonViewStateKey);
+      const tx = build(store, store.selection.peek(), viewState);
       return dispatchIfPresent(store, tx);
     },
   });
@@ -674,7 +731,12 @@ export function createJsonCommands(
     cmdCtx: CommandContext,
     store: DocStore,
   ): Promise<boolean> => {
-    const payload = buildClipboardPayload(store.reader, store.selection.peek());
+    const viewState = cmdCtx.ctx.getService(JsonViewStateKey);
+    const payload = buildClipboardPayload(
+      store.reader,
+      store.selection.peek(),
+      viewState,
+    );
     if (payload === null) return false;
     const rec = argsRecord(cmdCtx.args);
     const asPlainText =
@@ -697,6 +759,8 @@ export function createJsonCommands(
     makeNavigation('json.nav.right', 'json.cmd.navRight', 'right'),
     makeNavigation('json.nav.home', 'json.cmd.navHome', 'home'),
     makeNavigation('json.nav.end', 'json.cmd.navEnd', 'end'),
+    makeNavigation('json.nav.pageUp', 'json.cmd.navPageUp', 'pageUp'),
+    makeNavigation('json.nav.pageDown', 'json.cmd.navPageDown', 'pageDown'),
     makeNavigation('json.nav.parent', 'json.cmd.navParent', 'parent'),
     makeNavigation('json.nav.child', 'json.cmd.navChild', 'child'),
     makeNavigation('json.nav.extendUp', 'json.cmd.navExtendUp', 'up', {
@@ -712,6 +776,18 @@ export function createJsonCommands(
       'json.nav.extendRight',
       'json.cmd.navExtendRight',
       'right',
+      { extend: true },
+    ),
+    makeNavigation(
+      'json.nav.extendPageUp',
+      'json.cmd.navPageUp',
+      'pageUp',
+      { extend: true },
+    ),
+    makeNavigation(
+      'json.nav.extendPageDown',
+      'json.cmd.navPageDown',
+      'pageDown',
       { extend: true },
     ),
     makeNavigation('json.nav.edgeUp', 'json.cmd.navEdgeUp', 'up', {
@@ -733,9 +809,11 @@ export function createJsonCommands(
       execute: (cmdCtx) => {
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
+        const viewState = cmdCtx.ctx.getService(JsonViewStateKey);
         const next = selectAllSiblings(
           store.reader,
           store.selection.peek(),
+          viewState !== undefined ? { viewState } : undefined,
         );
         if (next === null) return false;
         store.setSelection(next);
@@ -853,7 +931,8 @@ export function createJsonCommands(
     makeSelectionEdit(
       'json.edit.clear',
       'json.cmd.clear',
-      (store, selection) => buildClearTransaction(store, selection),
+      (store, selection, viewState) =>
+        buildClearTransaction(store, selection, viewState),
       whenHasActionable,
     ),
     makeSelectionEdit(
@@ -865,17 +944,51 @@ export function createJsonCommands(
     makeSelectionEdit(
       'json.edit.delete',
       'json.cmd.delete',
-      (store, selection) =>
-        buildDeleteSelectionTransaction(store, selection),
+      (store, selection, viewState) =>
+        buildDeleteSelectionTransaction(store, selection, viewState),
       whenHasNonRootActionable,
     ),
     makeSelectionEdit(
       'json.edit.duplicate',
       'json.cmd.duplicate',
-      (store, selection) =>
-        buildDuplicateSelectionTransaction(store, selection),
+      (store, selection, viewState) =>
+        buildDuplicateSelectionTransaction(store, selection, viewState),
       whenHasNonRootActionable,
     ),
+    {
+      id: 'json.edit.moveUp',
+      titleKey: 'json.cmd.moveUp',
+      category: 'json',
+      execute: (cmdCtx) => {
+        const store = resolveStore(deps, cmdCtx);
+        if (store === undefined) return false;
+        const viewState = cmdCtx.ctx.getService(JsonViewStateKey);
+        const tx = buildMoveSiblingTransaction(
+          store,
+          store.selection.peek(),
+          'up',
+          viewState,
+        );
+        return dispatchIfPresent(store, tx);
+      },
+    },
+    {
+      id: 'json.edit.moveDown',
+      titleKey: 'json.cmd.moveDown',
+      category: 'json',
+      execute: (cmdCtx) => {
+        const store = resolveStore(deps, cmdCtx);
+        if (store === undefined) return false;
+        const viewState = cmdCtx.ctx.getService(JsonViewStateKey);
+        const tx = buildMoveSiblingTransaction(
+          store,
+          store.selection.peek(),
+          'down',
+          viewState,
+        );
+        return dispatchIfPresent(store, tx);
+      },
+    },
 
     // Matrix Columns
     {
@@ -914,9 +1027,11 @@ export function createJsonCommands(
         const store = resolveStore(deps, cmdCtx);
         if (store === undefined) return false;
         const copied = await copySelection(cmdCtx, store);
+        const viewState = cmdCtx.ctx.getService(JsonViewStateKey);
         const tx = buildDeleteSelectionTransaction(
           store,
           store.selection.peek(),
+          viewState,
         );
         const deleted = dispatchIfPresent(store, tx);
         return copied || deleted;
@@ -939,10 +1054,12 @@ export function createJsonCommands(
           clipboardText = await deps.onReadClipboard?.();
         }
         if (typeof clipboardText !== 'string') return false;
+        const viewState = cmdCtx.ctx.getService(JsonViewStateKey);
         const tx = buildPasteTransaction(
           store,
           store.selection.peek(),
           clipboardText,
+          viewState,
         );
         return dispatchIfPresent(store, tx);
       },
@@ -1117,6 +1234,10 @@ export const JSON_KEYMAP_BINDINGS: readonly KeymapBinding[] = [
   // Navigation / traversal
   bind('Home', 'json.nav.home'),
   bind('End', 'json.nav.end'),
+  bind('PageUp', 'json.nav.pageUp'),
+  bind('PageDown', 'json.nav.pageDown'),
+  bind('Shift+PageUp', 'json.nav.extendPageUp'),
+  bind('Shift+PageDown', 'json.nav.extendPageDown'),
   bind('Enter', 'json.nav.child'),
   bind('Escape', 'json.nav.parent', FocusLayer.EdgeInsert),
   bind('Ctrl+A', 'json.nav.selectAll'),
@@ -1129,9 +1250,12 @@ export const JSON_KEYMAP_BINDINGS: readonly KeymapBinding[] = [
   // Structural editing
   bind('(', 'json.edit.restructArray'),
   bind(')', 'json.edit.extract'),
+  bind('e', 'json.edit.extract'),
   bind('Delete', 'json.edit.delete'),
   bind('Backspace', 'json.edit.delete'),
   bind('Ctrl+D', 'json.edit.duplicate'),
+  bind('Alt+Up', 'json.edit.moveUp'),
+  bind('Alt+Down', 'json.edit.moveDown'),
 
   // Search & transform
   bind('Ctrl+F', 'json.ui.search'),

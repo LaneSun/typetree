@@ -1,4 +1,5 @@
 import type { Disposer } from '@typetree/kernel';
+import { Z_LAYERS } from '../contracts.js';
 import type { ViewportLayoutController, ScrollBounds } from './clock.js';
 
 export interface ScrollbarOverlayOptions {
@@ -59,9 +60,17 @@ interface ScrollbarDragState {
   readonly pointerId: number;
   readonly startClient: number;
   readonly startScroll: number;
-  readonly maxScroll: number;
-  readonly travel: number;
   readonly thumb: HTMLElement;
+  readonly track: HTMLElement;
+}
+
+interface TrackHoldState {
+  readonly axis: 'x' | 'y';
+  readonly pointerId: number;
+  readonly direction: 1 | -1;
+  readonly clientX: number;
+  readonly clientY: number;
+  readonly track: HTMLElement;
 }
 
 function createElementFor(host: HTMLElement, tag: string): HTMLElement {
@@ -112,6 +121,16 @@ export class CanvasScrollbarOverlay {
   private _disposed = false;
   private _lastVerticalMetrics: ScrollbarThumbMetrics;
   private _lastHorizontalMetrics: ScrollbarThumbMetrics;
+  private _lastVVisible: string | null = null;
+  private _lastVTop: string | null = null;
+  private _lastVHeight: string | null = null;
+  private _lastVTransform: string | null = null;
+  private _lastHVisible: string | null = null;
+  private _lastHLeft: string | null = null;
+  private _lastHWidth: string | null = null;
+  private _lastHTransform: string | null = null;
+  private _trackHold: TrackHoldState | null = null;
+  private _trackHoldTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     host: HTMLElement,
@@ -135,7 +154,7 @@ export class CanvasScrollbarOverlay {
     for (const track of [this._vTrack, this._hTrack]) {
       track.setAttribute?.('data-tt-scrollbar', 'true');
       track.style.position = 'absolute';
-      track.style.zIndex = '15';
+      track.style.zIndex = String(Z_LAYERS.scrollbars);
       track.style.display = 'none';
       track.style.background = 'transparent';
       track.style.boxShadow = 'none';
@@ -150,12 +169,15 @@ export class CanvasScrollbarOverlay {
     this._hTrack.style.bottom = '0';
     this._hTrack.style.height = `${this._trackPx}px`;
     this._hTrack.style.right = '0';
+    this._hTrack.style.background = 'var(--tt-bg)';
+    this._hTrack.style.borderTop = '1px solid var(--tt-border)';
+    this._hTrack.style.boxSizing = 'border-box';
 
     // Thumb base styles
     for (const thumb of [this._vThumb, this._hThumb]) {
       thumb.setAttribute?.('data-tt-scrollbar', 'true');
       thumb.style.position = 'absolute';
-      thumb.style.zIndex = '15';
+      thumb.style.zIndex = String(Z_LAYERS.scrollbars);
       thumb.style.background = 'var(--tt-border-strong)';
       thumb.style.boxShadow = 'none';
       thumb.style.touchAction = 'none';
@@ -254,29 +276,65 @@ export class CanvasScrollbarOverlay {
     this._lastVerticalMetrics = vMetrics;
     this._lastHorizontalMetrics = hMetrics;
 
-    this._vTrack.style.display = vMetrics.visible ? 'block' : 'none';
-    this._hTrack.style.display = hMetrics.visible ? 'block' : 'none';
-    this._vTrack.style.bottom = hMetrics.visible ? `${this._trackPx}px` : '0';
-    this._hTrack.style.right = vMetrics.visible ? `${this._trackPx}px` : '0';
+    const vDisplay = vMetrics.visible ? 'block' : 'none';
+    if (this._lastVVisible !== vDisplay) {
+      this._vTrack.style.display = vDisplay;
+      this._lastVVisible = vDisplay;
+    }
+    const hDisplay = hMetrics.visible ? 'block' : 'none';
+    if (this._lastHVisible !== hDisplay) {
+      this._hTrack.style.display = hDisplay;
+      this._lastHVisible = hDisplay;
+    }
+    const vBottom = hMetrics.visible ? `${this._trackPx}px` : '0';
+    if (this._lastVTop !== vBottom) {
+      this._vTrack.style.bottom = vBottom;
+      this._lastVTop = vBottom;
+    }
+    const hRight = vMetrics.visible ? `${this._trackPx}px` : '0';
+    if (this._lastHLeft !== hRight) {
+      this._hTrack.style.right = hRight;
+      this._lastHLeft = hRight;
+    }
 
-    if (vMetrics.visible) {
-      this._vThumb.style.height = `${vMetrics.thumbLen}px`;
-      this._vThumb.style.transform = `translate3d(0, ${vMetrics.thumbPos}px, 0)`;
-    } else {
-      this._vThumb.style.height = '0px';
-      this._vThumb.style.transform = 'translate3d(0, 0px, 0)';
+    const vThumbHeight = vMetrics.visible
+      ? `${vMetrics.thumbLen}px`
+      : '0px';
+    const vThumbTransform = vMetrics.visible
+      ? `translate3d(0, ${vMetrics.thumbPos}px, 0)`
+      : 'translate3d(0, 0px, 0)';
+    if (this._lastVHeight !== vThumbHeight) {
+      this._vThumb.style.height = vThumbHeight;
+      this._lastVHeight = vThumbHeight;
     }
-    if (hMetrics.visible) {
-      this._hThumb.style.width = `${hMetrics.thumbLen}px`;
-      this._hThumb.style.transform = `translate3d(${hMetrics.thumbPos}px, 0, 0)`;
-    } else {
-      this._hThumb.style.width = '0px';
-      this._hThumb.style.transform = 'translate3d(0px, 0, 0)';
+    if (this._lastVTransform !== vThumbTransform) {
+      this._vThumb.style.transform = vThumbTransform;
+      this._lastVTransform = vThumbTransform;
     }
+
+    const hThumbWidth = hMetrics.visible
+      ? `${hMetrics.thumbLen}px`
+      : '0px';
+    const hThumbTransform = hMetrics.visible
+      ? `translate3d(${hMetrics.thumbPos}px, 0, 0)`
+      : 'translate3d(0px, 0, 0)';
+    if (this._lastHWidth !== hThumbWidth) {
+      this._hThumb.style.width = hThumbWidth;
+      this._lastHWidth = hThumbWidth;
+    }
+    if (this._lastHTransform !== hThumbTransform) {
+      this._hThumb.style.transform = hThumbTransform;
+      this._lastHTransform = hThumbTransform;
+    }
+  }
+
+  detach(): void {
+    this.dispose();
   }
 
   dispose(): void {
     if (this._disposed) return;
+    this._stopTrackHold();
     this._disposed = true;
     this._unsubscribeMetrics();
     for (const entry of this._listeners) {
@@ -297,6 +355,111 @@ export class CanvasScrollbarOverlay {
     this._hoveredX = false;
     removeElementSafely(this._vTrack);
     removeElementSafely(this._hTrack);
+  }
+
+  private _computeLiveTrackLen(
+    axis: 'x' | 'y',
+    bounds: ScrollBounds,
+    track: HTMLElement,
+  ): number {
+    const hasV = bounds.maxScrollY > 0.5;
+    const hasH = bounds.maxScrollX > 0.5;
+    const computed =
+      axis === 'y'
+        ? Math.max(0, bounds.viewportHeight - (hasH ? this._trackPx : 0))
+        : Math.max(0, bounds.viewportWidth - (hasV ? this._trackPx : 0));
+    let rectLen = 0;
+    try {
+      const rect = track.getBoundingClientRect();
+      rectLen = axis === 'y' ? rect.height : rect.width;
+    } catch {
+      rectLen = 0;
+    }
+    if (!(rectLen > 0) || !Number.isFinite(rectLen)) return computed;
+    // A track can never extend beyond the viewport-derived track span; if the
+    // DOM rect looks stale/oversized, trust the live layout-derived length.
+    const upper = computed > 0 ? computed : rectLen;
+    return Math.min(rectLen, upper);
+  }
+
+  private _stepTrackHold(hold: TrackHoldState): boolean {
+    const bounds = this._clock.getScrollBounds();
+    const maxScroll = hold.axis === 'y' ? bounds.maxScrollY : bounds.maxScrollX;
+    const viewDim = hold.axis === 'y' ? bounds.viewHeight : bounds.viewWidth;
+    const currentScroll =
+      hold.axis === 'y' ? bounds.scrollY : bounds.scrollX;
+    const pageStep = 0.85 * viewDim;
+    const target = Math.min(
+      maxScroll,
+      Math.max(0, currentScroll + hold.direction * pageStep),
+    );
+    if (Math.abs(target - currentScroll) <= 1e-6) return false;
+    if (hold.axis === 'y') {
+      this._clock.scrollTo(bounds.scrollX, target);
+    } else {
+      this._clock.scrollTo(target, bounds.scrollY);
+    }
+
+    const after = this._clock.getScrollBounds();
+    this.sync(after);
+    const metrics =
+      hold.axis === 'y'
+        ? this._lastVerticalMetrics
+        : this._lastHorizontalMetrics;
+    const rect = hold.track.getBoundingClientRect();
+    const local =
+      hold.axis === 'y'
+        ? hold.clientY - rect.top
+        : hold.clientX - rect.left;
+    if (
+      local >= metrics.thumbPos &&
+      local <= metrics.thumbPos + metrics.thumbLen
+    ) {
+      return false;
+    }
+    const afterScroll =
+      hold.axis === 'y' ? after.scrollY : after.scrollX;
+    const afterMax =
+      hold.axis === 'y' ? after.maxScrollY : after.maxScrollX;
+    if (hold.direction > 0 && afterScroll >= afterMax - 0.5) return false;
+    if (hold.direction < 0 && afterScroll <= 0.5) return false;
+    return true;
+  }
+
+  private _scheduleTrackHold(delay: number): void {
+    const hold = this._trackHold;
+    if (hold === null || this._disposed) return;
+    if (this._trackHoldTimer !== null) {
+      clearTimeout(this._trackHoldTimer);
+    }
+    this._trackHoldTimer = setTimeout(() => {
+      this._trackHoldTimer = null;
+      if (this._disposed) return;
+      const current = this._trackHold;
+      if (current === null || current !== hold) return;
+      const continueHold = this._stepTrackHold(current);
+      if (continueHold) {
+        this._scheduleTrackHold(70);
+      } else {
+        this._stopTrackHold();
+      }
+    }, delay);
+  }
+
+  private _stopTrackHold(): void {
+    if (this._trackHoldTimer !== null) {
+      clearTimeout(this._trackHoldTimer);
+      this._trackHoldTimer = null;
+    }
+    const hold = this._trackHold;
+    this._trackHold = null;
+    if (hold !== null) {
+      try {
+        hold.track.releasePointerCapture?.(hold.pointerId);
+      } catch {
+        // ignore pointer capture release failures
+      }
+    }
   }
 
   private _applyThumbThickness(axis: 'x' | 'y', expanded: boolean): void {
@@ -350,11 +513,9 @@ export class CanvasScrollbarOverlay {
       e.stopPropagation?.();
       if (e.button !== 0) return;
       e.preventDefault?.();
+      this._stopTrackHold();
       const bounds = this._clock.getScrollBounds();
       this.sync(bounds);
-      const metrics =
-        axis === 'y' ? this._lastVerticalMetrics : this._lastHorizontalMetrics;
-      const maxScroll = axis === 'y' ? bounds.maxScrollY : bounds.maxScrollX;
       const startScroll = axis === 'y' ? bounds.scrollY : bounds.scrollX;
       const startClient = axis === 'y' ? e.clientY : e.clientX;
       try {
@@ -367,9 +528,8 @@ export class CanvasScrollbarOverlay {
         pointerId: e.pointerId,
         startClient,
         startScroll,
-        maxScroll,
-        travel: Math.max(0, metrics.trackLen - metrics.thumbLen),
         thumb,
+        track,
       };
       thumb.style.background = 'var(--tt-selection)';
     };
@@ -382,13 +542,24 @@ export class CanvasScrollbarOverlay {
       }
       const client = axis === 'y' ? e.clientY : e.clientX;
       const deltaPx = client - drag.startClient;
+      const bounds = this._clock.getScrollBounds();
+      const trackLen = this._computeLiveTrackLen(axis, bounds, drag.track);
+      const maxScroll = axis === 'y' ? bounds.maxScrollY : bounds.maxScrollX;
+      const metrics = computeScrollbarMetrics(
+        axis === 'y' ? bounds.scrollY : bounds.scrollX,
+        maxScroll,
+        axis === 'y' ? bounds.viewHeight : bounds.viewWidth,
+        axis === 'y' ? bounds.contentHeight : bounds.contentWidth,
+        trackLen,
+        this._minThumbPx,
+      );
+      const travel = Math.max(0, metrics.trackLen - metrics.thumbLen);
       const nextScroll = computeScrollFromThumbDelta(
         drag.startScroll,
         deltaPx,
-        drag.maxScroll,
-        drag.travel,
+        maxScroll,
+        travel,
       );
-      const bounds = this._clock.getScrollBounds();
       if (axis === 'y') {
         this._clock.scrollTo(bounds.scrollX, nextScroll);
       } else {
@@ -428,6 +599,7 @@ export class CanvasScrollbarOverlay {
         return;
       }
       e.preventDefault?.();
+      this._stopTrackHold();
       const bounds = this._clock.getScrollBounds();
       this.sync(bounds);
       const metrics =
@@ -436,21 +608,62 @@ export class CanvasScrollbarOverlay {
       const rect = track.getBoundingClientRect();
       const local =
         axis === 'y' ? e.clientY - rect.top : e.clientX - rect.left;
+      const maxScroll = axis === 'y' ? bounds.maxScrollY : bounds.maxScrollX;
+      if (e.shiftKey) {
+        const travel = Math.max(0, metrics.trackLen - metrics.thumbLen);
+        const desiredThumbPos =
+          travel > 0
+            ? Math.min(travel, Math.max(0, local - metrics.thumbLen / 2))
+            : 0;
+        const nextScroll =
+          travel > 0 ? (desiredThumbPos / travel) * maxScroll : 0;
+        if (axis === 'y') {
+          this._clock.scrollTo(bounds.scrollX, nextScroll);
+        } else {
+          this._clock.scrollTo(nextScroll, bounds.scrollY);
+        }
+        return;
+      }
+      let direction: 1 | -1;
       if (local < metrics.thumbPos) {
-        if (axis === 'y') {
-          this._clock.scrollBy(0, -0.85 * bounds.viewHeight);
-        } else {
-          this._clock.scrollBy(-0.85 * bounds.viewWidth, 0);
-        }
+        direction = -1;
       } else if (local > metrics.thumbPos + metrics.thumbLen) {
-        if (axis === 'y') {
-          this._clock.scrollBy(0, 0.85 * bounds.viewHeight);
-        } else {
-          this._clock.scrollBy(0.85 * bounds.viewWidth, 0);
-        }
+        direction = 1;
+      } else {
+        return;
+      }
+      try {
+        track.setPointerCapture?.(e.pointerId);
+      } catch {
+        // ignore pointer capture failures
+      }
+      const hold: TrackHoldState = {
+        axis,
+        pointerId: e.pointerId,
+        direction,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        track,
+      };
+      this._trackHold = hold;
+      const continueHold = this._stepTrackHold(hold);
+      if (continueHold) {
+        this._scheduleTrackHold(320);
+      } else {
+        this._stopTrackHold();
       }
     };
     add(track, 'pointerdown', onTrackPointerDown);
+
+    const onTrackPointerEnd = (e: PointerEvent): void => {
+      const hold = this._trackHold;
+      if (hold === null || hold.axis !== axis) return;
+      if (e.pointerId !== undefined && e.pointerId !== hold.pointerId) return;
+      this._stopTrackHold();
+    };
+    add(track, 'pointerup', onTrackPointerEnd);
+    add(track, 'pointercancel', onTrackPointerEnd);
+    add(track, 'lostpointercapture', onTrackPointerEnd);
 
     const onTrackPointerEnter = (): void => {
       setHovered(true);

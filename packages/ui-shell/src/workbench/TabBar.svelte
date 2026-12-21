@@ -15,6 +15,7 @@
   } from '../menus/menu-registry.js';
   import { renderIconSvg } from '../tokens/icons.js';
   import { fromSignal } from './signal-bridge.svelte.js';
+  import { buildTabContextMenuEntries } from './tab-context-menu.js';
 
   interface Props {
     tabs: readonly WorkbenchTabView[];
@@ -28,10 +29,19 @@
     onSelectPreset?: (presetId: string) => void;
     onClickDirty?: (tabId: string) => void;
     onTabContextMenu?: (tabId: string, ev: MouseEvent) => void;
+    onSaveTab?: (tabId: string) => void;
     onCloseOtherTabs?: (tabId: string) => void;
     onCloseAllTabs?: () => void;
+    onCloseTabsToRight?: (tabId: string) => void;
+    onCloseSavedTabs?: () => void;
     onDuplicateTab?: (tabId: string) => void;
     onCopyTabPath?: (tabId: string) => void;
+    onRevealInFolder?: (tabId: string) => void;
+    onReorderTab?: (
+      fromTabId: string,
+      toTabId: string,
+      position?: 'before' | 'after',
+    ) => void;
     tabContextMenuItems?: readonly ExtensionMenuItemDescriptor[];
     menuRegistry?: MenuRegistry;
     menuContext?: unknown | (() => unknown);
@@ -49,10 +59,15 @@
     onSelectPreset,
     onClickDirty,
     onTabContextMenu,
+    onSaveTab,
     onCloseOtherTabs,
     onCloseAllTabs,
+    onCloseTabsToRight,
+    onCloseSavedTabs,
     onDuplicateTab,
     onCopyTabPath,
+    onRevealInFolder,
+    onReorderTab,
     tabContextMenuItems,
     menuRegistry,
     menuContext,
@@ -76,7 +91,13 @@
   const presetsLabel = $derived(isZh ? '标签页预设' : 'Tab presets');
   const tabsLabel = $derived(isZh ? '打开的标签页' : 'Open tabs');
   const tabMenuLabel = $derived(isZh ? '标签页菜单' : 'Tab menu');
+  const allTabsLabel = $derived(isZh ? '所有打开的标签页' : 'All Open Tabs');
+  const scrollLeftLabel = $derived(isZh ? '向左滚动标签页' : 'Scroll tabs left');
+  const scrollRightLabel = $derived(isZh ? '向右滚动标签页' : 'Scroll tabs right');
   const hasActiveTab = $derived(tabs.some((tab) => tab.isActive));
+  const activeTabId = $derived(
+    tabs.find((tab) => tab.isActive)?.id ?? null,
+  );
 
   function inferPresetIcon(preset: WorkbenchTabPreset): string {
     const haystack = `${preset.id} ${preset.label} ${preset.detail ?? ''}`.toLowerCase();
@@ -116,9 +137,21 @@
 
   let stripEl: HTMLDivElement | undefined = $state();
   let presetBtnEl: HTMLButtonElement | undefined = $state();
+  let allTabsBtnEl: HTMLButtonElement | undefined = $state();
 
   let presetsOpen = $state(false);
   let presetAnchor = $state<AnchorRect | null>(null);
+  let allTabsOpen = $state(false);
+  let allTabsAnchor = $state<AnchorRect | null>(null);
+  let overflowing = $state(false);
+  let canScrollLeft = $state(false);
+  let canScrollRight = $state(false);
+
+  let dragTabId = $state<string | null>(null);
+  let dropTarget = $state<{
+    readonly tabId: string;
+    readonly side: 'before' | 'after';
+  } | null>(null);
 
   $effect(() => {
     if (presets.length === 0) {
@@ -176,72 +209,22 @@
     if (current === null) return [];
     const tab = current.tab;
     const ctx = buildTabContext(tab);
-    const builtins: ExtensionMenuItemDescriptor[] = [
+    const builtins = buildTabContextMenuEntries(
+      tab,
+      tabs,
       {
-        id: 'tt-tab-close',
-        location: 'tab/context',
-        group: '1_close',
-        order: 0,
-        label: isZh ? '关闭' : 'Close',
-        icon: 'x',
-        disabled: () => onCloseTab === undefined,
-        run: () => {
-          onCloseTab?.(tab.id);
-        },
+        onSaveTab,
+        onCloseTab,
+        onCloseOtherTabs,
+        onCloseAllTabs,
+        onCloseTabsToRight,
+        onCloseSavedTabs,
+        onDuplicateTab,
+        onCopyTabPath,
+        onRevealInFolder,
       },
-      {
-        id: 'tt-tab-close-others',
-        location: 'tab/context',
-        group: '1_close',
-        order: 1,
-        label: isZh ? '关闭其他' : 'Close Others',
-        icon: 'x',
-        disabled: () => onCloseOtherTabs === undefined || tabs.length <= 1,
-        run: () => {
-          onCloseOtherTabs?.(tab.id);
-        },
-      },
-      {
-        id: 'tt-tab-close-all',
-        location: 'tab/context',
-        group: '1_close',
-        order: 2,
-        label: isZh ? '关闭全部' : 'Close All',
-        icon: 'trash',
-        disabled: () => onCloseAllTabs === undefined || tabs.length === 0,
-        run: () => {
-          onCloseAllTabs?.();
-        },
-      },
-    ];
-    if (onDuplicateTab !== undefined) {
-      builtins.push({
-        id: 'tt-tab-duplicate',
-        location: 'tab/context',
-        group: '2_actions',
-        order: 0,
-        label: isZh ? '复制标签页' : 'Duplicate',
-        icon: 'copy',
-        run: () => {
-          onDuplicateTab?.(tab.id);
-        },
-      });
-    }
-    builtins.push({
-      id: 'tt-tab-copy-path',
-      location: 'tab/context',
-      group: '2_actions',
-      order: 1,
-      label: isZh ? '复制路径' : 'Copy Path',
-      icon: 'clipboard',
-      run: () => {
-        if (onCopyTabPath !== undefined) {
-          onCopyTabPath(tab.id);
-        } else {
-          void navigator.clipboard?.writeText(tab.title).catch(() => {});
-        }
-      },
-    });
+      !isZh,
+    );
     const extensionDescriptors = tabContextMenuItems ?? [];
     const registryDescriptors =
       menuRegistry !== undefined ? readRegistryItems(menuRegistry) : [];
@@ -252,6 +235,171 @@
     );
   });
 
+  const allTabsEntries = $derived.by((): readonly ResolvedMenuEntry[] =>
+    tabs.map((tab, index): ResolvedMenuItem => {
+      const detail = tab.filePath;
+      return {
+        kind: 'item',
+        id: `tt-tb-all-tab:${tab.id}`,
+        group: '1_tabs',
+        order: index,
+        label: tab.title,
+        ...(detail !== undefined && detail.length > 0 ? { detail } : {}),
+        icon: 'file',
+        checked: tab.isActive,
+        disabled: false,
+        danger: false,
+        run: () => onSelectTab?.(tab.id),
+      };
+    }),
+  );
+
+  function updateOverflow(): void {
+    const el = stripEl;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    const isOverflowing = maxScroll > 1;
+    overflowing = isOverflowing;
+    canScrollLeft = isOverflowing && el.scrollLeft > 0;
+    canScrollRight = isOverflowing && el.scrollLeft < maxScroll - 1;
+    if (!isOverflowing && allTabsOpen) {
+      allTabsOpen = false;
+    }
+  }
+
+  function handleStripScroll(): void {
+    updateOverflow();
+  }
+
+  $effect(() => {
+    const el = stripEl;
+    if (!el) return;
+    void tabs;
+    void presets;
+    updateOverflow();
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(() => {
+        updateOverflow();
+      });
+      observer.observe(el);
+    }
+    el.addEventListener('scroll', handleStripScroll, { passive: true });
+    const view =
+      el.ownerDocument?.defaultView ??
+      (typeof window !== 'undefined' ? window : null);
+    view?.addEventListener('resize', handleStripScroll);
+    return () => {
+      observer?.disconnect();
+      el.removeEventListener('scroll', handleStripScroll);
+      view?.removeEventListener('resize', handleStripScroll);
+    };
+  });
+
+  $effect(() => {
+    const targetId = activeTabId;
+    if (targetId === null) return;
+    const el = stripEl;
+    if (!el) return;
+    const tabEls = Array.from(
+      el.querySelectorAll<HTMLElement>('.tt-tb-tab'),
+    );
+    const target = tabEls.find((node) => node.dataset['tabId'] === targetId);
+    target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    queueMicrotask(updateOverflow);
+  });
+
+  function scrollTabs(direction: -1 | 1): void {
+    const el = stripEl;
+    if (!el) return;
+    const delta = Math.max(120, Math.floor(el.clientWidth * 0.75));
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    el.scrollLeft = Math.min(
+      maxScroll,
+      Math.max(0, el.scrollLeft + direction * delta),
+    );
+    updateOverflow();
+  }
+
+  function toggleAllTabsMenu(): void {
+    if (allTabsOpen) {
+      allTabsOpen = false;
+      return;
+    }
+    const btn = allTabsBtnEl;
+    if (btn === undefined) return;
+    const rect = btn.getBoundingClientRect();
+    allTabsAnchor = {
+      x: rect.left,
+      y: rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    allTabsOpen = true;
+  }
+
+  function closeAllTabsMenu(): void {
+    allTabsOpen = false;
+  }
+
+  function tabDropClass(tabId: string): string {
+    const target = dropTarget;
+    if (target === null || target.tabId !== tabId) return '';
+    return target.side === 'before'
+      ? ' tt-tb-tab--drop-before'
+      : ' tt-tb-tab--drop-after';
+  }
+
+  function handleTabDragStart(ev: DragEvent, tabId: string): void {
+    if (onReorderTab === undefined) {
+      ev.preventDefault();
+      return;
+    }
+    dragTabId = tabId;
+    dropTarget = null;
+    if (ev.dataTransfer !== null && ev.dataTransfer !== undefined) {
+      ev.dataTransfer.effectAllowed = 'move';
+      ev.dataTransfer.setData('text/plain', tabId);
+    }
+  }
+
+  function handleTabDragOver(ev: DragEvent, tabId: string): void {
+    if (onReorderTab === undefined) return;
+    if (dragTabId === null || dragTabId === tabId) return;
+    ev.preventDefault();
+    if (ev.dataTransfer !== null && ev.dataTransfer !== undefined) {
+      ev.dataTransfer.dropEffect = 'move';
+    }
+    const target = ev.currentTarget;
+    if (target instanceof HTMLElement) {
+      const rect = target.getBoundingClientRect();
+      const side: 'before' | 'after' =
+        ev.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+      if (dropTarget?.tabId !== tabId || dropTarget.side !== side) {
+        dropTarget = { tabId, side };
+      }
+    } else {
+      dropTarget = { tabId, side: 'before' };
+    }
+  }
+
+  function handleTabDrop(ev: DragEvent, tabId: string): void {
+    if (onReorderTab === undefined) return;
+    ev.preventDefault();
+    const from = dragTabId;
+    const side = dropTarget?.tabId === tabId ? dropTarget.side : 'before';
+    dragTabId = null;
+    dropTarget = null;
+    if (from !== null && from !== tabId) {
+      onReorderTab(from, tabId, side);
+    }
+  }
+
+  function handleTabDragEnd(): void {
+    dragTabId = null;
+    dropTarget = null;
+  }
+
   function handleWheel(ev: WheelEvent): void {
     const el = stripEl;
     if (!el) return;
@@ -259,6 +407,7 @@
     if (ev.deltaY === 0) return;
     ev.preventDefault();
     el.scrollLeft += ev.deltaY;
+    updateOverflow();
   }
 
   function handleTabKeydown(ev: KeyboardEvent, tabId: string): void {
@@ -356,13 +505,14 @@
   >
     {#each tabs as tab, index (tab.id)}
       <div
-        class={`tt-tb-tab${tab.isActive ? ' tt-tb-tab--active' : ''}`}
+        class={`tt-tb-tab${tab.isActive ? ' tt-tb-tab--active' : ''}${tabDropClass(tab.id)}`}
         role="tab"
         tabindex={tab.isActive || (!hasActiveTab && index === 0) ? 0 : -1}
         aria-selected={tab.isActive}
         aria-posinset={index + 1}
         aria-setsize={tabs.length}
         data-tab-id={tab.id}
+        draggable={onReorderTab !== undefined ? 'true' : undefined}
         onclick={() => onSelectTab?.(tab.id)}
         onmousedown={(ev) => {
           if (ev.button === 1) ev.preventDefault();
@@ -375,11 +525,18 @@
         }}
         onkeydown={(ev) => handleTabKeydown(ev, tab.id)}
         oncontextmenu={(ev) => handleTabContextMenu(ev, tab)}
+        ondragstart={(ev) => handleTabDragStart(ev, tab.id)}
+        ondragover={(ev) => handleTabDragOver(ev, tab.id)}
+        ondragleave={() => {
+          if (dropTarget?.tabId === tab.id) dropTarget = null;
+        }}
+        ondrop={(ev) => handleTabDrop(ev, tab.id)}
+        ondragend={handleTabDragEnd}
       >
         {#if tab.formatBadge}
           <span class="tt-tb-badge">{tab.formatBadge}</span>
         {/if}
-        <span class="tt-tb-title" title={tab.title}>{tab.title}</span>
+        <span class="tt-tb-title" title={tab.filePath ?? tab.title}>{tab.title}</span>
         {#if tab.diagnosticCount !== undefined && tab.diagnosticCount > 0}
           <span
             class="tt-tb-diag"
@@ -415,6 +572,43 @@
       </div>
     {/each}
   </div>
+
+  {#if overflowing}
+    <div class="tt-tb-overflow">
+      <button
+        type="button"
+        class="tt-tb-arrow tt-tb-arrow--left"
+        aria-label={scrollLeftLabel}
+        title={scrollLeftLabel}
+        disabled={!canScrollLeft}
+        onclick={() => scrollTabs(-1)}
+      >
+        {@html renderIconSvg('chevron-left', 12)}
+      </button>
+      <button
+        type="button"
+        class="tt-tb-arrow tt-tb-arrow--right"
+        aria-label={scrollRightLabel}
+        title={scrollRightLabel}
+        disabled={!canScrollRight}
+        onclick={() => scrollTabs(1)}
+      >
+        {@html renderIconSvg('chevron-right', 12)}
+      </button>
+      <button
+        type="button"
+        class="tt-tb-all-tabs"
+        aria-label={allTabsLabel}
+        aria-haspopup="menu"
+        aria-expanded={allTabsOpen}
+        title={allTabsLabel}
+        bind:this={allTabsBtnEl}
+        onclick={toggleAllTabsMenu}
+      >
+        {@html renderIconSvg('chevron-down', 12)}
+      </button>
+    </div>
+  {/if}
 
   <div class="tt-tb-actions">
     <button
@@ -467,6 +661,20 @@
     />
   {/if}
 
+  {#if overflowing}
+    <MenuSurface
+      open={allTabsOpen}
+      entries={allTabsEntries}
+      anchor={allTabsAnchor}
+      placement="bottom-end"
+      {focusStack}
+      ignoreElements={[allTabsBtnEl]}
+      ariaLabel={allTabsLabel}
+      onClose={closeAllTabsMenu}
+      onCloseAll={closeAllTabsMenu}
+    />
+  {/if}
+
   {#if tabMenu !== null}
     <MenuSurface
       open={true}
@@ -487,8 +695,8 @@
     display: flex;
     align-items: stretch;
     flex: 0 0 auto;
-    height: var(--tt-tabbar-h, 25px);
-    min-height: var(--tt-tabbar-h, 25px);
+    height: calc(var(--tt-row-height, 21px) + 4px);
+    min-height: calc(var(--tt-row-height, 21px) + 4px);
     box-sizing: border-box;
     background: var(--tt-bg-sunken);
     border-bottom: 1px solid var(--tt-border);
@@ -532,11 +740,19 @@
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: var(--tt-font-size-xs, 11px);
-    line-height: 22px;
+    line-height: calc(var(--tt-row-height, 21px) + 1px);
     white-space: nowrap;
     user-select: none;
     cursor: pointer;
     box-shadow: none;
+  }
+
+  .tt-tb-tab--drop-before {
+    border-left: 2px solid var(--tt-cursor-accent);
+  }
+
+  .tt-tb-tab--drop-after {
+    border-right: 2px solid var(--tt-cursor-accent);
   }
 
   .tt-tb-tab:hover {
@@ -680,6 +896,60 @@
   }
 
   .tt-tb-close :global(svg) {
+    display: block;
+    width: 12px;
+    height: 12px;
+  }
+
+  .tt-tb-overflow {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: stretch;
+    box-sizing: border-box;
+    border-left: 1px solid var(--tt-border);
+  }
+
+  .tt-tb-arrow,
+  .tt-tb-all-tabs {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 100%;
+    padding: 0;
+    margin: 0;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: var(--tt-radius, 0px);
+    background: transparent;
+    color: var(--tt-fg-muted);
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-tb-all-tabs {
+    border-left: 1px solid var(--tt-border);
+  }
+
+  .tt-tb-arrow:hover:not(:disabled),
+  .tt-tb-all-tabs:hover {
+    background: var(--tt-selection-fill);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-tb-arrow:disabled {
+    color: var(--tt-fg-disabled);
+    cursor: default;
+  }
+
+  .tt-tb-arrow:focus-visible,
+  .tt-tb-all-tabs:focus-visible {
+    outline: 1px solid var(--tt-focus-ring);
+    outline-offset: -1px;
+  }
+
+  .tt-tb-arrow :global(svg),
+  .tt-tb-all-tabs :global(svg) {
     display: block;
     width: 12px;
     height: 12px;

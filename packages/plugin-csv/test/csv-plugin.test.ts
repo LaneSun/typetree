@@ -1170,8 +1170,18 @@ describe('csv.delimiter status bar item', () => {
 
     const revBefore = store.rev;
     const sourceBefore = store.reader.rawText(store.reader.rootId);
-    host.statusItems.get('csv.delimiter')?.onClick?.();
     expect(loadSpy).not.toHaveBeenCalled();
+    host.statusItems.get('csv.delimiter')?.onClick?.();
+    expect(loadSpy).toHaveBeenCalledTimes(1);
+    const [reparsedBytes, reparsedName, reparsedCodec] = loadSpy.mock.calls[0]!;
+    expect(reparsedName).toBe('metrics.csv');
+    expect(reparsedCodec).toBe(csvCodecPlugin.id);
+    const reparsedText = decode(reparsedBytes);
+    expect(reparsedText).toContain('\t');
+    expect(parseCsvRows(reparsedText, '\t').headers).toEqual(
+      parseCsvRows(TEST_CSV_DATA).headers,
+    );
+    expect(decode(csvCodecPlugin.serialize(store.reader))).toBe(reparsedText);
     expect(store.rev).toBe(revBefore);
     expect(store.reader.rawText(store.reader.rootId)).toBe(sourceBefore);
     expect(host.statusItems.get('csv.delimiter')?.text).toBe('TSV (\\t)');
@@ -1184,6 +1194,7 @@ describe('csv.delimiter status bar item', () => {
     );
 
     host.statusItems.get('csv.delimiter')?.onClick?.();
+    expect(loadSpy).toHaveBeenCalledTimes(2);
     expect(host.statusItems.get('csv.delimiter')?.text).toBe('CSV (;)');
     expect(host.statusItems.get('csv.delimiter')?.title).toBe(
       'CSV Delimiter: Semicolon — Click to cycle',
@@ -1193,6 +1204,7 @@ describe('csv.delimiter status bar item', () => {
     );
 
     host.statusItems.get('csv.delimiter')?.onClick?.();
+    expect(loadSpy).toHaveBeenCalledTimes(3);
     expect(host.statusItems.get('csv.delimiter')?.text).toBe('CSV (,)');
     expect(host.notifySpy.mock.calls[2]?.[0]).toBe(
       'CSV delimiter changed to Comma',
@@ -1203,6 +1215,7 @@ describe('csv.delimiter status bar item', () => {
       'CSV 分隔符：逗号 — 点击切换',
     );
     host.statusItems.get('csv.delimiter')?.onClick?.();
+    expect(loadSpy).toHaveBeenCalledTimes(4);
     expect(host.statusItems.get('csv.delimiter')?.text).toBe('TSV (\\t)');
     expect(host.statusItems.get('csv.delimiter')?.title).toBe(
       'CSV 分隔符：制表符 — 点击切换',
@@ -1213,6 +1226,7 @@ describe('csv.delimiter status bar item', () => {
     host.i18n.setLocale('en-US');
 
     host.statusItems.get('csv.delimiter')?.onClick?.();
+    expect(loadSpy).toHaveBeenCalledTimes(5);
     expect(host.statusItems.get('csv.delimiter')?.text).toBe('CSV (;)');
     fileNameSignal.set('data.tsv');
     expect(host.statusItems.get('csv.delimiter')?.text).toBe('TSV (\\t)');
@@ -1221,6 +1235,7 @@ describe('csv.delimiter status bar item', () => {
     );
 
     fileNameSignal.set('metrics.csv');
+    const loadCountBeforeImport = loadSpy.mock.calls.length;
     getCommand(host.facets, 'csv.importCsv').execute({
       ctx: host.rootCtx,
       args: { text: 'a;b\n1;2', fileName: 'metrics.csv' },
@@ -1229,7 +1244,7 @@ describe('csv.delimiter status bar item', () => {
     expect(host.statusItems.get('csv.delimiter')?.title).toBe(
       'CSV Delimiter: Semicolon — Click to cycle',
     );
-    expect(loadSpy).toHaveBeenCalledTimes(1);
+    expect(loadSpy).toHaveBeenCalledTimes(loadCountBeforeImport + 1);
     expect(store.rev).toBe(revBefore);
 
     activeCodecSignal.set('typetree.json.codec');

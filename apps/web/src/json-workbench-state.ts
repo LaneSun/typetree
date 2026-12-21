@@ -1,20 +1,22 @@
 import { Context, type Disposer } from '@typetree/kernel';
 import {
   DocStore,
-  FLAG_HAS_DUP_KEY,
   FLAG_HAS_ERROR,
   FLAG_IS_KEY,
   FacetRegistry,
+  FocusLayer,
   FocusStack,
   I18nRegistry,
   NONE_ID,
   NodeKind,
+  Prec,
   ScalarSubKind,
   computed,
   effect,
   signal,
   type DocChangeEvent,
   type DocReader,
+  type KeyInternTable,
   type NodeId,
   type ReadonlySignal,
   type SemanticSelection,
@@ -23,6 +25,7 @@ import {
   type SpliceChildrenStep,
   type Step,
   type Transaction,
+  type TriviaEntry,
   type ViewStateEffect,
   type WritableSignal,
 } from '@typetree/core';
@@ -36,7 +39,9 @@ import {
   KeymapFacet,
   LensFacet,
   SchemaFacet,
+  TransformFacet,
   WorkbenchServiceKey,
+  createKeymapDispatcher,
   ensureWorkbenchExtensionHost,
   onRevealView,
   type CodecPlugin,
@@ -44,8 +49,11 @@ import {
   type CommandDefinition,
   type ExtensionMenuItemDescriptor,
   type ExtensionViewDescriptor,
+  type KeymapDispatcher,
+  type KeymapBinding,
   type MountedExtension,
   type SchemaValidationIssue,
+  type TransformPlugin,
   type ViewBadgeState,
   type ViewContainerDescriptor,
   type WorkbenchExtensionHost,
@@ -55,17 +63,23 @@ import {
   type OpenDocumentOptions,
 } from '@typetree/plugin-sdk';
 import {
+  DuplicateKeyIndex,
   JSON_I18N_EN,
   JSON_I18N_ZH,
   TYPE_SELECTOR_ITEMS,
   TableDrillStack,
+  allocJsonKeySubtree,
   attachViewStateToStore,
+  buildAddTableColumnTransaction,
   buildClearTransaction,
   buildClipboardPayload,
+  buildCommitTableSortTransaction,
   buildDefaultSkeletonFromSchema,
   buildDeleteSelectionTransaction,
+  buildDeleteTableColumnTransaction,
   buildDiscreteRowDeleteTransaction,
   buildDuplicateSelectionTransaction,
+  buildDuplicateTableRowsTransaction,
   buildEditScalarTransaction,
   buildExtractTransaction,
   buildGhostCellInsertTransaction,
@@ -76,6 +90,7 @@ import {
   buildMatrixStepColumnsTransaction,
   buildPasteTransaction,
   buildPasteTsvTransaction,
+  buildProjectedTableModel,
   buildQuickInsertTransaction,
   buildRenameColumnTransaction,
   buildRepairErrorNodeTransaction as buildRepairSyntaxErrorTransaction,
@@ -85,7 +100,6 @@ import {
   buildSwitchTypeTransaction,
   buildToggleBooleanTransaction,
   buildVariantSwitchTransaction,
-  buildWriteBackSortOrderTransaction,
   childIdsOf,
   computeJsonPath,
   computeJsonPointer,
@@ -152,7 +166,9 @@ import {
   BUILTIN_OFFICIAL_INDEX_URL,
   PluginManager,
   PluginManagerKey,
+  createElectronPluginHostAdapter,
   createWebPluginHostAdapter,
+  type ElectronHostPluginsBridge,
 } from '@typetree/plugin-manager';
 import {
   createUiShellService,
@@ -160,6 +176,7 @@ import {
   UiShellServiceKey,
   type AnchorRect,
   type BreadcrumbSegmentView,
+  type BreadcrumbSiblingView,
   type CommanderItem,
   type ContextMenuItem,
   type FileMenuAction,
@@ -174,16 +191,18 @@ import {
   DEFAULT_WORKBENCH_SETTINGS,
   MAX_SESSION_SOURCE_CHARS,
   applySettingsToDocument,
+  buildShortcutsCatalog,
   createRecentFilesStore,
   createWorkspaceSessionStore,
   downloadTextFile,
-  getWorkbenchShortcuts,
   indentStringFromSetting,
   isBinaryFile,
   loadWorkbenchLayout,
   loadWorkbenchSettings,
+  openFilesFromHostPaths,
   openFilesWithPicker,
   readPickedFileFromHandle,
+  resolvePlatformHost,
   saveFileWithPicker,
   saveWorkbenchLayout,
   saveWorkbenchSettings,
@@ -191,6 +210,8 @@ import {
   type PersistedWorkbenchLayout,
   type PersistedWorkspaceSnapshot,
   type PickedFile,
+  type PlatformFileFingerprint,
+  type PlatformHost,
   type RecentFileEntry,
   type ShortcutEntry,
   type WorkbenchSettings,
@@ -296,6 +317,8 @@ export interface DocumentTabSession {
   readonly drillStack: TableDrillStack;
   savedRev: number;
   fileHandle?: FileSystemFileHandle;
+  filePath?: string;
+  diskFingerprint?: PlatformFileFingerprint | null;
   presetId?: string;
   codecId?: string;
   updatedAt: number;
@@ -314,6 +337,7 @@ export interface ActiveTableInfo {
   readonly visibleRows: number;
   readonly totalRows: number;
   readonly filterQuery: string;
+  readonly filterColKey?: string;
   readonly sort: { readonly colKey: string; readonly dir: 'asc' | 'desc' } | null;
   readonly columns: readonly ActiveTableColumnInfo[];
   readonly showSummaryRow: boolean;
@@ -347,6 +371,7 @@ export interface ViewportActions {
   readonly zoomFit: () => void;
   readonly scrollToNode: (nodeId: NodeId) => void;
   readonly resetMeasurer: () => void;
+  readonly selectRawRange?: (start: number, end: number) => void;
   readonly openNodeEditor?: (
     nodeId: NodeId,
     opts?: {
@@ -368,6 +393,7 @@ export interface RenameColumnModalState {
 export interface PendingCloseConfirm {
   readonly tabIds: readonly string[];
   readonly titles: readonly string[];
+  readonly closeWindow?: boolean;
 }
 
 export interface DocumentOutlineItem {
@@ -376,7 +402,17 @@ export interface DocumentOutlineItem {
   readonly label: string;
   readonly kind: 'object' | 'array' | 'scalar' | 'error';
   readonly depth: number;
+  readonly parentId: NodeId | null;
+  readonly hasChildren: boolean;
   readonly childCount?: number;
+}
+
+export interface RawSearchMatch {
+  readonly start: number;
+  readonly end: number;
+  readonly line: number;
+  readonly col: number;
+  readonly preview: string;
 }
 
 const APP_ZH_DICT: Readonly<Record<string, string>> = {
@@ -400,6 +436,35 @@ const APP_ZH_DICT: Readonly<Record<string, string>> = {
   'file.minify': '压缩 JSON',
   'timeline.empty': '暂无历史记录',
   'selection.none': '未选择',
+  'workbench.cmd.file.new': '新建文档',
+  'workbench.cmd.file.open': '打开文件',
+  'workbench.cmd.file.save': '保存',
+  'workbench.cmd.file.saveAs': '另存为',
+  'workbench.cmd.file.saveAll': '全部保存',
+  'workbench.cmd.file.closeTab': '关闭标签页',
+  'workbench.cmd.file.newFromClipboard': '从剪贴板新建',
+  'workbench.cmd.edit.undo': '撤销',
+  'workbench.cmd.edit.redo': '重做',
+  'workbench.cmd.find.open': '查找',
+  'workbench.cmd.find.replace': '查找并替换',
+  'workbench.cmd.find.next': '查找下一个',
+  'workbench.cmd.find.prev': '查找上一个',
+  'workbench.cmd.problems.next': '下一个问题',
+  'workbench.cmd.problems.prev': '上一个问题',
+  'workbench.cmd.commandPalette': '命令面板',
+  'workbench.cmd.view.toggleSidebar': '切换侧边栏',
+  'workbench.cmd.view.toggleInspector': '切换检查器',
+  'workbench.cmd.view.toggleBottomPanel': '切换底部面板',
+  'workbench.cmd.view.settings': '设置',
+  'workbench.cmd.view.plugins': '扩展',
+  'workbench.cmd.view.diff': '查看更改',
+  'workbench.cmd.view.zoomIn': '放大',
+  'workbench.cmd.view.zoomOut': '缩小',
+  'workbench.cmd.view.zoomReset': '重置缩放',
+  'workbench.cmd.tab.next': '下一个标签页',
+  'workbench.cmd.tab.prev': '上一个标签页',
+  'workbench.cmd.tab.selectIndex': '选择标签页',
+  'workbench.cmd.help.shortcuts': '键盘快捷键',
 };
 
 const APP_EN_DICT: Readonly<Record<string, string>> = {
@@ -423,6 +488,35 @@ const APP_EN_DICT: Readonly<Record<string, string>> = {
   'file.minify': 'Minify JSON',
   'timeline.empty': 'No history yet',
   'selection.none': 'No selection',
+  'workbench.cmd.file.new': 'New Document',
+  'workbench.cmd.file.open': 'Open File',
+  'workbench.cmd.file.save': 'Save',
+  'workbench.cmd.file.saveAs': 'Save As',
+  'workbench.cmd.file.saveAll': 'Save All',
+  'workbench.cmd.file.closeTab': 'Close Tab',
+  'workbench.cmd.file.newFromClipboard': 'New from Clipboard',
+  'workbench.cmd.edit.undo': 'Undo',
+  'workbench.cmd.edit.redo': 'Redo',
+  'workbench.cmd.find.open': 'Find',
+  'workbench.cmd.find.replace': 'Find and Replace',
+  'workbench.cmd.find.next': 'Find Next',
+  'workbench.cmd.find.prev': 'Find Previous',
+  'workbench.cmd.problems.next': 'Next Problem',
+  'workbench.cmd.problems.prev': 'Previous Problem',
+  'workbench.cmd.commandPalette': 'Command Palette',
+  'workbench.cmd.view.toggleSidebar': 'Toggle Sidebar',
+  'workbench.cmd.view.toggleInspector': 'Toggle Inspector',
+  'workbench.cmd.view.toggleBottomPanel': 'Toggle Bottom Panel',
+  'workbench.cmd.view.settings': 'Settings',
+  'workbench.cmd.view.plugins': 'Extensions',
+  'workbench.cmd.view.diff': 'Review Changes',
+  'workbench.cmd.view.zoomIn': 'Zoom In',
+  'workbench.cmd.view.zoomOut': 'Zoom Out',
+  'workbench.cmd.view.zoomReset': 'Reset Zoom',
+  'workbench.cmd.tab.next': 'Next Tab',
+  'workbench.cmd.tab.prev': 'Previous Tab',
+  'workbench.cmd.tab.selectIndex': 'Select Tab',
+  'workbench.cmd.help.shortcuts': 'Keyboard Shortcuts',
 };
 
 interface TimelineRecord {
@@ -648,6 +742,12 @@ interface TabRuntime {
   storeUnsub: Disposer | null;
   diagnosticCount: number;
   overrideText: string | null;
+  externalChangeState: 'none' | 'changed' | 'removed';
+  watchDisposer: Disposer | null;
+  rawDraftText: string | null;
+  rawDraftDirtySignal: WritableSignal<boolean>;
+  duplicateKeyIndex: DuplicateKeyIndex;
+  duplicateKeyUnsub: Disposer | null;
 }
 
 interface CreateTabInit {
@@ -664,6 +764,8 @@ interface CreateTabInit {
   readonly presetId?: string;
   readonly codecId?: string;
   readonly fileHandle?: FileSystemFileHandle;
+  readonly filePath?: string;
+  readonly diskFingerprint?: PlatformFileFingerprint | null;
   readonly savedRev?: number;
   readonly dirty?: boolean;
   readonly importViewState?: Readonly<Record<string, JsonNodeViewState>>;
@@ -675,17 +777,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   }
   const prototype: unknown = Object.getPrototypeOf(value);
   return prototype === Object.prototype || prototype === null;
-}
-
-function cloneCollapsedPanes(
-  source: Readonly<Record<string, boolean>>,
-): Readonly<Record<string, boolean>> {
-  const result: Record<string, boolean> = {};
-  for (const key of Object.keys(source)) {
-    const value = source[key];
-    if (typeof value === 'boolean') defineRecordValue(result, key, value);
-  }
-  return result;
 }
 
 function defineRecordValue<T>(
@@ -1077,6 +1168,9 @@ export interface JsonWorkbenchState {
   readonly i18n: I18nRegistry;
   readonly ui: UiShellServiceWithState;
   readonly theme: ThemeService;
+  readonly platformHost: PlatformHost;
+  readonly isDesktop: boolean;
+  readonly keymapDispatcher: KeymapDispatcher;
   readonly viewState: JsonViewStateStore;
   readonly drillStack: TableDrillStack;
   readonly pluginManager: PluginManager;
@@ -1086,12 +1180,19 @@ export interface JsonWorkbenchState {
     readonly ContainerLensOption[]
   >;
   readonly collapsedPanes: ReadonlySignal<Readonly<Record<string, boolean>>>;
+  readonly splitPaneRatio: ReadonlySignal<number>;
 
   readonly store: ReadonlySignal<DocStore>;
   readonly rev: ReadonlySignal<number>;
   readonly viewStateVersion: ReadonlySignal<number>;
   readonly selection: ReadonlySignal<SemanticSelection | null>;
   readonly fileName: ReadonlySignal<string>;
+  readonly activeFilePath: ReadonlySignal<string | null>;
+  readonly activeTabExternalChange: ReadonlySignal<
+    'none' | 'changed' | 'removed'
+  >;
+  readonly rawDraftDirty: ReadonlySignal<boolean>;
+  readonly rawDraftText: ReadonlySignal<string | null>;
   readonly dirty: ReadonlySignal<boolean>;
   readonly hasOpenDocument: ReadonlySignal<boolean>;
   readonly viewMode: ReadonlySignal<WorkbenchViewMode>;
@@ -1108,6 +1209,8 @@ export interface JsonWorkbenchState {
   readonly diagnostics: ReadonlySignal<readonly UnifiedDiagnostic[]>;
   readonly fastDiagnostics: ReadonlySignal<readonly UnifiedDiagnostic[]>;
   readonly schemaDiagnostics: ReadonlySignal<readonly UnifiedDiagnostic[]>;
+  readonly errorCount: ReadonlySignal<number>;
+  readonly warningCount: ReadonlySignal<number>;
   readonly diagnosticMap: ReadonlySignal<ReadonlyMap<NodeId, 'error' | 'warning'>>;
   readonly selectedPath: ReadonlySignal<string>;
   readonly selectionSummary: ReadonlySignal<string>;
@@ -1138,6 +1241,8 @@ export interface JsonWorkbenchState {
   readonly searchQuery: ReadonlySignal<string>;
   readonly searchMode: ReadonlySignal<SearchMode>;
   readonly searchMatches: ReadonlySignal<readonly JsonSearchMatch[]>;
+  readonly searchTruncated: ReadonlySignal<boolean>;
+  readonly rawSearchMatches: ReadonlySignal<readonly RawSearchMatch[]>;
   readonly searchActiveIndex: ReadonlySignal<number>;
   readonly searchError: ReadonlySignal<string | null>;
   readonly searchMatchIds: ReadonlySignal<ReadonlySet<NodeId>>;
@@ -1194,14 +1299,21 @@ export interface JsonWorkbenchState {
   jumpToNode(nodeId: NodeId): void;
   jumpToFirstDiagnostic(): void;
   jumpToNextProblem(): void;
+  jumpToPreviousProblem(): void;
+  jumpTimelineBaseline(): void;
+  diffTimelineEntry(rev: number): void;
   revealNode(nodeId: NodeId): void;
   drillInto(nodeId: NodeId, label: string): void;
   jumpDrill(index: number): void;
   exitDrill(): void;
   selectBreadcrumb(segmentId: string): void;
+  getBreadcrumbSiblings(segmentId: string): readonly BreadcrumbSiblingView[];
+  selectBreadcrumbSibling(segmentId: string, siblingId: string): void;
   toggleFold(nodeId: NodeId, recursive?: boolean): void;
   foldAll(minDepth?: number): void;
   unfoldAll(): void;
+  setRawDraft(text: string | null): void;
+  isDuplicateKey(nodeId: NodeId): boolean;
 
   // Multi-tab and file actions
   selectTab(tabId: string): void;
@@ -1221,10 +1333,22 @@ export interface JsonWorkbenchState {
   loadDocumentBytes(name: string, bytes: Uint8Array, codecId?: string): void;
   loadDocumentBytes(bytes: Uint8Array, name?: string, codecId?: string): void;
   openFile(): Promise<void>;
+  openFilesFromPaths(paths: readonly string[]): Promise<void>;
   openDroppedFiles(files: readonly PickedFile[]): void;
   openRecentFile(id: string): Promise<boolean>;
   removeRecentFile(id: string): void;
   clearRecentFiles(): void;
+  saveTab(tabId: string): Promise<boolean>;
+  saveAll(): Promise<boolean>;
+  requestCloseTabsToRight(tabId: string): void;
+  requestCloseSavedTabs(): void;
+  reorderTab(fromId: string, toId: string, position?: 'before' | 'after'): void;
+  revealTabInFolder(tabId: string): Promise<void>;
+  reloadActiveTabFromDisk(): Promise<boolean>;
+  openExternalChangeDiff(): Promise<void>;
+  dismissExternalChange(): void;
+  onTabClosed(cb: (tabId: string) => void): Disposer;
+  setSplitPaneRatio(ratio: number): void;
 
   // Search / JSONPath / Replace
   openSearch(mode?: SearchMode): void;
@@ -1257,6 +1381,17 @@ export interface JsonWorkbenchState {
   commitTableSort(tableId: NodeId): void;
   clearTableSort(tableId: NodeId): void;
   insertTableRow(tableId: NodeId): void;
+  insertTableRowAbove(tableId: NodeId, rowId?: NodeId): void;
+  insertTableRowBelow(tableId: NodeId, rowId?: NodeId): void;
+  duplicateSelectedTableRows(tableId: NodeId): void;
+  deleteSelectedTableRows(tableId: NodeId): void;
+  addTableColumn(tableId: NodeId, colKey: string, defaultValue?: unknown): boolean;
+  deleteTableColumn(tableId: NodeId, colKey: string): boolean;
+  setTableColumnFilter(
+    tableId: NodeId,
+    colKey: string | undefined,
+    query: string,
+  ): void;
   exportActiveTable(format: TableExportFormat): void;
   getExtraRowProperties(
     tableId: NodeId,
@@ -1400,7 +1535,12 @@ export interface JsonWorkbenchState {
 
 export function createJsonWorkbenchState(
   theme: ThemeService,
+  options?: { readonly platformHost?: PlatformHost },
 ): JsonWorkbenchState {
+  const platformHost = options?.platformHost ?? resolvePlatformHost();
+  const isDesktop = platformHost.isDesktop;
+  const isMacPlatform = (): boolean =>
+    /mac|darwin|iphone|ipad|ipod/i.test(platformHost.platform);
   const kernelCtx = new Context('typetree-web');
   const facets = new FacetRegistry(kernelCtx);
   const focusStack = new FocusStack();
@@ -1418,9 +1558,8 @@ export function createJsonWorkbenchState(
   }
   const ui = createUiShellService(focusStack, theme);
   const persistedLayout = loadWorkbenchLayout();
-  const collapsedPanesSignal = signal<Readonly<Record<string, boolean>>>(
-    cloneCollapsedPanes(persistedLayout.collapsedPanes),
-  );
+  const collapsedPanesSignal = ui.collapsedPanes;
+  const splitPaneRatioSignal = signal<number>(persistedLayout.splitPaneRatio);
 
   const emptyParsed = parseJsonText('{}');
   const emptyDocStore = emptyParsed.store;
@@ -1450,6 +1589,7 @@ export function createJsonWorkbenchState(
   const viewStateVersionSignal = signal<number>(0);
   const drillVersionSignal = signal<number>(0);
   const tabStateVersionSignal = signal<number>(0);
+  const duplicateIndexVersionSignal = signal<number>(0);
   const activeTabIdSignal = signal<string>('');
   const activeSchemaUriSignal = signal<string | null>(null);
   const drillBreadcrumbsSignal = signal<
@@ -1521,6 +1661,7 @@ export function createJsonWorkbenchState(
   let pendingCloseTargetTabIds: readonly string[] = [];
   let lastProblemIndex = -1;
   const frameMetricListeners = new Set<(sample: FrameMetricSample) => void>();
+  const tabClosedListeners = new Set<(tabId: string) => void>();
 
   const hasOpenDocumentSignal = computed<boolean>(() => {
     tabStateVersionSignal();
@@ -1635,14 +1776,7 @@ export function createJsonWorkbenchState(
 
   function setPaneCollapsed(viewId: string, collapsed: boolean): void {
     if (viewId.length === 0) return;
-    const previous = collapsedPanesSignal.peek();
-    const next: Record<string, boolean> = {};
-    for (const key of Object.keys(previous)) {
-      const value = previous[key];
-      if (typeof value === 'boolean') defineRecordValue(next, key, value);
-    }
-    defineRecordValue(next, viewId, collapsed);
-    collapsedPanesSignal.set(next);
+    ui.setPaneCollapsed(viewId, collapsed);
   }
 
   function markInteracted(): void {
@@ -1655,6 +1789,22 @@ export function createJsonWorkbenchState(
     }
   }
 
+  function createDocStoreFromParsed(parsed: {
+    readonly tape: Uint32Array;
+    readonly rootId: NodeId;
+    readonly sourceBytes: Uint8Array;
+    readonly keys: KeyInternTable;
+    readonly trivia?: ReadonlyMap<NodeId, TriviaEntry>;
+  }): DocStore {
+    return new DocStore({
+      tape: parsed.tape,
+      rootId: parsed.rootId,
+      sourceBytes: parsed.sourceBytes,
+      keys: parsed.keys,
+      ...(parsed.trivia !== undefined ? { initialTrivia: parsed.trivia } : {}),
+    });
+  }
+
   function parseJsonText(text: string): {
     readonly store: DocStore;
     readonly meta: JsonCodecMetadata;
@@ -1662,12 +1812,7 @@ export function createJsonWorkbenchState(
   } {
     const bytes = encoder.encode(text);
     const parsed = parseJsoncWithMeta(bytes);
-    const store = DocStore.fromTape(
-      parsed.tape,
-      parsed.rootId,
-      parsed.sourceBytes,
-      parsed.keys,
-    );
+    const store = createDocStoreFromParsed(parsed);
     return { store, meta: parsed.meta, style: parsed.meta.style };
   }
 
@@ -1700,7 +1845,10 @@ export function createJsonWorkbenchState(
   }
 
   function isTabDirty(tab: TabRuntime): boolean {
-    return tab.historySignatureSignal() !== tab.savedSignatureSignal();
+    return (
+      tab.historySignatureSignal() !== tab.savedSignatureSignal() ||
+      tab.rawDraftDirtySignal()
+    );
   }
 
   function advanceTabCounterFromId(id: string): void {
@@ -1822,6 +1970,11 @@ export function createJsonWorkbenchState(
       tab.viewStateUnsub = null;
       previous();
     }
+    if (tab.duplicateKeyUnsub !== null) {
+      const previous = tab.duplicateKeyUnsub;
+      tab.duplicateKeyUnsub = null;
+      previous();
+    }
     const session = tab.session;
     tab.storeViewLink = attachViewStateToStore(session.store, session.viewState);
     tab.viewStateUnsub = session.viewState.subscribe(() => {
@@ -1831,8 +1984,14 @@ export function createJsonWorkbenchState(
         scheduleSessionSave();
       }
     });
+    tab.duplicateKeyUnsub = tab.duplicateKeyIndex.attach(session.store);
     tab.storeUnsub = session.store.subscribe((ev) => {
       handleTabStoreEvent(tab, ev);
+      if (activeTabRuntime === tab) {
+        duplicateIndexVersionSignal.set(
+          duplicateIndexVersionSignal.peek() + 1,
+        );
+      }
     });
     tab.timelineTracker = new TimelineTracker(
       session.store,
@@ -1847,7 +2006,7 @@ export function createJsonWorkbenchState(
     );
   }
 
-  function disposeTabRuntime(tab: TabRuntime): void {
+  function disposeTabRuntime(tab: TabRuntime, notifyClose = false): void {
     if (tab.timelineTracker !== null) {
       const tracker = tab.timelineTracker;
       tab.timelineTracker = null;
@@ -1867,6 +2026,30 @@ export function createJsonWorkbenchState(
       const unsubscribe = tab.storeUnsub;
       tab.storeUnsub = null;
       unsubscribe();
+    }
+    if (tab.duplicateKeyUnsub !== null) {
+      const unsubscribe = tab.duplicateKeyUnsub;
+      tab.duplicateKeyUnsub = null;
+      unsubscribe();
+    }
+    if (tab.watchDisposer !== null) {
+      const disposeWatch = tab.watchDisposer;
+      tab.watchDisposer = null;
+      try {
+        disposeWatch();
+      } catch {
+        // Ignore watcher teardown failures.
+      }
+    }
+    if (notifyClose) {
+      const tabId = tab.session.id;
+      for (const listener of Array.from(tabClosedListeners)) {
+        try {
+          listener(tabId);
+        } catch {
+          // A tab-closed subscriber must not break teardown.
+        }
+      }
     }
   }
 
@@ -1897,6 +2080,10 @@ export function createJsonWorkbenchState(
       ...(init.fileHandle !== undefined
         ? { fileHandle: init.fileHandle }
         : {}),
+      ...(init.filePath !== undefined ? { filePath: init.filePath } : {}),
+      ...(init.diskFingerprint !== undefined
+        ? { diskFingerprint: init.diskFingerprint }
+        : {}),
       ...(init.presetId !== undefined ? { presetId: init.presetId } : {}),
       ...(init.codecId !== undefined ? { codecId: init.codecId } : {}),
       updatedAt: Date.now(),
@@ -1916,8 +2103,17 @@ export function createJsonWorkbenchState(
       storeUnsub: null,
       diagnosticCount: 0,
       overrideText: null,
+      externalChangeState: 'none',
+      watchDisposer: null,
+      rawDraftText: null,
+      rawDraftDirtySignal: signal(false),
+      duplicateKeyIndex: new DuplicateKeyIndex(),
+      duplicateKeyUnsub: null,
     };
     bindTabRuntime(tab);
+    if (tab.session.filePath !== undefined && tab.session.filePath.length > 0) {
+      attachTabWatcher(tab);
+    }
     return tab;
   }
 
@@ -2053,7 +2249,7 @@ export function createJsonWorkbenchState(
       active !== null && targetSet.has(active.session.id);
     const activeIndex = active !== null ? original.indexOf(active) : -1;
     for (const entry of closing) {
-      disposeTabRuntime(entry);
+      disposeTabRuntime(entry, true);
     }
     for (let i = tabRuntimes.length - 1; i >= 0; i--) {
       const entry = tabRuntimes[i];
@@ -2104,7 +2300,7 @@ export function createJsonWorkbenchState(
     if (target === undefined) return;
     markInteracted();
     for (const entry of tabRuntimes.slice()) {
-      if (entry !== target) disposeTabRuntime(entry);
+      if (entry !== target) disposeTabRuntime(entry, true);
     }
     tabRuntimes.length = 0;
     tabRuntimes.push(target);
@@ -2151,10 +2347,77 @@ export function createJsonWorkbenchState(
     requestCloseTabsInternal(tabRuntimes.map((entry) => entry.session.id));
   }
 
+  function requestCloseTabsToRight(tabId: string): void {
+    const index = tabRuntimes.findIndex((entry) => entry.session.id === tabId);
+    if (index < 0) return;
+    requestCloseTabsInternal(
+      tabRuntimes.slice(index + 1).map((entry) => entry.session.id),
+    );
+  }
+
+  function requestCloseSavedTabs(): void {
+    closeTabsByIds(
+      tabRuntimes
+        .filter((entry) => !isTabDirty(entry))
+        .map((entry) => entry.session.id),
+    );
+  }
+
+  function reorderTab(
+    fromId: string,
+    toId: string,
+    position: 'before' | 'after' = 'before',
+  ): void {
+    if (fromId === toId) return;
+    const fromIndex = tabRuntimes.findIndex(
+      (entry) => entry.session.id === fromId,
+    );
+    if (fromIndex < 0) return;
+    const moving = tabRuntimes[fromIndex];
+    if (moving === undefined) return;
+    tabRuntimes.splice(fromIndex, 1);
+    const targetIndex = tabRuntimes.findIndex(
+      (entry) => entry.session.id === toId,
+    );
+    if (targetIndex < 0) {
+      tabRuntimes.splice(fromIndex, 0, moving);
+      return;
+    }
+    const insertIndex = position === 'after' ? targetIndex + 1 : targetIndex;
+    tabRuntimes.splice(insertIndex, 0, moving);
+    tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+    scheduleSessionSave();
+  }
+
+  async function revealTabInFolder(tabId: string): Promise<void> {
+    const tab = tabRuntimes.find((entry) => entry.session.id === tabId);
+    if (tab === undefined) return;
+    const filePath = tab.session.filePath;
+    if (!platformHost.isDesktop || filePath === undefined || filePath.length === 0) {
+      return;
+    }
+    try {
+      await platformHost.shell.revealInFolder(filePath);
+    } catch {
+      // Reveal failures are non-fatal.
+    }
+  }
+
+  function onTabClosed(cb: (tabId: string) => void): Disposer {
+    tabClosedListeners.add(cb);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      tabClosedListeners.delete(cb);
+    };
+  }
+
   async function confirmCloseSave(): Promise<void> {
     const pending = pendingCloseConfirmSignal.peek();
     const targets = pendingCloseTargetTabIds;
     if (pending === null) return;
+    const shouldCloseWindow = pending.closeWindow === true;
     for (const tabId of pending.tabIds) {
       const tab = tabRuntimes.find((entry) => entry.session.id === tabId);
       if (tab === undefined) continue;
@@ -2163,24 +2426,52 @@ export function createJsonWorkbenchState(
       if (!saved) {
         pendingCloseConfirmSignal.set(null);
         pendingCloseTargetTabIds = [];
+        if (shouldCloseWindow) {
+          void Promise.resolve(
+            platformHost.window.confirmClose(false),
+          ).catch(() => {});
+        }
         return;
       }
     }
     pendingCloseConfirmSignal.set(null);
     pendingCloseTargetTabIds = [];
+    if (shouldCloseWindow) {
+      flushSessionSave();
+      void Promise.resolve(platformHost.window.confirmClose(true)).catch(
+        () => {},
+      );
+      return;
+    }
     closeTabsByIds(targets);
   }
 
   function confirmCloseDiscard(): void {
+    const shouldCloseWindow =
+      pendingCloseConfirmSignal.peek()?.closeWindow === true;
     const targets = pendingCloseTargetTabIds;
     pendingCloseConfirmSignal.set(null);
     pendingCloseTargetTabIds = [];
+    if (shouldCloseWindow) {
+      flushSessionSave();
+      void Promise.resolve(platformHost.window.confirmClose(true)).catch(
+        () => {},
+      );
+      return;
+    }
     closeTabsByIds(targets);
   }
 
   function cancelCloseConfirm(): void {
+    const shouldCloseWindow =
+      pendingCloseConfirmSignal.peek()?.closeWindow === true;
     pendingCloseConfirmSignal.set(null);
     pendingCloseTargetTabIds = [];
+    if (shouldCloseWindow) {
+      void Promise.resolve(platformHost.window.confirmClose(false)).catch(
+        () => {},
+      );
+    }
   }
 
   function makeDuplicateFileName(fileName: string): string {
@@ -2212,12 +2503,7 @@ export function createJsonWorkbenchState(
         try {
           const bytes = encoder.encode(text);
           const parsedCodec = codec.parse(bytes);
-          const store = DocStore.fromTape(
-            parsedCodec.tape,
-            parsedCodec.rootId,
-            parsedCodec.sourceBytes,
-            parsedCodec.keys,
-          );
+          const store = createDocStoreFromParsed(parsedCodec);
           const style = sniffJsonStyle(text);
           copy = createTabRuntime({
             fileName: copyName,
@@ -2279,11 +2565,24 @@ export function createJsonWorkbenchState(
   function openPresetInTab(_presetId: string): void {}
 
   function isReusableEmptyTab(tab: TabRuntime): boolean {
+    if (tab.session.fileName !== 'untitled.json') return false;
+    if (
+      tab.session.filePath !== undefined ||
+      tab.session.fileHandle !== undefined
+    ) {
+      return false;
+    }
+    if (isTabDirty(tab) || tab.rawDraftDirtySignal.peek()) return false;
+    const trimmed = tab.session.baselineText.replace(/\s+/g, '');
+    if (trimmed !== '{}') return false;
+    const reader = tab.session.store.reader;
     return (
-      tab.session.fileName === 'untitled.json' &&
-      !isTabDirty(tab) &&
-      tab.session.baselineText.trim() === '{}'
+      reader.exists(reader.rootId) && reader.childCount(reader.rootId) === 0
     );
+  }
+
+  function findTabByFilePath(filePath: string): TabRuntime | undefined {
+    return tabRuntimes.find((tab) => tab.session.filePath === filePath);
   }
 
   function isJsonCodecFile(
@@ -2326,12 +2625,7 @@ export function createJsonWorkbenchState(
       } catch {
         return null;
       }
-      const nextStore = DocStore.fromTape(
-        parsed.tape,
-        parsed.rootId,
-        parsed.sourceBytes,
-        parsed.keys,
-      );
+      const nextStore = createDocStoreFromParsed(parsed);
       const rawText = decoder.decode(bytes);
       const style = sniffJsonStyle(rawText);
       const meta: JsonCodecMetadata = {
@@ -2344,7 +2638,11 @@ export function createJsonWorkbenchState(
       return {
         fileName: name,
         formatLabel:
-          lower.endsWith('.tsv') ? 'TSV' : firstExt || 'DATA',
+          matched.badgeLabel !== undefined && matched.badgeLabel.length > 0
+            ? matched.badgeLabel
+            : lower.endsWith('.tsv')
+              ? 'TSV'
+              : firstExt || 'DATA',
         store: nextStore,
         baselineText: rawText,
         rawSourceText: rawText,
@@ -2358,12 +2656,7 @@ export function createJsonWorkbenchState(
     }
 
     const parsed = parseJsoncWithMeta(bytes);
-    const nextStore = DocStore.fromTape(
-      parsed.tape,
-      parsed.rootId,
-      parsed.sourceBytes,
-      parsed.keys,
-    );
+    const nextStore = createDocStoreFromParsed(parsed);
     const rawText = decoder.decode(bytes);
     const formatLabel =
       lower.endsWith('.jsonc') || parsed.meta.style.hasComments
@@ -2391,6 +2684,8 @@ export function createJsonWorkbenchState(
       readonly handle?: FileSystemFileHandle;
       readonly fromRestore?: boolean;
       readonly forceNew?: boolean;
+      readonly filePath?: string;
+      readonly diskFingerprint?: PlatformFileFingerprint | null;
     },
   ): TabRuntime | null {
     const init = parseBytesToTabInit(name, bytes, codecId);
@@ -2410,6 +2705,12 @@ export function createJsonWorkbenchState(
         id: active.session.id,
         ...(options?.handle !== undefined
           ? { fileHandle: options.handle }
+          : {}),
+        ...(options?.filePath !== undefined
+          ? { filePath: options.filePath }
+          : {}),
+        ...(options?.diskFingerprint !== undefined
+          ? { diskFingerprint: options.diskFingerprint }
           : {}),
       });
       if (index >= 0) {
@@ -2431,6 +2732,12 @@ export function createJsonWorkbenchState(
     const created = createTabRuntime({
       ...init,
       ...(options?.handle !== undefined ? { fileHandle: options.handle } : {}),
+      ...(options?.filePath !== undefined
+        ? { filePath: options.filePath }
+        : {}),
+      ...(options?.diskFingerprint !== undefined
+        ? { diskFingerprint: options.diskFingerprint }
+        : {}),
     });
     tabRuntimes.push(created);
     activateTabRuntime(created, {
@@ -2454,6 +2761,9 @@ export function createJsonWorkbenchState(
       schemaUri: tab.session.activeSchemaUri,
       ...(tab.session.fileHandle !== undefined
         ? { handle: tab.session.fileHandle }
+        : {}),
+      ...(tab.session.filePath !== undefined
+        ? { filePath: tab.session.filePath }
         : {}),
       text: content,
     });
@@ -2510,7 +2820,7 @@ export function createJsonWorkbenchState(
 
   async function openFile(): Promise<void> {
     markInteracted();
-    const pickedFiles = await openFilesWithPicker();
+    const pickedFiles = await openFilesWithPicker(platformHost);
     if (disposed || pickedFiles.length === 0) return;
     let last: TabRuntime | null = null;
     for (const picked of pickedFiles) {
@@ -2519,12 +2829,21 @@ export function createJsonWorkbenchState(
         notifyBinaryFileRejected(picked.name);
         continue;
       }
-      const opened = loadBytesIntoWorkbench(
-        picked.name,
-        bytes,
-        undefined,
-        picked.handle !== undefined ? { handle: picked.handle } : undefined,
-      );
+      if (picked.filePath !== undefined && picked.filePath.length > 0) {
+        const existing = findTabByFilePath(picked.filePath);
+        if (existing !== undefined) {
+          activateTabRuntime(existing);
+          last = existing;
+          continue;
+        }
+      }
+      const opened = loadBytesIntoWorkbench(picked.name, bytes, undefined, {
+        ...(picked.handle !== undefined ? { handle: picked.handle } : {}),
+        ...(picked.filePath !== undefined ? { filePath: picked.filePath } : {}),
+        ...(picked.diskFingerprint !== undefined
+          ? { diskFingerprint: picked.diskFingerprint }
+          : {}),
+      });
       if (opened !== null) {
         recordRecentTab(opened, picked.text);
         last = opened;
@@ -2546,12 +2865,21 @@ export function createJsonWorkbenchState(
         notifyBinaryFileRejected(file.name);
         continue;
       }
-      const opened = loadBytesIntoWorkbench(
-        file.name,
-        bytes,
-        undefined,
-        file.handle !== undefined ? { handle: file.handle } : undefined,
-      );
+      if (file.filePath !== undefined && file.filePath.length > 0) {
+        const existing = findTabByFilePath(file.filePath);
+        if (existing !== undefined) {
+          activateTabRuntime(existing);
+          last = existing;
+          continue;
+        }
+      }
+      const opened = loadBytesIntoWorkbench(file.name, bytes, undefined, {
+        ...(file.handle !== undefined ? { handle: file.handle } : {}),
+        ...(file.filePath !== undefined ? { filePath: file.filePath } : {}),
+        ...(file.diskFingerprint !== undefined
+          ? { diskFingerprint: file.diskFingerprint }
+          : {}),
+      });
       if (opened !== null) {
         openedCount++;
         recordRecentTab(opened, file.text);
@@ -2572,9 +2900,64 @@ export function createJsonWorkbenchState(
     }
   }
 
+  async function openFilesFromPaths(paths: readonly string[]): Promise<void> {
+    if (paths.length === 0) return;
+    const toOpen: string[] = [];
+    for (const path of paths) {
+      const existing = findTabByFilePath(path);
+      if (existing !== undefined) {
+        activateTabRuntime(existing);
+      } else {
+        toOpen.push(path);
+      }
+    }
+    if (toOpen.length === 0) return;
+    const picked = await openFilesFromHostPaths(platformHost, toOpen);
+    if (disposed || picked.length === 0) return;
+    openDroppedFiles(picked);
+  }
+
   async function openRecentFile(id: string): Promise<boolean> {
     const entry = recentFilesSignal.peek().find((item) => item.id === id);
     if (entry === undefined) return false;
+    if (
+      platformHost.isDesktop &&
+      entry.filePath !== undefined &&
+      entry.filePath.length > 0
+    ) {
+      const existing = findTabByFilePath(entry.filePath);
+      if (existing !== undefined) {
+        activateTabRuntime(existing);
+        return true;
+      }
+      const picked = await openFilesFromHostPaths(platformHost, [
+        entry.filePath,
+      ]);
+      if (disposed) return false;
+      const file = picked[0];
+      if (file !== undefined) {
+        const bytes = bytesForPicked(file);
+        if (isBinaryFile(file.name, bytes)) {
+          notifyBinaryFileRejected(file.name);
+          return false;
+        }
+        const opened = loadBytesIntoWorkbench(
+          file.name,
+          bytes,
+          entry.codecId,
+          {
+            ...(file.filePath !== undefined ? { filePath: file.filePath } : {}),
+            ...(file.diskFingerprint !== undefined
+              ? { diskFingerprint: file.diskFingerprint }
+              : {}),
+          },
+        );
+        if (opened !== null) {
+          recordRecentTab(opened, file.text);
+          return true;
+        }
+      }
+    }
     if (entry.hasHandle) {
       try {
         const handle = await recentFilesStore.getHandle(id);
@@ -2715,6 +3098,7 @@ export function createJsonWorkbenchState(
 
   function exportTabText(tab: TabRuntime): string {
     const session = tab.session;
+    if (tab.overrideText !== null) return tab.overrideText;
     if (
       session.codecId !== undefined &&
       session.codecId !== JSON_CODEC_ID
@@ -2727,7 +3111,6 @@ export function createJsonWorkbenchState(
         if (serialized !== null) return serialized;
       }
     }
-    if (tab.overrideText !== null) return tab.overrideText;
     return decoder.decode(
       patchJsonDocument(session.store.reader, session.formatStyle),
     );
@@ -2769,22 +3152,242 @@ export function createJsonWorkbenchState(
     return { text, changedLines };
   }
 
+  function attachTabWatcher(tab: TabRuntime): void {
+    if (tab.watchDisposer !== null) {
+      const previous = tab.watchDisposer;
+      tab.watchDisposer = null;
+      try {
+        previous();
+      } catch {
+        // Ignore watcher teardown failures.
+      }
+    }
+    if (!platformHost.isDesktop) return;
+    const filePath = tab.session.filePath;
+    if (filePath === undefined || filePath.length === 0) return;
+    const watchedPath = filePath;
+    void platformHost.watcher
+      .watch(watchedPath, (ev) => {
+        if (
+          disposed ||
+          !tabRuntimes.includes(tab) ||
+          tab.session.filePath !== watchedPath
+        ) {
+          return;
+        }
+        if (ev.kind === 'error') return;
+        if (ev.kind === 'removed') {
+          tab.externalChangeState = 'removed';
+          tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+          return;
+        }
+        const fingerprint = ev.fingerprint;
+        const known = tab.session.diskFingerprint;
+        if (
+          fingerprint !== undefined &&
+          known !== null &&
+          known !== undefined &&
+          fingerprint.size === known.size &&
+          Math.abs(fingerprint.mtimeMs - known.mtimeMs) < 2
+        ) {
+          return;
+        }
+        if (!isTabDirty(tab)) {
+          void reloadTabFromDisk(tab, { silentIfUnchanged: true });
+        } else {
+          tab.externalChangeState = 'changed';
+          tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+        }
+      })
+      .then((unsub) => {
+        if (
+          disposed ||
+          !tabRuntimes.includes(tab) ||
+          tab.session.filePath !== watchedPath
+        ) {
+          try {
+            unsub();
+          } catch {
+            // Ignore watcher teardown failures.
+          }
+          return;
+        }
+        tab.watchDisposer = unsub;
+      })
+      .catch(() => {});
+  }
+
+  async function reloadTabFromDisk(
+    tab: TabRuntime,
+    _options?: { readonly silentIfUnchanged?: boolean },
+  ): Promise<boolean> {
+    const filePath = tab.session.filePath;
+    if (filePath === undefined || filePath.length === 0) return false;
+    let bytes: Uint8Array;
+    try {
+      bytes = await platformHost.fs.readFile(filePath);
+    } catch {
+      return false;
+    }
+    let fingerprint: PlatformFileFingerprint | null = null;
+    try {
+      fingerprint = await platformHost.fs.statFingerprint(filePath);
+    } catch {
+      fingerprint = null;
+    }
+    if (disposed || !tabRuntimes.includes(tab)) return false;
+    const init = parseBytesToTabInit(
+      tab.session.fileName,
+      bytes,
+      tab.session.codecId,
+    );
+    if (init === null) return false;
+    const session = tab.session;
+    session.store = init.store;
+    session.baselineText = init.baselineText;
+    session.rawSourceText = init.rawSourceText;
+    session.formatStyle = init.formatStyle;
+    session.codecMeta = init.codecMeta;
+    session.diskFingerprint = fingerprint;
+    session.formatLabel = init.formatLabel;
+    session.updatedAt = Date.now();
+    tab.overrideText = null;
+    tab.rawDraftText = null;
+    tab.rawDraftDirtySignal.set(false);
+    tab.externalChangeState = 'none';
+    resetDrillForTab(tab);
+    bindTabRuntime(tab);
+    markTabSaved(tab);
+    if (activeTabRuntime === tab) {
+      syncActiveTabMirrors(tab);
+      switchDocStoreService(session.store);
+      viewStateVersionSignal.set(session.viewState.version);
+      notifyFacadeListeners();
+    }
+    tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+    scheduleSessionSave();
+    return true;
+  }
+
+  async function reloadActiveTabFromDisk(): Promise<boolean> {
+    const tab = activeTabRuntime;
+    if (tab === null) return false;
+    return reloadTabFromDisk(tab);
+  }
+
+  async function openExternalChangeDiff(): Promise<void> {
+    const tab = activeTabRuntime;
+    if (tab === null) return;
+    const filePath = tab.session.filePath;
+    if (filePath === undefined || filePath.length === 0) return;
+    let diskText: string;
+    try {
+      diskText = decoder.decode(await platformHost.fs.readFile(filePath));
+    } catch {
+      return;
+    }
+    if (disposed || activeTabRuntime !== tab) return;
+    const current = tab.rawDraftText ?? exportTabText(tab);
+    diffBaselineTextSignal.set(diskText);
+    diffCurrentTextSignal.set(current);
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    ui.openModal({
+      id: 'dirty-span-diff',
+      kind: 'diff',
+      title: isEn ? 'External Change Detected' : '检测到外部更改',
+      width: 820,
+      diffBefore: diskText,
+      diffAfter: current,
+      diffFileName: tab.session.fileName,
+      diffSummaryTags: [
+        tab.session.formatLabel,
+        isEn ? 'Disk' : '磁盘',
+        isEn ? 'Editor' : '编辑器',
+      ],
+      confirmLabel: isEn ? 'Reload' : '重新加载',
+      extraLabel: isEn ? 'Keep' : '保留',
+      cancelLabel: isEn ? 'Close' : '关闭',
+      onConfirm: () => {
+        void reloadTabFromDisk(tab);
+      },
+      onExtra: () => {
+        tab.externalChangeState = 'none';
+        tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+      },
+    });
+  }
+
+  function dismissExternalChange(): void {
+    const tab = activeTabRuntime;
+    if (tab === null) return;
+    if (tab.externalChangeState === 'none') return;
+    tab.externalChangeState = 'none';
+    tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+  }
+
+  function commitRawDraftIntoTab(tab: TabRuntime, draft: string): void {
+    if (activeTabRuntime === tab) {
+      applyRawSourceTextInternal(draft, 'Apply raw source');
+      return;
+    }
+    const init = parseBytesToTabInit(
+      tab.session.fileName,
+      encoder.encode(draft),
+      tab.session.codecId,
+    );
+    if (init === null) return;
+    tab.session.store = init.store;
+    tab.session.rawSourceText = init.rawSourceText;
+    tab.session.formatStyle = init.formatStyle;
+    tab.session.codecMeta = init.codecMeta;
+    tab.session.savedRev = -1;
+    tab.overrideText = draft;
+    tab.savedRevSignal.set(-1);
+    tab.savedSignatureSignal.set('__dirty__');
+    bindTabRuntime(tab);
+  }
+
   async function saveTabRuntime(
     tab: TabRuntime,
     saveAs: boolean,
   ): Promise<boolean> {
-    const text = exportTabText(tab);
+    const hasRawDraft =
+      tab.rawDraftDirtySignal.peek() && tab.rawDraftText !== null;
+    const text = hasRawDraft ? tab.rawDraftText! : exportTabText(tab);
     const result = await saveFileWithPicker(text, {
       suggestedName: tab.session.fileName,
       ...(tab.session.fileHandle !== undefined
         ? { existingHandle: tab.session.fileHandle }
         : {}),
+      ...(tab.session.filePath !== undefined
+        ? { existingPath: tab.session.filePath }
+        : {}),
       forcePicker: saveAs,
+      host: platformHost,
     });
     if (!result.saved) return false;
+    if (hasRawDraft) {
+      commitRawDraftIntoTab(tab, text);
+      if (exportTabText(tab) !== text) {
+        tab.overrideText = text;
+      }
+    }
+    const previousPath = tab.session.filePath;
     const handle = result.handle ?? tab.session.fileHandle;
     if (handle !== undefined) tab.session.fileHandle = handle;
     tab.session.fileName = result.name;
+    if (result.filePath !== undefined) {
+      tab.session.filePath = result.filePath;
+    }
+    if (result.diskFingerprint !== undefined) {
+      tab.session.diskFingerprint = result.diskFingerprint;
+    }
+    if (tab.session.filePath !== previousPath) {
+      attachTabWatcher(tab);
+    }
+    tab.externalChangeState = 'none';
+    tab.rawDraftText = null;
+    tab.rawDraftDirtySignal.set(false);
     if (activeTabRuntime === tab) fileNameSignal.set(result.name);
     const changedLines = countChangedLines(tab.session.baselineText, text);
     tab.session.baselineText = text;
@@ -2819,6 +3422,24 @@ export function createJsonWorkbenchState(
     return saveTabRuntime(tab, saveAs === true);
   }
 
+  async function saveTab(tabId: string): Promise<boolean> {
+    const tab = tabRuntimes.find((entry) => entry.session.id === tabId);
+    if (tab === undefined) return false;
+    markInteracted();
+    return saveTabRuntime(tab, false);
+  }
+
+  async function saveAll(): Promise<boolean> {
+    markInteracted();
+    let allSaved = true;
+    for (const tab of tabRuntimes.slice()) {
+      if (!isTabDirty(tab)) continue;
+      const saved = await saveTabRuntime(tab, false);
+      if (!saved) allSaved = false;
+    }
+    return allSaved;
+  }
+
   function applyRawSourceTextInternal(
     nextText: string,
     label: string,
@@ -2826,8 +3447,14 @@ export function createJsonWorkbenchState(
     const tab = activeTabRuntime;
     if (tab === null) return false;
     if (nextText === exportTabText(tab)) return true;
-    markInteracted();
     const session = tab.session;
+    if (
+      session.codecId !== undefined &&
+      session.codecId !== JSON_CODEC_ID
+    ) {
+      return applyNonJsonCodecText(tab, nextText, label);
+    }
+    markInteracted();
     const currentStore = session.store;
     const currentReader = currentStore.reader;
     const currentRoot = currentReader.rootId;
@@ -2957,18 +3584,117 @@ export function createJsonWorkbenchState(
     return applyRawSourceTextInternal(nextText, 'Apply raw source');
   }
 
+  function setRawDraft(text: string | null): void {
+    const tab = activeTabRuntime;
+    if (tab === null) return;
+    tab.rawDraftText = text;
+    tab.rawDraftDirtySignal.set(text !== null && text !== exportTabText(tab));
+    tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+    scheduleSessionSave();
+  }
+
+  function isDuplicateKey(nodeId: NodeId): boolean {
+    return activeTabRuntime?.duplicateKeyIndex.isDuplicateKey(nodeId) ?? false;
+  }
+
+  function getCodecForTab(tab: TabRuntime): CodecPlugin | undefined {
+    const codecId = tab.session.codecId ?? JSON_CODEC_ID;
+    return facets
+      .query(CodecFacet, NodeKind.Mapping)
+      .find((entry) => entry.id === codecId);
+  }
+
+  function applyNonJsonCodecText(
+    tab: TabRuntime,
+    nextText: string,
+    _label: string,
+  ): boolean {
+    const codec = getCodecForTab(tab);
+    if (codec === undefined) return false;
+    let parsed: ReturnType<CodecPlugin['parse']>;
+    try {
+      parsed = codec.parse(encoder.encode(nextText));
+    } catch {
+      return false;
+    }
+    const session = tab.session;
+    session.store = createDocStoreFromParsed(parsed);
+    session.rawSourceText = nextText;
+    session.formatStyle = sniffJsonStyle(nextText);
+    session.codecMeta = {
+      style: session.formatStyle,
+      diagnostics: parsed.diagnostics,
+      duplicateKeys: [],
+      errorNodeIds: [],
+    };
+    session.updatedAt = Date.now();
+    tab.overrideText = nextText;
+    tab.rawDraftText = null;
+    tab.rawDraftDirtySignal.set(false);
+    resetDrillForTab(tab);
+    bindTabRuntime(tab);
+    if (nextText === session.baselineText) {
+      markTabSaved(tab);
+    } else {
+      session.savedRev = -1;
+      tab.savedRevSignal.set(-1);
+      tab.savedSignatureSignal.set('__dirty__');
+    }
+    syncActiveTabMirrors(tab);
+    switchDocStoreService(session.store);
+    viewStateVersionSignal.set(session.viewState.version);
+    notifyFacadeListeners();
+    tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+    scheduleSessionSave();
+    return true;
+  }
+
   function formatDocument(): void {
     const tab = activeTabRuntime;
     if (tab === null) return;
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
     const indent = indentStringFromSetting(settingsSignal.peek().defaultIndent);
+    const codecId = tab.session.codecId;
+    const isNonJson = codecId !== undefined && codecId !== JSON_CODEC_ID;
+    if (isNonJson) {
+      const codec = getCodecForTab(tab);
+      if (codec?.formatDocument === undefined) {
+        ui.notify(
+          isEn
+            ? `Formatting is not supported for ${tab.session.formatLabel}`
+            : `${tab.session.formatLabel} 不支持格式化`,
+          { hue: 'amber' },
+        );
+        return;
+      }
+      let formatted: string;
+      try {
+        formatted = decoder.decode(
+          codec.formatDocument(tab.session.store.reader, { indent }),
+        );
+      } catch {
+        ui.notify(
+          isEn ? 'Formatting failed' : '格式化失败',
+          { hue: 'red' },
+        );
+        return;
+      }
+      if (applyNonJsonCodecText(tab, formatted, 'Format')) {
+        ui.notify(
+          isEn
+            ? `Formatted ${tab.session.formatLabel}`
+            : `已格式化 ${tab.session.formatLabel}`,
+          { hue: 'cyan' },
+        );
+      }
+      return;
+    }
     const formatted = decoder.decode(
       formatJsonDocument(tab.session.store.reader, { indent }),
     );
     applyRawSourceTextInternal(formatted, 'Format JSON');
     ui.notify(
-      i18n.locale.peek().toLowerCase().startsWith('en')
-        ? 'Formatted JSON'
-        : '已格式化 JSON',
+      isEn ? 'Formatted JSON' : '已格式化 JSON',
       { hue: 'cyan' },
     );
   }
@@ -2976,14 +3702,48 @@ export function createJsonWorkbenchState(
   function minifyDocument(): void {
     const tab = activeTabRuntime;
     if (tab === null) return;
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    const codecId = tab.session.codecId;
+    const isNonJson = codecId !== undefined && codecId !== JSON_CODEC_ID;
+    if (isNonJson) {
+      const codec = getCodecForTab(tab);
+      if (codec?.minifyDocument === undefined) {
+        ui.notify(
+          isEn
+            ? `Minifying is not supported for ${tab.session.formatLabel}`
+            : `${tab.session.formatLabel} 不支持压缩`,
+          { hue: 'amber' },
+        );
+        return;
+      }
+      let minified: string;
+      try {
+        minified = decoder.decode(
+          codec.minifyDocument(tab.session.store.reader),
+        );
+      } catch {
+        ui.notify(
+          isEn ? 'Minifying failed' : '压缩失败',
+          { hue: 'red' },
+        );
+        return;
+      }
+      if (applyNonJsonCodecText(tab, minified, 'Minify')) {
+        ui.notify(
+          isEn
+            ? `Minified ${tab.session.formatLabel}`
+            : `已压缩 ${tab.session.formatLabel}`,
+          { hue: 'cyan' },
+        );
+      }
+      return;
+    }
     const minified = decoder.decode(
       minifyJsonDocument(tab.session.store.reader),
     );
     applyRawSourceTextInternal(minified, 'Minify JSON');
     ui.notify(
-      i18n.locale.peek().toLowerCase().startsWith('en')
-        ? 'Minified JSON'
-        : '已压缩 JSON',
+      isEn ? 'Minified JSON' : '已压缩 JSON',
       { hue: 'cyan' },
     );
   }
@@ -3096,6 +3856,38 @@ export function createJsonWorkbenchState(
     });
   }
 
+  function jumpToPreviousProblem(): void {
+    const list = diagnosticsSignal.peek();
+    if (list.length === 0) {
+      lastProblemIndex = -1;
+      ui.notify(loc('No problems found', '未发现问题')(), { hue: 'green' });
+      return;
+    }
+    if (lastProblemIndex < 0 || lastProblemIndex >= list.length) {
+      lastProblemIndex = list.length - 1;
+    } else {
+      lastProblemIndex = (lastProblemIndex - 1 + list.length) % list.length;
+    }
+    const previous = list[lastProblemIndex]!;
+    revealNode(previous.nodeId);
+    ui.notify(`${previous.path} — ${previous.message}`, {
+      hue: previous.severity === 'error' ? 'red' : 'amber',
+    });
+  }
+
+  function jumpTimelineBaseline(): void {
+    markInteracted();
+    const store = storeSignal.peek();
+    let guard = 0;
+    while (store.history.canUndo.peek() && guard++ < 100_000) {
+      if (!store.history.undo()) break;
+    }
+  }
+
+  function diffTimelineEntry(_rev: number): void {
+    openDiffModal();
+  }
+
   function toggleFold(nodeId: NodeId, recursive?: boolean): void {
     const tab = activeTabRuntime;
     if (tab === null) return;
@@ -3185,6 +3977,50 @@ export function createJsonWorkbenchState(
     revealNode(nodeId);
   }
 
+  function getBreadcrumbSiblings(
+    segmentId: string,
+  ): readonly BreadcrumbSiblingView[] {
+    const tab = activeTabRuntime;
+    if (tab === null) return [];
+    const nodeId = Number(segmentId);
+    if (!Number.isInteger(nodeId) || nodeId < 0) return [];
+    const reader = tab.session.store.reader;
+    if (!reader.exists(nodeId)) return [];
+    if (nodeId === reader.rootId) {
+      return [{ id: String(reader.rootId), label: '$', active: true }];
+    }
+    const parent = reader.parent(nodeId);
+    if (parent === NONE_ID || !reader.exists(parent)) return [];
+    if (isJsonObject(reader, parent)) {
+      return mappingPairsOf(reader, parent)
+        .slice(0, 200)
+        .map((pair) => ({
+          id: String(pair.valueId),
+          label: pair.key,
+          active: pair.valueId === nodeId || pair.keyId === nodeId,
+        }));
+    }
+    if (isJsonArray(reader, parent)) {
+      return childIdsOf(reader, parent)
+        .slice(0, 200)
+        .map((childId, index) => ({
+          id: String(childId),
+          label: `[${index}]`,
+          active: childId === nodeId,
+        }));
+    }
+    return [];
+  }
+
+  function selectBreadcrumbSibling(
+    _segmentId: string,
+    siblingId: string,
+  ): void {
+    const targetId = Number(siblingId);
+    if (!Number.isInteger(targetId) || targetId < 0) return;
+    revealNode(targetId);
+  }
+
   function editScalar(nodeId: NodeId, nextText: string): string | null {
     const store = storeSignal.peek();
     const res = buildEditScalarTransaction(store, nodeId, nextText);
@@ -3259,9 +4095,11 @@ export function createJsonWorkbenchState(
     const store = storeSignal.peek();
     const schema = activeSchemaSignal.peek();
     let defaultVal: unknown = null;
+    let propSchema: Record<string, unknown> | undefined;
+    let useSkeleton = false;
     if (schema !== null) {
       const evaluated = resolveSchemaAtNode(store.reader, schema, mappingId);
-      const propSchema = evaluated?.properties?.[key];
+      propSchema = evaluated?.properties?.[key];
       if (propSchema !== undefined) {
         if (propSchema['default'] !== undefined) {
           defaultVal = propSchema['default'];
@@ -3271,19 +4109,41 @@ export function createJsonWorkbenchState(
         ) {
           defaultVal = propSchema['enum'][0];
         } else {
-          const skeleton = buildDefaultSkeletonFromSchema(
-            store,
-            propSchema,
-            schema,
-          );
-          defaultVal =
-            skeleton.subKind === ScalarSubKind.String
-              ? ''
-              : skeleton.subKind === ScalarSubKind.Number
-                ? 0
-                : null;
+          useSkeleton = true;
         }
       }
+    }
+    if (propSchema !== undefined && useSkeleton && schema !== null) {
+      const valueSubtree = buildDefaultSkeletonFromSchema(
+        store,
+        propSchema,
+        schema,
+      );
+      const keySubtree = allocJsonKeySubtree(store, key);
+      const selectionBefore = store.selection.peek();
+      const splice: SpliceChildrenStep = {
+        type: 'SpliceChildren',
+        parentId: mappingId,
+        index: store.reader.childCount(mappingId),
+        deleteCount: 0,
+        insert: [keySubtree, valueSubtree],
+      };
+      const tx: Transaction = {
+        steps: [splice],
+        selectionBefore,
+        selectionAfter: {
+          type: 'nodes',
+          anchorId: valueSubtree.id,
+          focusId: valueSubtree.id,
+          nodeIds: [valueSubtree.id],
+        },
+        label: `Insert "${key}"`,
+        origin: 'schema.quickFix',
+        addToHistory: true,
+      };
+      store.dispatch(tx);
+      ui.notify(`+ "${key}"`, { hue: 'cyan' });
+      return true;
     }
     const tx = buildGhostCellInsertTransaction(store, mappingId, key, defaultVal);
     if (tx === null) return false;
@@ -3776,7 +4636,11 @@ export function createJsonWorkbenchState(
 
   function copySelection(): boolean {
     const store = storeSignal.peek();
-    const payload = buildClipboardPayload(store.reader, store.selection.peek());
+    const payload = buildClipboardPayload(
+      store.reader,
+      store.selection.peek(),
+      delegatingViewState,
+    );
     if (payload === null) return false;
     const text = serializeClipboardPayload(payload);
     internalClipboardText = text;
@@ -3803,7 +4667,12 @@ export function createJsonWorkbenchState(
     const store = storeSignal.peek();
     const source = text.length > 0 ? text : internalClipboardText;
     if (source.length === 0) return false;
-    const tx = buildPasteTransaction(store, store.selection.peek(), source);
+    const tx = buildPasteTransaction(
+      store,
+      store.selection.peek(),
+      source,
+      delegatingViewState,
+    );
     if (tx === null) return false;
     store.dispatch(tx);
     ui.notify(loc('Pasted from clipboard', '已从剪贴板粘贴')(), {
@@ -3897,7 +4766,57 @@ export function createJsonWorkbenchState(
     searchActiveIndexSignal.set(0);
   }
 
+  function resolveSearchVisibleRoot(
+    reader: DocReader,
+    tab: TabRuntime,
+    viewMode: WorkbenchViewMode,
+  ): NodeId {
+    const drillRoot = tab.session.drillStack.activeRootId;
+    if (tab.session.drillStack.canPop && reader.exists(drillRoot)) {
+      return drillRoot;
+    }
+    if (viewMode === 'table') {
+      return (
+        activeTableIdSignal.peek() ??
+        findFirstTabularNode(reader, reader.rootId) ??
+        reader.rootId
+      );
+    }
+    return reader.rootId;
+  }
+
+  function applyRawReplacementText(nextText: string, label: string): boolean {
+    const tab = activeTabRuntime;
+    if (tab === null) return false;
+    const applied = applyRawSourceTextInternal(nextText, label);
+    if (applied) {
+      tab.rawDraftText = null;
+      tab.rawDraftDirtySignal.set(false);
+      tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+      scheduleSessionSave();
+      return true;
+    }
+    tab.rawDraftText = nextText;
+    tab.rawDraftDirtySignal.set(nextText !== exportTabText(tab));
+    tabStateVersionSignal.set(tabStateVersionSignal.peek() + 1);
+    scheduleSessionSave();
+    return false;
+  }
+
   function stepSearchMatch(delta: 1 | -1): void {
+    if (viewModeSignal.peek() === 'raw') {
+      const rawMatches = rawSearchMatchesSignal.peek();
+      if (rawMatches.length === 0) return;
+      const nextIdx =
+        (searchActiveIndexSignal.peek() + delta + rawMatches.length) %
+        rawMatches.length;
+      searchActiveIndexSignal.set(nextIdx);
+      const hit = rawMatches[nextIdx];
+      if (hit !== undefined) {
+        viewportActions?.selectRawRange?.(hit.start, hit.end);
+      }
+      return;
+    }
     const matches = searchMatchesSignal.peek();
     if (matches.length === 0) return;
     const nextIdx =
@@ -3968,7 +4887,113 @@ export function createJsonWorkbenchState(
     return result.replacedCount;
   }
 
+  function replaceRawText(
+    rawText: string,
+    query: string,
+    replacement: string,
+    regex: boolean,
+    caseSensitive: boolean,
+    global: boolean,
+  ): { readonly text: string; readonly count: number } {
+    if (query.length === 0) return { text: rawText, count: 0 };
+    if (regex) {
+      let pattern: RegExp;
+      try {
+        pattern = new RegExp(query, caseSensitive ? 'g' : 'gi');
+      } catch {
+        return { text: rawText, count: 0 };
+      }
+      const counter = new RegExp(pattern.source, pattern.flags);
+      let count = 0;
+      let match: RegExpExecArray | null;
+      while ((match = counter.exec(rawText)) !== null) {
+        count++;
+        if (match[0].length === 0) {
+          counter.lastIndex++;
+          if (counter.lastIndex > rawText.length) break;
+        }
+      }
+      if (count === 0) return { text: rawText, count: 0 };
+      if (!global) {
+        const single = new RegExp(query, caseSensitive ? '' : 'i');
+        return {
+          text: rawText.replace(single, replacement),
+          count: 1,
+        };
+      }
+      return {
+        text: rawText.replace(pattern, replacement),
+        count,
+      };
+    }
+    if (caseSensitive) {
+      let count = 0;
+      let index = 0;
+      let text = '';
+      let found = false;
+      while (true) {
+        const next = rawText.indexOf(query, index);
+        if (next < 0) break;
+        found = true;
+        text += rawText.slice(index, next) + replacement;
+        index = next + query.length;
+        count++;
+        if (!global) break;
+      }
+      if (!found) return { text: rawText, count: 0 };
+      if (global) text += rawText.slice(index);
+      else text += rawText.slice(index);
+      return { text, count };
+    }
+    const lowerText = rawText.toLowerCase();
+    const lowerQuery = query.toLowerCase();
+    let count = 0;
+    let index = 0;
+    let text = '';
+    let found = false;
+    while (true) {
+      const next = lowerText.indexOf(lowerQuery, index);
+      if (next < 0) break;
+      found = true;
+      text += rawText.slice(index, next) + replacement;
+      index = next + query.length;
+      count++;
+      if (!global) break;
+    }
+    if (!found) return { text: rawText, count: 0 };
+    text += rawText.slice(index);
+    return { text, count };
+  }
+
   function replaceCurrentMatch(): number {
+    if (viewModeSignal.peek() === 'raw') {
+      const tab = activeTabRuntime;
+      if (tab === null) return 0;
+      const hits = rawSearchMatchesSignal.peek();
+      if (hits.length === 0) return 0;
+      const idx = Math.min(
+        Math.max(searchActiveIndexSignal.peek(), 0),
+        hits.length - 1,
+      );
+      const hit = hits[idx];
+      if (hit === undefined) return 0;
+      const query = searchQuerySignal.peek().trim();
+      if (query.length === 0) return 0;
+      const rawText = tab.rawDraftText ?? exportTabText(tab);
+      const nextText =
+        rawText.slice(0, hit.start) +
+        replaceTextSignal.peek() +
+        rawText.slice(hit.end);
+      markInteracted();
+      applyRawReplacementText(nextText, 'Replace match (raw)');
+      ui.notify(
+        i18n.locale.peek().toLowerCase().startsWith('en')
+          ? 'Replaced 1 match'
+          : '已替换 1 处匹配',
+        { hue: 'green' },
+      );
+      return 1;
+    }
     const matches = searchMatchesSignal.peek();
     if (matches.length === 0) return 0;
     const idx = Math.min(
@@ -3981,6 +5006,64 @@ export function createJsonWorkbenchState(
   }
 
   function replaceAllMatches(): number {
+    if (viewModeSignal.peek() === 'raw') {
+      const tab = activeTabRuntime;
+      if (tab === null) return 0;
+      const query = searchQuerySignal.peek().trim();
+      if (query.length === 0) return 0;
+      const rawText = tab.rawDraftText ?? exportTabText(tab);
+      const mode = searchModeSignal.peek();
+      const result = replaceRawText(
+        rawText,
+        query,
+        replaceTextSignal.peek(),
+        mode === 'regex',
+        searchCaseSensitiveSignal.peek(),
+        true,
+      );
+      if (result.count === 0) return 0;
+      markInteracted();
+      applyRawReplacementText(result.text, 'Replace all (raw)');
+      ui.notify(
+        i18n.locale.peek().toLowerCase().startsWith('en')
+          ? `Replaced ${result.count} match(es)`
+          : `已替换 ${result.count} 处匹配`,
+        { hue: 'green' },
+      );
+      return result.count;
+    }
+    if (searchTruncatedSignal.peek()) {
+      const query = searchQuerySignal.peek().trim();
+      if (query.length === 0) return 0;
+      const store = storeSignal.peek();
+      const tab = activeTabRuntime;
+      if (tab === null) return 0;
+      const reader = store.reader;
+      const scope = searchScopeSignal.peek();
+      const mode = searchModeSignal.peek();
+      const caseSensitive = searchCaseSensitiveSignal.peek();
+      const viewMode = viewModeSignal.peek();
+      const visibleRootId = resolveSearchVisibleRoot(reader, tab, viewMode);
+      let matches: readonly JsonSearchMatch[];
+      if (mode === 'jsonpath' || query.startsWith('$')) {
+        matches = queryJsonPath(reader, query).matches;
+      } else {
+        matches = searchJsonDocument(reader, query, {
+          regex: mode === 'regex',
+          caseSensitive,
+          keysOnly: scope === 'keys',
+          valuesOnly: scope === 'values',
+          maxResults: Number.MAX_SAFE_INTEGER,
+        });
+      }
+      const scoped =
+        visibleRootId === reader.rootId
+          ? matches
+          : matches.filter((match) =>
+              isNodeAncestorOf(reader, visibleRootId, match.nodeId),
+            );
+      return runReplace(scoped);
+    }
     return runReplace(searchMatchesSignal.peek());
   }
 
@@ -4064,6 +5147,7 @@ export function createJsonWorkbenchState(
       );
     }
     for (const command of facets.query(CommandFacet, NodeKind.Mapping)) {
+      if (command.id.startsWith('workbench.')) continue;
       if (SUPERSEDED_PLUGIN_COMMAND_IDS.has(command.id)) continue;
       if (seen.has(command.id)) continue;
       const translated = i18n.t(command.titleKey);
@@ -4086,7 +5170,60 @@ export function createJsonWorkbenchState(
         data: command,
       });
     }
+    for (const transform of facets.query(TransformFacet, NodeKind.Mapping)) {
+      if (transform.id === 'json.jsTransform') continue;
+      const id = `transform:${transform.id}`;
+      if (seen.has(id)) continue;
+      const translated = i18n.t(transform.labelKey);
+      const label =
+        translated.length > 0 && translated !== transform.labelKey
+          ? translated
+          : transform.id;
+      const labelKey = label.trim().toLowerCase();
+      if (seenLabels.has(labelKey)) continue;
+      seen.add(id);
+      seenLabels.add(labelKey);
+      items.push({
+        id,
+        label,
+        category: normalizeCommanderCategory('transform', id, isEn),
+        keywords: [transform.id, transform.labelKey],
+        data: transform,
+      });
+    }
     return items;
+  }
+
+  function executeTransformPlugin(transform: TransformPlugin): boolean {
+    const store = storeSignal.peek();
+    const transformCtx = {
+      reader: store.reader,
+      store,
+      selection: store.selection.peek(),
+    };
+    const withRun = transform as TransformPlugin & {
+      readonly run?: (
+        ctx: typeof transformCtx,
+      ) => Transaction | null | void | boolean;
+    };
+    if (typeof withRun.run === 'function') {
+      const result = withRun.run(transformCtx);
+      if (result === false) return false;
+      if (
+        result !== null &&
+        result !== undefined &&
+        typeof result === 'object' &&
+        'steps' in result
+      ) {
+        store.dispatch(result as Transaction);
+      }
+      return true;
+    }
+    if (!transform.canApply(transformCtx)) return false;
+    const tx = transform.buildTransaction(transformCtx);
+    if (tx === null) return false;
+    store.dispatch(tx);
+    return true;
   }
 
   function openCommandPalette(anchor?: AnchorRect | null): void {
@@ -4098,6 +5235,21 @@ export function createJsonWorkbenchState(
       })
       .then((item) => {
         if (item === null) return;
+        if (item.id.startsWith('transform:')) {
+          const transform =
+            (isPlainRecord(item.data) &&
+            typeof (item.data as unknown as TransformPlugin).buildTransaction ===
+              'function'
+              ? (item.data as unknown as TransformPlugin)
+              : undefined) ??
+            facets
+              .query(TransformFacet, NodeKind.Mapping)
+              .find((entry) => `transform:${entry.id}` === item.id);
+          if (transform !== undefined) {
+            executeTransformPlugin(transform);
+            return;
+          }
+        }
         if (item.id.startsWith('plugin-cmd:') && isCommandDefinition(item.data)) {
           const command = item.data;
           const cmdCtx: CommandContext = {
@@ -6144,7 +7296,7 @@ export function createJsonWorkbenchState(
     const tab = activeTabRuntime;
     if (tab === null) return;
     const baseline = tab.session.baselineText;
-    const current = exportTabText(tab);
+    const current = tab.rawDraftText ?? exportTabText(tab);
     diffBaselineTextSignal.set(baseline);
     diffCurrentTextSignal.set(current);
     const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
@@ -6190,13 +7342,28 @@ export function createJsonWorkbenchState(
     markInteracted();
     const session = tab.session;
     const baseline = session.baselineText;
-    const parsed = parseJsonText(baseline);
-    session.store = parsed.store;
-    session.rawSourceText = baseline;
-    session.formatStyle = parsed.style;
-    session.codecMeta = parsed.meta;
+    const init = parseBytesToTabInit(
+      session.fileName,
+      encoder.encode(baseline),
+      session.codecId,
+    );
+    if (init !== null) {
+      session.store = init.store;
+      session.rawSourceText = baseline;
+      session.formatStyle = init.formatStyle;
+      session.codecMeta = init.codecMeta;
+    } else {
+      const parsed = parseJsonText(baseline);
+      session.store = parsed.store;
+      session.rawSourceText = baseline;
+      session.formatStyle = parsed.style;
+      session.codecMeta = parsed.meta;
+    }
     session.updatedAt = Date.now();
-    tab.overrideText = null;
+    tab.overrideText = baseline;
+    tab.rawDraftText = null;
+    tab.rawDraftDirtySignal.set(false);
+    tab.externalChangeState = 'none';
     resetDrillForTab(tab);
     bindTabRuntime(tab);
     markTabSaved(tab);
@@ -6598,6 +7765,45 @@ export function createJsonWorkbenchState(
   function applyDiagnosticQuickFix(diag: UnifiedDiagnostic): boolean {
     const store = storeSignal.peek();
     const reader = store.reader;
+    if (diag.source === 'syntax') {
+      openRepairErrorModal(diag.nodeId);
+      return true;
+    }
+    if (diag.source === 'duplicate') {
+      const parentId = reader.parent(diag.nodeId);
+      if (parentId === NONE_ID || !reader.exists(parentId)) return false;
+      const children = childIdsOf(reader, parentId);
+      const index = children.indexOf(diag.nodeId);
+      if (!(index >= 0 && index % 2 === 0 && index + 1 < children.length)) {
+        return false;
+      }
+      markInteracted();
+      const selectionBefore = store.selection.peek();
+      const neighbor =
+        children[index + 2] ?? children[index - 2] ?? parentId;
+      const splice: SpliceChildrenStep = {
+        type: 'SpliceChildren',
+        parentId,
+        index,
+        deleteCount: 2,
+        insert: [],
+      };
+      const tx: Transaction = {
+        steps: [splice],
+        selectionBefore,
+        selectionAfter: {
+          type: 'nodes',
+          anchorId: neighbor,
+          focusId: neighbor,
+          nodeIds: [neighbor],
+        },
+        label: 'Remove duplicate key',
+        origin: 'json.quickFix.duplicateKey',
+        addToHistory: true,
+      };
+      store.dispatch(tx);
+      return true;
+    }
     if (!reader.exists(diag.nodeId)) {
       if (diag.missingKey === undefined) return false;
     }
@@ -6736,6 +7942,9 @@ export function createJsonWorkbenchState(
       visibleRows: meta.rowIds.length,
       totalRows: rawTotal,
       filterQuery: config.filter?.query ?? '',
+      ...(config.filter?.colKey !== undefined
+        ? { filterColKey: config.filter.colKey }
+        : {}),
       sort:
         config.sort !== undefined
           ? { colKey: config.sort.colKey, dir: config.sort.dir }
@@ -6763,6 +7972,30 @@ export function createJsonWorkbenchState(
           ...(previousFilter?.colKey !== undefined
             ? { colKey: previousFilter.colKey }
             : {}),
+          query,
+          ...(previousFilter?.isJsonPath !== undefined
+            ? { isJsonPath: previousFilter.isJsonPath }
+            : {}),
+        },
+      };
+    });
+  }
+
+  function setTableColumnFilter(
+    tableId: NodeId,
+    colKey: string | undefined,
+    query: string,
+  ): void {
+    delegatingViewState.updateTableConfig(tableId, (prev) => {
+      if (colKey === undefined && query.trim().length === 0) {
+        const { filter: _removed, ...rest } = prev;
+        return rest;
+      }
+      const previousFilter = prev.filter;
+      return {
+        ...prev,
+        filter: {
+          ...(colKey !== undefined ? { colKey } : {}),
           query,
           ...(previousFilter?.isJsonPath !== undefined
             ? { isJsonPath: previousFilter.isJsonPath }
@@ -6945,19 +8178,12 @@ export function createJsonWorkbenchState(
 
   function commitTableSort(tableId: NodeId): void {
     const store = storeSignal.peek();
-    const meta = buildJsonDataTableMeta(store.reader, tableId, {
+    const schemaColumns = inferSchemaColumns(store.reader, tableId);
+    const tx = buildCommitTableSortTransaction(store, tableId, {
       viewState: delegatingViewState,
+      ...(schemaColumns !== undefined ? { schemaColumns } : {}),
     });
-    const tx = buildWriteBackSortOrderTransaction(
-      store,
-      tableId,
-      meta.rowIds,
-    );
     if (tx !== null) store.dispatch(tx);
-    delegatingViewState.updateTableConfig(tableId, (prev) => {
-      const { sort: _removed, ...rest } = prev;
-      return rest;
-    });
   }
 
   function clearTableSort(tableId: NodeId): void {
@@ -6974,6 +8200,203 @@ export function createJsonWorkbenchState(
     if (result === null) return;
     store.dispatch(result.tx);
     revealNode(result.firstCellId);
+  }
+
+  function getTableRowIds(reader: DocReader, tableId: NodeId): NodeId[] {
+    if (isJsonArray(reader, tableId)) return childIdsOf(reader, tableId);
+    if (isJsonObject(reader, tableId)) {
+      return mappingPairsOf(reader, tableId).map((pair) => pair.valueId);
+    }
+    return [];
+  }
+
+  function getSelectedTableRowIds(tableId: NodeId): NodeId[] {
+    const store = storeSignal.peek();
+    const reader = store.reader;
+    if (
+      tableId === NONE_ID ||
+      !reader.exists(tableId) ||
+      (!isJsonArray(reader, tableId) && !isJsonObject(reader, tableId))
+    ) {
+      return [];
+    }
+    const selection = store.selection.peek();
+    const result: NodeId[] = [];
+    const seen = new Set<NodeId>();
+    const add = (id: NodeId): void => {
+      if (id === NONE_ID || !reader.exists(id) || seen.has(id)) return;
+      seen.add(id);
+      result.push(id);
+    };
+    if (selection?.type === 'cells' && selection.containerId === tableId) {
+      const schemaColumns = inferSchemaColumns(reader, tableId);
+      const projected = buildProjectedTableModel(
+        reader,
+        tableId,
+        undefined,
+        {
+          viewState: delegatingViewState,
+          ...(schemaColumns !== undefined ? { schemaColumns } : {}),
+        },
+      );
+      const projectedRows = projected.rowIds;
+      const anchorIdx = projectedRows.indexOf(selection.anchor.rowId);
+      const focusIdx = projectedRows.indexOf(selection.focus.rowId);
+      if (anchorIdx >= 0 && focusIdx >= 0) {
+        const min = Math.min(anchorIdx, focusIdx);
+        const max = Math.max(anchorIdx, focusIdx);
+        for (let i = min; i <= max; i++) {
+          const rowId = projectedRows[i];
+          if (rowId !== undefined) add(rowId);
+        }
+      } else {
+        add(selection.anchor.rowId);
+        add(selection.focus.rowId);
+      }
+      return result;
+    }
+    const candidates: readonly NodeId[] =
+      selection?.type === 'nodes'
+        ? selection.nodeIds
+        : (() => {
+            const single = resolveSelectedNodeId(selection);
+            return single !== null ? [single] : [];
+          })();
+    for (const candidate of candidates) {
+      if (candidate === NONE_ID || !reader.exists(candidate)) continue;
+      let current = candidate;
+      let guard = 0;
+      while (
+        current !== NONE_ID &&
+        current !== tableId &&
+        guard++ < 64
+      ) {
+        const parent = reader.parent(current);
+        if (parent === tableId) {
+          if (
+            isJsonObject(reader, tableId) &&
+            (reader.flags(current) & FLAG_IS_KEY) !== 0
+          ) {
+            const val = reader.nextSibling(current);
+            if (val !== NONE_ID) add(val);
+          } else {
+            add(current);
+          }
+          break;
+        }
+        current = parent;
+      }
+    }
+    return result;
+  }
+
+  function insertTableRowRelative(
+    tableId: NodeId,
+    rowId: NodeId | undefined,
+    mode: 'above' | 'below',
+  ): void {
+    markInteracted();
+    const store = storeSignal.peek();
+    const reader = store.reader;
+    if (tableId === NONE_ID || !reader.exists(tableId)) return;
+    const rows = getTableRowIds(reader, tableId);
+    let targetRowId: NodeId | undefined = rowId;
+    if (targetRowId === undefined) {
+      targetRowId = getSelectedTableRowIds(tableId)[0];
+    }
+    let afterRowId: NodeId | undefined;
+    let insertAtStart = false;
+    if (
+      targetRowId !== undefined &&
+      targetRowId !== NONE_ID &&
+      reader.exists(targetRowId)
+    ) {
+      if (mode === 'below') {
+        afterRowId = targetRowId;
+      } else {
+        const idx = rows.indexOf(targetRowId);
+        if (idx > 0) {
+          afterRowId = rows[idx - 1];
+        } else {
+          insertAtStart = true;
+        }
+      }
+    }
+    const result = buildInsertTableRowTransaction(
+      store,
+      tableId,
+      afterRowId !== undefined ? { afterRowId } : undefined,
+    );
+    if (result === null) return;
+    let tx = result.tx;
+    if (insertAtStart) {
+      tx = {
+        ...tx,
+        steps: tx.steps.map((step) =>
+          step.type === 'SpliceChildren' ? { ...step, index: 0 } : step,
+        ),
+      };
+    }
+    store.dispatch(tx);
+    revealNode(result.firstCellId);
+  }
+
+  function insertTableRowAbove(tableId: NodeId, rowId?: NodeId): void {
+    insertTableRowRelative(tableId, rowId, 'above');
+  }
+
+  function insertTableRowBelow(tableId: NodeId, rowId?: NodeId): void {
+    insertTableRowRelative(tableId, rowId, 'below');
+  }
+
+  function duplicateSelectedTableRows(tableId: NodeId): void {
+    markInteracted();
+    const store = storeSignal.peek();
+    const rowIds = getSelectedTableRowIds(tableId);
+    if (rowIds.length === 0) return;
+    const tx = buildDuplicateTableRowsTransaction(store, tableId, rowIds);
+    if (tx !== null) store.dispatch(tx);
+  }
+
+  function deleteSelectedTableRows(tableId: NodeId): void {
+    markInteracted();
+    const store = storeSignal.peek();
+    const rowIds = getSelectedTableRowIds(tableId);
+    if (rowIds.length === 0) return;
+    const tx = buildDiscreteRowDeleteTransaction(store, tableId, rowIds);
+    if (tx !== null) store.dispatch(tx);
+  }
+
+  function addTableColumn(
+    tableId: NodeId,
+    colKey: string,
+    defaultValue?: unknown,
+  ): boolean {
+    markInteracted();
+    const store = storeSignal.peek();
+    const tx = buildAddTableColumnTransaction(
+      store,
+      tableId,
+      colKey,
+      { defaultValue: defaultValue ?? null, viewState: delegatingViewState },
+    );
+    if (tx === null) return false;
+    store.dispatch(tx);
+    return true;
+  }
+
+  function deleteTableColumn(tableId: NodeId, colKey: string): boolean {
+    markInteracted();
+    const store = storeSignal.peek();
+    const tx = buildDeleteTableColumnTransaction(
+      store,
+      tableId,
+      colKey,
+      { viewState: delegatingViewState },
+    );
+    if (tx === null) return false;
+    store.dispatch(tx);
+    return true;
   }
 
   function exportActiveTable(format: TableExportFormat): void {
@@ -7055,9 +8478,8 @@ export function createJsonWorkbenchState(
     const tabs: PersistedTabSnapshot[] = [];
     for (const tab of tabRuntimes) {
       const session = tab.session;
-      const dirty =
-        tab.historySignatureSignal.peek() !== tab.savedSignatureSignal.peek();
-      const text = exportTabText(tab);
+      const dirty = isTabDirty(tab);
+      const text = tab.rawDraftText ?? exportTabText(tab);
       const includeSource = dirty || text.length <= MAX_SESSION_SOURCE_CHARS;
       tabs.push({
         id: session.id,
@@ -7075,6 +8497,21 @@ export function createJsonWorkbenchState(
         active: session.id === activeId,
         updatedAt: session.updatedAt,
         ...(session.codecId !== undefined ? { codecId: session.codecId } : {}),
+        ...(session.filePath !== undefined
+          ? { filePath: session.filePath }
+          : {}),
+        ...(session.diskFingerprint !== undefined &&
+        session.diskFingerprint !== null
+          ? {
+              diskFingerprint: {
+                size: session.diskFingerprint.size,
+                mtimeMs: session.diskFingerprint.mtimeMs,
+              },
+            }
+          : {}),
+        ...(dirty && session.baselineText.length <= MAX_SESSION_SOURCE_CHARS
+          ? { baselineText: session.baselineText }
+          : {}),
         dirty,
       });
     }
@@ -7169,12 +8606,7 @@ export function createJsonWorkbenchState(
           if (codec !== undefined) {
             try {
               const parsedCodec = codec.parse(encoder.encode(sourceText));
-              store = DocStore.fromTape(
-                parsedCodec.tape,
-                parsedCodec.rootId,
-                parsedCodec.sourceBytes,
-                parsedCodec.keys,
-              );
+              store = createDocStoreFromParsed(parsedCodec);
               formatStyle = sniffJsonStyle(sourceText);
               codecMeta = {
                 style: formatStyle,
@@ -7204,7 +8636,7 @@ export function createJsonWorkbenchState(
             fileName: rawTab.title,
             formatLabel: rawTab.formatLabel,
             store,
-            baselineText: sourceText,
+            baselineText: rawTab.baselineText ?? sourceText,
             rawSourceText: sourceText,
             formatStyle,
             codecMeta,
@@ -7214,6 +8646,12 @@ export function createJsonWorkbenchState(
               ? { presetId: rawTab.presetId }
               : {}),
             ...(restoredCodecId !== undefined ? { codecId: restoredCodecId } : {}),
+            ...(rawTab.filePath !== undefined
+              ? { filePath: rawTab.filePath }
+              : {}),
+            ...(rawTab.diskFingerprint !== undefined
+              ? { diskFingerprint: rawTab.diskFingerprint }
+              : {}),
             ...(rawTab.dirty === true ? { dirty: true } : {}),
             importViewState: rawTab.viewStateByPointer,
           },
@@ -7262,6 +8700,28 @@ export function createJsonWorkbenchState(
     revSignal();
     return activeTabRuntime !== null ? isTabDirty(activeTabRuntime) : false;
   });
+  const activeFilePathSignal = computed<string | null>(() => {
+    tabStateVersionSignal();
+    activeTabIdSignal();
+    return activeTabRuntime?.session.filePath ?? null;
+  });
+  const activeTabExternalChangeSignal = computed<
+    'none' | 'changed' | 'removed'
+  >(() => {
+    tabStateVersionSignal();
+    activeTabIdSignal();
+    return activeTabRuntime?.externalChangeState ?? 'none';
+  });
+  const rawDraftDirtySignal = computed<boolean>(() => {
+    tabStateVersionSignal();
+    activeTabIdSignal();
+    return activeTabRuntime?.rawDraftDirtySignal() ?? false;
+  });
+  const rawDraftTextSignal = computed<string | null>(() => {
+    tabStateVersionSignal();
+    activeTabIdSignal();
+    return activeTabRuntime?.rawDraftText ?? null;
+  });
   const selectionSignal = computed<SemanticSelection | null>(() =>
     storeSignal().selection(),
   );
@@ -7272,6 +8732,7 @@ export function createJsonWorkbenchState(
   }>(() => {
     const locale = i18n.locale();
     const isEn = locale.toLowerCase().startsWith('en');
+    duplicateIndexVersionSignal();
     if (!hasOpenDocumentSignal()) return { items: [], nodeCount: 0 };
     const store = storeSignal();
     revSignal();
@@ -7301,24 +8762,26 @@ export function createJsonWorkbenchState(
           }),
         );
       }
-      if ((flags & FLAG_HAS_DUP_KEY) !== 0) {
-        items.push(
-          attachLineColForNode(reader, id, {
-            nodeId: id,
-            severity: 'warning',
-            source: 'duplicate',
-            message: isEn
-              ? `Duplicate key "${readJsonKey(reader, id)}"`
-              : `重复键 "${readJsonKey(reader, id)}"`,
-            path: computeJsonPath(reader, id),
-          }),
-        );
-      }
       let child = reader.firstChild(id);
       while (child !== NONE_ID) {
         stack.push(child);
         child = reader.nextSibling(child);
       }
+    }
+    const duplicateDiagnostics =
+      activeTabRuntime?.duplicateKeyIndex.getDiagnostics(reader) ?? [];
+    for (const dup of duplicateDiagnostics) {
+      items.push(
+        attachLineColForNode(reader, dup.keyId, {
+          nodeId: dup.keyId,
+          severity: 'warning',
+          source: 'duplicate',
+          message: isEn
+            ? `Duplicate key "${dup.key}"`
+            : `重复键 "${dup.key}"`,
+          path: computeJsonPath(reader, dup.keyId),
+        }),
+      );
     }
     return { items, nodeCount };
   });
@@ -7339,6 +8802,20 @@ export function createJsonWorkbenchState(
     ...fastDiagnosticsSignal(),
     ...localizedSchemaDiagnosticsSignal(),
   ]);
+  const errorCountSignal = computed<number>(() => {
+    let count = 0;
+    for (const diag of diagnosticsSignal()) {
+      if (diag.severity === 'error') count++;
+    }
+    return count;
+  });
+  const warningCountSignal = computed<number>(() => {
+    let count = 0;
+    for (const diag of diagnosticsSignal()) {
+      if (diag.severity === 'warning') count++;
+    }
+    return count;
+  });
 
   const diagnosticMapSignal = signal<ReadonlyMap<NodeId, 'error' | 'warning'>>(
     new Map(),
@@ -7476,30 +8953,26 @@ export function createJsonWorkbenchState(
   const searchResultSignal = computed<{
     readonly matches: readonly JsonSearchMatch[];
     readonly error: string | null;
+    readonly truncated: boolean;
   }>(() => {
     const query = searchQuerySignal().trim();
     const mode = searchModeSignal();
     const viewMode = viewModeSignal();
     drillVersionSignal();
-    if (!hasOpenDocumentSignal()) return { matches: [], error: null };
+    if (!hasOpenDocumentSignal()) {
+      return { matches: [], error: null, truncated: false };
+    }
     const store = storeSignal();
     revSignal();
     const tab = activeTabRuntime;
-    if (tab === null) return { matches: [], error: null };
+    if (tab === null) return { matches: [], error: null, truncated: false };
     const caseSensitive = searchCaseSensitiveSignal();
     const scope = searchScopeSignal();
-    if (query.length === 0) return { matches: [], error: null };
-    const reader = store.reader;
-    const drillRoot = tab.session.drillStack.activeRootId;
-    let visibleRootId = reader.rootId;
-    if (tab.session.drillStack.canPop && reader.exists(drillRoot)) {
-      visibleRootId = drillRoot;
-    } else if (viewMode === 'table') {
-      visibleRootId =
-        activeTableIdSignal() ??
-        findFirstTabularNode(reader, reader.rootId) ??
-        reader.rootId;
+    if (query.length === 0) {
+      return { matches: [], error: null, truncated: false };
     }
+    const reader = store.reader;
+    const visibleRootId = resolveSearchVisibleRoot(reader, tab, viewMode);
     const scopeMatches = (
       matches: readonly JsonSearchMatch[],
     ): readonly JsonSearchMatch[] =>
@@ -7513,6 +8986,7 @@ export function createJsonWorkbenchState(
       return {
         matches: scopeMatches(res.matches),
         error: res.error ?? null,
+        truncated: false,
       };
     }
     try {
@@ -7521,23 +8995,139 @@ export function createJsonWorkbenchState(
         caseSensitive,
         keysOnly: scope === 'keys',
         valuesOnly: scope === 'values',
-        maxResults: 500,
+        maxResults: 501,
       });
-      return { matches: scopeMatches(matches), error: null };
+      const scoped = scopeMatches(matches);
+      if (scoped.length > 500) {
+        return {
+          matches: scoped.slice(0, 500),
+          error: null,
+          truncated: true,
+        };
+      }
+      return { matches: scoped, error: null, truncated: false };
     } catch (err) {
       return {
         matches: [],
         error: err instanceof Error ? err.message : String(err),
+        truncated: false,
       };
     }
+  });
+
+  const rawSearchResultSignal = computed<{
+    readonly matches: readonly RawSearchMatch[];
+    readonly truncated: boolean;
+    readonly error: string | null;
+  }>(() => {
+    hasOpenDocumentSignal();
+    tabStateVersionSignal();
+    activeTabIdSignal();
+    storeSignal();
+    revSignal();
+    rawDraftTextSignal();
+    if (viewModeSignal() !== 'raw') {
+      return { matches: [], truncated: false, error: null };
+    }
+    if (!hasOpenDocumentSignal()) {
+      return { matches: [], truncated: false, error: null };
+    }
+    const query = searchQuerySignal().trim();
+    if (query.length === 0) {
+      return { matches: [], truncated: false, error: null };
+    }
+    const tab = activeTabRuntime;
+    if (tab === null) {
+      return { matches: [], truncated: false, error: null };
+    }
+    const text = tab.rawDraftText ?? exportTabText(tab);
+    const mode = searchModeSignal();
+    if (mode === 'jsonpath') {
+      return { matches: [], truncated: false, error: null };
+    }
+    const caseSensitive = searchCaseSensitiveSignal();
+    const matches: RawSearchMatch[] = [];
+    const limit = 500;
+    const pushMatch = (start: number, end: number): void => {
+      let line = 1;
+      let lineStart = 0;
+      for (let i = 0; i < start; i++) {
+        if (text.charCodeAt(i) === 0x0a) {
+          line++;
+          lineStart = i + 1;
+        }
+      }
+      let lineEnd = text.indexOf('\n', start);
+      if (lineEnd < 0) lineEnd = text.length;
+      const rawLine = text.slice(lineStart, lineEnd).replace(/\r$/, '');
+      const preview =
+        rawLine.length > 120 ? `${rawLine.slice(0, 120)}…` : rawLine;
+      matches.push({
+        start,
+        end,
+        line,
+        col: start - lineStart + 1,
+        preview,
+      });
+    };
+    if (mode === 'regex') {
+      let pattern: RegExp;
+      try {
+        pattern = new RegExp(query, caseSensitive ? 'g' : 'gi');
+      } catch (err) {
+        return {
+          matches: [],
+          truncated: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(text)) !== null) {
+        if (match[0].length === 0) {
+          pattern.lastIndex++;
+          if (pattern.lastIndex > text.length) break;
+          continue;
+        }
+        const start = match.index;
+        pushMatch(start, start + match[0].length);
+        if (matches.length > limit) break;
+      }
+    } else {
+      const haystack = caseSensitive ? text : text.toLowerCase();
+      const needle = caseSensitive ? query : query.toLowerCase();
+      let from = 0;
+      while (from <= haystack.length - needle.length) {
+        const index = haystack.indexOf(needle, from);
+        if (index < 0) break;
+        pushMatch(index, index + needle.length);
+        if (matches.length > limit) break;
+        from = index + Math.max(1, needle.length);
+      }
+    }
+    if (matches.length > limit) {
+      return { matches: matches.slice(0, limit), truncated: true, error: null };
+    }
+    return { matches, truncated: false, error: null };
   });
 
   const searchMatchesSignal = computed<readonly JsonSearchMatch[]>(
     () => searchResultSignal().matches,
   );
-  const searchErrorSignal = computed<string | null>(
-    () => searchResultSignal().error,
+  const searchErrorSignal = computed<string | null>(() => {
+    if (viewModeSignal() === 'raw') {
+      return rawSearchResultSignal().error;
+    }
+    return searchResultSignal().error;
+  });
+  const rawSearchMatchesSignal = computed<readonly RawSearchMatch[]>(
+    () => rawSearchResultSignal().matches,
   );
+  const searchTruncatedSignal = computed<boolean>(() => {
+    if (viewModeSignal() === 'raw') {
+      return rawSearchResultSignal().truncated;
+    }
+    return searchResultSignal().truncated;
+  });
   const searchMatchIdsSignal = computed<ReadonlySet<NodeId>>(() => {
     const ids = new Set<NodeId>();
     for (const match of searchMatchesSignal()) ids.add(match.nodeId);
@@ -7688,8 +9278,16 @@ export function createJsonWorkbenchState(
       const reader = session.store.reader;
       const lowerName = session.fileName.toLowerCase();
       const upperLabel = session.formatLabel.toUpperCase();
+      const codec =
+        session.codecId !== undefined && session.codecId !== JSON_CODEC_ID
+          ? facets
+              .query(CodecFacet, NodeKind.Mapping)
+              .find((entry) => entry.id === session.codecId)
+          : undefined;
       let formatBadge: string;
-      if (
+      if (codec?.badgeLabel !== undefined && codec.badgeLabel.length > 0) {
+        formatBadge = codec.badgeLabel;
+      } else if (
         upperLabel === 'CSV' ||
         lowerName.endsWith('.csv') ||
         (session.codecId !== undefined &&
@@ -7715,6 +9313,9 @@ export function createJsonWorkbenchState(
       tabs.push({
         id: session.id,
         title: session.fileName,
+        ...(session.filePath !== undefined
+          ? { filePath: session.filePath }
+          : {}),
         dirty: isTabDirty(tab),
         formatBadge,
         isActive: session.id === activeTabIdSignal(),
@@ -7817,7 +9418,7 @@ export function createJsonWorkbenchState(
     if (!reader.exists(containerId)) return options;
     const kind = reader.kind(containerId);
     const traits = reader.traits(containerId);
-    const seenModes = new Set<JsonLensMode>(['auto']);
+    const seenModes = new Set<string>(['auto']);
     for (const lens of facets.query(LensFacet, kind)) {
       let mode: JsonLensMode | null = null;
       if (lens.id === 'json.block') {
@@ -7833,6 +9434,25 @@ export function createJsonWorkbenchState(
         if (lens.canRender({ reader, nodeId: containerId, kind, traits })) {
           mode = 'matrix';
         }
+      } else if (lens.id !== 'json.raw') {
+        if (lens.canRender({ reader, nodeId: containerId, kind, traits })) {
+          const pluginMode = lens.id;
+          if (!seenModes.has(pluginMode)) {
+            seenModes.add(pluginMode);
+            const translated = i18n.t(lens.labelKey);
+            const label =
+              translated.length > 0 && translated !== lens.labelKey
+                ? translated
+                : lens.labelKey;
+            options.push({
+              id: pluginMode as JsonLensMode,
+              lensId: lens.id,
+              label,
+              icon: lens.icon ?? 'puzzle',
+            });
+          }
+        }
+        continue;
       }
       if (mode === null || seenModes.has(mode)) continue;
       seenModes.add(mode);
@@ -8003,7 +9623,16 @@ export function createJsonWorkbenchState(
   });
 
   const shortcutsSignal = computed<readonly ShortcutEntry[]>(() => {
-    return getWorkbenchShortcuts(i18n.locale());
+    facets.version();
+    return buildShortcutsCatalog(i18n.locale(), {
+      bindings: facets.query(KeymapFacet, NodeKind.None),
+      commands: facets.query(CommandFacet, NodeKind.None),
+      resolveLabel: (cmd) => {
+        const t = i18n.t(cmd.titleKey);
+        return t !== cmd.titleKey ? t : cmd.id;
+      },
+      isMac: isMacPlatform(),
+    });
   });
 
   const activeCodecIdSignal = computed<string>(() => {
@@ -8021,9 +9650,14 @@ export function createJsonWorkbenchState(
       const rootId = reader.rootId;
       if (rootId === NONE_ID || !reader.exists(rootId)) return [];
       const items: DocumentOutlineItem[] = [];
-      const maxItems = 200;
-      const pushNode = (id: NodeId, depth: number, label: string): void => {
-        if (items.length >= maxItems || depth > 2) return;
+      const maxItems = 500;
+      const pushNode = (
+        id: NodeId,
+        depth: number,
+        label: string,
+        parentId: NodeId | null,
+      ): void => {
+        if (items.length >= maxItems || depth > 6) return;
         if (id === NONE_ID || !reader.exists(id)) return;
         if ((reader.flags(id) & FLAG_IS_KEY) !== 0) return;
         const kind = reader.kind(id);
@@ -8035,6 +9669,9 @@ export function createJsonWorkbenchState(
           : isArr
             ? reader.childCount(id)
             : undefined;
+        const hasChildren =
+          (isObj && childCount !== undefined && childCount > 0) ||
+          (isArr && childCount !== undefined && childCount > 0);
         const raw = !isObj && !isArr ? reader.rawText(id) : '';
         const displayLabel =
           label.length > 0
@@ -8048,19 +9685,21 @@ export function createJsonWorkbenchState(
           label: displayLabel,
           kind: isErr ? 'error' : isObj ? 'object' : isArr ? 'array' : 'scalar',
           depth,
+          parentId,
+          hasChildren,
           ...(childCount !== undefined ? { childCount } : {}),
         });
-        if (depth >= 2 || items.length >= maxItems) return;
+        if (depth >= 6 || items.length >= maxItems) return;
         if (isObj) {
           for (const pair of mappingPairsOf(reader, id)) {
             if (items.length >= maxItems) break;
-            pushNode(pair.valueId, depth + 1, pair.key);
+            pushNode(pair.valueId, depth + 1, pair.key, id);
           }
         } else if (isArr) {
           let child = reader.firstChild(id);
           let index = 0;
           while (child !== NONE_ID && items.length < maxItems) {
-            pushNode(child, depth + 1, `[${index}]`);
+            pushNode(child, depth + 1, `[${index}]`, id);
             child = reader.nextSibling(child);
             index++;
           }
@@ -8071,18 +9710,18 @@ export function createJsonWorkbenchState(
       if (rootObj) {
         for (const pair of mappingPairsOf(reader, rootId)) {
           if (items.length >= maxItems) break;
-          pushNode(pair.valueId, 1, pair.key);
+          pushNode(pair.valueId, 1, pair.key, null);
         }
       } else if (rootArr) {
         let child = reader.firstChild(rootId);
         let index = 0;
         while (child !== NONE_ID && items.length < maxItems) {
-          pushNode(child, 1, `[${index}]`);
+          pushNode(child, 1, `[${index}]`, null);
           child = reader.nextSibling(child);
           index++;
         }
       } else {
-        pushNode(rootId, 0, '$');
+        pushNode(rootId, 0, '$', null);
       }
       return items;
     },
@@ -8094,6 +9733,65 @@ export function createJsonWorkbenchState(
     selection: selectionSignal,
     fileName: fileNameSignal,
     activeCodecId: activeCodecIdSignal,
+    hasOpenDocument: hasOpenDocumentSignal,
+    dirty: dirtySignal,
+    viewMode: viewModeSignal,
+    filePath: activeFilePathSignal,
+    locale: i18n.locale,
+    io: {
+      async openFiles() {
+        const picked = await openFilesWithPicker(platformHost);
+        return picked.map((file) => ({
+          fileName: file.name,
+          ...(file.filePath !== undefined ? { filePath: file.filePath } : {}),
+          bytes: file.bytes,
+        }));
+      },
+      async saveFile(opts) {
+        const result = await saveFileWithPicker(decoder.decode(opts.bytes), {
+          suggestedName: opts.defaultFileName,
+          ...(opts.filePath !== undefined && opts.filePath.length > 0
+            ? { existingPath: opts.filePath }
+            : {}),
+          bytes: opts.bytes,
+          host: platformHost,
+        });
+        return {
+          saved: result.saved,
+          ...(result.name !== undefined ? { fileName: result.name } : {}),
+          ...(result.filePath !== undefined
+            ? { filePath: result.filePath }
+            : {}),
+        };
+      },
+    },
+    isViewVisible(viewId: string): boolean {
+      const view = ui.views.peek().find((entry) => entry.id === viewId);
+      if (view === undefined) return false;
+      const containerId = view.containerId;
+      const container = ui.viewContainers
+        .peek()
+        .find((entry) => entry.id === containerId);
+      const location = container?.location;
+      const activeSecondary = ui.activeSecondaryContainerId.peek();
+      let visible = false;
+      if (location === 'sidebar') {
+        visible =
+          ui.sidebarOpen.peek() && ui.activeActivityId.peek() === containerId;
+      } else if (location === 'secondary') {
+        visible =
+          ui.inspectorOpen.peek() &&
+          (activeSecondary === '' || activeSecondary === containerId);
+      } else if (location === 'bottom') {
+        visible =
+          ui.bottomPanelOpen.peek() &&
+          ui.activeBottomViewId.peek() === viewId;
+      }
+      if (!visible) return false;
+      if (ui.hiddenViews.peek()[viewId] === true) return false;
+      if (ui.collapsedPanes.peek()[viewId] === true) return false;
+      return true;
+    },
     loadDocumentBytes(bytes, fileName, codecId) {
       loadDocumentBytes(bytes, fileName, codecId);
     },
@@ -8256,18 +9954,26 @@ export function createJsonWorkbenchState(
     commandDeps: buildCommandDeps(),
   }).mount(kernelCtx);
 
+  const webPluginAdapter = createWebPluginHostAdapter({
+    builtinModules: {
+      '@typetree/plugin-csv': () => import('@typetree/plugin-csv'),
+      '@typetree/plugin-dev-fixtures': () =>
+        import('@typetree/plugin-dev-fixtures'),
+      '@typetree/plugin-inspector-extras': () =>
+        import('@typetree/plugin-inspector-extras'),
+      '@typetree/plugin-json-stats': () => import('@typetree/plugin-json-stats'),
+    },
+  });
+  const pluginAdapter =
+    platformHost.isDesktop && platformHost.plugins !== undefined
+      ? createElectronPluginHostAdapter(
+          platformHost.plugins as unknown as ElectronHostPluginsBridge,
+          webPluginAdapter,
+        )
+      : webPluginAdapter;
   const pluginManager = new PluginManager({
     context: kernelCtx,
-    adapter: createWebPluginHostAdapter({
-      builtinModules: {
-        '@typetree/plugin-csv': () => import('@typetree/plugin-csv'),
-        '@typetree/plugin-dev-fixtures': () =>
-          import('@typetree/plugin-dev-fixtures'),
-        '@typetree/plugin-inspector-extras': () =>
-          import('@typetree/plugin-inspector-extras'),
-        '@typetree/plugin-json-stats': () => import('@typetree/plugin-json-stats'),
-      },
-    }),
+    adapter: pluginAdapter,
   });
   kernelCtx.provideService(PluginManagerKey, pluginManager);
 
@@ -8311,6 +10017,379 @@ export function createJsonWorkbenchState(
   });
 
   const builtinDisposers: Disposer[] = [];
+
+  function isAnyOverlayOpen(): boolean {
+    if ((focusStack.activeLayer.peek() ?? 0) >= FocusLayer.Overlay) {
+      return true;
+    }
+    if (ui.internal.commander.peek() !== null) return true;
+    if (ui.internal.contextMenu.peek() !== null) return true;
+    if (ui.internal.modal.peek() !== null) return true;
+    if (
+      settingsModalOpenSignal.peek() ||
+      pluginManagerModalOpenSignal.peek() ||
+      jsTransformModalOpenSignal.peek()
+    ) {
+      return true;
+    }
+    if (renameColumnModalStateSignal.peek() !== null) return true;
+    if (pendingCloseConfirmSignal.peek() !== null) return true;
+    return false;
+  }
+
+  const workbenchCommands: readonly CommandDefinition[] = [
+    {
+      id: 'workbench.file.new',
+      titleKey: 'workbench.cmd.file.new',
+      category: 'File',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        newTab();
+      },
+    },
+    {
+      id: 'workbench.file.open',
+      titleKey: 'workbench.cmd.file.open',
+      category: 'File',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        void openFile();
+      },
+    },
+    {
+      id: 'workbench.file.save',
+      titleKey: 'workbench.cmd.file.save',
+      category: 'File',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        void saveFile(false);
+      },
+    },
+    {
+      id: 'workbench.file.saveAs',
+      titleKey: 'workbench.cmd.file.saveAs',
+      category: 'File',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        void saveFile(true);
+      },
+    },
+    {
+      id: 'workbench.file.saveAll',
+      titleKey: 'workbench.cmd.file.saveAll',
+      category: 'File',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        void saveAll();
+      },
+    },
+    {
+      id: 'workbench.file.closeTab',
+      titleKey: 'workbench.cmd.file.closeTab',
+      category: 'File',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        const activeId = activeTabIdSignal.peek();
+        if (activeId.length > 0) requestCloseTab(activeId);
+      },
+    },
+    {
+      id: 'workbench.file.newFromClipboard',
+      titleKey: 'workbench.cmd.file.newFromClipboard',
+      category: 'File',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        void newFromClipboard();
+      },
+    },
+    {
+      id: 'workbench.edit.undo',
+      titleKey: 'workbench.cmd.edit.undo',
+      category: 'Edit',
+      when: () =>
+        !isAnyOverlayOpen() &&
+        hasOpenDocumentSignal.peek() &&
+        storeSignal.peek().history.canUndo.peek(),
+      execute: () => {
+        storeSignal.peek().history.undo();
+      },
+    },
+    {
+      id: 'workbench.edit.redo',
+      titleKey: 'workbench.cmd.edit.redo',
+      category: 'Edit',
+      when: () =>
+        !isAnyOverlayOpen() &&
+        hasOpenDocumentSignal.peek() &&
+        storeSignal.peek().history.canRedo.peek(),
+      execute: () => {
+        storeSignal.peek().history.redo();
+      },
+    },
+    {
+      id: 'workbench.find.open',
+      titleKey: 'workbench.cmd.find.open',
+      category: 'Edit',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        openSearch();
+      },
+    },
+    {
+      id: 'workbench.find.replace',
+      titleKey: 'workbench.cmd.find.replace',
+      category: 'Edit',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        openReplace();
+      },
+    },
+    {
+      id: 'workbench.find.next',
+      titleKey: 'workbench.cmd.find.next',
+      category: 'Navigation',
+      when: () => !isAnyOverlayOpen() && searchOpenSignal.peek(),
+      execute: () => {
+        stepSearchMatch(1);
+      },
+    },
+    {
+      id: 'workbench.find.prev',
+      titleKey: 'workbench.cmd.find.prev',
+      category: 'Navigation',
+      when: () => !isAnyOverlayOpen() && searchOpenSignal.peek(),
+      execute: () => {
+        stepSearchMatch(-1);
+      },
+    },
+    {
+      id: 'workbench.problems.next',
+      titleKey: 'workbench.cmd.problems.next',
+      category: 'Navigation',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        jumpToNextProblem();
+      },
+    },
+    {
+      id: 'workbench.problems.prev',
+      titleKey: 'workbench.cmd.problems.prev',
+      category: 'Navigation',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        jumpToPreviousProblem();
+      },
+    },
+    {
+      id: 'workbench.commandPalette',
+      titleKey: 'workbench.cmd.commandPalette',
+      category: 'View',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        openCommandPalette();
+      },
+    },
+    {
+      id: 'workbench.view.toggleSidebar',
+      titleKey: 'workbench.cmd.view.toggleSidebar',
+      category: 'View',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        ui.toggleSidebar();
+      },
+    },
+    {
+      id: 'workbench.view.toggleInspector',
+      titleKey: 'workbench.cmd.view.toggleInspector',
+      category: 'View',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        ui.toggleInspector();
+      },
+    },
+    {
+      id: 'workbench.view.toggleBottomPanel',
+      titleKey: 'workbench.cmd.view.toggleBottomPanel',
+      category: 'View',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        ui.toggleBottomPanel();
+      },
+    },
+    {
+      id: 'workbench.view.settings',
+      titleKey: 'workbench.cmd.view.settings',
+      category: 'View',
+      execute: () => {
+        if (settingsModalOpenSignal.peek()) closeSettingsModal();
+        else openSettingsModal();
+      },
+    },
+    {
+      id: 'workbench.view.plugins',
+      titleKey: 'workbench.cmd.view.plugins',
+      category: 'View',
+      execute: () => {
+        if (pluginManagerModalOpenSignal.peek()) closePluginManagerModal();
+        else openPluginManagerModal();
+      },
+    },
+    {
+      id: 'workbench.view.diff',
+      titleKey: 'workbench.cmd.view.diff',
+      category: 'View',
+      when: () =>
+        hasOpenDocumentSignal.peek() || diffModalOpenSignal.peek(),
+      execute: () => {
+        if (diffModalOpenSignal.peek()) closeDiffModal();
+        else openDiffModal();
+      },
+    },
+    {
+      id: 'workbench.view.zoomIn',
+      titleKey: 'workbench.cmd.view.zoomIn',
+      category: 'View',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        zoomIn();
+      },
+    },
+    {
+      id: 'workbench.view.zoomOut',
+      titleKey: 'workbench.cmd.view.zoomOut',
+      category: 'View',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        zoomOut();
+      },
+    },
+    {
+      id: 'workbench.view.zoomReset',
+      titleKey: 'workbench.cmd.view.zoomReset',
+      category: 'View',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        zoomReset();
+      },
+    },
+    {
+      id: 'workbench.tab.next',
+      titleKey: 'workbench.cmd.tab.next',
+      category: 'Navigation',
+      when: () => !isAnyOverlayOpen() && tabRuntimes.length > 1,
+      execute: () => {
+        const activeId = activeTabIdSignal.peek();
+        const idx = tabRuntimes.findIndex(
+          (entry) => entry.session.id === activeId,
+        );
+        if (idx < 0 || tabRuntimes.length === 0) return;
+        const next = tabRuntimes[(idx + 1) % tabRuntimes.length];
+        if (next !== undefined) selectTab(next.session.id);
+      },
+    },
+    {
+      id: 'workbench.tab.prev',
+      titleKey: 'workbench.cmd.tab.prev',
+      category: 'Navigation',
+      when: () => !isAnyOverlayOpen() && tabRuntimes.length > 1,
+      execute: () => {
+        const activeId = activeTabIdSignal.peek();
+        const idx = tabRuntimes.findIndex(
+          (entry) => entry.session.id === activeId,
+        );
+        if (idx < 0 || tabRuntimes.length === 0) return;
+        const prev =
+          tabRuntimes[(idx - 1 + tabRuntimes.length) % tabRuntimes.length];
+        if (prev !== undefined) selectTab(prev.session.id);
+      },
+    },
+    {
+      id: 'workbench.tab.selectIndex',
+      titleKey: 'workbench.cmd.tab.selectIndex',
+      category: 'Navigation',
+      when: () => !isAnyOverlayOpen(),
+      execute: (cmdCtx) => {
+        if (!isPlainRecord(cmdCtx.args)) return;
+        const index = cmdCtx.args['index'];
+        if (typeof index !== 'number' || !Number.isInteger(index)) return;
+        const tab = tabRuntimes[index];
+        if (tab !== undefined) selectTab(tab.session.id);
+      },
+    },
+    {
+      id: 'workbench.help.shortcuts',
+      titleKey: 'workbench.cmd.help.shortcuts',
+      category: 'Help',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        openShortcutsModal();
+      },
+    },
+  ];
+  for (const command of workbenchCommands) {
+    builtinDisposers.push(
+      facets.register(CommandFacet, command, { prec: Prec.Core }),
+    );
+  }
+
+  const workbenchBindings: readonly KeymapBinding[] = [
+    { key: 'Mod+Alt+N', commandId: 'workbench.file.new', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+O', commandId: 'workbench.file.open', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+S', commandId: 'workbench.file.save', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+Shift+S', commandId: 'workbench.file.saveAs', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+Alt+S', commandId: 'workbench.file.saveAll', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+W', commandId: 'workbench.file.closeTab', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+Shift+V', commandId: 'workbench.file.newFromClipboard', allowInEditable: false, prec: Prec.Core },
+    { key: 'Mod+Z', commandId: 'workbench.edit.undo', allowInEditable: false, prec: Prec.Core },
+    { key: 'Mod+Shift+Z', commandId: 'workbench.edit.redo', allowInEditable: false, prec: Prec.Core },
+    { key: 'Mod+Y', commandId: 'workbench.edit.redo', allowInEditable: false, prec: Prec.Core },
+    { key: 'Mod+F', commandId: 'workbench.find.open', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+H', commandId: 'workbench.find.replace', allowInEditable: true, prec: Prec.Core },
+    { key: 'F3', commandId: 'workbench.find.next', allowInEditable: true, prec: Prec.Core },
+    { key: 'Shift+F3', commandId: 'workbench.find.prev', allowInEditable: true, prec: Prec.Core },
+    { key: 'F8', commandId: 'workbench.problems.next', allowInEditable: true, prec: Prec.Core },
+    { key: 'Shift+F8', commandId: 'workbench.problems.prev', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+K', commandId: 'workbench.commandPalette', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+Shift+P', commandId: 'workbench.commandPalette', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+B', commandId: 'workbench.view.toggleSidebar', allowInEditable: false, prec: Prec.Core },
+    { key: 'Mod+I', commandId: 'workbench.view.toggleInspector', allowInEditable: false, prec: Prec.Core },
+    { key: 'Mod+J', commandId: 'workbench.view.toggleBottomPanel', allowInEditable: false, prec: Prec.Core },
+    { key: 'Mod+,', commandId: 'workbench.view.settings', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+Shift+X', commandId: 'workbench.view.plugins', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+Shift+D', commandId: 'workbench.view.diff', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+=', commandId: 'workbench.view.zoomIn', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod++', commandId: 'workbench.view.zoomIn', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+-', commandId: 'workbench.view.zoomOut', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+0', commandId: 'workbench.view.zoomReset', allowInEditable: true, prec: Prec.Core },
+    { key: 'Ctrl+Tab', commandId: 'workbench.tab.next', allowInEditable: true, prec: Prec.Core },
+    { key: 'Ctrl+Shift+Tab', commandId: 'workbench.tab.prev', allowInEditable: true, prec: Prec.Core },
+    ...Array.from({ length: 9 }, (_, index): KeymapBinding => ({
+      key: `Mod+${index + 1}`,
+      commandId: 'workbench.tab.selectIndex',
+      args: { index },
+      allowInEditable: true,
+      prec: Prec.Core,
+    })),
+    { key: '?', commandId: 'workbench.help.shortcuts', allowInEditable: false, prec: Prec.Core },
+  ];
+  for (const binding of workbenchBindings) {
+    builtinDisposers.push(
+      facets.register(KeymapFacet, binding, { prec: Prec.Core }),
+    );
+  }
+
+  const keymapDispatcher = createKeymapDispatcher({
+    facets,
+    focusStack,
+    ctx: kernelCtx,
+    isMac: isMacPlatform,
+    commandContext: () => ({
+      ctx: kernelCtx,
+      store: storeSignal.peek(),
+      focus: focusStack,
+    }),
+  });
+
   const registerBuiltinContainer = (desc: ViewContainerDescriptor): void => {
     builtinDisposers.push(ui.registerViewContainer(desc));
   };
@@ -8483,6 +10562,23 @@ export function createJsonWorkbenchState(
   ui.setBottomPanelOpen(persistedLayout.bottomPanelOpen);
   ui.setActiveBottomViewId(persistedLayout.activeBottomViewId);
   ui.setActiveActivityId(persistedLayout.activeActivityId);
+  for (const [key, value] of Object.entries(persistedLayout.collapsedPanes)) {
+    ui.setPaneCollapsed(key, value);
+  }
+  for (const [key, value] of Object.entries(persistedLayout.hiddenViews ?? {})) {
+    ui.setViewHidden(key, value);
+  }
+  for (const [key, value] of Object.entries(persistedLayout.paneWeights ?? {})) {
+    ui.setPaneWeight(key, value);
+  }
+  if (
+    persistedLayout.activeSecondaryContainerId !== undefined &&
+    persistedLayout.activeSecondaryContainerId.length > 0
+  ) {
+    ui.setActiveSecondaryContainer(
+      persistedLayout.activeSecondaryContainerId,
+    );
+  }
 
   builtinDisposers.push(...registerBuiltinEditorContextMenus());
   builtinDisposers.push(...registerBuiltinMenubarMenus());
@@ -8498,7 +10594,11 @@ export function createJsonWorkbenchState(
       bottomPanelOpen: ui.bottomPanelOpen(),
       bottomPanelHeight: ui.bottomPanelHeight(),
       activeBottomViewId: ui.activeBottomViewId(),
-      collapsedPanes: collapsedPanesSignal(),
+      collapsedPanes: ui.collapsedPanes(),
+      hiddenViews: ui.hiddenViews(),
+      paneWeights: ui.paneWeights(),
+      activeSecondaryContainerId: ui.activeSecondaryContainerId(),
+      splitPaneRatio: splitPaneRatioSignal(),
     };
     if (!layoutPersistInitialized) {
       layoutPersistInitialized = true;
@@ -8506,6 +10606,11 @@ export function createJsonWorkbenchState(
     }
     saveWorkbenchLayout(layout);
   });
+
+  function setSplitPaneRatio(ratio: number): void {
+    if (!Number.isFinite(ratio)) return;
+    splitPaneRatioSignal.set(Math.min(0.8, Math.max(0.2, ratio)));
+  }
 
   const stopThemeSettingsSync = effect(() => {
     const mode = theme.mode();
@@ -8561,31 +10666,6 @@ export function createJsonWorkbenchState(
     }
     previousPluginStatuses = nextStatuses;
   });
-
-  void pluginManager
-    .boot()
-    .then(async () => {
-      if (disposed) return;
-      if (
-        import.meta.env?.DEV === true &&
-        typeof location !== 'undefined' &&
-        new URLSearchParams(location.search).has('dev')
-      ) {
-        const existing = pluginManager.plugins
-          .peek()
-          .find((entry) => entry.id === '@typetree/plugin-dev-fixtures');
-        if (existing === undefined) {
-          await pluginManager.install({
-            kind: 'index',
-            indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
-            pluginId: '@typetree/plugin-dev-fixtures',
-          });
-        } else if (!existing.enabled) {
-          await pluginManager.enable('@typetree/plugin-dev-fixtures');
-        }
-      }
-    })
-    .catch(() => {});
 
   const slowPluginSignal = computed<{
     readonly id: string;
@@ -8715,7 +10795,125 @@ export function createJsonWorkbenchState(
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onVisibilityChange);
   }
-  void restoreSession();
+
+  const stopWindowTitleSync = effect(() => {
+    const hasOpen = hasOpenDocumentSignal();
+    const dirty = dirtySignal();
+    const name = fileNameSignal();
+    const title = !hasOpen
+      ? 'TypeTree'
+      : `${dirty ? '● ' : ''}${name} — TypeTree`;
+    if (typeof document !== 'undefined') {
+      document.title = title;
+    }
+    if (platformHost.isDesktop) {
+      void Promise.resolve(platformHost.window.setTitle(title)).catch(() => {});
+      void Promise.resolve(platformHost.window.setDocumentEdited(dirty)).catch(
+        () => {},
+      );
+    }
+  });
+
+  const disposeOpenFilesListener = platformHost.app.onOpenFiles((paths) => {
+    void openFilesFromPaths(paths);
+  });
+  const disposeMenuCommandListener = platformHost.app.onMenuCommand(
+    (commandId) => {
+      if (disposed) return;
+      switch (commandId) {
+        case 'file.new':
+          newTab();
+          break;
+        case 'file.open':
+          void openFile();
+          break;
+        case 'file.save':
+          void saveFile(false);
+          break;
+        case 'file.saveAs':
+          void saveFile(true);
+          break;
+        case 'file.saveAll':
+          void saveAll();
+          break;
+        case 'file.closeTab': {
+          const activeId = activeTabIdSignal.peek();
+          if (activeId.length > 0) requestCloseTab(activeId);
+          break;
+        }
+        case 'edit.undo': {
+          const store = storeSignal.peek();
+          store.history.undo();
+          break;
+        }
+        case 'edit.redo': {
+          const store = storeSignal.peek();
+          store.history.redo();
+          break;
+        }
+        case 'view.commandPalette':
+          openCommandPalette();
+          break;
+        case 'help.about':
+          openAboutModal();
+          break;
+        default:
+          break;
+      }
+    },
+  );
+  const disposeRequestCloseListener = platformHost.window.onRequestClose(() => {
+    if (disposed) return;
+    const dirtyTabs = tabRuntimes.filter((entry) => isTabDirty(entry));
+    if (dirtyTabs.length === 0) {
+      flushSessionSave();
+      void Promise.resolve(platformHost.window.confirmClose(true)).catch(
+        () => {},
+      );
+      return;
+    }
+    pendingCloseTargetTabIds = tabRuntimes.map((entry) => entry.session.id);
+    pendingCloseConfirmSignal.set({
+      tabIds: dirtyTabs.map((entry) => entry.session.id),
+      titles: dirtyTabs.map((entry) => entry.session.fileName),
+      closeWindow: true,
+    });
+  });
+
+  void (async () => {
+    try {
+      await pluginManager.boot();
+      if (disposed) return;
+      if (
+        import.meta.env?.DEV === true &&
+        typeof location !== 'undefined' &&
+        new URLSearchParams(location.search).has('dev')
+      ) {
+        const existing = pluginManager.plugins
+          .peek()
+          .find((entry) => entry.id === '@typetree/plugin-dev-fixtures');
+        if (existing === undefined) {
+          await pluginManager.install({
+            kind: 'index',
+            indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
+            pluginId: '@typetree/plugin-dev-fixtures',
+          });
+        } else if (!existing.enabled) {
+          await pluginManager.enable('@typetree/plugin-dev-fixtures');
+        }
+      }
+      if (!disposed) await restoreSession();
+      if (!disposed && platformHost.isDesktop) {
+        try {
+          await platformHost.app.signalReady();
+        } catch {
+          // Ready handshake failures are non-fatal.
+        }
+      }
+    } catch {
+      // Startup failures must not leak as unhandled rejections.
+    }
+  })();
 
   return {
     kernelCtx,
@@ -8724,6 +10922,9 @@ export function createJsonWorkbenchState(
     i18n,
     ui,
     theme,
+    platformHost,
+    isDesktop,
+    keymapDispatcher,
     viewState: delegatingViewState,
     get drillStack(): TableDrillStack {
       return activeTabRuntime?.session.drillStack ?? emptyDrillStack;
@@ -8733,12 +10934,17 @@ export function createJsonWorkbenchState(
     outputLog: outputLogSignal,
     availableContainerLenses: availableContainerLensesSignal,
     collapsedPanes: collapsedPanesSignal,
+    splitPaneRatio: splitPaneRatioSignal,
 
     store: storeSignal,
     rev: revSignal,
     viewStateVersion: viewStateVersionSignal,
     selection: selectionSignal,
     fileName: fileNameSignal,
+    activeFilePath: activeFilePathSignal,
+    activeTabExternalChange: activeTabExternalChangeSignal,
+    rawDraftDirty: rawDraftDirtySignal,
+    rawDraftText: rawDraftTextSignal,
     dirty: dirtySignal,
     hasOpenDocument: hasOpenDocumentSignal,
     viewMode: viewModeSignal,
@@ -8755,6 +10961,8 @@ export function createJsonWorkbenchState(
     diagnostics: diagnosticsSignal,
     fastDiagnostics: fastDiagnosticsSignal,
     schemaDiagnostics: localizedSchemaDiagnosticsSignal,
+    errorCount: errorCountSignal,
+    warningCount: warningCountSignal,
     diagnosticMap: diagnosticMapSignal,
     selectedPath: selectedPathSignal,
     selectionSummary: selectionSummarySignal,
@@ -8779,6 +10987,8 @@ export function createJsonWorkbenchState(
     searchQuery: searchQuerySignal,
     searchMode: searchModeSignal,
     searchMatches: searchMatchesSignal,
+    searchTruncated: searchTruncatedSignal,
+    rawSearchMatches: rawSearchMatchesSignal,
     searchActiveIndex: searchActiveIndexSignal,
     searchError: searchErrorSignal,
     searchMatchIds: searchMatchIdsSignal,
@@ -8832,14 +11042,21 @@ export function createJsonWorkbenchState(
     jumpToNode,
     jumpToFirstDiagnostic,
     jumpToNextProblem,
+    jumpToPreviousProblem,
+    jumpTimelineBaseline,
+    diffTimelineEntry,
     revealNode,
     drillInto,
     jumpDrill,
     exitDrill,
     selectBreadcrumb,
+    getBreadcrumbSiblings,
+    selectBreadcrumbSibling,
     toggleFold,
     foldAll,
     unfoldAll,
+    setRawDraft,
+    isDuplicateKey,
 
     selectTab,
     closeTab,
@@ -8857,10 +11074,22 @@ export function createJsonWorkbenchState(
     openPresetInTab,
     loadDocumentBytes,
     openFile,
+    openFilesFromPaths,
     openDroppedFiles,
     openRecentFile,
     removeRecentFile,
     clearRecentFiles,
+    saveTab,
+    saveAll,
+    requestCloseTabsToRight,
+    requestCloseSavedTabs,
+    reorderTab,
+    revealTabInFolder,
+    reloadActiveTabFromDisk,
+    openExternalChangeDiff,
+    dismissExternalChange,
+    onTabClosed,
+    setSplitPaneRatio,
 
     openSearch,
     closeSearch,
@@ -8895,6 +11124,13 @@ export function createJsonWorkbenchState(
     commitTableSort,
     clearTableSort,
     insertTableRow,
+    insertTableRowAbove,
+    insertTableRowBelow,
+    duplicateSelectedTableRows,
+    deleteSelectedTableRows,
+    addTableColumn,
+    deleteTableColumn,
+    setTableColumnFilter,
     exportActiveTable,
     getExtraRowProperties,
     promoteExtraProperty,
@@ -8984,11 +11220,16 @@ export function createJsonWorkbenchState(
       stopSchemaValidation();
       stopDiagnosticMapSync();
       stopAutoSaveEffect();
+      stopWindowTitleSync();
       stopLayoutPersist();
       stopThemeSettingsSync();
       stopPluginLogSync();
       stopCatalogSync();
+      disposeOpenFilesListener();
+      disposeMenuCommandListener();
+      disposeRequestCloseListener();
       frameMetricListeners.clear();
+      tabClosedListeners.clear();
       pendingCloseConfirmSignal.set(null);
       pendingCloseTargetTabIds = [];
       detachExtensionHost();

@@ -14,10 +14,12 @@ import type {
 } from '@typetree/layout-renderer';
 import type { LensPlugin } from '@typetree/plugin-sdk';
 import {
+  childIdsOf,
   hasDuplicateKeyFlag,
   isJsonArray,
   isJsonError,
   isJsonObject,
+  mappingPairsOf,
   readJsonKey,
   readJsonNumberRaw,
   readJsonString,
@@ -27,6 +29,7 @@ import {
 import { createJsonViewStateStore } from './view-state.js';
 import { computeAutoMatrixColumns } from './matrix-scaler.js';
 import {
+  TABLE_EXTRA_COL,
   buildJsonDataTableMeta,
   detectTabularKind,
   shouldRecommendTable,
@@ -47,6 +50,7 @@ export interface JsonDescriberOptions {
   readonly rootViewMode?: JsonLensMode;
   readonly tableFilterMatcher?: (tableId: NodeId, rowId: NodeId) => boolean;
   readonly showTableSummaryRow?: boolean;
+  readonly isDuplicateKey?: (nodeId: NodeId) => boolean;
 }
 
 const COLLAPSED_PREVIEW_MAX_CHARS = 40;
@@ -219,6 +223,64 @@ function buildCollapsedTableSummaryAndPreview(tableMeta: DataTableMeta): {
   };
 }
 
+function computeContainerStickyTitle(
+  reader: DocReader,
+  nodeId: NodeId,
+): string {
+  if (nodeId === reader.rootId) return '$';
+  const parent = reader.parent(nodeId);
+  if (parent === NONE_ID) return '$';
+  if (isJsonObject(reader, parent)) {
+    const pair = mappingPairsOf(reader, parent).find(
+      (entry) => entry.valueId === nodeId || entry.keyId === nodeId,
+    );
+    if (pair !== undefined) {
+      return pair.key.length > 0 ? pair.key : '""';
+    }
+  } else if (isJsonArray(reader, parent)) {
+    const idx = childIdsOf(reader, parent).indexOf(nodeId);
+    if (idx >= 0) return `[${idx}]`;
+  }
+  return '$';
+}
+
+function computeKvStickySummary(childCount: number): string {
+  const keyCount = Math.floor(childCount / 2);
+  return keyCount === 1 ? '{1 key}' : `{${keyCount} keys}`;
+}
+
+function computeMatrixStickySummary(
+  reader: DocReader,
+  nodeId: NodeId,
+  childCount: number,
+): string {
+  if (childCount === 0) return '[0]';
+  let is2D = true;
+  let maxCols = 0;
+  for (const rowId of reader.childrenOf(nodeId)) {
+    if (!isJsonArray(reader, rowId)) {
+      is2D = false;
+      break;
+    }
+    const rowLen = reader.childCount(rowId);
+    if (rowLen === 0) {
+      is2D = false;
+      break;
+    }
+    if (rowLen > maxCols) maxCols = rowLen;
+  }
+  return is2D ? `${childCount}×${maxCols}` : `[${childCount}]`;
+}
+
+function computeTableStickySummary(tableMeta: DataTableMeta): string {
+  let dataCols = 0;
+  for (const col of tableMeta.columns) {
+    if (col.isExtra === true || col.key === TABLE_EXTRA_COL) continue;
+    dataCols += 1;
+  }
+  return `${tableMeta.totalRows}×${dataCols}`;
+}
+
 function lastDirectChildOf(reader: DocReader, parentId: NodeId): NodeId {
   let childId = reader.firstChild(parentId);
   let lastId = NONE_ID;
@@ -355,7 +417,10 @@ export function createJsonNodeDescriber(
     }
 
     if ((reader.flags(nodeId) & FLAG_IS_KEY) !== 0) {
-      const isDup = hasDuplicateKeyFlag(reader, nodeId);
+      const isDup =
+        options?.isDuplicateKey !== undefined
+          ? options.isDuplicateKey(nodeId)
+          : hasDuplicateKeyFlag(reader, nodeId);
       return {
         nodeId,
         surface: 'fill',
@@ -452,6 +517,7 @@ export function createJsonNodeDescriber(
         ? false
         : options?.showTableSummaryRow;
       return buildJsonDataTableMeta(reader, nodeId, {
+        frozenLeftCols: 1,
         ...(options?.viewState !== undefined
           ? { viewState: options.viewState }
           : {}),
@@ -463,6 +529,9 @@ export function createJsonNodeDescriber(
             }
           : {}),
         ...(includeSummaryRow !== undefined ? { includeSummaryRow } : {}),
+        ...(options?.diagnosticsByNode !== undefined
+          ? { diagnosticMap: options.diagnosticsByNode }
+          : {}),
       });
     };
 
@@ -514,6 +583,8 @@ export function createJsonNodeDescriber(
           container: 'data-table',
           tableMeta,
           collapsible: true,
+          stickyTitle: computeContainerStickyTitle(reader, nodeId),
+          stickySummary: computeTableStickySummary(tableMeta),
           ...diagProp,
         };
       }
@@ -542,6 +613,8 @@ export function createJsonNodeDescriber(
         hue: 'cyan',
         container: 'kv-grid',
         collapsible: true,
+        stickyTitle: computeContainerStickyTitle(reader, nodeId),
+        stickySummary: computeKvStickySummary(childCount),
         ...diagProp,
       };
     }
@@ -593,6 +666,8 @@ export function createJsonNodeDescriber(
           container: 'data-table',
           tableMeta,
           collapsible: true,
+          stickyTitle: computeContainerStickyTitle(reader, nodeId),
+          stickySummary: computeTableStickySummary(tableMeta),
           ...diagProp,
         };
       }
@@ -628,6 +703,12 @@ export function createJsonNodeDescriber(
         columns,
         scalableRight: true,
         collapsible: true,
+        stickyTitle: computeContainerStickyTitle(reader, nodeId),
+        stickySummary: computeMatrixStickySummary(
+          reader,
+          nodeId,
+          childCount,
+        ),
         ...diagProp,
       };
     }

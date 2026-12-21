@@ -32,7 +32,16 @@ import {
   readJsonNumberRaw,
   readJsonString,
   type JsonMappingPair,
+  type JsonTableConfig,
+  type JsonViewStateStore,
 } from '../contracts.js';
+import {
+  TABLE_EXTRA_COL,
+  TABLE_MAP_KEY_COL,
+  buildProjectedTableModel,
+} from '../lenses/projected-table.js';
+import { buildDuplicateTableRowsTransaction } from '../lenses/tabular-ops.js';
+import { parseScalarInput } from '../codec/scalar-codec.js';
 
 // ---------------------------------------------------------------------------
 // Type Selector Metadata
@@ -276,6 +285,7 @@ export function generateUniqueKey(
 export function resolveCellSelectionNodeIds(
   reader: DocReader,
   sel: CellSelection,
+  viewState?: JsonViewStateStore | JsonTableConfig,
 ): NodeId[] {
   const containerId = sel.containerId;
   const result: NodeId[] = [];
@@ -287,20 +297,9 @@ export function resolveCellSelectionNodeIds(
     return result;
   }
 
-  const rowIds = childIdsOf(reader, containerId).filter(
-    (id) => reader.exists(id) && isJsonObject(reader, id),
-  );
-
-  const columnKeys: string[] = [];
-  const seenColumns = new Set<string>();
-  for (const rowId of rowIds) {
-    for (const pair of mappingPairsOf(reader, rowId)) {
-      if (!seenColumns.has(pair.key)) {
-        seenColumns.add(pair.key);
-        columnKeys.push(pair.key);
-      }
-    }
-  }
+  const model = buildProjectedTableModel(reader, containerId, viewState);
+  const rowIds = [...model.rowIds];
+  const columnKeys = model.columns.map((column) => column.key);
 
   const rowStart = rowIds.indexOf(sel.anchor.rowId);
   const rowEnd = rowIds.indexOf(sel.focus.rowId);
@@ -320,18 +319,18 @@ export function resolveCellSelectionNodeIds(
 
     for (let r = rMin; r <= rMax; r++) {
       const rowId = rowIds[r]!;
-      const pairs = mappingPairsOf(reader, rowId);
       for (let c = cMin; c <= cMax; c++) {
         const key = columnKeys[c]!;
-        const pair = pairs.find((p) => p.key === key);
+        if (key === TABLE_EXTRA_COL) continue;
+        const cellNodeId = model.getCellNodeId(rowId, key);
         if (
-          pair !== undefined &&
-          pair.valueId !== NONE_ID &&
-          reader.exists(pair.valueId) &&
-          !seenCells.has(pair.valueId)
+          cellNodeId !== undefined &&
+          cellNodeId !== NONE_ID &&
+          reader.exists(cellNodeId) &&
+          !seenCells.has(cellNodeId)
         ) {
-          seenCells.add(pair.valueId);
-          result.push(pair.valueId);
+          seenCells.add(cellNodeId);
+          result.push(cellNodeId);
         }
       }
     }
@@ -340,8 +339,21 @@ export function resolveCellSelectionNodeIds(
   const singleCell =
     sel.anchor.rowId === sel.focus.rowId &&
     sel.anchor.colKey === sel.focus.colKey;
-  if (singleCell) {
-    const cellNodeId = sel.focus.cellNodeId;
+  if (singleCell && sel.focus.colKey !== TABLE_EXTRA_COL) {
+    const preferred = sel.focus.cellNodeId;
+    let cellNodeId: NodeId | undefined;
+    if (
+      preferred !== undefined &&
+      preferred !== NONE_ID &&
+      reader.exists(preferred)
+    ) {
+      cellNodeId = preferred;
+    } else {
+      cellNodeId = model.getCellNodeId(
+        sel.focus.rowId,
+        sel.focus.colKey,
+      );
+    }
     if (
       cellNodeId !== undefined &&
       cellNodeId !== NONE_ID &&
@@ -1589,6 +1601,7 @@ export function buildSwitchTypeTransaction(
 function collectTopLevelTargets(
   reader: DocReader,
   selection: SemanticSelection | null,
+  viewState?: JsonViewStateStore | JsonTableConfig,
 ): NodeId[] {
   if (selection === null) return [];
   switch (selection.type) {
@@ -1597,7 +1610,7 @@ function collectTopLevelTargets(
     case 'cells':
       return filterTopLevelNodes(
         reader,
-        resolveCellSelectionNodeIds(reader, selection),
+        resolveCellSelectionNodeIds(reader, selection, viewState),
       );
     case 'text':
       return reader.exists(selection.nodeId) ? [selection.nodeId] : [];
@@ -1616,10 +1629,11 @@ function safeSelectionAfter(
 export function buildClearTransaction(
   store: DocStore,
   selection: SemanticSelection | null,
+  viewState?: JsonViewStateStore | JsonTableConfig,
 ): Transaction | null {
   if (selection === null) return null;
   const reader = store.reader;
-  const targets = collectTopLevelTargets(reader, selection);
+  const targets = collectTopLevelTargets(reader, selection, viewState);
   if (targets.length === 0) return null;
 
   const steps: Step[] = [];
@@ -1816,6 +1830,7 @@ interface DeleteGroup {
 export function buildDeleteSelectionTransaction(
   store: DocStore,
   selection: SemanticSelection | null,
+  viewState?: JsonViewStateStore | JsonTableConfig,
 ): Transaction | null {
   if (selection === null) return null;
   const reader = store.reader;
@@ -1826,7 +1841,7 @@ export function buildDeleteSelectionTransaction(
   } else if (selection.type === 'cells') {
     rawTargets = filterTopLevelNodes(
       reader,
-      resolveCellSelectionNodeIds(reader, selection),
+      resolveCellSelectionNodeIds(reader, selection, viewState),
     );
   } else {
     return null;
@@ -1953,7 +1968,61 @@ export function buildDeleteSelectionTransaction(
   if (steps.length === 0) return null;
 
   let selectionAfter: SemanticSelection;
-  if (deleteGroups.length === 1) {
+  if (selection.type === 'cells') {
+    const containerId = selection.containerId;
+    const focus = selection.focus;
+    const containerGroup = deleteGroups.find(
+      (group) => group.parentId === containerId && group.isMapping,
+    );
+    const deletedRowIds = new Set<NodeId>();
+    if (containerGroup !== undefined && isJsonObject(reader, containerId)) {
+      const survivingSet = new Set<NodeId>(containerGroup.surviving);
+      for (const pair of mappingPairsOf(reader, containerId)) {
+        if (!survivingSet.has(pair.valueId)) {
+          deletedRowIds.add(pair.valueId);
+        }
+      }
+    }
+    const cellSelectionAfterAt = (
+      rowId: NodeId,
+      colKey: string,
+    ): CellSelection => {
+      let cellNodeId: NodeId | undefined;
+      if (colKey === TABLE_MAP_KEY_COL && isJsonObject(reader, containerId)) {
+        cellNodeId = mappingPairsOf(reader, containerId).find(
+          (pair) => pair.valueId === rowId,
+        )?.keyId;
+      }
+      const coord: CellSelection['anchor'] =
+        cellNodeId !== undefined
+          ? { rowId, colKey, cellNodeId }
+          : { rowId, colKey };
+      return {
+        type: 'cells',
+        containerId,
+        anchor: coord,
+        focus: coord,
+      };
+    };
+    if (!deletedRowIds.has(focus.rowId) && reader.exists(focus.rowId)) {
+      selectionAfter = cellSelectionAfterAt(focus.rowId, focus.colKey);
+    } else if (containerGroup !== undefined) {
+      if (containerGroup.surviving.length === 0) {
+        selectionAfter = singleNode(containerId);
+      } else {
+        const survivorIndex = Math.min(
+          containerGroup.minDeletedIndex,
+          containerGroup.surviving.length - 1,
+        );
+        const survivor =
+          containerGroup.surviving[survivorIndex] ??
+          containerGroup.surviving[0]!;
+        selectionAfter = cellSelectionAfterAt(survivor, focus.colKey);
+      }
+    } else {
+      selectionAfter = singleNode(containerId);
+    }
+  } else if (deleteGroups.length === 1) {
     const group = deleteGroups[0]!;
     if (group.surviving.length === 0) {
       selectionAfter = slotSelection(group.parentId);
@@ -1983,9 +2052,50 @@ export function buildDeleteSelectionTransaction(
 export function buildDuplicateSelectionTransaction(
   store: DocStore,
   selection: SemanticSelection | null,
+  viewState?: JsonViewStateStore | JsonTableConfig,
 ): Transaction | null {
-  if (selection === null || selection.type !== 'nodes') return null;
+  if (selection === null) return null;
   const reader = store.reader;
+
+  if (selection.type === 'cells') {
+    const containerId = selection.containerId;
+    if (
+      containerId === NONE_ID ||
+      !reader.exists(containerId) ||
+      (!isJsonObject(reader, containerId) &&
+        !isJsonArray(reader, containerId))
+    ) {
+      return null;
+    }
+    const model = buildProjectedTableModel(reader, containerId, viewState);
+    const rows = [...model.rowIds];
+    const colKeys = model.columns.map((column) => column.key);
+    const rowStart = rows.indexOf(selection.anchor.rowId);
+    const rowEnd = rows.indexOf(selection.focus.rowId);
+    const colStart = colKeys.indexOf(selection.anchor.colKey);
+    const colEnd = colKeys.indexOf(selection.focus.colKey);
+    if (rowStart < 0 || rowEnd < 0 || colStart < 0 || colEnd < 0) {
+      return null;
+    }
+    const rMin = Math.min(rowStart, rowEnd);
+    const rMax = Math.max(rowStart, rowEnd);
+    const selectedRowIds: NodeId[] = [];
+    const seenRows = new Set<NodeId>();
+    for (let r = rMin; r <= rMax; r++) {
+      const rowId = rows[r];
+      if (rowId === undefined || seenRows.has(rowId)) continue;
+      seenRows.add(rowId);
+      selectedRowIds.push(rowId);
+    }
+    if (selectedRowIds.length === 0) return null;
+    return buildDuplicateTableRowsTransaction(
+      store,
+      containerId,
+      selectedRowIds,
+    );
+  }
+
+  if (selection.type !== 'nodes') return null;
 
   const targets = filterTopLevelNodes(reader, selection.nodeIds).filter(
     (id) => {
@@ -2141,6 +2251,210 @@ export function buildDuplicateSelectionTransaction(
 }
 
 // ---------------------------------------------------------------------------
+// Move Sibling
+// ---------------------------------------------------------------------------
+
+export function buildMoveSiblingTransaction(
+  store: DocStore,
+  selection: SemanticSelection | null,
+  direction: 'up' | 'down',
+  viewState?: JsonViewStateStore,
+): Transaction | null {
+  if (selection === null) return null;
+  const reader = store.reader;
+  const label = direction === 'up' ? 'Move Item Up' : 'Move Item Down';
+
+  if (selection.type === 'nodes') {
+    const targets = filterTopLevelNodes(reader, selection.nodeIds);
+    if (targets.length === 0) return null;
+    const parentId = reader.parent(targets[0]!);
+    if (parentId === NONE_ID || !reader.exists(parentId)) return null;
+    if (targets.some((id) => reader.parent(id) !== parentId)) return null;
+
+    if (isJsonObject(reader, parentId)) {
+      const pairs = mappingPairsOf(reader, parentId);
+      const pairIndices = new Set<number>();
+      for (const target of targets) {
+        const pairIndex = pairs.findIndex(
+          (pair) => pair.keyId === target || pair.valueId === target,
+        );
+        if (pairIndex < 0) return null;
+        pairIndices.add(pairIndex);
+      }
+      const sorted = Array.from(pairIndices).sort((a, b) => a - b);
+      if (sorted.length === 0) return null;
+      const minPair = sorted[0]!;
+      const maxPair = sorted[sorted.length - 1]!;
+      if (maxPair - minPair + 1 !== sorted.length) return null;
+      const pairCount = sorted.length;
+      if (direction === 'up') {
+        if (minPair === 0) return null;
+      } else if (maxPair === pairs.length - 1) {
+        return null;
+      }
+      const fromIndex = minPair * 2;
+      const toIndex =
+        direction === 'up' ? (minPair - 1) * 2 : (minPair + 1) * 2;
+      return {
+        steps: [
+          {
+            type: 'MoveChildren',
+            parentId,
+            fromIndex,
+            count: pairCount * 2,
+            toIndex,
+          },
+        ],
+        selectionBefore: store.selection.peek() ?? selection,
+        selectionAfter: selection,
+        label,
+        origin: 'json.edit.moveSibling',
+      };
+    }
+
+    if (isJsonArray(reader, parentId)) {
+      const kids = childIdsOf(reader, parentId);
+      const indices = new Set<number>();
+      for (const target of targets) {
+        const idx = kids.indexOf(target);
+        if (idx < 0) return null;
+        indices.add(idx);
+      }
+      const sorted = Array.from(indices).sort((a, b) => a - b);
+      if (sorted.length === 0) return null;
+      const minIdx = sorted[0]!;
+      const maxIdx = sorted[sorted.length - 1]!;
+      if (maxIdx - minIdx + 1 !== sorted.length) return null;
+      const count = sorted.length;
+      if (direction === 'up') {
+        if (minIdx === 0) return null;
+      } else if (maxIdx === kids.length - 1) {
+        return null;
+      }
+      const toIndex = direction === 'up' ? minIdx - 1 : minIdx + 1;
+      return {
+        steps: [
+          {
+            type: 'MoveChildren',
+            parentId,
+            fromIndex: minIdx,
+            count,
+            toIndex,
+          },
+        ],
+        selectionBefore: store.selection.peek() ?? selection,
+        selectionAfter: selection,
+        label,
+        origin: 'json.edit.moveSibling',
+      };
+    }
+
+    return null;
+  }
+
+  if (selection.type === 'cells') {
+    const containerId = selection.containerId;
+    if (
+      containerId === NONE_ID ||
+      !reader.exists(containerId) ||
+      (!isJsonObject(reader, containerId) &&
+        !isJsonArray(reader, containerId))
+    ) {
+      return null;
+    }
+    const tableConfig = viewState?.getTableConfig(containerId);
+    if (tableConfig?.sort !== undefined) return null;
+
+    const model = buildProjectedTableModel(reader, containerId, viewState);
+    const rows = [...model.rowIds];
+    const rowStart = rows.indexOf(selection.anchor.rowId);
+    const rowEnd = rows.indexOf(selection.focus.rowId);
+    if (rowStart < 0 || rowEnd < 0) return null;
+    const rMin = Math.min(rowStart, rowEnd);
+    const rMax = Math.max(rowStart, rowEnd);
+    const selectedRowIds: NodeId[] = [];
+    const seen = new Set<NodeId>();
+    for (let r = rMin; r <= rMax; r++) {
+      const rowId = rows[r];
+      if (rowId === undefined || seen.has(rowId)) continue;
+      seen.add(rowId);
+      selectedRowIds.push(rowId);
+    }
+    if (selectedRowIds.length === 0) return null;
+
+    if (isJsonArray(reader, containerId)) {
+      const kids = childIdsOf(reader, containerId);
+      const indices: number[] = [];
+      for (const rowId of selectedRowIds) {
+        const idx = kids.indexOf(rowId);
+        if (idx < 0) return null;
+        indices.push(idx);
+      }
+      indices.sort((a, b) => a - b);
+      const minIdx = indices[0]!;
+      const maxIdx = indices[indices.length - 1]!;
+      if (maxIdx - minIdx + 1 !== indices.length) return null;
+      if (direction === 'up') {
+        if (minIdx === 0) return null;
+      } else if (maxIdx === kids.length - 1) {
+        return null;
+      }
+      return {
+        steps: [
+          {
+            type: 'MoveChildren',
+            parentId: containerId,
+            fromIndex: minIdx,
+            count: indices.length,
+            toIndex: direction === 'up' ? minIdx - 1 : minIdx + 1,
+          },
+        ],
+        selectionBefore: store.selection.peek() ?? selection,
+        selectionAfter: selection,
+        label,
+        origin: 'json.edit.moveSibling',
+      };
+    }
+
+    const pairs = mappingPairsOf(reader, containerId);
+    const pairIndices: number[] = [];
+    for (const rowId of selectedRowIds) {
+      const pairIndex = pairs.findIndex(
+        (pair) => pair.valueId === rowId,
+      );
+      if (pairIndex < 0) return null;
+      pairIndices.push(pairIndex);
+    }
+    pairIndices.sort((a, b) => a - b);
+    const minPair = pairIndices[0]!;
+    const maxPair = pairIndices[pairIndices.length - 1]!;
+    if (maxPair - minPair + 1 !== pairIndices.length) return null;
+    if (direction === 'up') {
+      if (minPair === 0) return null;
+    } else if (maxPair === pairs.length - 1) {
+      return null;
+    }
+    return {
+      steps: [
+        {
+          type: 'MoveChildren',
+          parentId: containerId,
+          fromIndex: minPair * 2,
+          count: pairIndices.length * 2,
+          toIndex: direction === 'up' ? (minPair - 1) * 2 : (minPair + 1) * 2,
+        },
+      ],
+      selectionBefore: store.selection.peek() ?? selection,
+      selectionAfter: selection,
+      label,
+      origin: 'json.edit.moveSibling',
+    };
+  }
+
+  return null;
+}
+
+// ---------------------------------------------------------------------------
 // Edit Scalar
 // ---------------------------------------------------------------------------
 
@@ -2172,55 +2486,54 @@ export function buildEditScalarTransaction(
     switch (sub) {
       case ScalarSubKind.Number:
       case ScalarSubKind.BigInt: {
-        const trimmed = nextText.trim();
-        if (!isValidJsonNumber(trimmed)) {
+        const parsed = parseScalarInput(nextText, {
+          mode: 'strict-number',
+        });
+        if (!parsed.ok) {
           return {
             tx: null,
             error: 'Invalid JSON number: "' + nextText + '"',
           };
         }
-        const subKind = isJsonBigIntLexeme(trimmed)
-          ? ScalarSubKind.BigInt
-          : ScalarSubKind.Number;
         step = {
           type: 'SetScalar',
           nodeId,
-          value: trimmed,
-          subKind,
+          value: parsed.raw,
+          subKind: parsed.subKind,
         };
         break;
       }
-      case ScalarSubKind.String:
+      case ScalarSubKind.String: {
+        const parsed = parseScalarInput(nextText, {
+          mode: 'string-only',
+        });
         step = {
           type: 'SetScalar',
           nodeId,
-          value: encodeJsonStringLiteral(nextText),
+          value: parsed.ok
+            ? parsed.raw
+            : encodeJsonStringLiteral(nextText),
           subKind: ScalarSubKind.String,
         };
         break;
+      }
       case ScalarSubKind.BoolTrue:
       case ScalarSubKind.BoolFalse: {
-        const lower = nextText.trim().toLowerCase();
-        if (lower === 'true') {
-          step = {
-            type: 'SetScalar',
-            nodeId,
-            value: 'true',
-            subKind: ScalarSubKind.BoolTrue,
-          };
-        } else if (lower === 'false') {
-          step = {
-            type: 'SetScalar',
-            nodeId,
-            value: 'false',
-            subKind: ScalarSubKind.BoolFalse,
-          };
-        } else {
+        const parsed = parseScalarInput(nextText, {
+          mode: 'strict-boolean',
+        });
+        if (!parsed.ok) {
           return {
             tx: null,
             error: 'Invalid JSON boolean: "' + nextText + '"',
           };
         }
+        step = {
+          type: 'SetScalar',
+          nodeId,
+          value: parsed.raw,
+          subKind: parsed.subKind,
+        };
         break;
       }
       case ScalarSubKind.Null: {
@@ -2232,35 +2545,15 @@ export function buildEditScalarTransaction(
             value: 'null',
             subKind: ScalarSubKind.Null,
           };
-        } else if (trimmed === 'true') {
-          step = {
-            type: 'SetScalar',
-            nodeId,
-            value: 'true',
-            subKind: ScalarSubKind.BoolTrue,
-          };
-        } else if (trimmed === 'false') {
-          step = {
-            type: 'SetScalar',
-            nodeId,
-            value: 'false',
-            subKind: ScalarSubKind.BoolFalse,
-          };
-        } else if (isValidJsonNumber(trimmed)) {
-          step = {
-            type: 'SetScalar',
-            nodeId,
-            value: trimmed,
-            subKind: isJsonBigIntLexeme(trimmed)
-              ? ScalarSubKind.BigInt
-              : ScalarSubKind.Number,
-          };
         } else {
+          const parsed = parseScalarInput(nextText, { mode: 'auto' });
           step = {
             type: 'SetScalar',
             nodeId,
-            value: encodeJsonStringLiteral(nextText),
-            subKind: ScalarSubKind.String,
+            value: parsed.ok
+              ? parsed.raw
+              : encodeJsonStringLiteral(nextText),
+            subKind: parsed.ok ? parsed.subKind : ScalarSubKind.String,
           };
         }
         break;

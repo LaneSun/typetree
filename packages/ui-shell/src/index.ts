@@ -13,6 +13,7 @@ export * from './overlays/focus-bridge.js';
 export * from './menus/menu-registry.js';
 export * from './service.js';
 export * from './workbench/signal-bridge.svelte.js';
+export * from './workbench/tab-context-menu.js';
 export * from './showcase/demo-scene.js';
 
 export { default as Commander } from './overlays/Commander.svelte';

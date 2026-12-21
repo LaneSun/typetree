@@ -11,6 +11,7 @@ import type {
   PrimitiveDescriptor,
   Rect,
   Size,
+  StickyFrameState,
 } from '../contracts.js';
 import {
   computeVirtualStickyY,
@@ -27,6 +28,7 @@ import {
   type MatrixGridResult,
 } from './containers.js';
 import { hitTestLayout } from './hit-test.js';
+import { solveStickyLayout, type StickySolverConfig } from './sticky-solver.js';
 import {
   CELL_PAD_X,
   COLLAPSED_PREVIEW_GAP,
@@ -177,9 +179,18 @@ export class LayoutArena implements LayoutReader {
   private _contentSize: Size = { width: 0, height: 0 };
   private _measurer: TextMeasurer;
   private _reader: DocReader | undefined;
+  private _stickyConfig: StickySolverConfig | undefined = undefined;
 
   constructor(measurer?: TextMeasurer) {
     this._measurer = measurer ?? new TextMeasurer();
+  }
+
+  setStickyConfig(config: StickySolverConfig | undefined): void {
+    this._stickyConfig = config;
+  }
+
+  getStickyConfig(): StickySolverConfig | undefined {
+    return this._stickyConfig;
   }
 
   compute(
@@ -1086,12 +1097,18 @@ export class LayoutArena implements LayoutReader {
       extras.kvRowBottom !== undefined &&
       extras.kvLabelHeight !== undefined
     ) {
-      const stickyY = computeVirtualStickyY(
-        camera.y,
-        extras.kvRowTop,
-        extras.kvRowBottom,
-        extras.kvLabelHeight,
-      );
+      const stickyState = solveStickyLayout(this, camera);
+      const kvGeom = stickyState.kvKeys.get(nodeId);
+      const stickyY =
+        kvGeom !== undefined
+          ? kvGeom.stickyY
+          : computeVirtualStickyY(
+              camera.y,
+              extras.kvRowTop,
+              extras.kvRowBottom,
+              extras.kvLabelHeight,
+              Math.max(2, stickyState.blockTopInset),
+            );
       return {
         x: baseTextRect.x,
         y: stickyY,
@@ -1130,7 +1147,12 @@ export class LayoutArena implements LayoutReader {
     return this._gridLinesMap.get(nodeId) ?? EMPTY_GRID_LINES;
   }
 
-  hitTest(worldX: number, worldY: number, camera: FrameCamera): HitTarget {
-    return hitTestLayout(this, worldX, worldY, camera);
+  hitTest(
+    worldX: number,
+    worldY: number,
+    camera: FrameCamera,
+    stickyState?: StickyFrameState,
+  ): HitTarget {
+    return hitTestLayout(this, worldX, worldY, camera, stickyState);
   }
 }

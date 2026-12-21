@@ -93,17 +93,37 @@ function computeScalerPillHeight(boundsHeight: number): number {
   return Math.min(24, Math.max(14, Math.round(boundsHeight * 0.45)));
 }
 
+function clampVerticalHandleCenter(
+  centerY: number,
+  top: number,
+  bottom: number,
+  viewportHeight: number,
+): number {
+  if (!(viewportHeight > 0)) return centerY;
+  const visibleTop = Math.max(0, top);
+  const visibleBottom = Math.min(viewportHeight, bottom);
+  if (visibleBottom <= visibleTop) return centerY;
+  const lo = Math.max(visibleTop + 12, top + 4);
+  const hi = Math.min(visibleBottom - 12, bottom - 4);
+  if (lo <= hi) {
+    return Math.min(Math.max(centerY, lo), hi);
+  }
+  const mid = (visibleTop + visibleBottom) / 2;
+  return Math.min(Math.max(mid, top + 4), bottom - 4);
+}
+
 function computeHandleHitRect(
   kind: HandleKind,
   bounds: Rect,
   hasScalerRight: boolean,
+  centerY?: number,
 ): Rect {
   const left = bounds.x;
   const top = bounds.y;
   const right = bounds.x + bounds.width;
   const bottom = bounds.y + bounds.height;
   const cx = left + bounds.width / 2;
-  const cy = top + bounds.height / 2;
+  const cy = centerY ?? top + bounds.height / 2;
   const horizLen = Math.min(14, Math.max(6, Math.round(bounds.width * 0.5)));
   const vertLen = Math.min(14, Math.max(6, Math.round(bounds.height * 0.5)));
 
@@ -309,10 +329,49 @@ export function computeRangeVisual(
 
     let usedGridWalk = false;
     if (tableMeta !== undefined) {
-      const anchorRowIndex = tableMeta.rowIds.indexOf(anchor.rowId);
-      const focusRowIndex = tableMeta.rowIds.indexOf(focus.rowId);
-      const anchorColIndex = tableMeta.columns.findIndex((col) => col.key === anchor.colKey);
-      const focusColIndex = tableMeta.columns.findIndex((col) => col.key === focus.colKey);
+      interface TableRegionRowsLike {
+        readonly rows?: readonly NodeId[];
+        readonly columns?: readonly { readonly key: string }[];
+      }
+      let laidOutRows: readonly NodeId[] = tableMeta.rowIds;
+      let laidOutColumns: readonly { readonly key: string }[] =
+        tableMeta.columns;
+      const candidate = layout as unknown as {
+        getTableRegion?: (tableId: NodeId) => unknown;
+      };
+      if (typeof candidate.getTableRegion === 'function') {
+        try {
+          const raw = candidate.getTableRegion(containerId);
+          if (raw !== null && typeof raw === 'object') {
+            const region = raw as TableRegionRowsLike;
+            if (Array.isArray(region.rows)) {
+              laidOutRows = region.rows;
+            }
+            if (Array.isArray(region.columns)) {
+              laidOutColumns = region.columns;
+            }
+          }
+        } catch {
+          // Fall back to metadata rows when region lookup fails.
+        }
+      } else if (
+        tableMeta.maxPreviewRows !== undefined &&
+        Number.isFinite(tableMeta.maxPreviewRows)
+      ) {
+        laidOutRows = tableMeta.rowIds.slice(
+          0,
+          Math.max(0, Math.floor(tableMeta.maxPreviewRows)),
+        );
+      }
+
+      const anchorRowIndex = laidOutRows.indexOf(anchor.rowId);
+      const focusRowIndex = laidOutRows.indexOf(focus.rowId);
+      const anchorColIndex = laidOutColumns.findIndex(
+        (col) => col.key === anchor.colKey,
+      );
+      const focusColIndex = laidOutColumns.findIndex(
+        (col) => col.key === focus.colKey,
+      );
 
       if (
         anchorRowIndex >= 0 &&
@@ -327,10 +386,10 @@ export function computeRangeVisual(
         const colEnd = Math.max(anchorColIndex, focusColIndex);
 
         for (let r = rowStart; r <= rowEnd; r++) {
-          const rowId = tableMeta.rowIds[r];
+          const rowId = laidOutRows[r];
           if (rowId === undefined) continue;
           for (let c = colStart; c <= colEnd; c++) {
-            const col = tableMeta.columns[c];
+            const col = laidOutColumns[c];
             if (col === undefined) continue;
             const cellRect = layout.getCellRect(containerId, rowId, col.key);
             if (cellRect !== undefined) nodeRects.push(cellRect);
@@ -410,12 +469,28 @@ export function hitTestHandles(
   const hasScalerRight = range.handles.some(
     (handle) => handle.kind === 'scaler-right',
   );
+  const handleCenterY =
+    camera !== undefined &&
+    camera.viewportHeight > 0 &&
+    bounds.height > camera.viewportHeight
+      ? clampVerticalHandleCenter(
+          bounds.y + bounds.height / 2,
+          bounds.y,
+          bounds.y + bounds.height,
+          camera.viewportHeight,
+        )
+      : undefined;
 
   for (const handle of range.handles) {
     if (handle.kind !== 'scaler-right') continue;
     const hitRect =
       camera !== undefined
-        ? computeHandleHitRect(handle.kind, bounds, hasScalerRight)
+        ? computeHandleHitRect(
+            handle.kind,
+            bounds,
+            hasScalerRight,
+            handleCenterY,
+          )
         : handle.hitRect;
     if (pointInRect(pointX, pointY, hitRect)) {
       return handle;
@@ -425,7 +500,12 @@ export function hitTestHandles(
     if (!isEdgeHandle(handle.kind)) continue;
     const hitRect =
       camera !== undefined
-        ? computeHandleHitRect(handle.kind, bounds, hasScalerRight)
+        ? computeHandleHitRect(
+            handle.kind,
+            bounds,
+            hasScalerRight,
+            handleCenterY,
+          )
         : handle.hitRect;
     if (pointInRect(pointX, pointY, hitRect)) {
       return handle;
@@ -498,6 +578,12 @@ export function paintOverlayRange(
     const bottom = top + height;
     const cx = Math.round(left + width / 2);
     const cy = Math.round(top + height / 2);
+    const tallBlock = camera.viewportHeight > 0 && height > camera.viewportHeight;
+    const handleCy = tallBlock
+      ? clampVerticalHandleCenter(cy, top, bottom, camera.viewportHeight)
+      : cy;
+    const hasViewport =
+      camera.viewportWidth > 0 && camera.viewportHeight > 0;
 
     const accent = range.focused ? palette.selection : palette.borderStrong;
 
@@ -512,6 +598,15 @@ export function paintOverlayRange(
           nodeRect.height * zoom,
           safeDpr,
         );
+        if (
+          hasViewport &&
+          (snapped.x + snapped.width < 0 ||
+            snapped.x > camera.viewportWidth ||
+            snapped.y + snapped.height < 0 ||
+            snapped.y > camera.viewportHeight)
+        ) {
+          continue;
+        }
         ctx.fillRect(
           snapped.x,
           snapped.y,
@@ -611,7 +706,7 @@ export function paintOverlayRange(
         const horizontal = kind === 'edge-top' || kind === 'edge-bottom';
 
         let ex = cx;
-        let ey = cy;
+        let ey = handleCy;
         if (kind === 'edge-top') {
           ex = cx;
           ey = topPx;
@@ -620,10 +715,10 @@ export function paintOverlayRange(
           ey = bottomPx;
         } else if (kind === 'edge-left') {
           ex = leftPx;
-          ey = cy;
+          ey = handleCy;
         } else {
           ex = rightPx;
-          ey = cy;
+          ey = handleCy;
         }
 
         const barWidth = horizontal ? (emphasized ? 8 : 6) : emphasized ? 4 : 2;
@@ -653,14 +748,14 @@ export function paintOverlayRange(
         const pillH = computeScalerPillHeight(height);
         const pillW = 6;
         const sx = Math.round(right + 10);
-        const sy = Math.round(cy - pillH / 2);
+        const sy = Math.round(handleCy - pillH / 2);
 
         if (isHovered || isActive) {
           const connectorX = snapFillPx(right + 1, safeDpr);
           ctx.fillStyle = isActive ? palette.cursorAccent : accent;
           ctx.fillRect(
             connectorX,
-            snapFillPx(cy, safeDpr),
+            snapFillPx(handleCy, safeDpr),
             Math.max(0, sx - connectorX),
             stroke1W,
           );
@@ -691,7 +786,7 @@ export function paintOverlayRange(
             : accent;
         ctx.fillStyle = gripColor;
         const gripH = Math.max(6, pillH - 4);
-        const gripY = Math.round(cy - gripH / 2);
+        const gripY = Math.round(handleCy - gripH / 2);
         ctx.fillRect(sx + 1, gripY, 1, gripH);
         ctx.fillRect(sx + 4, gripY, 1, gripH);
       }
@@ -711,7 +806,7 @@ export function paintOverlayRange(
       const badgeWidth = Math.max(18, Math.ceil(measured) + 10);
       const badgeHeight = 18;
       const bx = Math.round(right + 20);
-      const by = Math.round(cy - badgeHeight / 2);
+      const by = Math.round(handleCy - badgeHeight / 2);
 
       ctx.save();
       ctx.fillStyle = palette.selection;
@@ -733,7 +828,7 @@ export function paintOverlayRange(
       ctx.fillText(
         label,
         snapFillPx(bx + badgeWidth / 2, safeDpr),
-        cy,
+        handleCy,
       );
       ctx.restore();
     }

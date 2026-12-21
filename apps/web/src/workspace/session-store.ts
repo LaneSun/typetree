@@ -15,6 +15,12 @@ export interface PersistedTabSnapshot {
   readonly updatedAt: number;
   readonly codecId?: string;
   readonly dirty?: boolean;
+  readonly filePath?: string;
+  readonly baselineText?: string;
+  readonly diskFingerprint?: {
+    readonly size: number;
+    readonly mtimeMs: number;
+  };
 }
 
 export interface PersistedWorkspaceSnapshot {
@@ -271,6 +277,23 @@ function parseViewStateMap(
   return out;
 }
 
+function parseDiskFingerprint(
+  value: unknown,
+): PersistedTabSnapshot['diskFingerprint'] | null {
+  if (!isPlainRecord(value)) return null;
+  const size = value['size'];
+  const mtimeMs = value['mtimeMs'];
+  if (
+    typeof size !== 'number' ||
+    !Number.isFinite(size) ||
+    typeof mtimeMs !== 'number' ||
+    !Number.isFinite(mtimeMs)
+  ) {
+    return null;
+  }
+  return { size, mtimeMs };
+}
+
 function parsePersistedTab(value: unknown): PersistedTabSnapshot | null {
   if (!isPlainRecord(value)) return null;
 
@@ -287,6 +310,9 @@ function parsePersistedTab(value: unknown): PersistedTabSnapshot | null {
     updatedAt,
     codecId,
     dirty,
+    filePath,
+    baselineText,
+    diskFingerprint,
   } = value;
 
   if (typeof id !== 'string') return null;
@@ -300,6 +326,15 @@ function parsePersistedTab(value: unknown): PersistedTabSnapshot | null {
   if (presetId !== undefined && typeof presetId !== 'string') return null;
   if (codecId !== undefined && typeof codecId !== 'string') return null;
   if (dirty !== undefined && typeof dirty !== 'boolean') return null;
+  if (filePath !== undefined && typeof filePath !== 'string') return null;
+  if (baselineText !== undefined && typeof baselineText !== 'string') return null;
+
+  let parsedDiskFingerprint: PersistedTabSnapshot['diskFingerprint'];
+  if (diskFingerprint !== undefined) {
+    const parsed = parseDiskFingerprint(diskFingerprint);
+    if (parsed === null) return null;
+    parsedDiskFingerprint = parsed;
+  }
 
   const parsedViewState = parseViewStateMap(viewStateByPointer);
   if (parsedViewState === null) return null;
@@ -317,6 +352,11 @@ function parsePersistedTab(value: unknown): PersistedTabSnapshot | null {
     updatedAt,
     ...(codecId !== undefined ? { codecId } : {}),
     ...(dirty !== undefined ? { dirty } : {}),
+    ...(filePath !== undefined ? { filePath } : {}),
+    ...(baselineText !== undefined ? { baselineText } : {}),
+    ...(parsedDiskFingerprint !== undefined
+      ? { diskFingerprint: parsedDiskFingerprint }
+      : {}),
   };
 }
 
@@ -364,6 +404,10 @@ function sanitizeTab(tab: PersistedTabSnapshot): PersistedTabSnapshot {
       updatedAt: tab.updatedAt,
       ...(tab.codecId !== undefined ? { codecId: tab.codecId } : {}),
       ...(tab.dirty !== undefined ? { dirty: tab.dirty } : {}),
+      ...(tab.filePath !== undefined ? { filePath: tab.filePath } : {}),
+      ...(tab.diskFingerprint !== undefined
+        ? { diskFingerprint: tab.diskFingerprint }
+        : {}),
     };
   }
   return tab;

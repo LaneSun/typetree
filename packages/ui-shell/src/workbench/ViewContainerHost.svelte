@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { untrack, type Snippet } from 'svelte';
   import type { FocusStack } from '@typetree/core';
   import type {
     ExtensionMenuItemDescriptor,
@@ -9,7 +9,7 @@
     ViewContainerDescriptor,
   } from '@typetree/plugin-sdk';
   import { resolveLocalizedText } from '@typetree/plugin-sdk';
-  import type { AnchorRect } from '../contracts.js';
+  import type { AnchorRect, UiShellService } from '../contracts.js';
   import {
     INSPECTOR_DEFAULT_WIDTH,
     INSPECTOR_MAX_WIDTH,
@@ -33,6 +33,7 @@
     width: number;
     side?: 'left' | 'right';
     locale?: string;
+    service?: UiShellService;
     container: ViewContainerDescriptor | null;
     views: readonly ExtensionViewDescriptor[];
     menuRegistry?: MenuRegistry;
@@ -46,6 +47,7 @@
     onWidthChange?: (width: number) => void;
     onClose?: () => void;
     headerActions?: Snippet;
+    switcher?: Snippet;
     renderView?: Snippet<[ExtensionViewDescriptor]>;
   }
 
@@ -54,6 +56,7 @@
     width,
     side,
     locale,
+    service,
     container,
     views,
     menuRegistry,
@@ -67,8 +70,11 @@
     onWidthChange,
     onClose,
     headerActions,
+    switcher,
     renderView,
   }: Props = $props();
+
+  const boundService = untrack(() => service);
 
   const isZh = $derived(
     locale !== undefined && locale.toLowerCase().startsWith('zh'),
@@ -104,9 +110,46 @@
         : SIDEBAR_DEFAULT_WIDTH),
   );
 
-  let collapsedMap = $state<Record<string, boolean>>({});
-  let hiddenMap = $state<Record<string, boolean>>({});
-  let weightMap = $state<Record<string, number>>({});
+  let localCollapsedMap = $state<Record<string, boolean>>({});
+  let localHiddenMap = $state<Record<string, boolean>>({});
+  let localWeightMap = $state<Record<string, number>>({});
+
+  const readCollapsedMap =
+    boundService !== undefined
+      ? fromSignal(boundService.collapsedPanes)
+      : () => localCollapsedMap;
+  const readHiddenMap =
+    boundService !== undefined
+      ? fromSignal(boundService.hiddenViews)
+      : () => localHiddenMap;
+  const readWeightMap =
+    boundService !== undefined
+      ? fromSignal(boundService.paneWeights)
+      : () => localWeightMap;
+
+  function setCollapsedValue(viewId: string, collapsed: boolean): void {
+    if (boundService !== undefined) {
+      boundService.setPaneCollapsed(viewId, collapsed);
+    } else {
+      localCollapsedMap = { ...localCollapsedMap, [viewId]: collapsed };
+    }
+  }
+
+  function setHiddenValue(viewId: string, hidden: boolean): void {
+    if (boundService !== undefined) {
+      boundService.setViewHidden(viewId, hidden);
+    } else {
+      localHiddenMap = { ...localHiddenMap, [viewId]: hidden };
+    }
+  }
+
+  function setWeightValue(viewId: string, weight: number): void {
+    if (boundService !== undefined) {
+      boundService.setPaneWeight(viewId, weight);
+    } else {
+      localWeightMap = { ...localWeightMap, [viewId]: weight };
+    }
+  }
 
   let moreOpen = $state(false);
   let moreAnchor = $state<AnchorRect | null>(null);
@@ -135,7 +178,9 @@
   let rowDrag: RowDrag | null = null;
   let activeSplitterKey = $state<string | null>(null);
 
-  const visibleViews = $derived(views.filter((view) => hiddenMap[view.id] !== true));
+  const visibleViews = $derived(
+    views.filter((view) => readHiddenMap()[view.id] !== true),
+  );
 
   const registryReaders = new WeakMap<
     MenuRegistry,
@@ -188,17 +233,17 @@
   }
 
   function isCollapsed(view: ExtensionViewDescriptor): boolean {
-    const stored = collapsedMap[view.id];
+    const stored = readCollapsedMap()[view.id];
     if (stored !== undefined) return stored;
     return view.defaultCollapsed === true;
   }
 
   function isHidden(view: ExtensionViewDescriptor): boolean {
-    return hiddenMap[view.id] === true;
+    return readHiddenMap()[view.id] === true;
   }
 
   function getWeight(view: ExtensionViewDescriptor): number {
-    const stored = weightMap[view.id];
+    const stored = readWeightMap()[view.id];
     if (stored !== undefined && Number.isFinite(stored) && stored > 0) {
       return stored;
     }
@@ -213,7 +258,21 @@
   }
 
   function toggleHidden(view: ExtensionViewDescriptor): void {
-    hiddenMap[view.id] = hiddenMap[view.id] !== true;
+    setHiddenValue(view.id, !isHidden(view));
+  }
+
+  function restoreContainerViews(): void {
+    const containerId = container?.id;
+    if (containerId === undefined || containerId === '') return;
+    if (boundService !== undefined) {
+      boundService.restoreAllViewsInContainer(containerId);
+      return;
+    }
+    const next = { ...localHiddenMap };
+    for (const view of views) {
+      next[view.id] = false;
+    }
+    localHiddenMap = next;
   }
 
   function buildViewContext(
@@ -284,8 +343,8 @@
     if (targetId === null || targetId === undefined || targetId === '') return;
     const match = views.find((view) => view.id === targetId);
     if (match === undefined) return;
-    hiddenMap[targetId] = false;
-    collapsedMap[targetId] = false;
+    setHiddenValue(targetId, false);
+    setCollapsedValue(targetId, false);
   });
 
   function toggleMoreMenu(): void {
@@ -403,13 +462,13 @@
     const ratio = (drag.upperHeight + clampedDelta) / totalHeight;
     const nextUpperWeight = Math.max(1, pairTotalWeight * ratio);
     const nextLowerWeight = Math.max(1, pairTotalWeight - nextUpperWeight);
-    weightMap[drag.upperId] = nextUpperWeight;
-    weightMap[drag.lowerId] = nextLowerWeight;
+    setWeightValue(drag.upperId, nextUpperWeight);
+    setWeightValue(drag.lowerId, nextLowerWeight);
   }
 
   function resetViewWeights(): void {
     for (const view of views) {
-      weightMap[view.id] = 100;
+      setWeightValue(view.id, 100);
     }
   }
 
@@ -551,6 +610,9 @@
     style:width={`${width}px`}
     aria-label={hostLabel}
   >
+    {#if switcher !== undefined}
+      <div class="tt-vc-switcher">{@render switcher()}</div>
+    {/if}
     <div class="tt-vc-inner">
       <div class="tt-vc-header">
         <span class="tt-vc-title">{containerTitle}</span>
@@ -589,6 +651,20 @@
       </div>
 
       <div class="tt-vc-panes" bind:this={panesEl}>
+        {#if views.length > 0 && visibleViewStates.length === 0}
+          <div class="tt-vc-empty" role="status">
+            <span class="tt-vc-empty-text">
+              {isZh ? '所有视图已隐藏' : 'All views hidden'}
+            </span>
+            <button
+              type="button"
+              class="tt-vc-restore"
+              onclick={restoreContainerViews}
+            >
+              {isZh ? '恢复视图' : 'Restore'}
+            </button>
+          </div>
+        {/if}
         {#each visibleViewStates as item, index (item.view.id)}
           {#if renderView !== undefined}
             <ViewPane
@@ -600,7 +676,7 @@
               actionContext={item.actionContext}
               flexStyle={paneFlexStyle(item.view)}
               onToggle={(collapsed) => {
-                collapsedMap[item.view.id] = collapsed;
+                setCollapsedValue(item.view.id, collapsed);
               }}
             >
               {@render renderView(item.view)}
@@ -615,7 +691,7 @@
               actionContext={item.actionContext}
               flexStyle={paneFlexStyle(item.view)}
               onToggle={(collapsed) => {
-                collapsedMap[item.view.id] = collapsed;
+                setCollapsedValue(item.view.id, collapsed);
               }}
             />
           {/if}
@@ -704,10 +780,72 @@
     border-left: 1px solid var(--tt-border);
   }
 
+  .tt-vc-switcher {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: stretch;
+    height: 22px;
+    min-height: 22px;
+    box-sizing: border-box;
+    border-bottom: 1px solid var(--tt-border);
+    background: var(--tt-bg-sunken);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .tt-vc-switcher::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tt-vc-switcher :global(.tt-wb-secondary-switcher) {
+    display: flex;
+    align-items: stretch;
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 100%;
+  }
+
+  .tt-vc-switcher :global(.tt-wb-sec-switch-btn) {
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+    height: 100%;
+    padding: 0 7px;
+    margin: 0;
+    box-sizing: border-box;
+    border: 0;
+    border-right: 1px solid var(--tt-border);
+    border-radius: var(--tt-radius, 0px);
+    background: transparent;
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-sans, system-ui, sans-serif);
+    font-size: var(--tt-font-size-xs, 11px);
+    line-height: 21px;
+    white-space: nowrap;
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-vc-switcher :global(.tt-wb-sec-switch-btn:hover) {
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-vc-switcher :global(.tt-wb-sec-switch-btn--active) {
+    background: var(--tt-bg);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-vc-switcher :global(.tt-wb-sec-switch-btn:focus-visible) {
+    outline: 1px solid var(--tt-focus-ring);
+    outline-offset: -1px;
+  }
+
   .tt-vc-inner {
     width: 100%;
     height: 100%;
     min-height: 0;
+    flex: 1 1 auto;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -797,6 +935,55 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+  }
+
+  .tt-vc-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex: 1 1 auto;
+    min-height: 0;
+    padding: 12px 8px;
+    box-sizing: border-box;
+    color: var(--tt-fg-muted);
+    font-size: var(--tt-font-size-xs, 11px);
+    text-align: center;
+  }
+
+  .tt-vc-empty-text {
+    line-height: 16px;
+  }
+
+  .tt-vc-restore {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 20px;
+    padding: 0 8px;
+    margin: 0;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: var(--tt-radius, 0px);
+    background: var(--tt-bg-elevated);
+    color: var(--tt-fg);
+    font-family: var(--tt-font-sans, system-ui, sans-serif);
+    font-size: var(--tt-font-size-xs, 11px);
+    line-height: 18px;
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-vc-restore:hover {
+    background: var(--tt-bg-hover);
+    border-color: var(--tt-border-strong);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-vc-restore:focus-visible {
+    outline: 1px solid var(--tt-focus-ring);
+    outline-offset: -1px;
   }
 
   .tt-vc-row-splitter {
