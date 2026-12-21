@@ -15,6 +15,15 @@ import {
   type MonacoApi,
   type MonacoLanguageRegistration,
 } from '../src/editor/index.js';
+import { computeMinimalTextDiff } from '../src/editor/monaco-source-pane.js';
+
+const mockMonacoState = vi.hoisted(() => ({
+  runtime: null as unknown,
+}));
+
+vi.mock('../src/editor/monaco-loader.js', () => ({
+  getMonacoRuntime: () => mockMonacoState.runtime,
+}));
 
 const WEB_SRC = fileURLToPath(new URL('../src/', import.meta.url));
 const UI_SHELL_SRC = fileURLToPath(
@@ -336,5 +345,264 @@ describe('Circular indicator dots & Monaco sharp-corner harmonization', () => {
     const indexHtml = readFileSync(join(WEB_SRC, '../index.html'), 'utf8');
     expect(indexHtml).toContain('rel="icon"');
     expect(indexHtml).toContain('/icon.svg');
+  });
+});
+
+describe('computeMinimalTextDiff and incremental Monaco updates', () => {
+  it('computes minimal single-char, insert, delete, and Unicode diffs', () => {
+    expect(computeMinimalTextDiff('same', 'same')).toBeNull();
+    expect(computeMinimalTextDiff('{"a":1}', '{"a":2}')).toEqual({
+      startOffset: 5,
+      endOffset: 6,
+      text: '2',
+    });
+    expect(computeMinimalTextDiff('ab', 'axb')).toEqual({
+      startOffset: 1,
+      endOffset: 1,
+      text: 'x',
+    });
+    expect(computeMinimalTextDiff('axb', 'ab')).toEqual({
+      startOffset: 1,
+      endOffset: 2,
+      text: '',
+    });
+    expect(computeMinimalTextDiff('类型树', '类型树编辑器')).toEqual({
+      startOffset: 3,
+      endOffset: 3,
+      text: '编辑器',
+    });
+    expect(computeMinimalTextDiff('你好，世界', '你好，朋友')).toEqual({
+      startOffset: 3,
+      endOffset: 5,
+      text: '朋友',
+    });
+  });
+
+  it('uses applyEdits for small external updates and setValue for >16KB bulk changes', async () => {
+    const offsetAt = (text: string, line: number, column: number): number => {
+      const lines = text.split('\n');
+      let offset = 0;
+      for (let index = 0; index < line - 1 && index < lines.length; index += 1) {
+        offset += (lines[index] ?? '').length + 1;
+      }
+      return offset + Math.max(0, column - 1);
+    };
+    const positionAt = (text: string, offset: number) => {
+      const before = text.slice(0, offset);
+      const lines = before.split('\n');
+      return {
+        lineNumber: lines.length,
+        column: (lines[lines.length - 1] ?? '').length + 1,
+      };
+    };
+
+    class FakeRange {
+      constructor(
+        readonly startLineNumber: number,
+        readonly startColumn: number,
+        readonly endLineNumber: number,
+        readonly endColumn: number,
+      ) {}
+    }
+
+    class FakeModel {
+      value: string;
+      disposed = false;
+      readonly setValue = vi.fn((next: string) => {
+        this.value = next;
+      });
+      readonly applyEdits = vi.fn((edits: Array<{ range: FakeRange; text: string }>) => {
+        let next = this.value;
+        for (const edit of edits) {
+          const start = offsetAt(
+            next,
+            edit.range.startLineNumber,
+            edit.range.startColumn,
+          );
+          const end = offsetAt(
+            next,
+            edit.range.endLineNumber,
+            edit.range.endColumn,
+          );
+          next = next.slice(0, start) + edit.text + next.slice(end);
+        }
+        this.value = next;
+      });
+      readonly updateOptions = vi.fn();
+      readonly dispose = vi.fn(() => {
+        this.disposed = true;
+      });
+
+      constructor(
+        initialText: string,
+        readonly languageId: string,
+        readonly uri: unknown,
+      ) {
+        this.value = initialText;
+      }
+
+      getValue(): string {
+        return this.value;
+      }
+      getLanguageId(): string {
+        return this.languageId;
+      }
+      isDisposed(): boolean {
+        return this.disposed;
+      }
+      getPositionAt(offset: number) {
+        return positionAt(this.value, offset);
+      }
+      getValueLength(): number {
+        return this.value.length;
+      }
+      getLineCount(): number {
+        return this.value.split('\n').length;
+      }
+      validatePosition(position: { lineNumber: number; column: number }) {
+        return position;
+      }
+    }
+
+    class FakeEditor {
+      currentModel: FakeModel | null;
+      readonly addCommand = vi.fn();
+      readonly addAction = vi.fn();
+      readonly onDidChangeModelContent = vi.fn(() => ({ dispose: vi.fn() }));
+      readonly onDidChangeCursorPosition = vi.fn(() => ({ dispose: vi.fn() }));
+      readonly setPosition = vi.fn();
+      readonly setScrollTop = vi.fn();
+      readonly setScrollLeft = vi.fn();
+      readonly updateOptions = vi.fn();
+      readonly focus = vi.fn();
+      readonly layout = vi.fn();
+      readonly dispose = vi.fn();
+
+      constructor(model: FakeModel | null) {
+        this.currentModel = model;
+      }
+      getModel(): FakeModel | null {
+        return this.currentModel;
+      }
+      setModel(model: FakeModel | null): void {
+        this.currentModel = model;
+      }
+      getPosition() {
+        return { lineNumber: 1, column: 1 };
+      }
+      getScrollTop(): number {
+        return 0;
+      }
+      getScrollLeft(): number {
+        return 0;
+      }
+      hasTextFocus(): boolean {
+        return false;
+      }
+      saveViewState() {
+        return null;
+      }
+      restoreViewState(): void {}
+      getAction(): undefined {
+        return undefined;
+      }
+      revealRangeInCenter(): void {}
+      revealPositionInCenter(): void {}
+      setSelection(): void {}
+    }
+
+    const models: FakeModel[] = [];
+    const editors: FakeEditor[] = [];
+    const jsonDefaults = {
+      setDiagnosticsOptions: vi.fn(),
+      setModeConfiguration: vi.fn(),
+    };
+    const monaco = {
+      Uri: { parse: (value: string) => ({ toString: () => value }) },
+      Range: FakeRange,
+      MarkerSeverity: { Error: 8, Warning: 4, Info: 2 },
+      KeyMod: { CtrlCmd: 2048, Shift: 1024, Alt: 512 },
+      KeyCode: { Enter: 3, KeyF: 36 },
+      editor: {
+        createModel: (text: string, languageId: string, uri: unknown) => {
+          const model = new FakeModel(text, languageId, uri);
+          models.push(model);
+          return model;
+        },
+        getModel: (uri: unknown) =>
+          models.find((model) => model.uri === uri) ?? null,
+        create: (_surface: unknown, options: { model: FakeModel | null }) => {
+          const editor = new FakeEditor(options.model);
+          editors.push(editor);
+          return editor;
+        },
+        setModelLanguage: vi.fn(),
+        setModelMarkers: vi.fn(),
+        setTheme: vi.fn(),
+        remeasureFonts: vi.fn(),
+      },
+    };
+    mockMonacoState.runtime = {
+      monaco,
+      jsonDefaults,
+      getJsonDefaults: () => null,
+      ensureJsonLanguage: async () => jsonDefaults,
+    };
+
+    const baseDoc = createMinimalDoc() as unknown as Record<string, unknown>;
+    baseDoc.defaultView = {
+      ResizeObserver: class {
+        observe(): void {}
+        disconnect(): void {}
+      },
+      matchMedia: () => ({ matches: false }),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    };
+
+    const pane = createMonacoSourcePane({
+      doc: baseDoc as unknown as Document,
+      initialThemeMode: 'dark',
+      initialFontSizePx: 12,
+      initialLineHeightPx: 18,
+    });
+    pane.setActiveTab('tab', '{"name":"alpha"}', 'jsonc');
+    pane.setVisible(true);
+    for (let attempt = 0; attempt < 50 && !pane.isLoaded; attempt += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
+    }
+    expect(pane.isLoaded).toBe(true);
+    expect(models).toHaveLength(1);
+    const model = models[0]!;
+    const editor = editors[0]!;
+
+    // Small external update: single-char incremental applyEdits.
+    model.setValue.mockClear();
+    model.applyEdits.mockClear();
+    pane.value = '{"name":"alphX"}';
+    expect(model.applyEdits).toHaveBeenCalledTimes(1);
+    expect(model.setValue).not.toHaveBeenCalled();
+    expect(model.getValue()).toBe('{"name":"alphX"}');
+    expect(editor.setModel).toBeDefined();
+
+    // Insertion within budget also uses applyEdits.
+    model.setValue.mockClear();
+    model.applyEdits.mockClear();
+    pane.value = '{"name":"alphX!"}';
+    expect(model.applyEdits).toHaveBeenCalledTimes(1);
+    expect(model.setValue).not.toHaveBeenCalled();
+    expect(model.getValue()).toBe('{"name":"alphX!"}');
+
+    // Bulk replacement over 16KB falls back to setValue.
+    model.setValue.mockClear();
+    model.applyEdits.mockClear();
+    const bulk = 'x'.repeat(20_000);
+    pane.value = bulk;
+    expect(model.setValue).toHaveBeenCalledTimes(1);
+    expect(model.setValue).toHaveBeenCalledWith(bulk);
+    expect(model.applyEdits).not.toHaveBeenCalled();
+    expect(model.getValue()).toBe(bulk);
+
+    pane.dispose();
   });
 });

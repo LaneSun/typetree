@@ -403,4 +403,45 @@ describe('desktop-electron preload bridge', () => {
     expect(response.text()).toBe(bodyJson);
     expect(response.json()).toEqual({ ok: true });
   });
+
+  it('forwards crash-safe WAL append, read, and truncate IPC calls', async () => {
+    const ipc = new FakeIpcRenderer();
+    const bridge = createHostBridge(ipc);
+    const record = {
+      seq: 1,
+      type: 'dispatch',
+      forwardSteps: [],
+      viewEffects: [],
+      selectionBefore: null,
+      selectionAfter: null,
+      label: 'edit',
+    };
+
+    ipc.invokeResult = undefined;
+    await bridge.wal.append('doc-key', record);
+    expect(ipc.invokeCalls[0]).toEqual({
+      channel: 'typetree:wal:append',
+      args: ['doc-key', record],
+    });
+
+    ipc.invokeResult = {
+      records: [record],
+      skippedCorruptLines: 2,
+    };
+    await expect(bridge.wal.read('doc-key')).resolves.toEqual({
+      records: [record],
+      skippedCorruptLines: 2,
+    });
+    expect(ipc.invokeCalls[1]).toEqual({
+      channel: 'typetree:wal:read',
+      args: ['doc-key'],
+    });
+
+    ipc.invokeResult = undefined;
+    await bridge.wal.truncate('doc-key');
+    expect(ipc.invokeCalls[2]).toEqual({
+      channel: 'typetree:wal:truncate',
+      args: ['doc-key'],
+    });
+  });
 });

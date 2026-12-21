@@ -140,7 +140,10 @@ export function compactDocument(reader: DocReader): CompactionResult {
         tape[writeCursor++] = child >>> 0;
       }
     } else {
-      tape[base + W_AUX_IDX] = NONE_ID >>> 0;
+      // Preserve aux pool offsets (e.g. FLAG_AUX_RAW scalar tokens stored in
+      // auxBytes) across compaction. reader.auxIndex() returns NONE_ID for
+      // ordinary nodes without aux data.
+      tape[base + W_AUX_IDX] = reader.auxIndex(id) >>> 0;
     }
   }
 

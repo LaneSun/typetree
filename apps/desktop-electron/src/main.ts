@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import {
   existsSync,
@@ -26,12 +26,15 @@ import {
   TYPETREE_APP_SCHEME,
   TYPETREE_PLUGIN_LOCAL_HOST,
   TYPETREE_PLUGIN_SCHEME,
+  FileWalSink,
   createLocalPluginStore,
   readFileBytes,
+  readWalRecords,
   statFileFingerprint,
   watchFileFingerprint,
   writeFileAtomic,
 } from '@typetree/node-host';
+import type { WalRecord } from '@typetree/core';
 import type {
   AtomicChunk,
   DialogFilter,
@@ -1493,6 +1496,26 @@ export function registerHostIpcHandlers(
     createLocalPluginStore(
       electron.app.getPath?.('userData') ?? join(homedir(), '.typetree'),
     );
+  const walDir = join(
+    electron.app.getPath?.('userData') ?? join(homedir(), '.typetree'),
+    'wal',
+  );
+  const walSinks = new Map<string, FileWalSink>();
+  const walFilePathFor = (docKey: string): string => {
+    const digest = createHash('sha256').update(docKey).digest('hex');
+    return join(walDir, `${digest}.wal.jsonl`);
+  };
+  const resolveWalSink = (docKey: string): FileWalSink => {
+    const existing = walSinks.get(docKey);
+    if (existing !== undefined) return existing;
+    const sink = new FileWalSink(walFilePathFor(docKey), {
+      onError: () => {
+        // WAL write errors are surfaced through IPC rejections/reads.
+      },
+    });
+    walSinks.set(docKey, sink);
+    return sink;
+  };
   const watchers = new Map<string, WatcherEntry>();
   const localWatchers = new Map<string, LocalWatcherEntry>();
   const watchedSenders = new WeakSet<ElectronWebContents>();
@@ -1815,6 +1838,24 @@ export function registerHostIpcHandlers(
     disposeLocalWatcher(entry);
   });
 
+  registerHandler(IPC_CHANNELS.WAL_APPEND, (_event, ...args) => {
+    const docKey = requireNonEmptyString(args[0], 'docKey');
+    const sink = resolveWalSink(docKey);
+    sink.append(args[1] as WalRecord);
+  });
+
+  registerHandler(IPC_CHANNELS.WAL_READ, async (_event, ...args) => {
+    const docKey = requireNonEmptyString(args[0], 'docKey');
+    const sink = resolveWalSink(docKey);
+    await sink.flush();
+    return readWalRecords(sink.filePath);
+  });
+
+  registerHandler(IPC_CHANNELS.WAL_TRUNCATE, async (_event, ...args) => {
+    const docKey = requireNonEmptyString(args[0], 'docKey');
+    await resolveWalSink(docKey).truncate();
+  });
+
   registerHandler(IPC_CHANNELS.hostFsRead, (_event, ...args) => {
     const targetPath = requireNonEmptyString(args[0], 'path');
     return readFileBytes(targetPath);
@@ -1964,6 +2005,14 @@ export function registerHostIpcHandlers(
     localWatchers.clear();
     for (const entry of activeLocalWatchers) {
       disposeLocalWatcher(entry);
+    }
+
+    const activeWalSinks = [...walSinks.values()];
+    walSinks.clear();
+    for (const sink of activeWalSinks) {
+      void sink.close().catch(() => {
+        // Best-effort flush on IPC teardown / application quit.
+      });
     }
   };
 }

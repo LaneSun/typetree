@@ -2,6 +2,8 @@ import { createRequire } from 'node:module';
 import { IPC_CHANNELS } from '@typetree/node-host';
 import type {
   AtomicChunk,
+  DesktopBridgeApi,
+  DesktopWalBridge,
   FileFingerprint,
   FileFingerprintEvent,
   HostFsDirEntry,
@@ -190,7 +192,7 @@ export interface HostCapabilitiesBridge {
   readonly net: HostCapabilityNetBridge;
 }
 
-export interface TypeTreeHostBridge {
+export interface TypeTreeHostBridge extends DesktopBridgeApi {
   readonly fs: HostFsBridge;
   readonly shell: HostShellBridge;
   readonly watcher: HostWatcherBridge;
@@ -198,6 +200,7 @@ export interface TypeTreeHostBridge {
   readonly plugins?: HostPluginsBridge;
   readonly app: HostAppBridge;
   readonly host: HostCapabilitiesBridge;
+  readonly wal: DesktopWalBridge;
   readonly platform: NodeJS.Platform;
 }
 
@@ -864,6 +867,34 @@ export function createHostBridge(
     net: hostNet,
   };
 
+  const wal: DesktopWalBridge = {
+    async append(docKey: string, record: unknown): Promise<void> {
+      await invokeVoid(IPC_CHANNELS.WAL_APPEND, docKey, record);
+    },
+
+    async read(docKey: string): Promise<{
+      readonly records: readonly unknown[];
+      readonly skippedCorruptLines: number;
+    }> {
+      const result = await ipcRenderer.invoke(IPC_CHANNELS.WAL_READ, docKey);
+      if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+        return { records: [], skippedCorruptLines: 0 };
+      }
+      const record = result as Record<string, unknown>;
+      const records = Array.isArray(record.records) ? record.records : [];
+      const skipped =
+        typeof record.skippedCorruptLines === 'number' &&
+        Number.isFinite(record.skippedCorruptLines)
+          ? record.skippedCorruptLines
+          : 0;
+      return { records, skippedCorruptLines: skipped };
+    },
+
+    async truncate(docKey: string): Promise<void> {
+      await invokeVoid(IPC_CHANNELS.WAL_TRUNCATE, docKey);
+    },
+  };
+
   return {
     fs,
     shell,
@@ -872,6 +903,7 @@ export function createHostBridge(
     plugins,
     app,
     host,
+    wal,
     platform: process.platform,
   };
 }

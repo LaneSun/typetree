@@ -81,6 +81,43 @@ export interface MonacoSourcePane {
   dispose(): void;
 }
 
+export interface MinimalTextDiff {
+  readonly startOffset: number;
+  readonly endOffset: number;
+  readonly text: string;
+}
+
+export function computeMinimalTextDiff(
+  prev: string,
+  next: string,
+): MinimalTextDiff | null {
+  if (prev === next) return null;
+  const prevLength = prev.length;
+  const nextLength = next.length;
+  const maxPrefix = Math.min(prevLength, nextLength);
+  let prefix = 0;
+  while (
+    prefix < maxPrefix &&
+    prev.charCodeAt(prefix) === next.charCodeAt(prefix)
+  ) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  const maxSuffix = maxPrefix - prefix;
+  while (
+    suffix < maxSuffix &&
+    prev.charCodeAt(prevLength - 1 - suffix) ===
+      next.charCodeAt(nextLength - 1 - suffix)
+  ) {
+    suffix += 1;
+  }
+  return {
+    startOffset: prefix,
+    endOffset: prevLength - suffix,
+    text: next.slice(prefix, nextLength - suffix),
+  };
+}
+
 interface TabModelEntry {
   model: MonacoTypes.editor.ITextModel;
   viewState: MonacoTypes.editor.ICodeEditorViewState | null;
@@ -414,7 +451,9 @@ export function createMonacoSourcePane(
     model: MonacoTypes.editor.ITextModel,
     nextValue: string,
   ): void => {
-    if (model.getValue() === nextValue) return;
+    const prevValue = model.getValue();
+    const diff = computeMinimalTextDiff(prevValue, nextValue);
+    if (diff === null) return;
     const isCurrentModel = editor?.getModel() === model;
     const savedPosition = isCurrentModel ? editor?.getPosition() ?? null : null;
     const savedScrollTop = isCurrentModel ? editor?.getScrollTop() ?? 0 : 0;
@@ -422,7 +461,30 @@ export function createMonacoSourcePane(
 
     applyingExternalUpdate = true;
     try {
-      model.setValue(nextValue);
+      if (
+        runtime !== null &&
+        typeof model.applyEdits === 'function' &&
+        typeof model.getPositionAt === 'function' &&
+        diff.endOffset - diff.startOffset <= 16_384 &&
+        diff.text.length <= 16_384
+      ) {
+        const startPos = model.getPositionAt(diff.startOffset);
+        const endPos = model.getPositionAt(diff.endOffset);
+        const monaco = runtime.monaco;
+        model.applyEdits([
+          {
+            range: new monaco.Range(
+              startPos.lineNumber,
+              startPos.column,
+              endPos.lineNumber,
+              endPos.column,
+            ),
+            text: diff.text,
+          },
+        ]);
+      } else {
+        model.setValue(nextValue);
+      }
     } finally {
       applyingExternalUpdate = false;
     }

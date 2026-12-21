@@ -51,6 +51,9 @@ export const IPC_CHANNELS = {
   hostFsRm: 'typetree:host:fs:rm',
   hostProcExec: 'typetree:host:proc:exec',
   hostNetFetch: 'typetree:host:net:fetch',
+  WAL_APPEND: 'typetree:wal:append',
+  WAL_READ: 'typetree:wal:read',
+  WAL_TRUNCATE: 'typetree:wal:truncate',
 } as const;
 
 export type IpcChannel = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
@@ -141,4 +144,17 @@ export interface HostNetFetchResponse {
   readonly statusText: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly bodyBase64: string;
+}
+
+export interface DesktopWalBridge {
+  append(docKey: string, record: unknown): Promise<void>;
+  read(docKey: string): Promise<{
+    readonly records: readonly unknown[];
+    readonly skippedCorruptLines: number;
+  }>;
+  truncate(docKey: string): Promise<void>;
+}
+
+export interface DesktopBridgeApi {
+  readonly wal?: DesktopWalBridge;
 }

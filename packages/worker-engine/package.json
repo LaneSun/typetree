@@ -8,6 +8,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker-main.d.ts",
+      "default": "./dist/worker-main.js"
     }
   },
   "files": [

@@ -450,7 +450,8 @@ function resolveTextColor(
 
 export class FlatDomPool {
   private readonly container: HTMLElement;
-  private readonly maxActiveDom: number;
+  private readonly explicitMaxActiveDom: number | undefined;
+  private effectiveMaxActiveDom: number;
   private readonly freeWidgetPools = new Map<string, WidgetNode[]>();
   private readonly activeWidgets = new Map<string, LiveWidget>();
   private readonly activeTextLeaves = new Map<string, TextLeafNode>();
@@ -460,9 +461,24 @@ export class FlatDomPool {
 
   constructor(container: HTMLElement, options?: FlatDomPoolOptions) {
     this.container = container;
-    this.maxActiveDom = Math.max(
-      0,
-      Math.min(MAX_ACTIVE_DOM, options?.maxActiveDom ?? MAX_ACTIVE_DOM),
+    this.explicitMaxActiveDom = options?.maxActiveDom;
+    this.effectiveMaxActiveDom =
+      this.explicitMaxActiveDom !== undefined
+        ? Math.max(0, Math.min(MAX_ACTIVE_DOM, this.explicitMaxActiveDom))
+        : MAX_ACTIVE_DOM;
+  }
+
+  private resolveEffectiveMaxDom(vw: number, vh: number): number {
+    if (this.explicitMaxActiveDom !== undefined) {
+      // Preserve the hard MAX_ACTIVE_DOM ceiling for explicit overrides.
+      return Math.max(0, Math.min(MAX_ACTIVE_DOM, this.explicitMaxActiveDom));
+    }
+    if (vw <= 1920 && vh <= 1080) {
+      return MAX_ACTIVE_DOM;
+    }
+    return Math.min(
+      2400,
+      Math.max(MAX_ACTIVE_DOM, Math.ceil((vw * vh) / (96 * 22)) + 160),
     );
   }
 
@@ -550,6 +566,8 @@ export class FlatDomPool {
         : 1;
     const vw = camera.viewportWidth;
     const vh = camera.viewportHeight;
+    const effectiveMaxDom = this.resolveEffectiveMaxDom(vw, vh);
+    this.effectiveMaxActiveDom = effectiveMaxDom;
     const screenOcclusions = buildScreenOcclusions(
       camera,
       zoom,
@@ -587,7 +605,7 @@ export class FlatDomPool {
     const seenWidgetKeys = new Set<string>();
 
     for (const slot of packet.widgetSlots) {
-      if (visibleWidgets.length >= this.maxActiveDom) break;
+      if (visibleWidgets.length >= effectiveMaxDom) break;
       const descriptor = descriptors?.get(slot.domSlotId);
       if (descriptor === undefined) continue;
       const sx = (slot.rect.x - camera.x) * zoom;
@@ -689,7 +707,7 @@ export class FlatDomPool {
     }
 
     // 2. Text leaves share the remaining DOM budget.
-    const textBudget = Math.max(0, this.maxActiveDom - this.activeWidgets.size);
+    const textBudget = Math.max(0, effectiveMaxDom - this.activeWidgets.size);
     const occurrenceByNode = new Map<string, number>();
     const selectedKeys = new Set<string>();
     const selected: Array<{
@@ -901,7 +919,7 @@ export class FlatDomPool {
   }
 
   private ensureCapacity(allowEvictActiveText: boolean): boolean {
-    while (this.totalDomNodes >= this.maxActiveDom) {
+    while (this.totalDomNodes >= this.effectiveMaxActiveDom) {
       if (!this.evictOneIdleNode(allowEvictActiveText)) return false;
     }
     return true;
@@ -1522,6 +1540,14 @@ export class FlatDomPool {
   }
 
   private trimIdlePools(): void {
+    while (
+      this.totalDomNodes > this.effectiveMaxActiveDom &&
+      this.freeTextLeaves.length > 0
+    ) {
+      const extra = this.freeTextLeaves.pop();
+      if (extra === undefined) break;
+      this.removeNodeElement(extra.el);
+    }
     while (this.freeTextLeaves.length > MAX_IDLE_TEXT_LEAVES) {
       const extra = this.freeTextLeaves.pop();
       if (extra === undefined) break;
@@ -1531,7 +1557,10 @@ export class FlatDomPool {
     for (const pool of this.freeWidgetPools.values()) {
       idleWidgets += pool.length;
     }
-    while (idleWidgets > MAX_IDLE_WIDGET_NODES) {
+    while (
+      idleWidgets > MAX_IDLE_WIDGET_NODES ||
+      (this.totalDomNodes > this.effectiveMaxActiveDom && idleWidgets > 0)
+    ) {
       let removed = false;
       for (const [poolKey, pool] of this.freeWidgetPools) {
         if (pool.length === 0) {
@@ -1571,7 +1600,7 @@ export class FlatDomPool {
     node.descriptor = null;
     node.nodeId = null;
 
-    if (this.totalDomNodes > this.maxActiveDom) {
+    if (this.totalDomNodes > this.effectiveMaxActiveDom) {
       this.removeNodeElement(node.el);
       return;
     }

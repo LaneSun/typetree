@@ -81,6 +81,75 @@ function computeBadgeExtraW(
   return pillW + 4 + arrowBreathGap;
 }
 
+function commentsEquivalent(
+  a: NodeCommentDescriptor | undefined,
+  b: NodeCommentDescriptor | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return false;
+  return (
+    a.text === b.text &&
+    a.raw === b.raw &&
+    a.prefix === b.prefix &&
+    a.suffix === b.suffix &&
+    a.style === b.style &&
+    a.editable === b.editable &&
+    a.ownerNodeId === b.ownerNodeId &&
+    a.expanded === b.expanded
+  );
+}
+
+function descriptorsEquivalent(
+  a: PrimitiveDescriptor,
+  b: PrimitiveDescriptor,
+): boolean {
+  if (a === b) return true;
+  if (
+    a.nodeId !== b.nodeId ||
+    a.surface !== b.surface ||
+    a.decor !== b.decor ||
+    a.hue !== b.hue ||
+    a.container !== b.container ||
+    a.columns !== b.columns ||
+    a.text !== b.text ||
+    a.multiline !== b.multiline ||
+    a.align !== b.align ||
+    a.mono !== b.mono ||
+    a.placeholderText !== b.placeholderText ||
+    a.tagText !== b.tagText ||
+    a.stickyHeader !== b.stickyHeader ||
+    a.showArrow !== b.showArrow ||
+    a.editable !== b.editable ||
+    a.scalableRight !== b.scalableRight ||
+    a.tableMeta !== b.tableMeta ||
+    a.customPainterId !== b.customPainterId ||
+    a.domSlotId !== b.domSlotId ||
+    a.badgeText !== b.badgeText ||
+    a.diagnosticSeverity !== b.diagnosticSeverity ||
+    a.collapsible !== b.collapsible ||
+    a.collapsed !== b.collapsed ||
+    a.collapsedSummary !== b.collapsedSummary ||
+    a.collapsedPreview !== b.collapsedPreview ||
+    a.booleanPill !== b.booleanPill ||
+    a.stickyTitle !== b.stickyTitle ||
+    a.stickySummary !== b.stickySummary
+  ) {
+    return false;
+  }
+  if (a.children !== b.children) {
+    if (a.children === undefined || b.children === undefined) return false;
+    if (a.children.length !== b.children.length) return false;
+    for (let i = 0; i < a.children.length; i++) {
+      if (a.children[i] !== b.children[i]) return false;
+    }
+  }
+  return (
+    commentsEquivalent(a.leadingComment, b.leadingComment) &&
+    commentsEquivalent(a.trailingComment, b.trailingComment) &&
+    commentsEquivalent(a.danglingComment, b.danglingComment)
+  );
+}
+
 export interface LayoutOptions {
   readonly rootId?: NodeId; // default reader.rootId
   readonly store?: DocStore; // forwarded to describer(reader, nodeId, store)
@@ -90,6 +159,7 @@ export interface LayoutOptions {
   readonly padding?: number; // outer canvas padding around root, default 8
   readonly maxWidth?: number;
   readonly maxHeight?: number;
+  readonly layoutCacheKey?: string;
 }
 
 export type LayoutArenaOptions = LayoutOptions;
@@ -307,6 +377,7 @@ interface MeasureNode {
   readonly placements?: readonly ContainerPlacement[];
   readonly commentLayout?: CommentLayout;
   readonly danglingPlace?: LocalCommentPlace;
+  readonly measureMaxW?: number;
 }
 
 const EMPTY_NODE_IDS: readonly NodeId[] = [];
@@ -355,9 +426,28 @@ export class LayoutArena implements LayoutReader {
   private _outerExtraRects = new Map<NodeId, Rect[]>();
   private _customPainters: ReadonlyMap<string, CustomPainter> | undefined;
   private _domSlots: ReadonlyMap<string, DomSlotDescriptor> | undefined;
+  private _leafMeasureMaxW = new Map<NodeId, number | undefined>();
+  private _orderedIndexById = new Map<NodeId, number>();
+  private _lastComputeMeta: {
+    readonly rootId: NodeId;
+    readonly cacheKey: string;
+    readonly measurerFontSize: number;
+    readonly measurerLineHeight: number;
+    readonly padding: number;
+    readonly maxWidth: number | undefined;
+    readonly maxHeight: number | undefined;
+    readonly customPainters: ReadonlyMap<string, CustomPainter> | undefined;
+    readonly domSlots: ReadonlyMap<string, DomSlotDescriptor> | undefined;
+    readonly rev: number;
+    readonly lastIncrementalHit: boolean;
+  } | null = null;
 
   constructor(measurer?: TextMeasurer) {
     this._measurer = measurer ?? new TextMeasurer();
+  }
+
+  get lastComputeWasIncremental(): boolean {
+    return this._lastComputeMeta?.lastIncrementalHit ?? false;
   }
 
   setCustomPainters(
@@ -380,6 +470,281 @@ export class LayoutArena implements LayoutReader {
     return this._stickyConfig;
   }
 
+  private _tryIncrementalCompute(
+    reader: DocReader,
+    describer: NodeDescriber,
+    store: DocStore | undefined,
+    measurer: TextMeasurer,
+    rootId: NodeId,
+    cacheKey: string,
+    meta: NonNullable<LayoutArena['_lastComputeMeta']>,
+    padding: number,
+    maxWidthOption: number | undefined,
+    maxHeightOption: number | undefined,
+    customPainters: ReadonlyMap<string, CustomPainter> | undefined,
+    domSlots: ReadonlyMap<string, DomSlotDescriptor> | undefined,
+  ): boolean {
+    if (
+      meta.cacheKey !== cacheKey ||
+      meta.rootId !== rootId ||
+      meta.padding !== padding ||
+      meta.maxWidth !== maxWidthOption ||
+      meta.maxHeight !== maxHeightOption ||
+      meta.measurerFontSize !== measurer.fontSize ||
+      meta.measurerLineHeight !== measurer.lineHeight ||
+      meta.customPainters !== customPainters ||
+      meta.domSlots !== domSlots
+    ) {
+      return false;
+    }
+    // Table cells are not first-class node boxes; fall back to full layout.
+    if (this._tableList.length > 0 || this._tables.size > 0) return false;
+    if (this._nodeBoxes.size === 0) return false;
+
+    const structureWords = reader.overlay.structureDirty.words;
+    for (let i = 0; i < structureWords.length; i++) {
+      if (structureWords[i] !== 0) return false;
+    }
+
+    const dirtyWords = reader.overlay.dirty.words;
+    const dirtyIds: NodeId[] = [];
+    for (let wi = 0; wi < dirtyWords.length; wi++) {
+      let word = dirtyWords[wi]!;
+      while (word !== 0) {
+        const lsb = word & -word;
+        const bitIndex = 31 - Math.clz32(lsb);
+        dirtyIds.push((wi << 5) + bitIndex);
+        if (dirtyIds.length > 32) return false;
+        word = (word & (word - 1)) >>> 0;
+      }
+    }
+
+    if (dirtyIds.length === 0) {
+      if (reader.rev !== meta.rev) return false;
+      this._reader = reader;
+      this._lastComputeMeta = {
+        ...meta,
+        rev: reader.rev,
+        lastIncrementalHit: true,
+      };
+      return true;
+    }
+
+    interface PendingLeafUpdate {
+      readonly nodeId: NodeId;
+      readonly prevBox: LayoutNodeBox;
+      readonly nextDesc: PrimitiveDescriptor;
+      readonly decorInsets: ReturnType<typeof getDecorInsets>;
+      readonly padLeft: number;
+      readonly padRight: number;
+      readonly badgeExtraW: number;
+      readonly text: string;
+      readonly textMetrics: TextMetrics;
+    }
+    const pending: PendingLeafUpdate[] = [];
+
+    for (const dirtyId of dirtyIds) {
+      const prevBox = this._nodeBoxes.get(dirtyId);
+      const prevExtras = this._nodeMeta.get(dirtyId);
+      if (prevBox === undefined || prevExtras === undefined) return false;
+
+      const prevDesc = prevBox.descriptor;
+      if (prevDesc.container !== undefined) {
+        // Dirty bits include ancestor chain markers from markDirtyChain. Allow
+        // unchanged container descriptors to pass through only if their
+        // descriptor is equivalent to the freshly described one.
+        if (prevDesc.collapsed === true) return false;
+        let nextContainerDesc: PrimitiveDescriptor;
+        try {
+          nextContainerDesc = describer(reader, dirtyId, store);
+        } catch {
+          return false;
+        }
+        if (!descriptorsEquivalent(prevDesc, nextContainerDesc)) return false;
+        continue;
+      }
+
+      if (
+        prevDesc.collapsed === true ||
+        prevDesc.collapsible === true ||
+        prevBox.container !== undefined ||
+        !this._leafMeasureMaxW.has(dirtyId) ||
+        !this._orderedIndexById.has(dirtyId)
+      ) {
+        return false;
+      }
+      if (
+        prevDesc.leadingComment !== undefined ||
+        prevDesc.trailingComment !== undefined ||
+        prevDesc.danglingComment !== undefined
+      ) {
+        return false;
+      }
+
+      let nextDesc: PrimitiveDescriptor;
+      try {
+        nextDesc = describer(reader, dirtyId, store);
+      } catch {
+        return false;
+      }
+      if (
+        nextDesc.container !== undefined ||
+        nextDesc.collapsed === true ||
+        nextDesc.collapsible === true ||
+        nextDesc.leadingComment !== undefined ||
+        nextDesc.trailingComment !== undefined ||
+        nextDesc.danglingComment !== undefined ||
+        nextDesc.decor !== prevDesc.decor ||
+        nextDesc.customPainterId !== prevDesc.customPainterId ||
+        nextDesc.domSlotId !== prevDesc.domSlotId ||
+        nextDesc.multiline !== prevDesc.multiline
+      ) {
+        return false;
+      }
+
+      const maxW = this._leafMeasureMaxW.get(dirtyId);
+      const isPlaceholder = nextDesc.surface === 'placeholder';
+      const text = isPlaceholder
+        ? (nextDesc.placeholderText ?? nextDesc.text ?? '')
+        : (nextDesc.text ?? reader.rawText(dirtyId));
+      const mono = nextDesc.mono ?? true;
+      const isCollapsible = false;
+      const decorInsets = getDecorInsets(
+        nextDesc.decor,
+        nextDesc.showArrow === true,
+        nextDesc.tagText,
+        measurer,
+        isCollapsible,
+      );
+      const padLeft =
+        nextDesc.booleanPill === true
+          ? (decorInsets.left > 0 ? decorInsets.left : 0) + 16
+          : decorInsets.left > 0
+            ? decorInsets.left
+            : CELL_PAD_X;
+      const padRight =
+        decorInsets.right > 0 ? decorInsets.right : CELL_PAD_X;
+      const badgeExtraW = computeBadgeExtraW(nextDesc, measurer);
+      const availW =
+        maxW !== undefined
+          ? Math.max(1, maxW - padLeft - padRight - badgeExtraW)
+          : undefined;
+      const textMetrics = measurer.measure(text, mono, availW);
+      let width = textMetrics.width + padLeft + padRight + badgeExtraW;
+      let height = Math.max(
+        measurer.lineHeight,
+        textMetrics.height + decorInsets.top + decorInsets.bottom,
+      );
+      if (isPlaceholder || nextDesc.surface === 'error') {
+        width = Math.max(MIN_PLACEHOLDER_WIDTH, width);
+        height = Math.max(MIN_PLACEHOLDER_HEIGHT, height);
+      }
+      if (
+        width !== prevBox.rect.width ||
+        height !== prevBox.rect.height
+      ) {
+        return false;
+      }
+
+      pending.push({
+        nodeId: dirtyId,
+        prevBox,
+        nextDesc,
+        decorInsets,
+        padLeft,
+        padRight,
+        badgeExtraW,
+        text,
+        textMetrics,
+      });
+    }
+
+    for (const update of pending) {
+      const { nodeId, prevBox, nextDesc, decorInsets } = update;
+      const rect = prevBox.rect;
+      const nextBox: LayoutNodeBox = {
+        nodeId,
+        rect,
+        parentId: prevBox.parentId,
+        ...(nextDesc.container !== undefined
+          ? { container: nextDesc.container }
+          : {}),
+        ...(nextDesc.columns !== undefined
+          ? { columns: nextDesc.columns }
+          : {}),
+        ...(nextDesc.scalableRight !== undefined
+          ? { scalableRight: nextDesc.scalableRight }
+          : {}),
+        ...(nextDesc.editable !== undefined
+          ? { editable: nextDesc.editable }
+          : {}),
+        ...(nextDesc.customPainterId !== undefined
+          ? { customPainterId: nextDesc.customPainterId }
+          : {}),
+        ...(nextDesc.domSlotId !== undefined
+          ? { domSlotId: nextDesc.domSlotId }
+          : {}),
+        descriptor: nextDesc,
+      };
+      this._nodeBoxes.set(nodeId, nextBox);
+      const orderedIndex = this._orderedIndexById.get(nodeId);
+      if (orderedIndex !== undefined) {
+        this._orderedBoxes[orderedIndex] = nextBox;
+      }
+
+      const prevExtras = this._nodeMeta.get(nodeId);
+      let nextExtras: LayoutNodeExtras =
+        prevExtras !== undefined
+          ? { ...prevExtras, decorInsets }
+          : { decorInsets };
+      const textRect: Rect = {
+        x: rect.x + update.padLeft,
+        y: rect.y + decorInsets.top,
+        width: Math.max(
+          0,
+          rect.width - update.padLeft - update.padRight - update.badgeExtraW,
+        ),
+        height: Math.max(
+          0,
+          rect.height - decorInsets.top - decorInsets.bottom,
+        ),
+      };
+      const align = nextDesc.align ?? 'left';
+      let lastLineEndX: number;
+      if (align === 'right') {
+        lastLineEndX = textRect.x + textRect.width;
+      } else if (align === 'center') {
+        lastLineEndX =
+          textRect.x + (textRect.width + update.textMetrics.lastLineWidth) / 2;
+      } else {
+        lastLineEndX = textRect.x + update.textMetrics.lastLineWidth;
+      }
+      const lastLineBaselineY =
+        textRect.y +
+        (update.textMetrics.lineCount - 1) * measurer.lineHeight +
+        measurer.getBaselineOffset();
+      nextExtras = {
+        ...nextExtras,
+        text: update.text,
+        textRect,
+        textMetrics: update.textMetrics,
+        lastLineEndX,
+        lastLineBaselineY,
+        isEmptyContainer: false,
+      };
+      this._nodeMeta.set(nodeId, nextExtras);
+    }
+
+    this._measurer = measurer;
+    this._reader = reader;
+    this._lastComputeMeta = {
+      ...meta,
+      rev: reader.rev,
+      lastIncrementalHit: true,
+    };
+    return true;
+  }
+
   compute(
     reader: DocReader,
     describer: NodeDescriber,
@@ -387,6 +752,13 @@ export class LayoutArena implements LayoutReader {
   ): void {
     const measurer = options?.measurer ?? this._measurer;
     const rootId = options?.rootId ?? reader.rootId;
+    const maxWidthOption = options?.maxWidth;
+    const maxHeightOption = options?.maxHeight;
+    const customPainters = options?.customPainters ?? this._customPainters;
+    const domSlots = options?.domSlots ?? this._domSlots;
+    const store = options?.store;
+    const rawPadding = options?.padding ?? 8;
+    const padding = Math.max(0, rawPadding);
 
     if (rootId === NONE_ID || !reader.exists(rootId)) {
       this._nodeBoxes = new Map();
@@ -406,11 +778,38 @@ export class LayoutArena implements LayoutReader {
       this._commentBoxesByContainer = new Map();
       this._allCommentBoxes = EMPTY_COMMENT_BOXES;
       this._outerExtraRects = new Map();
+      this._leafMeasureMaxW = new Map();
+      this._orderedIndexById = new Map();
+      this._lastComputeMeta = null;
       return;
+    }
+
+    const cacheKey = options?.layoutCacheKey;
+    if (cacheKey !== undefined && this._lastComputeMeta !== null) {
+      if (
+        this._tryIncrementalCompute(
+          reader,
+          describer,
+          store,
+          measurer,
+          rootId,
+          cacheKey,
+          this._lastComputeMeta,
+          padding,
+          maxWidthOption,
+          maxHeightOption,
+          customPainters,
+          domSlots,
+        )
+      ) {
+        return;
+      }
     }
 
     const nodeBoxes = new Map<NodeId, LayoutNodeBox>();
     const orderedBoxes: LayoutNodeBox[] = [];
+    const orderedIndexById = new Map<NodeId, number>();
+    const leafMeasureMaxW = new Map<NodeId, number | undefined>();
     const childrenMap = new Map<NodeId, readonly NodeId[]>();
     const nodeMeta = new Map<NodeId, LayoutNodeExtras>();
     const tables = new Map<NodeId, DataTableLayoutResult>();
@@ -474,13 +873,6 @@ export class LayoutArena implements LayoutReader {
       };
     }
 
-    const maxWidthOption = options?.maxWidth;
-    const maxHeightOption = options?.maxHeight;
-    const customPainters = options?.customPainters ?? this._customPainters;
-    const domSlots = options?.domSlots ?? this._domSlots;
-    const store = options?.store;
-    const rawPadding = options?.padding ?? 8;
-    const padding = Math.max(0, rawPadding);
     const visiting = new Set<NodeId>();
 
     function makeCyclePlaceholder(nodeId: NodeId): MeasureNode {
@@ -1841,6 +2233,7 @@ export class LayoutArena implements LayoutReader {
           text,
           textMetrics,
           isEmptyContainer: false,
+          measureMaxW: maxW,
         };
       } finally {
         visiting.delete(nodeId);
@@ -1895,8 +2288,12 @@ export class LayoutArena implements LayoutReader {
           : {}),
         descriptor,
       };
+      orderedIndexById.set(m.nodeId, orderedBoxes.length);
       orderedBoxes.push(box);
       nodeBoxes.set(m.nodeId, box);
+      if (m.layout === 'leaf') {
+        leafMeasureMaxW.set(m.nodeId, m.measureMaxW);
+      }
 
       let extras: LayoutNodeExtras = {
         decorInsets: m.decorInsets,
@@ -2502,6 +2899,8 @@ export class LayoutArena implements LayoutReader {
 
     this._nodeBoxes = nodeBoxes;
     this._orderedBoxes = orderedBoxes;
+    this._orderedIndexById = orderedIndexById;
+    this._leafMeasureMaxW = leafMeasureMaxW;
     this._childrenMap = childrenMap;
     this._nodeMeta = nodeMeta;
     this._tables = tables;
@@ -2526,6 +2925,19 @@ export class LayoutArena implements LayoutReader {
     this._commentBoxesByContainer = commentBoxesByContainer;
     this._allCommentBoxes = allCommentBoxesList;
     this._outerExtraRects = outerExtraRects;
+    this._lastComputeMeta = {
+      rootId,
+      cacheKey: options?.layoutCacheKey ?? '',
+      measurerFontSize: measurer.fontSize,
+      measurerLineHeight: measurer.lineHeight,
+      padding,
+      maxWidth: maxWidthOption,
+      maxHeight: maxHeightOption,
+      customPainters,
+      domSlots,
+      rev: reader.rev,
+      lastIncrementalHit: false,
+    };
   }
 
   get contentSize(): Size {
