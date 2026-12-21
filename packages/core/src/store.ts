@@ -341,6 +341,7 @@ export interface DocStoreOptions {
   tape?: Uint32Array;
   rootId?: NodeId;
   sourceBytes?: Uint8Array;
+  auxBytes?: Uint8Array;
   keys?: KeyInternTable;
   context?: Context;
   idToSlot?: PagedSlotMap | null;
@@ -443,6 +444,7 @@ export class DocStore {
       this._idToSlot,
       0,
       options.initialTrivia,
+      options.auxBytes,
     );
     this._overlay = this.reader.overlay;
     this.history = new HistoryStack(this._executeHistory);
@@ -455,6 +457,7 @@ export class DocStore {
     keys?: KeyInternTable,
     context?: Context,
     initialTrivia?: ReadonlyMap<NodeId, TriviaEntry>,
+    auxBytes?: Uint8Array,
   ): DocStore {
     return new DocStore({
       tape,
@@ -463,6 +466,7 @@ export class DocStore {
       keys,
       context,
       initialTrivia,
+      auxBytes,
     });
   }
 
@@ -551,6 +555,12 @@ export class DocStore {
         const maxId = maxSubtreeNodeId(sub);
         if (maxId + 1 > this._nextId) this._nextId = maxId + 1;
       }
+    } else if (step.type === 'ReplaceRoot') {
+      let maxId = this._nextId - 1;
+      for (const id of this.reader.overlay.patches.keys()) {
+        if (id > maxId) maxId = id;
+      }
+      if (maxId + 1 > this._nextId) this._nextId = maxId + 1;
     }
   }
 
@@ -723,6 +733,8 @@ export class DocStore {
     baseRev: number,
     newTape: Uint32Array,
     idToSlot: PagedSlotMap | null,
+    newSourceBytes?: Uint8Array,
+    newAuxBytes?: Uint8Array,
   ): void {
     const overlay = this._overlay;
     const oldTape = this._tape;
@@ -771,7 +783,8 @@ export class DocStore {
 
     this._tape = newTape;
     this._idToSlot = idToSlot;
-    this.reader._replaceBase(newTape, idToSlot);
+    this.reader.clearTextCache();
+    this.reader._replaceBase(newTape, idToSlot, newSourceBytes, newAuxBytes);
     this._nextId = Math.max(this._nextId, getTapeNodeCount(newTape));
   }
 

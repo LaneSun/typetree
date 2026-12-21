@@ -201,6 +201,7 @@ export interface DataTableMeta {
   readonly columns: readonly TableColumnDef[];
   readonly rowIds: readonly NodeId[];
   readonly totalRows: number;
+  readonly hasExtraData?: boolean;
   readonly maxPreviewRows?: number;
   readonly sortKey?: string;
   readonly sortDir?: 'asc' | 'desc';
@@ -225,6 +226,8 @@ export interface DataTableMeta {
   ) => TableCellCommentSummary | undefined;
   readonly getRowComment?: (rowId: NodeId) => TableCellCommentSummary | undefined;
 }
+
+export type TableRegionMeta = DataTableMeta;
 
 export interface PrimitiveDescriptor {
   readonly nodeId: NodeId;
@@ -261,10 +264,15 @@ export interface PrimitiveDescriptor {
   readonly danglingComment?: NodeCommentDescriptor;
 }
 
+export type DescribeParentSlot =
+  | { readonly kind: 'mapping-value'; readonly key: string }
+  | { readonly kind: 'sequence-item'; readonly index: number };
+
 export type NodeDescriber = (
   reader: DocReader,
   nodeId: NodeId,
   store?: DocStore,
+  parentSlot?: DescribeParentSlot,
 ) => PrimitiveDescriptor;
 
 export interface CustomPainter {

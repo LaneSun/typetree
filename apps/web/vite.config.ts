@@ -1,6 +1,5 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import tailwindcss from '@tailwindcss/vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { defineConfig } from 'vite';
 
@@ -9,7 +8,7 @@ const repoRoot = resolve(here, '../..');
 
 export default defineConfig({
   base: process.env.VITE_BASE_PATH || './',
-  plugins: [svelte(), tailwindcss()],
+  plugins: [svelte()],
   resolve: {
     alias: [
       {

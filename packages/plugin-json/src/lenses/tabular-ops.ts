@@ -37,6 +37,7 @@ import {
   readJsonKey,
   readJsonNumberRaw,
   readJsonString,
+  stringifyJsonValueLossless,
   type JsonTableConfig,
   type JsonViewStateStore,
   type TableAggMode,
@@ -2127,7 +2128,9 @@ export function serializeTableSelectionToTsv(
           isJsonObject(reader, cellNodeId) ||
           isJsonArray(reader, cellNodeId)
         ) {
-          value = JSON.stringify(materializeJsonValue(reader, cellNodeId)) ?? '';
+          value = stringifyJsonValueLossless(
+            materializeJsonValue(reader, cellNodeId),
+          );
         } else {
           value = reader.rawText(cellNodeId);
         }

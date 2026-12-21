@@ -119,11 +119,21 @@ export function getTapeNodeCount(tape: Uint32Array): number {
 }
 
 const DEFAULT_CAPACITY_NODES = 1024;
+const sharedTextEncoder = new TextEncoder();
+
+export interface FinishedTape {
+  readonly tape: Uint32Array;
+  readonly rootId: NodeId;
+  readonly nodeCount: number;
+  readonly auxBytes?: Uint8Array;
+}
 
 export class TapeBuilder {
   private _words: Uint32Array;
   private _lastChild: Uint32Array;
   private _nodeCount = 0;
+  private _auxBytes: Uint8Array | null = null;
+  private _auxLen = 0;
 
   constructor(initialNodes = DEFAULT_CAPACITY_NODES) {
     const capacity = Math.max(1, initialNodes | 0);
@@ -179,8 +189,53 @@ export class TapeBuilder {
     spanEnd: number,
     flags = 0,
     typeExtId = 0,
+    auxIdx: number = NONE_ID,
   ): NodeId {
-    return this.allocNode(NodeKind.Scalar, subKind, flags, typeExtId, spanStart, spanEnd);
+    return this.allocNode(
+      NodeKind.Scalar,
+      subKind,
+      flags,
+      typeExtId,
+      spanStart,
+      spanEnd,
+      auxIdx,
+    );
+  }
+
+  private _ensureAuxCapacity(required: number): void {
+    if (this._auxBytes === null) {
+      this._auxBytes = new Uint8Array(Math.max(256, required));
+      return;
+    }
+    if (required <= this._auxBytes.length) return;
+    let capacity = Math.max(16, this._auxBytes.length);
+    while (capacity < required) capacity *= 2;
+    const next = new Uint8Array(capacity);
+    next.set(this._auxBytes.subarray(0, this._auxLen));
+    this._auxBytes = next;
+  }
+
+  appendAuxBytes(bytes: Uint8Array): number {
+    const start = this._auxLen;
+    const length = bytes.length >>> 0;
+    let varintLen = 1;
+    for (let v = length >>> 7; v > 0; v >>>= 7) varintLen++;
+    this._ensureAuxCapacity(start + varintLen + length);
+    const out = this._auxBytes!;
+    let cursor = start;
+    let v = length;
+    while (v >= 0x80) {
+      out[cursor++] = (v & 0x7f) | 0x80;
+      v >>>= 7;
+    }
+    out[cursor++] = v & 0x7f;
+    out.set(bytes, cursor);
+    this._auxLen = cursor + length;
+    return start >>> 0;
+  }
+
+  appendAuxString(text: string): number {
+    return this.appendAuxBytes(sharedTextEncoder.encode(text));
   }
 
   addKey(
@@ -260,7 +315,7 @@ export class TapeBuilder {
     this._words[id * NODE_STRIDE + W_AUX_IDX] = auxIdx >>> 0;
   }
 
-  finish(rootId = 0): { tape: Uint32Array; rootId: NodeId; nodeCount: number } {
+  finish(rootId = 0): FinishedTape {
     const nodeCount = this._nodeCount;
     const words = this._words;
     let extraWords = 0;
@@ -292,10 +347,17 @@ export class TapeBuilder {
     }
 
     setTapeNodeCount(out, nodeCount);
-    return {
+    const result: FinishedTape = {
       tape: out,
       rootId: nodeCount === 0 ? NONE_ID : rootId,
       nodeCount,
     };
+    if (this._auxLen > 0 && this._auxBytes !== null) {
+      return {
+        ...result,
+        auxBytes: this._auxBytes.slice(0, this._auxLen),
+      };
+    }
+    return result;
   }
 }

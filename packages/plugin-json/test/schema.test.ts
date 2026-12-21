@@ -35,8 +35,6 @@ import {
   JsonSchemaValidator,
   PACKAGE_JSON_SCHEMA,
   PACKAGE_JSON_SCHEMA_URI,
-  SERVICES_WORKBENCH_SCHEMA,
-  SERVICES_WORKBENCH_SCHEMA_URI,
   SchemaRegistryCache,
   TSCONFIG_JSON_SCHEMA,
   TSCONFIG_JSON_SCHEMA_URI,
@@ -70,6 +68,10 @@ import {
   validateBuiltinFormat,
   type JsonWidgetCallbacks,
 } from '../src/schema/index.js';
+import {
+  SERVICES_WORKBENCH_SCHEMA,
+  SERVICES_WORKBENCH_SCHEMA_URI,
+} from './fixtures/services-schema.js';
 
 // ---------------------------------------------------------------------------
 // Self-contained JSON DocStore builder (core + encodeJsonStringLiteral only)

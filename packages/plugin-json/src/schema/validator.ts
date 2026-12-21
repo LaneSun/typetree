@@ -1,5 +1,7 @@
 import {
   NONE_ID,
+  NodeKind,
+  ScalarSubKind,
   type DocReader,
   type NodeId,
 } from '@typetree/core';
@@ -8,10 +10,12 @@ import Ajv2020Default from 'ajv/dist/2020.js';
 import Ajv2019Default from 'ajv/dist/2019.js';
 import type { ErrorObject, Options, ValidateFunction } from 'ajv';
 import {
+  computeJsonPointer,
   isJsonArray,
   isJsonObject,
   mappingPairsOf,
   materializeJsonValue,
+  readJsonNumberRaw,
 } from '../contracts.js';
 
 export interface SchemaValidationIssue {
@@ -465,6 +469,367 @@ function hashSchema(schema: Record<string, unknown>): string {
     .padStart(8, '0')}${text.length.toString(16)}`;
 }
 
+type SchemaRecord = Record<string, unknown>;
+
+function isSchemaRecord(value: unknown): value is SchemaRecord {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasOwnKey(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function resolveLocalSchemaRef(
+  schema: SchemaRecord,
+  rootSchema: SchemaRecord,
+): SchemaRecord {
+  let current = schema;
+  let depth = 0;
+  while (depth < 32) {
+    const ref = current['$ref'];
+    if (typeof ref !== 'string' || !ref.startsWith('#/')) break;
+    const segments = ref.slice(2).split('/');
+    let target: unknown = rootSchema;
+    let valid = true;
+    for (const rawSegment of segments) {
+      let segment: string;
+      try {
+        segment = decodeURIComponent(rawSegment);
+      } catch {
+        segment = rawSegment;
+      }
+      segment = segment.replace(/~1/g, '/').replace(/~0/g, '~');
+      if (
+        segment === '__proto__' ||
+        segment === 'constructor' ||
+        segment === 'prototype' ||
+        !isSchemaRecord(target) ||
+        !hasOwnKey(target, segment)
+      ) {
+        valid = false;
+        break;
+      }
+      target = target[segment];
+    }
+    if (!valid || !isSchemaRecord(target)) break;
+    const siblings: SchemaRecord = {};
+    let hasSiblings = false;
+    for (const key of Object.keys(current)) {
+      if (key === '$ref') continue;
+      Object.defineProperty(siblings, key, {
+        value: current[key],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+      hasSiblings = true;
+    }
+    current = hasSiblings ? { ...target, ...siblings } : target;
+    depth += 1;
+  }
+  return current;
+}
+
+function expandConjunctiveSchemas(
+  schemas: readonly SchemaRecord[],
+  rootSchema: SchemaRecord,
+  depth = 0,
+): SchemaRecord[] {
+  if (depth > 24) return [];
+  const out: SchemaRecord[] = [];
+  for (const raw of schemas) {
+    if (!isSchemaRecord(raw)) continue;
+    const resolved = resolveLocalSchemaRef(raw, rootSchema);
+    out.push(resolved);
+    const allOf = resolved['allOf'];
+    if (Array.isArray(allOf)) {
+      const nested: SchemaRecord[] = [];
+      for (const sub of allOf) {
+        if (isSchemaRecord(sub)) nested.push(sub);
+      }
+      if (nested.length > 0) {
+        out.push(...expandConjunctiveSchemas(nested, rootSchema, depth + 1));
+      }
+    }
+  }
+  return out;
+}
+
+function schemasForProperty(
+  schemas: readonly SchemaRecord[],
+  key: string,
+): SchemaRecord[] {
+  const out: SchemaRecord[] = [];
+  for (const schema of schemas) {
+    let matched = false;
+    const properties = schema['properties'];
+    if (isSchemaRecord(properties) && hasOwnKey(properties, key)) {
+      matched = true;
+      const propSchema = properties[key];
+      if (isSchemaRecord(propSchema)) out.push(propSchema);
+    }
+    const patternProperties = schema['patternProperties'];
+    if (isSchemaRecord(patternProperties)) {
+      for (const pattern of Object.keys(patternProperties)) {
+        let regex: RegExp;
+        try {
+          regex = new RegExp(pattern);
+        } catch {
+          continue;
+        }
+        if (!regex.test(key)) continue;
+        matched = true;
+        const patternSchema = patternProperties[pattern];
+        if (isSchemaRecord(patternSchema)) out.push(patternSchema);
+      }
+    }
+    if (!matched) {
+      const additional = schema['additionalProperties'];
+      if (isSchemaRecord(additional)) out.push(additional);
+    }
+  }
+  return out;
+}
+
+function schemasForArrayItem(
+  schemas: readonly SchemaRecord[],
+  index: number,
+): SchemaRecord[] {
+  const out: SchemaRecord[] = [];
+  for (const schema of schemas) {
+    const prefixItems = schema['prefixItems'];
+    if (Array.isArray(prefixItems) && index >= 0 && index < prefixItems.length) {
+      const item = prefixItems[index];
+      if (isSchemaRecord(item)) {
+        out.push(item);
+        continue;
+      }
+    }
+    const items = schema['items'];
+    if (Array.isArray(items)) {
+      if (index >= 0 && index < items.length) {
+        const item = items[index];
+        if (isSchemaRecord(item)) out.push(item);
+      } else {
+        const additional = schema['additionalItems'];
+        if (isSchemaRecord(additional)) out.push(additional);
+      }
+    } else if (isSchemaRecord(items)) {
+      out.push(items);
+    }
+  }
+  return out;
+}
+
+function bigIntMatchesSchemaValue(raw: string, schemaValue: unknown): boolean {
+  let value: bigint;
+  try {
+    value = BigInt(raw);
+  } catch {
+    return false;
+  }
+  if (typeof schemaValue === 'bigint') return value === schemaValue;
+  if (typeof schemaValue === 'number') {
+    if (!Number.isFinite(schemaValue) || !Number.isInteger(schemaValue)) {
+      return false;
+    }
+    try {
+      return value === BigInt(schemaValue);
+    } catch {
+      return false;
+    }
+  }
+  if (
+    isSchemaRecord(schemaValue) &&
+    typeof schemaValue['rawJSON'] === 'string'
+  ) {
+    try {
+      return value === BigInt(schemaValue['rawJSON']);
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+function exactJsonValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === 'number' && typeof b === 'bigint') {
+    if (!Number.isFinite(a) || !Number.isInteger(a)) return false;
+    return BigInt(a) === b;
+  }
+  if (typeof a === 'bigint' && typeof b === 'number') {
+    if (!Number.isFinite(b) || !Number.isInteger(b)) return false;
+    return a === BigInt(b);
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!exactJsonValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (
+    typeof a === 'object' &&
+    a !== null &&
+    !Array.isArray(a) &&
+    typeof b === 'object' &&
+    b !== null &&
+    !Array.isArray(b)
+  ) {
+    const aKeys = Object.keys(a as Record<string, unknown>);
+    const bKeys = Object.keys(b as Record<string, unknown>);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (!hasOwnKey(b, key)) return false;
+      if (
+        !exactJsonValuesEqual(
+          (a as Record<string, unknown>)[key],
+          (b as Record<string, unknown>)[key],
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function primitiveUniqueKey(value: unknown): string | undefined {
+  if (value === null) return 'n:null';
+  switch (typeof value) {
+    case 'boolean':
+      return value ? 'b:1' : 'b:0';
+    case 'string':
+      return `s:${value}`;
+    case 'bigint':
+      return `i:${value.toString()}`;
+    case 'number':
+      if (Number.isFinite(value) && Number.isInteger(value)) {
+        return `i:${BigInt(value).toString()}`;
+      }
+      return `d:${Object.is(value, -0) ? '0' : String(value)}`;
+    default:
+      return undefined;
+  }
+}
+
+function isJsonArrayValueUnique(reader: DocReader, nodeId: NodeId): boolean {
+  const materialized = materializeJsonValue(reader, nodeId);
+  if (!Array.isArray(materialized)) return true;
+  const seenPrimitives = new Set<string>();
+  const containers: unknown[] = [];
+  for (let i = 0; i < materialized.length; i++) {
+    const item = materialized[i];
+    const primKey = primitiveUniqueKey(item);
+    if (primKey !== undefined) {
+      if (seenPrimitives.has(primKey)) return false;
+      seenPrimitives.add(primKey);
+    } else {
+      for (let j = 0; j < containers.length; j++) {
+        if (exactJsonValuesEqual(containers[j], item)) return false;
+      }
+      containers.push(item);
+    }
+  }
+  return true;
+}
+
+function collectBigIntPrecisionIssues(
+  reader: DocReader,
+  startId: NodeId,
+  schema: SchemaRecord,
+  addIssue: (issue: SchemaValidationIssue) => void,
+): void {
+  const visit = (
+    nodeId: NodeId,
+    schemas: readonly SchemaRecord[],
+    depth: number,
+  ): void => {
+    if (
+      depth > 128 ||
+      nodeId === NONE_ID ||
+      !reader.exists(nodeId) ||
+      schemas.length === 0
+    ) {
+      return;
+    }
+    const expanded = expandConjunctiveSchemas(schemas, schema);
+    if (expanded.length === 0) return;
+
+    if (
+      reader.kind(nodeId) === NodeKind.Scalar &&
+      reader.subKind(nodeId) === ScalarSubKind.BigInt
+    ) {
+      const raw = readJsonNumberRaw(reader, nodeId);
+      const instancePath = computeJsonPointer(reader, nodeId);
+      for (const record of expanded) {
+        if (
+          hasOwnKey(record, 'const') &&
+          !bigIntMatchesSchemaValue(raw, record['const'])
+        ) {
+          const allowed = record['const'];
+          addIssue({
+            nodeId,
+            severity: 'error',
+            message: `Value must equal ${describeValue(allowed)}`,
+            code: 'const',
+            allowedValues: [allowed],
+            instancePath,
+          });
+        }
+        const enumValues = record['enum'];
+        if (
+          Array.isArray(enumValues) &&
+          !enumValues.some((candidate) =>
+            bigIntMatchesSchemaValue(raw, candidate),
+          )
+        ) {
+          const allowedValues = (enumValues as unknown[]).slice();
+          addIssue({
+            nodeId,
+            severity: 'error',
+            message: `Value must be one of: ${allowedValues
+              .map(describeValue)
+              .join(', ')}`,
+            code: 'enum',
+            allowedValues,
+            instancePath,
+          });
+        }
+      }
+    }
+
+    if (isJsonObject(reader, nodeId)) {
+      const valueSchemasByKey = new Map<string, SchemaRecord[]>();
+      for (const pair of mappingPairsOf(reader, nodeId)) {
+        let childSchemas = valueSchemasByKey.get(pair.key);
+        if (childSchemas === undefined) {
+          childSchemas = schemasForProperty(expanded, pair.key);
+          valueSchemasByKey.set(pair.key, childSchemas);
+        }
+        if (childSchemas.length > 0) {
+          visit(pair.valueId, childSchemas, depth + 1);
+        }
+      }
+    } else if (isJsonArray(reader, nodeId)) {
+      let index = 0;
+      for (const childId of reader.childrenOf(nodeId)) {
+        const childSchemas = schemasForArrayItem(expanded, index);
+        if (childSchemas.length > 0) {
+          visit(childId, childSchemas, depth + 1);
+        }
+        index += 1;
+      }
+    }
+  };
+
+  if (startId !== NONE_ID && reader.exists(startId)) {
+    visit(startId, [schema], 0);
+  }
+}
+
 interface WeakCacheEntry {
   readonly hash: string;
   readonly validate: ValidateFunction;
@@ -534,7 +899,13 @@ export class JsonSchemaValidator {
     const startId = rootId ?? reader.rootId;
     if (startId === NONE_ID || !reader.exists(startId)) return [];
 
-    const data = materializeJsonValue(reader, startId);
+    let hasBigInt = false;
+    const data = materializeJsonValue(reader, startId, {
+      bigIntMode: 'number',
+      onBigInt: () => {
+        hasBigInt = true;
+      },
+    });
     let validate: ValidateFunction;
     try {
       validate = this.compile(schema);
@@ -550,9 +921,12 @@ export class JsonSchemaValidator {
       ];
     }
 
-    let valid: boolean;
+    let ajvErrors: readonly ErrorObject[] = [];
     try {
-      valid = validate(data);
+      const valid = validate(data);
+      if (!valid && validate.errors !== null && validate.errors !== undefined) {
+        ajvErrors = validate.errors;
+      }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       return [
@@ -565,20 +939,30 @@ export class JsonSchemaValidator {
       ];
     }
 
-    if (valid || validate.errors === null || validate.errors === undefined) {
-      return [];
-    }
-    if (validate.errors.length === 0) return [];
-
     const issues: SchemaValidationIssue[] = [];
     const seen = new Set<string>();
-    for (const err of validate.errors) {
+    const addIssue = (issue: SchemaValidationIssue): void => {
+      const dedupeKey = `${issue.nodeId}\u0000${issue.code}\u0000${issue.message}`;
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
+      issues.push(issue);
+    };
+
+    for (const err of ajvErrors) {
       const nodeId = resolveErrorNodeId(reader, err, startId);
+      if (
+        hasBigInt &&
+        err.keyword === 'uniqueItems' &&
+        nodeId !== NONE_ID &&
+        isJsonArray(reader, nodeId) &&
+        isJsonArrayValueUnique(reader, nodeId)
+      ) {
+        // Ajv compares IEEE-754 numbers; distinct 64-bit BigInt literals may
+        // collapse to the same double. Skip false duplicate reports.
+        continue;
+      }
       const message = formatValidationMessage(err);
       const code = err.keyword;
-      const dedupeKey = `${nodeId}\u0000${code}\u0000${message}`;
-      if (seen.has(dedupeKey)) continue;
-      seen.add(dedupeKey);
 
       const params = err.params as Record<string, unknown>;
       const missingProperty = params['missingProperty'];
@@ -617,7 +1001,7 @@ export class JsonSchemaValidator {
         }
       }
 
-      issues.push({
+      addIssue({
         nodeId,
         severity: 'error',
         message,
@@ -628,6 +1012,10 @@ export class JsonSchemaValidator {
         ...(allowedValues !== undefined ? { allowedValues } : {}),
         ...(expectedType !== undefined ? { expectedType } : {}),
       });
+    }
+
+    if (hasBigInt) {
+      collectBigIntPrecisionIssues(reader, startId, schema, addIssue);
     }
     return issues;
   }

@@ -1,8 +1,9 @@
-import { NONE_ID } from '@typetree/core';
+import { NONE_ID, NodeKind, TraitBit } from '@typetree/core';
 import type { DocReader, DocStore, NodeId } from '@typetree/core';
 import type {
   CommentPlacement,
   CustomPainter,
+  DescribeParentSlot,
   DomSlotDescriptor,
   FrameCamera,
   HitTarget,
@@ -1075,13 +1076,14 @@ export class LayoutArena implements LayoutReader {
       nodeId: NodeId,
       maxW: number | undefined,
       maxH: number | undefined,
+      parentSlot?: DescribeParentSlot,
     ): MeasureNode {
       if (visiting.has(nodeId)) {
         return makeCyclePlaceholder(nodeId);
       }
       visiting.add(nodeId);
       try {
-        const descriptor = describer(reader, nodeId, store);
+        const descriptor = describer(reader, nodeId, store, parentSlot);
         const isCollapsible =
           descriptor.collapsible === true || descriptor.collapsed === true;
 
@@ -1429,9 +1431,32 @@ export class LayoutArena implements LayoutReader {
             maxW !== undefined
               ? Math.max(1, maxW - decorInsets.left - decorInsets.right)
               : undefined;
-          const measuredChildren = childIds.map((childId) =>
-            measureNode(childId, childMaxW, maxH),
-          );
+          const parentKind = reader.kind(nodeId);
+          const parentIsMapping =
+            parentKind === NodeKind.Mapping ||
+            (parentKind === NodeKind.Construct &&
+              (reader.traits(nodeId) & TraitBit.Mapping) !== 0);
+          const parentIsSequence =
+            parentKind === NodeKind.Sequence ||
+            (parentKind === NodeKind.Construct &&
+              (reader.traits(nodeId) & TraitBit.Seq) !== 0);
+          const measuredChildren = childIds.map((childId, index) => {
+            let childParentSlot: DescribeParentSlot | undefined;
+            if (parentIsMapping) {
+              if (index % 2 === 1) {
+                const keyId = childIds[index - 1];
+                if (keyId !== undefined) {
+                  childParentSlot = {
+                    kind: 'mapping-value',
+                    key: reader.keyOf(keyId) ?? '',
+                  };
+                }
+              }
+            } else if (parentIsSequence) {
+              childParentSlot = { kind: 'sequence-item', index };
+            }
+            return measureNode(childId, childMaxW, maxH, childParentSlot);
+          });
 
           if (descriptor.container === 'kv-grid') {
             const hasDirectKvComments =

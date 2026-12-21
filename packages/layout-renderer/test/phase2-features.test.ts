@@ -1249,6 +1249,38 @@ describe('Phase 2 Wave A — virtualized 5,000-row x 8-column DataTable', () => 
     harness.host.dispatch('pointerup', makePointerEvent(100000, 200000));
     expect(harness.controller.mode).toBe('idle');
   });
+
+  it('skips the getExtraCount row scan when hasExtraData is explicitly false or true', () => {
+    const falseCalls = vi.fn(() => 0);
+    const falseMeta = makeVirtualMeta({
+      hasExtraData: false,
+      getExtraCount: falseCalls,
+    });
+    const falseLayout = layoutDataTable(
+      virtualTableId,
+      falseMeta,
+      new TextMeasurer(),
+    );
+    expect(falseCalls).not.toHaveBeenCalled();
+    expect(
+      falseLayout.columns.some((col) => col.key === TABLE_EXTRA_COL_KEY),
+    ).toBe(false);
+
+    const trueCalls = vi.fn(() => 1);
+    const trueMeta = makeVirtualMeta({
+      hasExtraData: true,
+      getExtraCount: trueCalls,
+    });
+    const trueLayout = layoutDataTable(
+      virtualTableId,
+      trueMeta,
+      new TextMeasurer(),
+    );
+    expect(trueCalls).not.toHaveBeenCalled();
+    expect(
+      trueLayout.columns.some((col) => col.key === TABLE_EXTRA_COL_KEY),
+    ).toBe(true);
+  });
 });
 
 // ===========================================================================

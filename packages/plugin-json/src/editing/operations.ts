@@ -38,6 +38,7 @@ import {
   readJsonNumberRaw,
   readJsonString,
   resolveJsonCommentTargets,
+  stringifyJsonValueLossless,
   type JsonMappingPair,
   type JsonTableConfig,
   type JsonViewStateStore,
@@ -1435,7 +1436,9 @@ function buildSwitchScalarSpec(
         };
       }
       if (isArr || isObj) {
-        const text = JSON.stringify(materializeJsonValue(reader, id));
+        const text = stringifyJsonValueLossless(
+          materializeJsonValue(reader, id),
+        );
         return {
           raw: encodeJsonStringLiteral(text ?? 'null'),
           subKind: ScalarSubKind.String,

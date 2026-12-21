@@ -883,7 +883,6 @@
     {timelineEmptyText}
     shortcuts={shortcuts()}
     tabs={tabs()}
-    tabPresets={[]}
     onSelectTab={(id) => wb.selectTab(id)}
     onCloseTab={(id) => wb.requestCloseTab(id)}
     onNewTab={() => wb.newDocument()}

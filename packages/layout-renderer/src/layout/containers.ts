@@ -474,19 +474,25 @@ export function layoutDataTable(
   const rawColumns: TableColumnDef[] = [...meta.columns];
   const hasExistingExtra = rawColumns.some((col) => isExtraColumn(col));
   let hasExtraData = false;
-  if (meta.extraCounts !== undefined) {
-    for (const count of meta.extraCounts.values()) {
-      if (count > 0) {
-        hasExtraData = true;
-        break;
+  if (meta.hasExtraData === true) {
+    hasExtraData = true;
+  } else if (meta.hasExtraData === false) {
+    hasExtraData = false;
+  } else {
+    if (meta.extraCounts !== undefined) {
+      for (const count of meta.extraCounts.values()) {
+        if (count > 0) {
+          hasExtraData = true;
+          break;
+        }
       }
     }
-  }
-  if (!hasExtraData && meta.getExtraCount !== undefined) {
-    for (const rowId of visibleRows) {
-      if (meta.getExtraCount(rowId) > 0) {
-        hasExtraData = true;
-        break;
+    if (!hasExtraData && meta.getExtraCount !== undefined) {
+      for (const rowId of visibleRows) {
+        if (meta.getExtraCount(rowId) > 0) {
+          hasExtraData = true;
+          break;
+        }
       }
     }
   }

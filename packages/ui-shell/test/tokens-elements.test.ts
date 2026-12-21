@@ -897,26 +897,9 @@ describe('tokens.css static visual constitution', () => {
     'utf8',
   );
 
-  it('imports tailwindcss and locks @theme radius to 0px and shadows to none', () => {
-    expect(css).toContain('@import "tailwindcss";');
-
-    const theme = findCssBlock(css, /@theme\b/);
-    expect(theme).toContain('--radius-*: initial;');
-    expect(theme).toContain('--shadow-*: initial;');
-    expect(theme).toContain('--inset-shadow-*: initial;');
-    expect(theme).toContain('--drop-shadow-*: initial;');
-
-    const radiusValues = [
-      ...theme.matchAll(/--radius-[\w-]+:\s*([^;]+);/g),
-    ].map((match) => match[1]!.trim());
-    expect(radiusValues).toHaveLength(8);
-    expect(radiusValues.every((value) => value === '0px')).toBe(true);
-
-    const shadowValues = [
-      ...theme.matchAll(/--shadow-[\w-]+:\s*([^;]+);/g),
-    ].map((match) => match[1]!.trim());
-    expect(shadowValues).toHaveLength(8);
-    expect(shadowValues.every((value) => value === 'none')).toBe(true);
+  it('does not import tailwindcss and locks --tt-radius to 0px with zero box-shadows', () => {
+    expect(css).not.toMatch(/@import\s+["']tailwindcss["']/);
+    expect(css).not.toMatch(/@theme\b/);
 
     const root = findCssBlock(css, /:root(?=\s*\{)/);
     expect(root).toContain('--tt-radius: 0px;');
@@ -928,6 +911,14 @@ describe('tokens.css static visual constitution', () => {
     expect(root).toContain(
       '--tt-font-sans: system-ui, -apple-system, sans-serif;',
     );
+
+    const boxShadowDeclarations = [
+      ...css.matchAll(/box-shadow\s*:\s*([^;]+);/gi),
+    ].map((match) => match[1]!.trim().replace(/\s*!important$/i, ''));
+    expect(boxShadowDeclarations.length).toBeGreaterThan(0);
+    expect(
+      boxShadowDeclarations.every((value) => value.toLowerCase() === 'none'),
+    ).toBe(true);
   });
 
   it('defines the exact dark and light OKLCH lightness parameter ladders', () => {

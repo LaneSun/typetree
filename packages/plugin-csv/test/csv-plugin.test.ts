@@ -328,6 +328,7 @@ function makeWorkbench(store: DocStore) {
     workbench,
     loadSpy,
     setViewMode,
+    storeSignal,
     fileNameSignal,
     activeCodecSignal,
     selectionSignal,
@@ -1894,6 +1895,69 @@ describe('csv file export', () => {
     expect(appended).toHaveLength(1);
     expect(removed).toHaveLength(1);
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:mock-download');
+    mounted.dispose();
+  });
+});
+
+describe('multi-tab CSV delimiter isolation', () => {
+  it('preserves independent delimiters when serializing simultaneous .tsv and semicolon .csv documents', () => {
+    const tsvParsed = csvCodecPlugin.parse(encode('name\tage\nAda\t36'), {
+      delimiter: '\t',
+    });
+    const csvParsed = csvCodecPlugin.parse(encode('name;city\nAda;Paris'), {
+      delimiter: ';',
+    });
+    const tsvStore = DocStore.fromTape(
+      tsvParsed.tape,
+      tsvParsed.rootId,
+      tsvParsed.sourceBytes,
+      tsvParsed.keys,
+    );
+    const semicolonStore = DocStore.fromTape(
+      csvParsed.tape,
+      csvParsed.rootId,
+      csvParsed.sourceBytes,
+      csvParsed.keys,
+    );
+    const tsvReader = tsvStore.reader;
+    const semicolonReader = semicolonStore.reader;
+
+    expect(csvPluginModule.getCsvDelimiterForReader(tsvReader)).toBe('\t');
+    expect(csvPluginModule.getCsvDelimiterForReader(semicolonReader)).toBe(';');
+    expect(decode(csvCodecPlugin.serialize(tsvReader))).toBe(
+      'name\tage\nAda\t36',
+    );
+    expect(decode(csvCodecPlugin.serialize(semicolonReader))).toBe(
+      'name;city\nAda;Paris',
+    );
+
+    const { workbench, storeSignal, fileNameSignal, activeCodecSignal } =
+      makeWorkbench(tsvStore);
+    fileNameSignal.set('table.tsv');
+    activeCodecSignal.set(csvCodecPlugin.id);
+    const host = createHost({ workbench });
+    const mounted = createCsvPluginExtension().mount(host.rootCtx);
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('TSV (\\t)');
+
+    storeSignal.set(semicolonStore);
+    fileNameSignal.set('finance.csv');
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('CSV (;)');
+
+    expect(decode(csvCodecPlugin.serialize(tsvReader))).toBe(
+      'name\tage\nAda\t36',
+    );
+    expect(decode(csvCodecPlugin.serialize(semicolonReader))).toBe(
+      'name;city\nAda;Paris',
+    );
+    expect(csvPluginModule.getCsvDelimiterForReader(tsvReader)).toBe('\t');
+    expect(csvPluginModule.getCsvDelimiterForReader(semicolonReader)).toBe(';');
+
+    storeSignal.set(tsvStore);
+    fileNameSignal.set('table.tsv');
+    expect(host.statusItems.get('csv.delimiter')?.text).toBe('TSV (\\t)');
+    expect(decode(csvCodecPlugin.serialize(semicolonReader))).toBe(
+      'name;city\nAda;Paris',
+    );
     mounted.dispose();
   });
 });

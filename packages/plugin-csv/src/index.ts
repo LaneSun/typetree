@@ -4,6 +4,7 @@ import {
   ScalarSubKind,
   effect,
   signal,
+  type DocReader,
   type DocStore,
   type SerializedSubtree,
 } from '@typetree/core';
@@ -29,10 +30,11 @@ import {
 } from './csv-parser.js';
 import {
   csvCodecPlugin,
-  getActiveCsvDelimiter,
+  getCsvDelimiterForReader,
   getRawCsvSourceText,
-  setActiveCsvDelimiter,
-  setPendingReparseRawCsvText,
+  getStoredCsvDelimiterForReader,
+  setCsvDelimiterForReader,
+  stageRawCsvSourceTextForBytes,
 } from './codec.js';
 
 export * from './csv-parser.js';
@@ -311,6 +313,7 @@ function loadCsvBytes(
 ): void {
   const text = sharedDecoder.decode(bytes);
   const parsed = parseCsvRows(text, delimiter);
+  const normalizedDelimiter = normalizeDelimiter(parsed.delimiter);
   const rowCount = parsed.rows.length;
   const colCount = parsed.headers.length;
   const message = translate(
@@ -324,7 +327,7 @@ function loadCsvBytes(
   if (workbench !== undefined) {
     workbench.loadDocumentBytes(bytes, fileName, csvCodecPlugin.id);
     workbench.setViewMode?.('table');
-    syncImportedDelimiter?.(fileName, normalizeDelimiter(parsed.delimiter));
+    syncImportedDelimiter?.(fileName, normalizedDelimiter);
     api.notify(message);
     return;
   }
@@ -332,7 +335,8 @@ function loadCsvBytes(
   const store = cmdCtx?.store ?? api.ctx.getService(DocStoreKey);
   if (store === undefined) return;
   if (!spliceParsedCsvRows(store, parsed, 'Import CSV')) return;
-  syncImportedDelimiter?.(fileName, normalizeDelimiter(parsed.delimiter));
+  setCsvDelimiterForReader(store.reader, normalizedDelimiter);
+  syncImportedDelimiter?.(fileName, normalizedDelimiter);
   api.notify(message);
 }
 
@@ -825,7 +829,7 @@ function buildExportMessage(
 function executeExport(
   api: ExtensionAPI,
   cmdCtx: CommandContext | undefined,
-  delimiter: CsvDelimiter,
+  delimiter: CsvDelimiter | undefined,
   options?: ExecuteExportOptions,
 ): void | Promise<void> {
   const workbench = api.ctx.getService(WorkbenchServiceKey);
@@ -835,20 +839,26 @@ function executeExport(
     api.ctx.getService(DocStoreKey);
   if (store === undefined) return;
 
-  const csvText = serializeCsv(store.reader, { delimiter });
+  const resolvedDelimiter = delimiter ?? getCsvDelimiterForReader(store.reader);
+  const csvText = serializeCsv(store.reader, { delimiter: resolvedDelimiter });
   const exportBytes = sharedEncoder.encode(csvText);
   const byteCount = exportBytes.byteLength;
-  const parsed = parseCsvRows(csvText, delimiter);
+  const parsed = parseCsvRows(csvText, resolvedDelimiter);
   const rowCount = parsed.rows.length;
   const sourceFileName = workbench?.fileName.peek() ?? '';
-  const extension = delimiter === '\t' ? '.tsv' : '.csv';
+  const extension = resolvedDelimiter === '\t' ? '.tsv' : '.csv';
   const downloadName =
     sourceFileName.trim().length > 0
       ? `${fileNameStem(sourceFileName)}${extension}`
       : `export${extension}`;
   const mimeType =
-    delimiter === '\t' ? 'text/tab-separated-values' : 'text/csv';
-  const message = buildExportMessage(api, delimiter, rowCount, byteCount);
+    resolvedDelimiter === '\t' ? 'text/tab-separated-values' : 'text/csv';
+  const message = buildExportMessage(
+    api,
+    resolvedDelimiter,
+    rowCount,
+    byteCount,
+  );
 
   copyToClipboard(csvText);
 
@@ -878,7 +888,7 @@ function executeExport(
           }),
         );
       } catch {
-        triggerDownload(csvText, delimiter, sourceFileName);
+        triggerDownload(csvText, resolvedDelimiter, sourceFileName);
         api.notify(message);
         return;
       }
@@ -889,11 +899,11 @@ function executeExport(
           }
         })
         .catch(() => {
-          triggerDownload(csvText, delimiter, sourceFileName);
+          triggerDownload(csvText, resolvedDelimiter, sourceFileName);
           api.notify(message);
         });
     }
-    triggerDownload(csvText, delimiter, sourceFileName);
+    triggerDownload(csvText, resolvedDelimiter, sourceFileName);
   }
   api.notify(message);
 }
@@ -956,12 +966,17 @@ export function createCsvPluginExtension(): ExtensionDefinition {
         api.registerI18n('zh-CN', CSV_I18N_ZH);
       }
 
-      const previousActiveDelimiter = getActiveCsvDelimiter();
       const delimiterSignal = signal<CsvDelimiter>(',');
       let lastFileName: string | undefined;
+      let lastReader: DocReader | undefined;
       let pendingImport:
         | { readonly fileName: string; readonly delimiter: CsvDelimiter }
         | undefined;
+
+      const resolveActiveStore = (): DocStore | undefined => {
+        const workbench = api.ctx.getService(WorkbenchServiceKey);
+        return workbench?.store.peek() ?? api.ctx.getService(DocStoreKey);
+      };
 
       const syncImportedDelimiter: SyncImportedDelimiter = (
         importedFileName,
@@ -978,7 +993,7 @@ export function createCsvPluginExtension(): ExtensionDefinition {
         } else {
           pendingImport = { fileName: importedFileName, delimiter };
         }
-        setActiveCsvDelimiter(delimiter);
+        setCsvDelimiterForReader(resolveActiveStore()?.reader, delimiter);
         delimiterSignal.set(delimiter);
       };
 
@@ -1034,7 +1049,10 @@ export function createCsvPluginExtension(): ExtensionDefinition {
           const currentName = workbench.fileName.peek();
           const fileName =
             currentName.trim().length > 0 ? currentName : 'untitled.csv';
-          setPendingReparseRawCsvText(canRescueFromRaw ? rawOriginalCsv : undefined);
+          stageRawCsvSourceTextForBytes(
+            bytes,
+            canRescueFromRaw ? rawOriginalCsv : undefined,
+          );
           try {
             workbench.loadDocumentBytes(
               bytes,
@@ -1042,20 +1060,31 @@ export function createCsvPluginExtension(): ExtensionDefinition {
               csvCodecPlugin.id,
             );
           } finally {
-            setPendingReparseRawCsvText(undefined);
+            stageRawCsvSourceTextForBytes(bytes, undefined);
+          }
+          const loadedReader = resolveActiveStore()?.reader;
+          if (loadedReader !== undefined) {
+            setCsvDelimiterForReader(loadedReader, delimiter);
           }
           workbench.setViewMode?.('table');
           return;
         }
         if (store !== undefined) {
-          spliceParsedCsvRows(store, parsed, 'Change CSV delimiter');
+          if (spliceParsedCsvRows(store, parsed, 'Change CSV delimiter')) {
+            setCsvDelimiterForReader(store.reader, delimiter);
+          }
         }
       };
 
       const cycleDelimiter = (): void => {
         if (api.scope.disposed) return;
-        const next = nextDelimiter(delimiterSignal.peek());
-        setActiveCsvDelimiter(next);
+        const currentReader = resolveActiveStore()?.reader;
+        const next = nextDelimiter(
+          currentReader !== undefined
+            ? getCsvDelimiterForReader(currentReader)
+            : delimiterSignal.peek(),
+        );
+        setCsvDelimiterForReader(currentReader, next);
         delimiterSignal.set(next);
         reparseCsvDocument(next);
         api.notify(
@@ -1074,7 +1103,7 @@ export function createCsvPluginExtension(): ExtensionDefinition {
         titleKey: 'csv.command.exportCsv',
         category,
         execute(cmdCtx: CommandContext): void | Promise<void> {
-          return executeExport(api, cmdCtx, delimiterSignal.peek());
+          return executeExport(api, cmdCtx, undefined);
         },
       };
       const exportTsvCommand: CommandDefinition = {
@@ -1124,7 +1153,7 @@ export function createCsvPluginExtension(): ExtensionDefinition {
             executeExport(
               api,
               menuCtxToCommandContext(api, menuCtx),
-              delimiterSignal.peek(),
+              undefined,
               { download: true },
             ),
         });
@@ -1163,7 +1192,9 @@ export function createCsvPluginExtension(): ExtensionDefinition {
         delimiterSignal();
 
         let isCsv = false;
+        let activeStore: DocStore | undefined;
         if (workbench !== undefined) {
+          activeStore = workbench.store();
           const activeCodecId = workbench.activeCodecId();
           const fileName = workbench.fileName();
           const lower = fileName.toLowerCase();
@@ -1173,8 +1204,9 @@ export function createCsvPluginExtension(): ExtensionDefinition {
             lower.endsWith('.csv') ||
             isTsv;
           if (isCsv) {
-            if (fileName !== lastFileName) {
-              lastFileName = fileName;
+            const reader = activeStore?.reader;
+            const readerChanged = reader !== lastReader;
+            if (fileName !== lastFileName || readerChanged) {
               const pending =
                 pendingImport !== undefined &&
                 pendingImport.fileName === fileName
@@ -1185,34 +1217,59 @@ export function createCsvPluginExtension(): ExtensionDefinition {
                 if (delimiterSignal.peek() !== pending.delimiter) {
                   delimiterSignal.set(pending.delimiter);
                 }
+              } else if (readerChanged) {
+                const stored =
+                  reader !== undefined
+                    ? getStoredCsvDelimiterForReader(reader)
+                    : undefined;
+                if (stored !== undefined) {
+                  if (delimiterSignal.peek() !== stored) {
+                    delimiterSignal.set(stored);
+                  }
+                } else if (isTsv) {
+                  if (delimiterSignal.peek() !== '\t') {
+                    delimiterSignal.set('\t');
+                  }
+                } else if (
+                  lower.endsWith('.csv') &&
+                  delimiterSignal.peek() !== ','
+                ) {
+                  delimiterSignal.set(',');
+                }
               } else if (isTsv) {
                 if (delimiterSignal.peek() !== '\t') {
                   delimiterSignal.set('\t');
                 }
               } else if (
                 lower.endsWith('.csv') &&
-                delimiterSignal.peek() !== ','
+                delimiterSignal.peek() === '\t'
               ) {
                 delimiterSignal.set(',');
               }
+              lastFileName = fileName;
+              lastReader = reader;
             }
           } else {
             lastFileName = undefined;
+            lastReader = undefined;
             pendingImport = undefined;
           }
         } else {
+          activeStore = api.ctx.getService(DocStoreKey);
           lastFileName = undefined;
+          lastReader = undefined;
           pendingImport = undefined;
         }
 
         if (!isCsv) {
-          setActiveCsvDelimiter(previousActiveDelimiter);
           disposeStatusItem();
           return;
         }
 
         const delimiter = delimiterSignal.peek();
-        setActiveCsvDelimiter(delimiter);
+        if (activeStore !== undefined) {
+          setCsvDelimiterForReader(activeStore.reader, delimiter);
+        }
         const text = statusTextForDelimiter(delimiter);
         const title = translate(
           api,
@@ -1247,7 +1304,6 @@ export function createCsvPluginExtension(): ExtensionDefinition {
         disposeStatusItem();
         offWorkbench();
         offI18n();
-        setActiveCsvDelimiter(previousActiveDelimiter);
       });
     },
   });

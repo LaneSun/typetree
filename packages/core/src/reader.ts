@@ -54,12 +54,15 @@ import {
 } from './overlay.js';
 
 const TEXT_CACHE_MAX = 16384;
+const TEXT_CACHE_MAX_CHARS = 4 * 1024 * 1024;
+const TEXT_CACHE_MAX_ENTRY_CHARS = 65536;
 const sharedTextDecoder = new TextDecoder('utf-8');
 
 export interface DocReaderOptions {
   tape?: Uint32Array;
   rootId?: NodeId;
   sourceBytes?: Uint8Array;
+  auxBytes?: Uint8Array;
   keys?: KeyInternTable;
   overlay?: Overlay;
   idToSlot?: PagedSlotMap | null;
@@ -70,7 +73,8 @@ export interface DocReaderOptions {
 export class DocReader {
   private _rev: number;
   private readonly _rootId: NodeId;
-  private readonly _sourceBytes: Uint8Array;
+  private _sourceBytes: Uint8Array;
+  private _auxBytes: Uint8Array | undefined;
   private readonly _keys: KeyInternTable;
   private _baseTape: Uint32Array;
   private _baseNodeCount: number;
@@ -78,6 +82,7 @@ export class DocReader {
   private readonly _overlay: Overlay;
   private readonly _baseTrivia: ReadonlyMap<NodeId, TriviaEntry> | undefined;
   private readonly _textCache = new Map<NodeId, string>();
+  private _textCacheChars = 0;
 
   constructor(options?: DocReaderOptions);
   constructor(
@@ -89,6 +94,7 @@ export class DocReader {
     idToSlot?: PagedSlotMap | null,
     rev?: number,
     baseTrivia?: ReadonlyMap<NodeId, TriviaEntry>,
+    auxBytes?: Uint8Array,
   );
   constructor(
     tapeOrOptions: Uint32Array | DocReaderOptions = {},
@@ -99,11 +105,13 @@ export class DocReader {
     idToSlot?: PagedSlotMap | null,
     rev?: number,
     baseTrivia?: ReadonlyMap<NodeId, TriviaEntry>,
+    auxBytes?: Uint8Array,
   ) {
     if (tapeOrOptions instanceof Uint32Array) {
       this._baseTape = tapeOrOptions;
       this._rootId = rootId ?? (getTapeNodeCount(tapeOrOptions) > 0 ? 0 : NONE_ID);
       this._sourceBytes = sourceBytes ?? new Uint8Array(0);
+      this._auxBytes = auxBytes;
       this._keys = keys ?? new KeyInternTable();
       this._overlay = overlay ?? new Overlay();
       this._idToSlot = idToSlot ?? null;
@@ -115,6 +123,7 @@ export class DocReader {
       this._rootId =
         options.rootId ?? (getTapeNodeCount(this._baseTape) > 0 ? 0 : NONE_ID);
       this._sourceBytes = options.sourceBytes ?? new Uint8Array(0);
+      this._auxBytes = options.auxBytes;
       this._keys = options.keys ?? new KeyInternTable();
       this._overlay = options.overlay ?? new Overlay();
       this._idToSlot = options.idToSlot ?? null;
@@ -134,6 +143,10 @@ export class DocReader {
 
   get sourceBytes(): Uint8Array {
     return this._sourceBytes;
+  }
+
+  get auxBytes(): Uint8Array | undefined {
+    return this._auxBytes;
   }
 
   get keys(): KeyInternTable {
@@ -169,11 +182,18 @@ export class DocReader {
   }
 
   /** @internal */
-  _replaceBase(tape: Uint32Array, idToSlot: PagedSlotMap | null): void {
+  _replaceBase(
+    tape: Uint32Array,
+    idToSlot: PagedSlotMap | null,
+    newSourceBytes?: Uint8Array,
+    newAuxBytes?: Uint8Array,
+  ): void {
     this._baseTape = tape;
     this._baseNodeCount = getTapeNodeCount(tape);
     this._idToSlot = idToSlot;
-    this._textCache.clear();
+    if (newSourceBytes !== undefined) this._sourceBytes = newSourceBytes;
+    if (newAuxBytes !== undefined) this._auxBytes = newAuxBytes;
+    this.clearTextCache();
   }
 
   private _patch(id: NodeId): PatchNode | undefined {
@@ -489,6 +509,48 @@ export class DocReader {
     );
   }
 
+  auxIndex(id: NodeId): number {
+    if (id < 0 || id === NONE_ID) return NONE_ID;
+    if (!this.exists(id)) return NONE_ID;
+    if ((this.flags(id) & FLAG_IS_KEY) !== 0) return NONE_ID;
+    const kind = this.kind(id);
+    if (
+      (kind === NK.Sequence || kind === NK.Mapping || kind === NK.Construct) &&
+      this.childCount(id) > LARGE_CONTAINER_THRESHOLD
+    ) {
+      return NONE_ID;
+    }
+    const slot = this._baseSlot(id);
+    if (slot === NONE_ID) return NONE_ID;
+    return this._baseTape[(slot << 3) + W_AUX_IDX]!;
+  }
+
+  auxBytesSlice(id: NodeId): Uint8Array | undefined {
+    const bytes = this._auxBytes;
+    if (bytes === undefined) return undefined;
+    const offset = this.auxIndex(id);
+    if (offset === NONE_ID || offset >= bytes.length) return undefined;
+    let pos = offset;
+    let length = 0;
+    let shift = 0;
+    for (;;) {
+      if (pos >= bytes.length || shift > 28) return undefined;
+      const byte = bytes[pos++]!;
+      length = (length | ((byte & 0x7f) << shift)) >>> 0;
+      if ((byte & 0x80) === 0) break;
+      shift += 7;
+    }
+    const end = pos + length;
+    if (end > bytes.length) return undefined;
+    return bytes.subarray(pos, end);
+  }
+
+  auxText(id: NodeId): string | undefined {
+    const slice = this.auxBytesSlice(id);
+    if (slice === undefined) return undefined;
+    return sharedTextDecoder.decode(slice);
+  }
+
   rawText(id: NodeId): string {
     if (!this.exists(id)) return '';
     const patch = this._patch(id);
@@ -502,21 +564,70 @@ export class DocReader {
     const text = sharedTextDecoder.decode(
       this._sourceBytes.subarray(start, end),
     );
-    if (this._textCache.size >= TEXT_CACHE_MAX) {
-      const first = this._textCache.keys().next();
-      if (!first.done) this._textCache.delete(first.value);
+    if (text.length <= TEXT_CACHE_MAX_ENTRY_CHARS) {
+      while (
+        this._textCache.size >= TEXT_CACHE_MAX ||
+        this._textCacheChars + text.length > TEXT_CACHE_MAX_CHARS
+      ) {
+        const first = this._textCache.keys().next();
+        if (first.done) break;
+        const evicted = this._textCache.get(first.value);
+        if (evicted !== undefined) this._textCacheChars -= evicted.length;
+        this._textCache.delete(first.value);
+      }
+      this._textCache.set(id, text);
+      this._textCacheChars += text.length;
     }
-    this._textCache.set(id, text);
     return text;
+  }
+
+  private _decodeUtf8Preview(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+    maxBytes: number,
+  ): string {
+    const limit = Math.max(0, maxBytes);
+    let cut = Math.min(end, start + limit);
+    if (start + limit < end) {
+      let backed = 0;
+      while (cut > start && backed < 3 && cut < bytes.length) {
+        const byte = bytes[cut]!;
+        if ((byte & 0xc0) !== 0x80) break;
+        cut--;
+        backed++;
+      }
+    }
+    return sharedTextDecoder.decode(bytes.subarray(start, cut));
+  }
+
+  previewText(id: NodeId, maxBytes = 256): string {
+    if (!this.exists(id)) return '';
+    if (this.hasRawOverride(id)) {
+      const patch = this._patch(id);
+      return patch!.raw!.slice(0, Math.max(0, maxBytes));
+    }
+    const auxSlice = this.auxBytesSlice(id);
+    if (auxSlice !== undefined) {
+      return this._decodeUtf8Preview(auxSlice, 0, auxSlice.length, maxBytes);
+    }
+    const start = this.spanStart(id);
+    const end = this.spanEnd(id);
+    return this._decodeUtf8Preview(this._sourceBytes, start, end, maxBytes);
   }
 
   /** @internal */
   clearTextCache(): void {
     this._textCache.clear();
+    this._textCacheChars = 0;
   }
 
   invalidateTextCache(id: NodeId): void {
-    this._textCache.delete(id);
+    const existing = this._textCache.get(id);
+    if (existing !== undefined) {
+      this._textCacheChars -= existing.length;
+      this._textCache.delete(id);
+    }
   }
 
   keyIdOf(pairKeyId: NodeId): number {

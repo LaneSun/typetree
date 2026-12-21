@@ -9,11 +9,13 @@ import {
 } from '@typetree/core';
 import type {
   DataTableMeta,
+  DescribeParentSlot,
   NodeDescriber,
   PrimitiveDescriptor,
 } from '@typetree/layout-renderer';
 import type { LensPlugin } from '@typetree/plugin-sdk';
 import {
+  MAX_AUTO_TABLE_COLS,
   buildJsonCommentDescriptor,
   childIdsOf,
   hasDuplicateKeyFlag,
@@ -31,6 +33,7 @@ import { createJsonViewStateStore } from './view-state.js';
 import { computeAutoMatrixColumns } from './matrix-scaler.js';
 import {
   TABLE_EXTRA_COL,
+  TABLE_MAP_KEY_COL,
   buildJsonDataTableMeta,
   detectTabularKind,
   shouldRecommendTable,
@@ -204,32 +207,148 @@ function buildCollapsedObjectPreview(
   return capCollapsedPreview(keys.join(', '), hasMore);
 }
 
-function buildCollapsedTableSummaryAndPreview(tableMeta: DataTableMeta): {
+function summarizeCollapsedTable(
+  totalRows: number,
+  dataColumnTitles: readonly string[],
+): {
   readonly summary: string;
   readonly preview: string | undefined;
 } {
-  const dataCols = tableMeta.columns.filter((c) => !c.isExtra);
-  const rowWord = tableMeta.totalRows === 1 ? 'row' : 'rows';
-  const colWord = dataCols.length === 1 ? 'col' : 'cols';
-  const summary = `⊞ ${tableMeta.totalRows} ${rowWord} · ${dataCols.length} ${colWord}`;
-  if (dataCols.length === 0) {
+  const rowWord = totalRows === 1 ? 'row' : 'rows';
+  const colWord = dataColumnTitles.length === 1 ? 'col' : 'cols';
+  const summary = `⊞ ${totalRows} ${rowWord} · ${dataColumnTitles.length} ${colWord}`;
+  if (dataColumnTitles.length === 0) {
     return { summary, preview: undefined };
   }
-  const head = dataCols
+  const head = dataColumnTitles
     .slice(0, COLLAPSED_PREVIEW_MAX_KEYS)
-    .map((c) => formatPreviewKey(c.title.length > 0 ? c.title : c.key));
-  const hasMore = dataCols.length > COLLAPSED_PREVIEW_MAX_KEYS;
+    .map((title) => formatPreviewKey(title));
+  const hasMore = dataColumnTitles.length > COLLAPSED_PREVIEW_MAX_KEYS;
   return {
     summary,
     preview: capCollapsedPreview(head.join(', '), hasMore),
   };
 }
 
+function computeCollapsedTableSummary(
+  reader: DocReader,
+  nodeId: NodeId,
+  isMap: boolean,
+  options?: JsonDescriberOptions,
+): {
+  readonly summary: string;
+  readonly preview: string | undefined;
+} {
+  const childCount = reader.childCount(nodeId);
+  const totalRows = isMap ? Math.floor(childCount / 2) : childCount;
+  const config = options?.viewState?.getTableConfig(nodeId);
+  const schemaColumns = options?.schemaColumnsResolver?.(reader, nodeId);
+
+  const candidateKeys: string[] = [];
+  const seenCandidates = new Set<string>();
+  const addCandidate = (key: string): void => {
+    if (seenCandidates.has(key)) return;
+    seenCandidates.add(key);
+    candidateKeys.push(key);
+  };
+
+  if (schemaColumns !== undefined && schemaColumns.length > 0) {
+    for (const key of schemaColumns) {
+      if (isMap && key === TABLE_MAP_KEY_COL) continue;
+      addCandidate(key);
+    }
+  } else {
+    const sampleRowKeys = (rowId: NodeId): void => {
+      if (!isJsonObject(reader, rowId)) return;
+      let keyId = reader.firstChild(rowId);
+      while (keyId !== NONE_ID && candidateKeys.length < MAX_AUTO_TABLE_COLS) {
+        const valueId = reader.nextSibling(keyId);
+        if (valueId === NONE_ID) break;
+        addCandidate(readJsonKey(reader, keyId));
+        keyId = reader.nextSibling(valueId);
+      }
+    };
+    if (isMap) {
+      let sampled = 0;
+      let keyId = reader.firstChild(nodeId);
+      while (keyId !== NONE_ID && sampled < COLLAPSED_PREVIEW_MAX_KEYS) {
+        const valueId = reader.nextSibling(keyId);
+        if (valueId === NONE_ID) break;
+        sampleRowKeys(valueId);
+        sampled += 1;
+        keyId = reader.nextSibling(valueId);
+      }
+    } else {
+      let sampled = 0;
+      let rowId = reader.firstChild(nodeId);
+      while (rowId !== NONE_ID && sampled < COLLAPSED_PREVIEW_MAX_KEYS) {
+        sampleRowKeys(rowId);
+        sampled += 1;
+        rowId = reader.nextSibling(rowId);
+      }
+    }
+  }
+
+  const hiddenSet = new Set(config?.hiddenColumns ?? []);
+  const visibleDataKeys = candidateKeys
+    .slice(0, MAX_AUTO_TABLE_COLS)
+    .filter((key) => !hiddenSet.has(key));
+  const promotedColumns = config?.promotedColumns ?? [];
+  for (const promoted of promotedColumns) {
+    if (hiddenSet.has(promoted)) continue;
+    if (!visibleDataKeys.includes(promoted)) {
+      visibleDataKeys.push(promoted);
+    }
+  }
+
+  const mapKeyVisible = isMap && !hiddenSet.has(TABLE_MAP_KEY_COL);
+  let orderedColumnKeys: string[] = [];
+  if (mapKeyVisible) orderedColumnKeys.push(TABLE_MAP_KEY_COL);
+  for (const key of visibleDataKeys) {
+    if (isMap && key === TABLE_MAP_KEY_COL) continue;
+    if (!orderedColumnKeys.includes(key)) orderedColumnKeys.push(key);
+  }
+  if (config?.columnOrder !== undefined) {
+    const visibleSet = new Set(orderedColumnKeys);
+    const ordered: string[] = [];
+    const seenOrdered = new Set<string>();
+    if (mapKeyVisible) {
+      ordered.push(TABLE_MAP_KEY_COL);
+      seenOrdered.add(TABLE_MAP_KEY_COL);
+    }
+    for (const key of config.columnOrder) {
+      if (visibleSet.has(key) && !seenOrdered.has(key)) {
+        ordered.push(key);
+        seenOrdered.add(key);
+      }
+    }
+    for (const key of orderedColumnKeys) {
+      if (!seenOrdered.has(key)) {
+        ordered.push(key);
+        seenOrdered.add(key);
+      }
+    }
+    orderedColumnKeys = ordered;
+  }
+
+  const dataColumnTitles = orderedColumnKeys.map((key) =>
+    isMap && key === TABLE_MAP_KEY_COL ? 'Key' : key,
+  );
+  return summarizeCollapsedTable(totalRows, dataColumnTitles);
+}
+
 function computeContainerStickyTitle(
   reader: DocReader,
   nodeId: NodeId,
+  parentSlot?: DescribeParentSlot,
 ): string {
   if (nodeId === reader.rootId) return '$';
+  if (parentSlot !== undefined) {
+    if (parentSlot.kind === 'mapping-value') {
+      return parentSlot.key.length > 0 ? parentSlot.key : '""';
+    }
+    return `[${parentSlot.index}]`;
+  }
   const parent = reader.parent(nodeId);
   if (parent === NONE_ID) return '$';
   if (isJsonObject(reader, parent)) {
@@ -380,6 +499,16 @@ function buildCollapsedArraySummaryAndPreview(
   };
 }
 
+function isDescribeParentSlot(value: unknown): value is DescribeParentSlot {
+  if (typeof value !== 'object' || value === null) return false;
+  const slot = value as { readonly kind?: unknown; readonly key?: unknown; readonly index?: unknown };
+  if (slot.kind === 'mapping-value') return typeof slot.key === 'string';
+  if (slot.kind === 'sequence-item') {
+    return typeof slot.index === 'number' && Number.isFinite(slot.index);
+  }
+  return false;
+}
+
 export function createJsonNodeDescriber(
   options?: JsonDescriberOptions,
 ): NodeDescriber {
@@ -430,6 +559,7 @@ export function createJsonNodeDescriber(
   const describeNode = (
     reader: DocReader,
     nodeId: NodeId,
+    parentSlot?: DescribeParentSlot,
   ): PrimitiveDescriptor => {
     const diagnosticSeverity = options?.diagnosticsByNode?.get(nodeId);
     const diagProp =
@@ -604,17 +734,19 @@ export function createJsonNodeDescriber(
         (mode === 'auto' &&
           detectTabularKind(reader, nodeId) === 'homogeneous-map');
       if (useTable) {
-        const tableMeta = buildTableMeta(collapsed);
         if (collapsed) {
-          const { summary, preview } =
-            buildCollapsedTableSummaryAndPreview(tableMeta);
+          const { summary, preview } = computeCollapsedTableSummary(
+            reader,
+            nodeId,
+            true,
+            options,
+          );
           return {
             nodeId,
             surface: 'none',
             decor: 'fold-chevron',
             hue: 'cyan',
             container: 'data-table',
-            tableMeta,
             collapsible: true,
             collapsed: true,
             collapsedSummary: summary,
@@ -622,6 +754,7 @@ export function createJsonNodeDescriber(
             ...diagProp,
           };
         }
+        const tableMeta = buildTableMeta(false);
         return {
           nodeId,
           surface: 'none',
@@ -630,7 +763,7 @@ export function createJsonNodeDescriber(
           container: 'data-table',
           tableMeta,
           collapsible: true,
-          stickyTitle: computeContainerStickyTitle(reader, nodeId),
+          stickyTitle: computeContainerStickyTitle(reader, nodeId, parentSlot),
           stickySummary: computeTableStickySummary(tableMeta),
           ...diagProp,
         };
@@ -660,7 +793,7 @@ export function createJsonNodeDescriber(
         hue: 'cyan',
         container: 'kv-grid',
         collapsible: true,
-        stickyTitle: computeContainerStickyTitle(reader, nodeId),
+        stickyTitle: computeContainerStickyTitle(reader, nodeId, parentSlot),
         stickySummary: computeKvStickySummary(childCount),
         ...diagProp,
       };
@@ -687,17 +820,19 @@ export function createJsonNodeDescriber(
         mode === 'table' ||
         (mode === 'auto' && detectTabularKind(reader, nodeId) === 'object-array');
       if (useTable) {
-        const tableMeta = buildTableMeta(collapsed);
         if (collapsed) {
-          const { summary, preview } =
-            buildCollapsedTableSummaryAndPreview(tableMeta);
+          const { summary, preview } = computeCollapsedTableSummary(
+            reader,
+            nodeId,
+            false,
+            options,
+          );
           return {
             nodeId,
             surface: 'none',
             decor: 'fold-chevron',
             hue: 'purple',
             container: 'data-table',
-            tableMeta,
             collapsible: true,
             collapsed: true,
             collapsedSummary: summary,
@@ -705,6 +840,7 @@ export function createJsonNodeDescriber(
             ...diagProp,
           };
         }
+        const tableMeta = buildTableMeta(false);
         return {
           nodeId,
           surface: 'none',
@@ -713,7 +849,7 @@ export function createJsonNodeDescriber(
           container: 'data-table',
           tableMeta,
           collapsible: true,
-          stickyTitle: computeContainerStickyTitle(reader, nodeId),
+          stickyTitle: computeContainerStickyTitle(reader, nodeId, parentSlot),
           stickySummary: computeTableStickySummary(tableMeta),
           ...diagProp,
         };
@@ -750,7 +886,7 @@ export function createJsonNodeDescriber(
         columns,
         scalableRight: true,
         collapsible: true,
-        stickyTitle: computeContainerStickyTitle(reader, nodeId),
+        stickyTitle: computeContainerStickyTitle(reader, nodeId, parentSlot),
         stickySummary: computeMatrixStickySummary(
           reader,
           nodeId,
@@ -772,8 +908,16 @@ export function createJsonNodeDescriber(
     };
   };
 
-  return (reader: DocReader, nodeId: NodeId): PrimitiveDescriptor => {
-    const desc = describeNode(reader, nodeId);
+  return (
+    reader: DocReader,
+    nodeId: NodeId,
+    storeOrSlot?: unknown,
+    parentSlot?: DescribeParentSlot,
+  ): PrimitiveDescriptor => {
+    const resolvedSlot =
+      parentSlot ??
+      (isDescribeParentSlot(storeOrSlot) ? storeOrSlot : undefined);
+    const desc = describeNode(reader, nodeId, resolvedSlot);
     const includeDangling =
       nodeId !== NONE_ID &&
       reader.exists(nodeId) &&

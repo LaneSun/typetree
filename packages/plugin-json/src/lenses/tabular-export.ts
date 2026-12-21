@@ -12,6 +12,7 @@ import {
   readJsonKey,
   readJsonNumberRaw,
   readJsonString,
+  stringifyJsonValueLossless,
 } from '../contracts.js';
 import { TABLE_EXTRA_COL, TABLE_MAP_KEY_COL } from './tabular-lens.js';
 
@@ -69,7 +70,7 @@ export function readExportCellString(
   }
 
   try {
-    return JSON.stringify(materializeJsonValue(reader, cellNodeId)) ?? '';
+    return stringifyJsonValueLossless(materializeJsonValue(reader, cellNodeId));
   } catch {
     return reader.rawText(cellNodeId);
   }
@@ -232,5 +233,5 @@ export function exportTableToJson(
     rows.push(row);
   }
 
-  return JSON.stringify(rows, null, 2);
+  return stringifyJsonValueLossless(rows, 2);
 }

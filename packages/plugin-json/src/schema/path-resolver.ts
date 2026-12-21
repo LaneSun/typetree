@@ -26,6 +26,7 @@ import {
   isJsonObject,
   mappingPairsOf,
   materializeJsonValue,
+  stringifyJsonValueLossless,
   type EvaluatedJsonType,
   type JsonSchemaHint,
   type SchemaVariantInfo,
@@ -2330,8 +2331,8 @@ function valueKindsForTypes(
 
 function rawJsonValue(value: unknown): string {
   try {
-    const encoded = JSON.stringify(value);
-    return encoded === undefined ? 'null' : encoded;
+    const encoded = stringifyJsonValueLossless(value);
+    return encoded.length === 0 ? 'null' : encoded;
   } catch {
     return 'null';
   }

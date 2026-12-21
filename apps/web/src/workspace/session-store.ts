@@ -46,7 +46,6 @@ const PERSISTED_VIEW_MODES: readonly PersistedViewMode[] = [
   'split',
   'raw',
 ];
-const LENS_MODES = new Set(['auto', 'block', 'table', 'matrix', 'raw']);
 const TABLE_AGG_MODES = new Set([
   'none',
   'count',
@@ -225,7 +224,13 @@ function parseViewState(value: unknown): JsonNodeViewState | null {
 
   let lensMode: JsonNodeViewState['lensMode'];
   if (value.lensMode !== undefined) {
-    if (typeof value.lensMode !== 'string' || !LENS_MODES.has(value.lensMode)) {
+    if (typeof value.lensMode !== 'string') return null;
+    const trimmed = value.lensMode.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > 64 ||
+      /[\u0000-\u001f\u007f]/.test(value.lensMode)
+    ) {
       return null;
     }
     lensMode = value.lensMode as JsonNodeViewState['lensMode'];

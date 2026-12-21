@@ -4199,7 +4199,6 @@ export function mountJsonWorkbenchViewport(
       layoutDirty = true;
       clock.markDirty();
     }
-    const splitRatio = wb.splitPaneRatio();
     let pendingTabCam:
       | { readonly x: number; readonly y: number; readonly zoom: number }
       | null = null;
@@ -4242,10 +4241,6 @@ export function mountJsonWorkbenchViewport(
     rawPane.style.display =
       mode === 'raw' || mode === 'split' ? 'flex' : 'none';
     splitSash.style.display = mode === 'split' ? 'block' : 'none';
-    rawPane.style.flex =
-      mode === 'raw'
-        ? '1 1 100%'
-        : `0 0 ${(splitRatio * 100).toFixed(2)}%`;
     rawPane.style.borderLeft =
       mode === 'raw' ? 'none' : '1px solid var(--tt-border)';
     layoutDirty = true;
@@ -4284,6 +4279,24 @@ export function mountJsonWorkbenchViewport(
         }
       }
     }
+  });
+
+  const stopSplitRatioEffect = runEffect(() => {
+    const mode = wb.viewMode();
+    const splitRatio = wb.splitPaneRatio();
+    rawPane.style.flex =
+      mode === 'raw'
+        ? '1 1 100%'
+        : `0 0 ${(splitRatio * 100).toFixed(2)}%`;
+    if (mode !== 'raw') {
+      const width = canvasHost.clientWidth || 0;
+      const height = canvasHost.clientHeight || 0;
+      if (width > 0 && height > 0) {
+        renderer.resize(width, height, getDevicePixelRatio());
+      }
+    }
+    rawEditor.layout();
+    clock.markDirty();
   });
 
   const stopOverlayEffect = runEffect(() => {
@@ -4457,6 +4470,7 @@ export function mountJsonWorkbenchViewport(
       doc.fonts.removeEventListener('loadingdone', refreshFonts);
     }
     stopLayoutEffect();
+    stopSplitRatioEffect();
     stopOverlayEffect();
     stopPaletteSyncEffect();
     stopRawPaneEffect();

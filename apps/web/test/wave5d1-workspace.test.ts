@@ -752,6 +752,37 @@ describe('Workspace persistence extensions', () => {
     });
   });
 
+  it('round-trips custom third-party lensMode values without dropping the session snapshot', async () => {
+    const store = createWorkspaceSessionStore(
+      'typetree-wave0-custom-lens-session-test',
+    );
+    const tab = {
+      id: 'tab-custom-lens',
+      title: 'graph.json',
+      formatLabel: 'JSON',
+      sourceText: '{"nodes":[],"edges":[]}',
+      schemaUri: null,
+      viewMode: 'tree',
+      viewStateByPointer: {
+        '/nodes': { lensMode: 'custom.graph' },
+      },
+      active: true,
+      updatedAt: 321,
+    } as unknown as PersistedTabSnapshot;
+    await store.save({
+      version: 1,
+      activeTabId: 'tab-custom-lens',
+      tabs: [tab],
+      savedAt: 654,
+    });
+    const loaded = await store.load();
+    expect(loaded).not.toBeNull();
+    expect(loaded?.tabs).toHaveLength(1);
+    expect(
+      loaded?.tabs[0]?.viewStateByPointer['/nodes']?.lensMode,
+    ).toBe('custom.graph');
+  });
+
   it('deduplicates recent files by filePath while preserving same-name paths separately', () => {
     const store = createRecentFilesStore(
       'typetree-wave5d1-recent-files',

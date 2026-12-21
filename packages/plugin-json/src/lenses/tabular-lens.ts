@@ -218,6 +218,7 @@ export function buildJsonDataTableMeta(
       ? { getRowComment: model.getRowComment }
       : {}),
     frozenLeftCols: model.frozenLeftCols,
+    hasExtraData: model.hasExtraData,
     stickyHeader: true,
     stickyFooter: true,
   };

@@ -241,6 +241,26 @@ describe('Wave 5D-3 viewport wiring audit', () => {
     expect(source).toContain("rawEditor.language = 'jsonc'");
     expect(source).toContain("rawEditor.language = 'plain'");
   });
+
+  it('decouples splitPaneRatio updates from full-tree relayout', () => {
+    const layoutStart = source.indexOf('const stopLayoutEffect = runEffect');
+    const splitStart = source.indexOf('const stopSplitRatioEffect = runEffect');
+    const overlayStart = source.indexOf('const stopOverlayEffect = runEffect');
+    expect(layoutStart).toBeGreaterThan(-1);
+    expect(splitStart).toBeGreaterThan(layoutStart);
+    expect(overlayStart).toBeGreaterThan(splitStart);
+
+    const layoutBlock = source.slice(layoutStart, splitStart);
+    expect(layoutBlock).not.toContain('splitPaneRatio');
+
+    const splitBlock = source.slice(splitStart, overlayStart);
+    expect(splitBlock).toContain('wb.splitPaneRatio()');
+    expect(splitBlock).not.toContain('layoutDirty');
+    expect(splitBlock).toContain('rawPane.style.flex');
+    expect(splitBlock).toContain('renderer.resize');
+    expect(splitBlock).toContain('rawEditor.layout()');
+    expect(splitBlock).toContain('clock.markDirty()');
+  });
 });
 
 describe('Wave 5D-3 workbench state behaviors', () => {

@@ -100,19 +100,12 @@
   );
 
   function inferPresetIcon(preset: WorkbenchTabPreset): string {
-    const haystack = `${preset.id} ${preset.label} ${preset.detail ?? ''}`.toLowerCase();
-    if (haystack.includes('json') || haystack.includes('object')) {
+    const haystack = `${preset.id} ${preset.label} ${preset.detail ?? ''}`;
+    if (haystack.includes('{}')) {
       return 'brackets';
     }
-    if (
-      haystack.includes('array') ||
-      haystack.includes('table') ||
-      haystack.includes('csv')
-    ) {
+    if (haystack.includes('[]')) {
       return 'table';
-    }
-    if (haystack.includes('code')) {
-      return 'code';
     }
     return 'file';
   }

@@ -25,8 +25,6 @@ import { LayoutArena } from '@typetree/layout-renderer';
 import {
   BUILTIN_SCHEMA_CATALOG,
   JsonViewStateKey,
-  SERVICES_WORKBENCH_SCHEMA,
-  SERVICES_WORKBENCH_SCHEMA_URI,
   VIEW_KEY_MATRIX_COLS,
   buildDiscreteRowDeleteTransaction,
   buildEditScalarTransaction,
@@ -55,6 +53,10 @@ import {
   registerRuntimeSchema,
   searchJsonDocument,
 } from '../src/index.js';
+import {
+  SERVICES_WORKBENCH_SCHEMA,
+  SERVICES_WORKBENCH_SCHEMA_URI,
+} from './fixtures/services-schema.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

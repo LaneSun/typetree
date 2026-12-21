@@ -290,12 +290,154 @@ export function buildJsonSubtreeFromValue(
   return allocJsonScalarSubtree(store, ScalarSubKind.Null, 'null');
 }
 
+export type MaterializeBigIntMode =
+  | 'bigint'
+  | 'raw-json'
+  | 'string'
+  | 'number';
+
+export interface MaterializeOptions {
+  readonly bigIntMode?: MaterializeBigIntMode;
+  readonly onBigInt?: () => void;
+}
+
+type JsonRawJsonFactory = (raw: string) => unknown;
+type JsonRawJsonChecker = (value: unknown) => boolean;
+
+function getJsonRawJsonFactory(): JsonRawJsonFactory | undefined {
+  const candidate = (JSON as unknown as { rawJSON?: unknown }).rawJSON;
+  return typeof candidate === 'function'
+    ? (candidate as JsonRawJsonFactory)
+    : undefined;
+}
+
+function getJsonIsRawJson(): JsonRawJsonChecker | undefined {
+  const candidate = (JSON as unknown as { isRawJSON?: unknown }).isRawJSON;
+  return typeof candidate === 'function'
+    ? (candidate as JsonRawJsonChecker)
+    : undefined;
+}
+
+function createRawJsonValue(raw: string): unknown {
+  const factory = getJsonRawJsonFactory();
+  if (factory !== undefined) {
+    try {
+      return factory(raw);
+    } catch {
+      // Fall through to the plain wrapper below.
+    }
+  }
+  const wrapper = Object.create(null) as Record<string, unknown>;
+  wrapper['rawJSON'] = raw;
+  return wrapper;
+}
+
+function isRawJsonValue(value: unknown): value is { readonly rawJSON: string } {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    Array.isArray(value)
+  ) {
+    return false;
+  }
+  const checker = getJsonIsRawJson();
+  if (checker !== undefined) {
+    try {
+      if (checker(value) === true) return true;
+    } catch {
+      // Fall through to structural detection.
+    }
+  }
+  if (getJsonRawJsonFactory() !== undefined) {
+    // Native JSON.stringify handles its own JSON.rawJSON values directly.
+    return false;
+  }
+  return (
+    Object.getPrototypeOf(value) === null &&
+    Object.prototype.hasOwnProperty.call(value, 'rawJSON') &&
+    typeof (value as { rawJSON?: unknown }).rawJSON === 'string'
+  );
+}
+
+/**
+ * Serializes an arbitrary JS value to JSON while preserving exact numeric
+ * tokens for native `bigint` and `JSON.rawJSON` values. Unlike `JSON.stringify`,
+ * this never throws `TypeError: Do not know how to serialize a BigInt`.
+ */
+export function stringifyJsonValueLossless(
+  value: unknown,
+  space?: number | string,
+): string {
+  const rawFactory = getJsonRawJsonFactory();
+  if (rawFactory !== undefined) {
+    const text = JSON.stringify(
+      value,
+      (_key: string, val: unknown): unknown =>
+        typeof val === 'bigint' ? rawFactory(val.toString()) : val,
+      space,
+    );
+    return text === undefined ? '' : text;
+  }
+
+  const sentinelPrefix = '\u0000__typetree_raw_json__';
+  const replacements: string[] = [];
+  const makeSentinel = (raw: string): string => {
+    const index = replacements.length;
+    replacements.push(raw);
+    return `${sentinelPrefix}${index}__`;
+  };
+  const text = JSON.stringify(
+    value,
+    (_key: string, val: unknown): unknown => {
+      if (typeof val === 'bigint') return makeSentinel(val.toString());
+      if (isRawJsonValue(val)) return makeSentinel(val.rawJSON);
+      return val;
+    },
+    space,
+  );
+  if (text === undefined) return '';
+  if (replacements.length === 0) return text;
+  let output = text;
+  for (let i = 0; i < replacements.length; i++) {
+    const literal = JSON.stringify(`${sentinelPrefix}${i}__`);
+    output = output.split(literal).join(replacements[i]!);
+  }
+  return output;
+}
+
+function materializeBigIntRaw(
+  raw: string,
+  mode: MaterializeBigIntMode,
+): unknown {
+  switch (mode) {
+    case 'string':
+      return raw;
+    case 'raw-json':
+      return createRawJsonValue(raw);
+    case 'number': {
+      const numeric = Number(raw);
+      return Number.isFinite(numeric) ? numeric : raw;
+    }
+    case 'bigint':
+    default: {
+      if (!/^-?(?:0|[1-9]\d*)$/.test(raw)) return raw;
+      try {
+        return BigInt(raw);
+      } catch {
+        return raw;
+      }
+    }
+  }
+}
+
 /** Materializes a `DocReader` subtree to a plain JS value (for Schema, JSONPath, Transform, Clipboard). */
 export function materializeJsonValue(
   reader: DocReader,
   nodeId: NodeId,
+  options?: MaterializeOptions,
 ): unknown {
   if (nodeId === NONE_ID || !reader.exists(nodeId)) return undefined;
+  const bigIntMode = options?.bigIntMode ?? 'bigint';
   const kind = reader.kind(nodeId);
   if (kind === NodeKind.Scalar) {
     const sub = reader.subKind(nodeId);
@@ -312,9 +454,8 @@ export function materializeJsonValue(
         return Number.isFinite(n) ? n : raw;
       }
       case ScalarSubKind.BigInt: {
-        const raw = readJsonNumberRaw(reader, nodeId);
-        const n = Number(raw);
-        return Number.isFinite(n) ? n : raw;
+        options?.onBigInt?.();
+        return materializeBigIntRaw(readJsonNumberRaw(reader, nodeId), bigIntMode);
       }
       case ScalarSubKind.String:
       default:
@@ -324,7 +465,7 @@ export function materializeJsonValue(
   if (isJsonArray(reader, nodeId)) {
     const arr: unknown[] = [];
     for (const child of reader.childrenOf(nodeId)) {
-      arr.push(materializeJsonValue(reader, child));
+      arr.push(materializeJsonValue(reader, child, options));
     }
     return arr;
   }
@@ -332,7 +473,7 @@ export function materializeJsonValue(
     const obj: Record<string, unknown> = {};
     for (const pair of mappingPairsOf(reader, nodeId)) {
       Object.defineProperty(obj, pair.key, {
-        value: materializeJsonValue(reader, pair.valueId),
+        value: materializeJsonValue(reader, pair.valueId, options),
         enumerable: true,
         writable: true,
         configurable: true,

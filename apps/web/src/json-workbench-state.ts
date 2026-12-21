@@ -191,7 +191,6 @@ import {
   type ThemeService,
   type TimelineItemView,
   type UiShellServiceWithState,
-  type WorkbenchTabPreset,
   type WorkbenchTabView,
 } from '@typetree/ui-shell';
 import {
@@ -1052,25 +1051,52 @@ function readIssueField(issue: SchemaValidationIssue, key: string): unknown {
   return record[key];
 }
 
+const lineStartsCache = new WeakMap<Uint8Array, Uint32Array>();
+
+function getLineStarts(sourceBytes: Uint8Array): Uint32Array {
+  const cached = lineStartsCache.get(sourceBytes);
+  if (cached !== undefined) return cached;
+  let lineCount = 1;
+  for (let i = 0; i < sourceBytes.length; i++) {
+    if (sourceBytes[i] === 0x0a) lineCount++;
+  }
+  const starts = new Uint32Array(lineCount);
+  starts[0] = 0;
+  let next = 1;
+  for (let i = 0; i < sourceBytes.length; i++) {
+    if (sourceBytes[i] === 0x0a) {
+      starts[next++] = i + 1;
+    }
+  }
+  lineStartsCache.set(sourceBytes, starts);
+  return starts;
+}
+
 export function computeLineColForOffset(
   sourceBytes: Uint8Array,
   byteOffset: number,
 ): { readonly line: number; readonly column: number } | undefined {
   if (!Number.isFinite(byteOffset)) return undefined;
   const limit = Math.min(Math.max(0, Math.trunc(byteOffset)), sourceBytes.length);
-  let line = 1;
-  let column = 1;
-  for (let i = 0; i < limit; i++) {
-    const byte = sourceBytes[i];
-    if (byte === undefined) break;
-    if (byte === 0x0a) {
-      line++;
-      column = 1;
-    } else if ((byte & 0xc0) !== 0x80) {
-      column++;
+  const starts = getLineStarts(sourceBytes);
+  let low = 0;
+  let high = starts.length - 1;
+  while (low < high) {
+    const mid = (low + high + 1) >>> 1;
+    if ((starts[mid] ?? 0) <= limit) {
+      low = mid;
+    } else {
+      high = mid - 1;
     }
   }
-  return { line, column };
+  const lineStart = starts[low] ?? 0;
+  let column = 1;
+  for (let i = lineStart; i < limit; i++) {
+    const byte = sourceBytes[i];
+    if (byte === undefined) break;
+    if ((byte & 0xc0) !== 0x80) column++;
+  }
+  return { line: low + 1, column };
 }
 
 function isEditorContextMenuContext(
@@ -1161,7 +1187,11 @@ function serializeCodecToText(
   return null;
 }
 
-function codecSniffScore(codec: CodecPlugin, bytes: Uint8Array): number {
+function codecSniffScore(
+  codec: CodecPlugin,
+  bytes: Uint8Array,
+  fileName?: string,
+): number {
   if ('sniff' in codec) {
     const candidate = codec as CodecPlugin & {
       readonly sniff?: (input: Uint8Array) => unknown;
@@ -1172,7 +1202,7 @@ function codecSniffScore(codec: CodecPlugin, bytes: Uint8Array): number {
     }
   }
   if (typeof codec.detect === 'function') {
-    const score = codec.detect(bytes);
+    const score = codec.detect(bytes, fileName);
     if (typeof score === 'number' && Number.isFinite(score)) return score;
   }
   return 0;
@@ -1255,7 +1285,6 @@ export interface JsonWorkbenchState {
   >;
 
   readonly tabs: ReadonlySignal<readonly WorkbenchTabView[]>;
-  readonly tabPresets: ReadonlySignal<readonly WorkbenchTabPreset[]>;
   readonly activeTabId: ReadonlySignal<string>;
   readonly formatLabel: ReadonlySignal<string>;
   readonly drillRootId: ReadonlySignal<NodeId>;
@@ -1364,7 +1393,6 @@ export interface JsonWorkbenchState {
   duplicateTab(tabId: string): void;
   copyTabPath(tabId: string): void;
   newTab(): void;
-  openPresetInTab(presetId: string): void;
   loadDocumentBytes(name: string, bytes: Uint8Array, codecId?: string): void;
   loadDocumentBytes(bytes: Uint8Array, name?: string, codecId?: string): void;
   openFile(): Promise<void>;
@@ -2646,8 +2674,6 @@ export function createJsonWorkbenchState(
     });
   }
 
-  function openPresetInTab(_presetId: string): void {}
-
   function isReusableEmptyTab(tab: TabRuntime): boolean {
     if (tab.session.fileName !== 'untitled.json') return false;
     if (
@@ -2696,7 +2722,7 @@ export function createJsonWorkbenchState(
         matched = codecs.find(
           (codec) =>
             codec.id !== JSON_CODEC_ID &&
-            codecSniffScore(codec, bytes) >= 0.5,
+            codecSniffScore(codec, bytes, name) >= 0.5,
         );
       }
     }
@@ -3183,17 +3209,23 @@ export function createJsonWorkbenchState(
   function exportTabText(tab: TabRuntime): string {
     const session = tab.session;
     if (tab.overrideText !== null) return tab.overrideText;
-    if (
-      session.codecId !== undefined &&
-      session.codecId !== JSON_CODEC_ID
-    ) {
+    const codecId = session.codecId;
+    if (codecId !== undefined && codecId !== JSON_CODEC_ID) {
       const codec = facets
         .query(CodecFacet, NodeKind.Mapping)
-        .find((entry) => entry.id === session.codecId);
+        .find((entry) => entry.id === codecId);
       if (codec !== undefined) {
-        const serialized = serializeCodecToText(codec, session.store.reader);
+        let serialized: string | null = null;
+        try {
+          serialized = serializeCodecToText(codec, session.store.reader);
+        } catch {
+          serialized = null;
+        }
         if (serialized !== null) return serialized;
       }
+      throw new Error(
+        `Codec "${codecId}" is unavailable; cannot save "${session.fileName}" safely`,
+      );
     }
     return decoder.decode(
       patchJsonDocument(session.store.reader, session.formatStyle),
@@ -3437,7 +3469,23 @@ export function createJsonWorkbenchState(
   ): Promise<boolean> {
     const hasRawDraft =
       tab.rawDraftDirtySignal.peek() && tab.rawDraftText !== null;
-    const text = hasRawDraft ? tab.rawDraftText! : exportTabText(tab);
+    let text: string;
+    if (hasRawDraft) {
+      text = tab.rawDraftText!;
+    } else {
+      try {
+        text = exportTabText(tab);
+      } catch {
+        const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+        const codecLabel = tab.session.codecId ?? 'unknown';
+        const message = isEn
+          ? `Cannot save "${tab.session.fileName}": the format plugin "${codecLabel}" is disabled or missing.`
+          : `无法保存 "${tab.session.fileName}"：格式插件 "${codecLabel}" 已禁用或缺失。`;
+        ui.notify(message, { hue: 'red' });
+        appendOutputLog('document', 'error', message);
+        return false;
+      }
+    }
     const result = await saveFileWithPicker(text, {
       suggestedName: tab.session.fileName,
       ...(tab.session.fileHandle !== undefined
@@ -9706,8 +9754,31 @@ export function createJsonWorkbenchState(
         child = reader.nextSibling(child);
       }
     }
-    const raw = reader.rawText(nodeId);
-    const rawPreview = raw.length > 80 ? `${raw.slice(0, 80)}…` : raw;
+    const spanStart = reader.spanStart(nodeId);
+    const spanEnd = reader.spanEnd(nodeId);
+    let raw: string;
+    let rawWasTruncated = false;
+    if (spanEnd - spanStart > 512 && !reader.hasRawOverride(nodeId)) {
+      let previewEnd = Math.min(spanEnd, spanStart + 256);
+      if (previewEnd < spanEnd) {
+        while (
+          previewEnd > spanStart &&
+          ((reader.sourceBytes[previewEnd] ?? 0) & 0xc0) === 0x80
+        ) {
+          previewEnd--;
+        }
+      }
+      raw = decoder.decode(reader.sourceBytes.subarray(spanStart, previewEnd));
+      rawWasTruncated = true;
+    } else {
+      raw = reader.rawText(nodeId);
+    }
+    const rawPreview =
+      raw.length > 80
+        ? `${raw.slice(0, 80)}…`
+        : rawWasTruncated
+          ? `${raw}…`
+          : raw;
     const commentTargets = resolveJsonCommentTargets(reader, nodeId);
     const readSlot = (targetId: NodeId, slot: TriviaSlot): string | undefined => {
       if (targetId === NONE_ID || !reader.exists(targetId)) return undefined;
@@ -9834,8 +9905,6 @@ export function createJsonWorkbenchState(
     activeTabIdSignal();
     return activeTabRuntime?.session.formatLabel ?? '';
   });
-
-  const tabPresetsSignal = computed<readonly WorkbenchTabPreset[]>(() => []);
 
   const drillRootIdSignal = computed<NodeId>(() => {
     tabStateVersionSignal();
@@ -11565,7 +11634,6 @@ export function createJsonWorkbenchState(
     drillBreadcrumbs: drillBreadcrumbsSignal,
 
     tabs: tabsSignal,
-    tabPresets: tabPresetsSignal,
     activeTabId: activeTabIdReadonlySignal,
     formatLabel: formatLabelSignal,
     drillRootId: drillRootIdSignal,
@@ -11666,7 +11734,6 @@ export function createJsonWorkbenchState(
     duplicateTab,
     copyTabPath,
     newTab,
-    openPresetInTab,
     loadDocumentBytes,
     openFile,
     openFilesFromPaths,

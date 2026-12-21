@@ -25,6 +25,7 @@ import {
   mappingPairsOf,
   materializeJsonValue,
   readJsonKey,
+  stringifyJsonValueLossless,
   unquoteJsonString,
   type JsonClipboardPayload,
   type JsonTableConfig,
@@ -55,7 +56,7 @@ export const TYPETREE_CLIPBOARD_MIME = 'application/x-typetree-ir+json' as const
 export function serializeClipboardPayload(
   payload: JsonClipboardPayload,
 ): string {
-  return JSON.stringify(payload);
+  return stringifyJsonValueLossless(payload);
 }
 
 // ---------------------------------------------------------------------------
@@ -324,8 +325,7 @@ function formatTsvCell(val: unknown): string {
   }
   if (typeof val === 'object') {
     try {
-      const text = JSON.stringify(val);
-      return text === undefined ? '' : text;
+      return stringifyJsonValueLossless(val);
     } catch {
       return '';
     }
@@ -473,17 +473,16 @@ function buildCellsPayload(
         '\n]';
     }
   } else if (rowCount === 1 && colCount === 1) {
-    jsonText = JSON.stringify(matrix[0]?.[0] ?? null, null, 2);
+    jsonText = stringifyJsonValueLossless(matrix[0]?.[0] ?? null, 2);
   } else if (rowCount === 1) {
-    jsonText = JSON.stringify(matrix[0] ?? [], null, 2);
+    jsonText = stringifyJsonValueLossless(matrix[0] ?? [], 2);
   } else if (colCount === 1) {
-    jsonText = JSON.stringify(
+    jsonText = stringifyJsonValueLossless(
       matrix.map((row) => row[0] ?? null),
-      null,
       2,
     );
   } else {
-    jsonText = JSON.stringify(matrix, null, 2);
+    jsonText = stringifyJsonValueLossless(matrix, 2);
   }
 
   return {
@@ -601,7 +600,7 @@ function buildMappingEntriesPayload(
     });
     jsonText = `{\n${members.join('\n')}\n}`;
   } else {
-    jsonText = JSON.stringify(obj, null, 2);
+    jsonText = stringifyJsonValueLossless(obj, 2);
   }
 
   return {
@@ -687,8 +686,8 @@ function buildNodesPayload(
   } else {
     jsonText =
       nodes.length === 1
-        ? JSON.stringify(values[0], null, 2)
-        : JSON.stringify(values, null, 2);
+        ? stringifyJsonValueLossless(values[0], 2)
+        : stringifyJsonValueLossless(values, 2);
   }
 
   let tsv: string | undefined;

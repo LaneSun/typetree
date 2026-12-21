@@ -28,30 +28,84 @@ export interface CsvCodecPlugin extends CodecPlugin {
   serialize(reader: DocReader, options?: CsvSerializeOptions): Uint8Array;
 }
 
-let activeCsvDelimiter: CsvDelimiter = ',';
+export interface CsvDocumentMeta {
+  delimiter: CsvDelimiter;
+  readonly rawCsvText?: string;
+}
 
-export function setActiveCsvDelimiter(delimiter: CsvDelimiter): void {
-  activeCsvDelimiter = delimiter;
+let fallbackCsvDelimiter: CsvDelimiter = ',';
+const csvDocumentMetaBySourceBytes = new WeakMap<Uint8Array, CsvDocumentMeta>();
+const csvDocumentMetaByReader = new WeakMap<DocReader, CsvDocumentMeta>();
+const stagedRawCsvTextByBytes = new WeakMap<Uint8Array, string>();
+
+function normalizeCsvDelimiter(delimiter: string | undefined): CsvDelimiter {
+  return delimiter === '\t' || delimiter === ';' ? delimiter : ',';
+}
+
+export function getStoredCsvDelimiterForReader(
+  reader?: DocReader,
+): CsvDelimiter | undefined {
+  if (reader === undefined) return undefined;
+  const direct = csvDocumentMetaByReader.get(reader);
+  if (direct !== undefined) return direct.delimiter;
+  const sourceMeta = csvDocumentMetaBySourceBytes.get(reader.sourceBytes);
+  if (sourceMeta === undefined) return undefined;
+  csvDocumentMetaByReader.set(reader, sourceMeta);
+  return sourceMeta.delimiter;
+}
+
+export function getCsvDelimiterForReader(reader?: DocReader): CsvDelimiter {
+  return getStoredCsvDelimiterForReader(reader) ?? fallbackCsvDelimiter;
+}
+
+export function setCsvDelimiterForReader(
+  reader: DocReader | undefined,
+  delimiter: CsvDelimiter,
+): void {
+  if (reader === undefined) {
+    fallbackCsvDelimiter = delimiter;
+    return;
+  }
+  let meta = csvDocumentMetaByReader.get(reader);
+  if (meta === undefined) {
+    meta = csvDocumentMetaBySourceBytes.get(reader.sourceBytes);
+  }
+  if (meta === undefined) {
+    meta = { delimiter };
+  } else {
+    meta.delimiter = delimiter;
+  }
+  csvDocumentMetaByReader.set(reader, meta);
+  csvDocumentMetaBySourceBytes.set(reader.sourceBytes, meta);
 }
 
 export function getActiveCsvDelimiter(): CsvDelimiter {
-  return activeCsvDelimiter;
+  return fallbackCsvDelimiter;
+}
+
+export function setActiveCsvDelimiter(delimiter: CsvDelimiter): void {
+  fallbackCsvDelimiter = delimiter;
 }
 
 const sharedEncoder = new TextEncoder();
 const sharedDecoder = new TextDecoder('utf-8');
-const rawCsvSourceByTapeBytes = new WeakMap<Uint8Array, string>();
-let pendingReparseRawCsvText: string | undefined;
 
 export function getRawCsvSourceText(
   sourceBytes: Uint8Array | undefined,
 ): string | undefined {
   if (sourceBytes === undefined) return undefined;
-  return rawCsvSourceByTapeBytes.get(sourceBytes);
+  return csvDocumentMetaBySourceBytes.get(sourceBytes)?.rawCsvText;
 }
 
-export function setPendingReparseRawCsvText(rawText: string | undefined): void {
-  pendingReparseRawCsvText = rawText;
+export function stageRawCsvSourceTextForBytes(
+  bytes: Uint8Array,
+  rawText: string | undefined,
+): void {
+  if (rawText === undefined) {
+    stagedRawCsvTextByBytes.delete(bytes);
+  } else {
+    stagedRawCsvTextByBytes.set(bytes, rawText);
+  }
 }
 
 export function parseCsvToTape(
@@ -60,6 +114,9 @@ export function parseCsvToTape(
 ): CodecParseResult {
   const text = sharedDecoder.decode(bytes);
   const parsed = parseCsvRows(text, options?.delimiter);
+  const delimiter = normalizeCsvDelimiter(options?.delimiter ?? parsed.delimiter);
+  const stagedRawCsvText = stagedRawCsvTextByBytes.get(bytes);
+  stagedRawCsvTextByBytes.delete(bytes);
 
   const builder = new TapeBuilder(
     Math.max(64, parsed.rows.length * (parsed.headers.length * 2 + 1) + 8),
@@ -125,8 +182,10 @@ export function parseCsvToTape(
   }
 
   const finished = builder.finish(rootId);
-  rawCsvSourceByTapeBytes.set(sourceBytes, pendingReparseRawCsvText ?? text);
-  pendingReparseRawCsvText = undefined;
+  csvDocumentMetaBySourceBytes.set(sourceBytes, {
+    delimiter,
+    rawCsvText: stagedRawCsvText ?? text,
+  });
   return {
     tape: finished.tape,
     rootId: finished.rootId,
@@ -209,7 +268,7 @@ export const csvCodecPlugin: CsvCodecPlugin = {
     return sharedEncoder.encode(
       serializeCsv(reader, {
         ...options,
-        delimiter: options?.delimiter ?? activeCsvDelimiter,
+        delimiter: options?.delimiter ?? getCsvDelimiterForReader(reader),
       }),
     );
   },
@@ -221,7 +280,7 @@ export const csvCodecPlugin: CsvCodecPlugin = {
       ?.delimiter;
     return sharedEncoder.encode(
       serializeCsv(reader, {
-        delimiter: delimiterOption ?? activeCsvDelimiter,
+        delimiter: delimiterOption ?? getCsvDelimiterForReader(reader),
       }),
     );
   },
@@ -234,7 +293,7 @@ export const csvCodecPlugin: CsvCodecPlugin = {
       ?.delimiter;
     return sharedEncoder.encode(
       serializeNodeToCsv(reader, nodeId, {
-        delimiter: delimiterOption ?? activeCsvDelimiter,
+        delimiter: delimiterOption ?? getCsvDelimiterForReader(reader),
       }),
     );
   },

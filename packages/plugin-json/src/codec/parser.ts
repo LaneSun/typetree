@@ -99,22 +99,82 @@ function isMergeableNumberToken(tok: number): boolean {
   );
 }
 
-function buildUtf16ToUtf8Fallback(
+const BYTE_MAPPER_CHECKPOINT_STRIDE = 128;
+
+interface Utf8Sequence {
+  readonly codePoint: number;
+  readonly nextPos: number;
+}
+
+function readUtf8Sequence(bytes: Uint8Array, start: number): Utf8Sequence {
+  const len = bytes.byteLength;
+  if (start >= len) {
+    return { codePoint: 0xfffd, nextPos: len };
+  }
+  const first = bytes[start]!;
+  if (first <= 0x7f) {
+    return { codePoint: first, nextPos: start + 1 };
+  }
+  let bytesNeeded: number;
+  let codePoint: number;
+  let lowerBoundary = 0x80;
+  let upperBoundary = 0xbf;
+  if (first >= 0xc2 && first <= 0xdf) {
+    bytesNeeded = 1;
+    codePoint = first & 0x1f;
+  } else if (first >= 0xe0 && first <= 0xef) {
+    if (first === 0xe0) lowerBoundary = 0xa0;
+    if (first === 0xed) upperBoundary = 0x9f;
+    bytesNeeded = 2;
+    codePoint = first & 0x0f;
+  } else if (first >= 0xf0 && first <= 0xf4) {
+    if (first === 0xf0) lowerBoundary = 0x90;
+    if (first === 0xf4) upperBoundary = 0x8f;
+    bytesNeeded = 3;
+    codePoint = first & 0x07;
+  } else {
+    return { codePoint: 0xfffd, nextPos: start + 1 };
+  }
+
+  let pos = start + 1;
+  for (let step = 0; step < bytesNeeded; step++) {
+    if (pos >= len) {
+      return { codePoint: 0xfffd, nextPos: len };
+    }
+    const byte = bytes[pos]!;
+    if (byte < lowerBoundary || byte > upperBoundary) {
+      // Do not consume the offending byte; reprocess it as a new sequence.
+      return { codePoint: 0xfffd, nextPos: pos };
+    }
+    lowerBoundary = 0x80;
+    upperBoundary = 0xbf;
+    codePoint = (codePoint << 6) | (byte & 0x3f);
+    pos += 1;
+  }
+  return { codePoint, nextPos: pos };
+}
+
+function buildFallbackCheckpoints(
   bytes: Uint8Array,
   expectedUtf16Length: number,
 ): Uint32Array {
-  const map = new Uint32Array(expectedUtf16Length + 1);
+  const blocks = Math.ceil(
+    expectedUtf16Length / BYTE_MAPPER_CHECKPOINT_STRIDE,
+  );
+  const checkpoints = new Uint32Array(blocks + 1);
   let outIndex = 0;
+  let lastOffset = 0;
   const emit = (codePoint: number, start: number): void => {
-    if (codePoint <= 0xffff) {
-      if (outIndex < expectedUtf16Length) map[outIndex] = start;
+    const units = codePoint <= 0xffff ? 1 : 2;
+    for (let unit = 0; unit < units; unit++) {
+      if (outIndex < expectedUtf16Length) {
+        lastOffset = start;
+        if (outIndex % BYTE_MAPPER_CHECKPOINT_STRIDE === 0) {
+          checkpoints[outIndex / BYTE_MAPPER_CHECKPOINT_STRIDE] = start;
+        }
+      }
       outIndex++;
-      return;
     }
-    if (outIndex < expectedUtf16Length) map[outIndex] = start;
-    outIndex++;
-    if (outIndex < expectedUtf16Length) map[outIndex] = start;
-    outIndex++;
   };
 
   const len = bytes.byteLength;
@@ -176,67 +236,148 @@ function buildUtf16ToUtf8Fallback(
     emit(0xfffd, seqStart);
   }
 
-  for (let k = outIndex; k < expectedUtf16Length; k++) {
-    map[k] = k > 0 ? map[k - 1]! : 0;
+  if (outIndex < expectedUtf16Length) {
+    const fillOffset = outIndex > 0 ? lastOffset : 0;
+    for (let b = 0; b < blocks; b++) {
+      const boundary = b * BYTE_MAPPER_CHECKPOINT_STRIDE;
+      if (boundary >= outIndex) {
+        checkpoints[b] = fillOffset;
+      }
+    }
   }
-  map[expectedUtf16Length] = len;
-  return map;
+  checkpoints[blocks] = bytes.byteLength;
+  return checkpoints;
 }
 
-function createByteMapper(
+export function createByteMapper(
   text: string,
   bytes: Uint8Array,
 ): (utf16Index: number) => number {
-  if (bytes.byteLength === text.length) {
-    const len = bytes.byteLength;
+  const totalBytes = bytes.byteLength;
+  const len = text.length;
+  if (totalBytes === len) {
     return (i: number): number => {
       if (i <= 0) return 0;
-      return i >= len ? len : i;
+      return i >= len ? totalBytes : i;
     };
   }
 
-  const map = new Uint32Array(text.length + 1);
+  const stride = BYTE_MAPPER_CHECKPOINT_STRIDE;
+  const blocks = Math.ceil(len / stride);
+  const checkpoints = new Uint32Array(blocks + 1);
   let bytePos = 0;
   let i = 0;
-  while (i < text.length) {
+  while (i < len) {
+    if (i % stride === 0) {
+      checkpoints[i / stride] = bytePos;
+    }
     const code = text.charCodeAt(i);
     if (code < 0x80) {
-      map[i] = bytePos;
       bytePos += 1;
       i += 1;
     } else if (code < 0x800) {
-      map[i] = bytePos;
       bytePos += 2;
       i += 1;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
       const next = text.charCodeAt(i + 1);
       if (next >= 0xdc00 && next <= 0xdfff) {
-        map[i] = bytePos;
-        map[i + 1] = bytePos;
+        if ((i + 1) % stride === 0) {
+          checkpoints[(i + 1) / stride] = bytePos;
+        }
         bytePos += 4;
         i += 2;
       } else {
-        map[i] = bytePos;
         bytePos += 3;
         i += 1;
       }
     } else {
-      map[i] = bytePos;
       bytePos += 3;
       i += 1;
     }
   }
-  map[text.length] = bytePos;
+  checkpoints[blocks] = bytePos;
 
-  const effective =
-    bytePos === bytes.byteLength
-      ? map
-      : buildUtf16ToUtf8Fallback(bytes, text.length);
-  const maxUtf16 = text.length;
+  if (bytePos !== totalBytes) {
+    const fallback = buildFallbackCheckpoints(bytes, len);
+    return (utf16Index: number): number => {
+      if (utf16Index <= 0) return fallback[0]!;
+      if (utf16Index >= len) return totalBytes;
+      const block = Math.floor(utf16Index / stride);
+      const start = block * stride;
+      let pos = fallback[block]!;
+      if (utf16Index === start) return pos;
+      let idx = start;
+      if (start > 0) {
+        const here = text.charCodeAt(start);
+        const prev = text.charCodeAt(start - 1);
+        if (
+          here >= 0xdc00 &&
+          here <= 0xdfff &&
+          prev >= 0xd800 &&
+          prev <= 0xdbff
+        ) {
+          pos = readUtf8Sequence(bytes, pos).nextPos;
+          idx = start + 1;
+          if (utf16Index === idx) return pos;
+        }
+      }
+      while (idx < utf16Index) {
+        const seq = readUtf8Sequence(bytes, pos);
+        const units = seq.codePoint > 0xffff ? 2 : 1;
+        if (units === 2 && utf16Index === idx + 1) return pos;
+        pos = seq.nextPos;
+        idx += units;
+      }
+      return pos;
+    };
+  }
+
   return (utf16Index: number): number => {
-    if (utf16Index <= 0) return effective[0]!;
-    if (utf16Index >= maxUtf16) return effective[maxUtf16]!;
-    return effective[utf16Index]!;
+    if (utf16Index <= 0) return 0;
+    if (utf16Index >= len) return totalBytes;
+    const block = Math.floor(utf16Index / stride);
+    const start = block * stride;
+    let pos = checkpoints[block]!;
+    if (utf16Index === start) return pos;
+    let idx = start;
+    if (start > 0) {
+      const here = text.charCodeAt(start);
+      const prev = text.charCodeAt(start - 1);
+      if (
+        here >= 0xdc00 &&
+        here <= 0xdfff &&
+        prev >= 0xd800 &&
+        prev <= 0xdbff
+      ) {
+        pos += 4;
+        idx = start + 1;
+        if (utf16Index === idx) return pos;
+      }
+    }
+    while (idx < utf16Index) {
+      const code = text.charCodeAt(idx);
+      if (code < 0x80) {
+        pos += 1;
+        idx += 1;
+      } else if (code < 0x800) {
+        pos += 2;
+        idx += 1;
+      } else if (code >= 0xd800 && code <= 0xdbff && idx + 1 < len) {
+        const next = text.charCodeAt(idx + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          if (utf16Index === idx + 1) return pos;
+          pos += 4;
+          idx += 2;
+          continue;
+        }
+        pos += 3;
+        idx += 1;
+      } else {
+        pos += 3;
+        idx += 1;
+      }
+    }
+    return pos;
   };
 }
 

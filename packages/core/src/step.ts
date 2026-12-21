@@ -11,6 +11,7 @@ import {
   NONE_ID,
   NodeKind,
   TraitBit,
+  getTapeNodeCount,
   type NodeId,
   type ScalarSubKind,
 } from './tape.js';
@@ -84,13 +85,38 @@ export interface SetTriviaStep {
   readonly prevFlags?: number;
 }
 
+export interface NewNodeSpec {
+  readonly id?: NodeId;
+  readonly kind: NodeKind;
+  readonly subKind?: number;
+  readonly flags?: number;
+  readonly typeExt?: number;
+  readonly raw?: string;
+  readonly key?: string;
+  readonly keyId?: number;
+  readonly attrs?: Record<string, unknown>;
+  readonly trivia?: TriviaEntry;
+  readonly spanStart?: number;
+  readonly spanEnd?: number;
+  readonly children?: readonly NewNodeSpec[];
+}
+
+export interface ReplaceRootStep {
+  readonly type: 'ReplaceRoot';
+  readonly newKind: NodeKind;
+  readonly newSubKind?: number;
+  readonly newRaw?: string;
+  readonly insertChildren?: readonly NewNodeSpec[];
+}
+
 export type Step =
   | SpliceChildrenStep
   | MoveChildrenStep
   | ReparentStep
   | SetScalarStep
   | SetAttrStep
-  | SetTriviaStep;
+  | SetTriviaStep
+  | ReplaceRootStep;
 
 export interface ViewStateEffect {
   readonly viewId?: string;
@@ -1019,6 +1045,192 @@ function invertSetTrivia(reader: DocReader, step: SetTriviaStep): SetTriviaStep 
   };
 }
 
+function nextFreshNodeId(reader: DocReader): number {
+  let max = getTapeNodeCount(reader.baseTape) - 1;
+  if (reader.rootId > max && reader.rootId !== NONE_ID) max = reader.rootId;
+  for (const id of reader.overlay.patches.keys()) {
+    if (id > max) max = id;
+  }
+  return max + 1;
+}
+
+function collectMaxNewSpecId(
+  specs: readonly NewNodeSpec[],
+  maxRef: { value: number },
+): void {
+  for (const spec of specs) {
+    if (spec === null || typeof spec !== 'object') {
+      throw new Error('Invalid NewNodeSpec');
+    }
+    if (spec.id !== undefined && spec.id > maxRef.value) {
+      maxRef.value = spec.id;
+    }
+    if (spec.children !== undefined) {
+      collectMaxNewSpecId(spec.children, maxRef);
+    }
+  }
+}
+
+function newSpecToSerialized(
+  reader: DocReader,
+  spec: NewNodeSpec,
+  nextIdRef: { value: number },
+): SerializedSubtree {
+  if (spec === null || typeof spec !== 'object') {
+    throw new Error('Invalid NewNodeSpec');
+  }
+  if (typeof spec.kind !== 'number') {
+    throw new Error('NewNodeSpec kind must be a number');
+  }
+  let id: NodeId;
+  if (spec.id !== undefined) {
+    if (!Number.isInteger(spec.id) || spec.id < 0 || spec.id === NONE_ID) {
+      throw new Error(`Invalid NewNodeSpec NodeId ${spec.id}`);
+    }
+    id = spec.id;
+  } else {
+    id = nextIdRef.value++;
+  }
+  let flags = spec.flags ?? 0;
+  let keyId = spec.keyId;
+  if (spec.key !== undefined) {
+    flags |= FLAG_IS_KEY;
+    if (keyId === undefined) keyId = reader.keys.intern(spec.key);
+  } else if (keyId !== undefined) {
+    flags |= FLAG_IS_KEY;
+  }
+  let raw = spec.raw;
+  if (raw === undefined && spec.key !== undefined) {
+    raw = JSON.stringify(spec.key);
+  }
+  const result: {
+    -readonly [K in keyof SerializedSubtree]: SerializedSubtree[K];
+  } = {
+    id,
+    kind: spec.kind,
+    subKind: spec.subKind ?? 0,
+    flags,
+    typeExt: spec.typeExt ?? 0,
+    spanStart: spec.spanStart ?? 0,
+    spanEnd: spec.spanEnd ?? 0,
+    children: [],
+  };
+  if (raw !== undefined) result.raw = raw;
+  if (keyId !== undefined) result.keyId = keyId;
+  if (spec.attrs !== undefined) result.attrs = cloneAttrs(spec.attrs);
+  if (spec.trivia !== undefined) {
+    const normalized = normalizeTriviaEntry(spec.trivia);
+    if (normalized !== undefined) result.trivia = cloneTrivia(normalized);
+  }
+  if (spec.children !== undefined) {
+    result.children = spec.children.map((child) =>
+      newSpecToSerialized(reader, child, nextIdRef),
+    );
+  }
+  return result;
+}
+
+function serializedToNewSpec(sub: SerializedSubtree): NewNodeSpec {
+  const out: {
+    -readonly [K in keyof NewNodeSpec]: NewNodeSpec[K];
+  } = {
+    id: sub.id,
+    kind: sub.kind,
+    subKind: sub.subKind,
+    flags: sub.flags,
+    typeExt: sub.typeExt,
+    spanStart: sub.spanStart,
+    spanEnd: sub.spanEnd,
+    children: sub.children.map(serializedToNewSpec),
+  };
+  if (sub.raw !== undefined) out.raw = sub.raw;
+  if (sub.keyId !== undefined) out.keyId = sub.keyId;
+  if (sub.attrs !== undefined) out.attrs = cloneAttrs(sub.attrs);
+  if (sub.trivia !== undefined) out.trivia = cloneTrivia(sub.trivia);
+  return out;
+}
+
+function applyReplaceRoot(
+  reader: DocReader,
+  step: ReplaceRootStep,
+  rev: number,
+  observer: StepMutationObserver | undefined,
+): void {
+  const rootId = reader.rootId;
+  if (rootId === NONE_ID || !reader.exists(rootId)) {
+    throw new Error('ReplaceRoot root does not exist');
+  }
+  if (typeof step.newKind !== 'number') {
+    throw new Error('ReplaceRoot newKind must be a number');
+  }
+  if (step.insertChildren !== undefined && !Array.isArray(step.insertChildren)) {
+    throw new Error('ReplaceRoot insertChildren must be an array');
+  }
+  const nextIdRef = { value: nextFreshNodeId(reader) };
+  if (step.insertChildren !== undefined) {
+    const maxExplicit = { value: -1 };
+    collectMaxNewSpecId(step.insertChildren, maxExplicit);
+    if (maxExplicit.value + 1 > nextIdRef.value) {
+      nextIdRef.value = maxExplicit.value + 1;
+    }
+  }
+  const serializedChildren = (step.insertChildren ?? []).map((spec) =>
+    newSpecToSerialized(reader, spec, nextIdRef),
+  );
+
+  const oldChildIds = readChildrenArray(reader, rootId);
+  for (const childId of oldChildIds) {
+    markSubtreeDeleted(reader, childId, rev, observer);
+  }
+  const newChildIds = serializedChildren.map((sub) => sub.id);
+  updatePatch(reader, rootId, rev, observer, (patch) => {
+    patch.kind = step.newKind;
+    patch.subKind = step.newSubKind ?? 0;
+    if (step.newRaw !== undefined) {
+      patch.raw = step.newRaw;
+      patch.clearRaw = false;
+    } else {
+      patch.raw = undefined;
+      patch.clearRaw = true;
+    }
+    patch.children = newChildIds;
+    patch._cursor = 0;
+    patch._indexMap = undefined;
+  });
+  for (const sub of serializedChildren) {
+    materializeSubtree(reader, sub, rootId, rev, observer);
+  }
+  reader.invalidateTextCache(rootId);
+  markDirtyChain(reader, rootId, observer);
+  markStructureDirty(reader, rootId, observer);
+}
+
+function invertReplaceRoot(
+  reader: DocReader,
+  step: ReplaceRootStep,
+): ReplaceRootStep {
+  const rootId = reader.rootId;
+  if (rootId === NONE_ID || !reader.exists(rootId)) {
+    throw new Error('ReplaceRoot root does not exist');
+  }
+  const oldKind = reader.kind(rootId);
+  const oldSubKind = reader.subKind(rootId);
+  const oldRaw = reader.hasRawOverride(rootId)
+    ? reader.rawText(rootId)
+    : undefined;
+  const oldChildren: NewNodeSpec[] = [];
+  for (const childId of readChildrenArray(reader, rootId)) {
+    oldChildren.push(serializedToNewSpec(serializeSubtree(reader, childId)));
+  }
+  return {
+    type: 'ReplaceRoot',
+    newKind: oldKind,
+    newSubKind: oldSubKind,
+    ...(oldRaw !== undefined ? { newRaw: oldRaw } : {}),
+    insertChildren: oldChildren,
+  };
+}
+
 export function applyStep(
   reader: DocReader,
   step: Step,
@@ -1048,6 +1260,9 @@ export function applyStep(
     case 'SetTrivia':
       applySetTrivia(reader, step, rev, observer);
       return;
+    case 'ReplaceRoot':
+      applyReplaceRoot(reader, step, rev, observer);
+      return;
   }
 }
 
@@ -1065,5 +1280,7 @@ export function invertStep(reader: DocReader, step: Step): Step {
       return invertSetAttr(reader, step);
     case 'SetTrivia':
       return invertSetTrivia(reader, step);
+    case 'ReplaceRoot':
+      return invertReplaceRoot(reader, step);
   }
 }

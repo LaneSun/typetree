@@ -14,7 +14,6 @@ export * from './menus/menu-registry.js';
 export * from './service.js';
 export * from './workbench/signal-bridge.svelte.js';
 export * from './workbench/tab-context-menu.js';
-export * from './showcase/demo-scene.js';
 
 export { default as Commander } from './overlays/Commander.svelte';
 export { default as ContextMenu } from './overlays/ContextMenu.svelte';
@@ -36,4 +35,3 @@ export { default as TimelinePanel } from './workbench/TimelinePanel.svelte';
 export { default as FileMenuPanel } from './workbench/FileMenuPanel.svelte';
 export { default as StatusBar } from './workbench/StatusBar.svelte';
 export { default as Workbench } from './workbench/Workbench.svelte';
-export { default as ShowcaseApp } from './showcase/ShowcaseApp.svelte';

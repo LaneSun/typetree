@@ -26,6 +26,7 @@ import {
   mappingPairsOf,
   materializeJsonValue,
   readJsonKey,
+  stringifyJsonValueLossless,
 } from '../contracts.js';
 import {
   filterTopLevelNodes,
@@ -201,10 +202,7 @@ function formatPreviewValue(value: unknown): string {
   }
   if (typeof value === 'string') return JSON.stringify(value);
   try {
-    const json = JSON.stringify(value, (_key, val) =>
-      typeof val === 'bigint' ? val.toString() : val,
-    );
-    return json ?? String(value);
+    return stringifyJsonValueLossless(value);
   } catch {
     return String(value);
   }
@@ -239,7 +237,9 @@ export function dryRunJsTransform(
     ? Math.max(0, Math.floor(maxSamples))
     : 5;
   const sampleCount = Math.min(targets.length, limit);
-  const rootValue = materializeJsonValue(reader, reader.rootId);
+  const rootValue = materializeJsonValue(reader, reader.rootId, {
+    bigIntMode: 'bigint',
+  });
   const samples: JsTransformPreviewItem[] = [];
   let changedCount = 0;
   let hasRuntimeError = false;
@@ -250,7 +250,7 @@ export function dryRunJsTransform(
     const isKey = (reader.flags(nodeId) & FLAG_IS_KEY) !== 0;
     const currentVal = isKey
       ? readJsonKey(reader, nodeId)
-      : materializeJsonValue(reader, nodeId);
+      : materializeJsonValue(reader, nodeId, { bigIntMode: 'bigint' });
 
     const beforeCanonical = formatPreviewValue(currentVal);
     const before = truncatePreview(beforeCanonical);
@@ -463,7 +463,9 @@ export function buildJsTransformTransaction(
     };
   }
 
-  const rootValue = materializeJsonValue(reader, reader.rootId);
+  const rootValue = materializeJsonValue(reader, reader.rootId, {
+    bigIntMode: 'bigint',
+  });
   const steps: Step[] = [];
   const replacedIds = new Map<NodeId, NodeId>();
   const replacedWithContainer = new Set<NodeId>();
@@ -477,7 +479,7 @@ export function buildJsTransformTransaction(
     const isKey = (reader.flags(nodeId) & FLAG_IS_KEY) !== 0;
     const currentVal = isKey
       ? readJsonKey(reader, nodeId)
-      : materializeJsonValue(reader, nodeId);
+      : materializeJsonValue(reader, nodeId, { bigIntMode: 'bigint' });
 
     let nextVal: unknown;
     try {

@@ -12,7 +12,11 @@
       "types": "./dist-controls/controls.d.ts",
       "import": "./dist-controls/controls.js"
     },
-    "./tokens.css": "./src/tokens/tokens.css"
+    "./tokens.css": "./src/tokens/tokens.css",
+    "./showcase": {
+      "types": "./src/showcase/index.ts",
+      "import": "./src/showcase/index.ts"
+    }
   },
   "scripts": {
     "build": "tsc -b tsconfig.controls.json",
@@ -28,8 +32,6 @@
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5.0.3",
-    "@tailwindcss/vite": "^4.1.4",
-    "svelte-check": "^4.1.6",
-    "tailwindcss": "^4.1.4"
+    "svelte-check": "^4.1.6"
   }
 }

@@ -20,6 +20,10 @@ export interface Facet<out T = unknown> {
   readonly __facetType?: T;
 }
 
+export interface GlobalFacet<out T = unknown> extends Facet<T> {
+  readonly global: true;
+}
+
 const FACET_ID_STORE_KEY = Symbol.for('typetree.facetIds.v1');
 
 interface FacetIdStore {
@@ -58,6 +62,19 @@ export function defineFacet<T>(name: string): Facet<T> {
     store.ids.set(name, id);
   }
   return Object.freeze({ id, name }) as Facet<T>;
+}
+
+export function defineGlobalFacet<T>(name: string): GlobalFacet<T> {
+  if (typeof name !== 'string' || name.length === 0) {
+    throw new Error('Facet name must be a non-empty string');
+  }
+  const store = getFacetIdStore();
+  let id = store.ids.get(name);
+  if (id === undefined) {
+    id = store.nextId++;
+    store.ids.set(name, id);
+  }
+  return Object.freeze({ id, name, global: true }) as GlobalFacet<T>;
 }
 
 export interface FacetRegisterOptions {
@@ -119,6 +136,8 @@ export class FacetRegistry {
       for (const kind of options.kinds) {
         mask |= 1 << (kind & 0x0f);
       }
+    } else if ((facet as { global?: boolean }).global === true) {
+      mask = 1;
     }
     const contribution: Contribution = {
       facetId: facet.id,
@@ -219,18 +238,37 @@ export class FacetRegistry {
     this._version.set(this._version.peek() + 1);
   }
 
-  query<T>(facet: Facet<T>, kind: NodeKind): readonly T[] {
+  query<T>(facet: GlobalFacet<T>): readonly T[];
+  query<T>(facet: Facet<T>, kind: NodeKind): readonly T[];
+  query<T>(facet: Facet<T>, kind?: NodeKind): readonly T[] {
     if (this._dirty) this._recompile();
+    const bucket = kind === undefined ? 0 : kind & 0x0f;
     return (
-      (this._table[(facet.id << 4) | (kind & 0x0f)] as
+      (this._table[(facet.id << 4) | bucket] as
         | readonly T[]
         | undefined) ?? (EMPTY_ARRAY as readonly T[])
     );
   }
 
-  first<T>(facet: Facet<T>, kind: NodeKind): T | undefined {
+  first<T>(facet: GlobalFacet<T>): T | undefined;
+  first<T>(facet: Facet<T>, kind: NodeKind): T | undefined;
+  first<T>(facet: Facet<T>, kind?: NodeKind): T | undefined {
     if (this._dirty) this._recompile();
-    return this._firstTable[(facet.id << 4) | (kind & 0x0f)] as T | undefined;
+    const bucket = kind === undefined ? 0 : kind & 0x0f;
+    return this._firstTable[(facet.id << 4) | bucket] as T | undefined;
+  }
+
+  queryGlobal<T>(facet: GlobalFacet<T>): readonly T[] {
+    if (this._dirty) this._recompile();
+    return (
+      (this._table[facet.id << 4] as readonly T[] | undefined) ??
+      (EMPTY_ARRAY as readonly T[])
+    );
+  }
+
+  firstGlobal<T>(facet: GlobalFacet<T>): T | undefined {
+    if (this._dirty) this._recompile();
+    return this._firstTable[facet.id << 4] as T | undefined;
   }
 
   byKind<T>(facet: Facet<T>): readonly (readonly T[])[] {

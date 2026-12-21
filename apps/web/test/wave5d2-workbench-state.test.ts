@@ -798,6 +798,30 @@ describe('Wave 5D-2: multi-tab ops, codecs, keymaps and layout', () => {
     disposeClosed();
   });
 
+  it('aborts saving a non-JSON tab when its codec plugin is unloaded instead of overwriting with JSON', async () => {
+    const { wb, mock } = await createWorkbench({
+      saveDialogPath: '/tmp/people.csv',
+    });
+    await wb.pluginManager.install({
+      kind: 'index',
+      indexUrl: BUILTIN_OFFICIAL_INDEX_URL,
+      pluginId: '@typetree/plugin-csv',
+    });
+    const csv = 'name,age\nAda,36\n';
+    wb.openDroppedFiles([
+      { name: 'people.csv', text: csv, bytes: encoder.encode(csv) },
+    ]);
+    expect(wb.exportPatchedText()).toContain('Ada,36');
+
+    await wb.pluginManager.uninstall('@typetree/plugin-csv');
+    expect(() => wb.exportPatchedText()).toThrow(
+      /Codec ".*" is unavailable; cannot save "people\.csv" safely/,
+    );
+    expect(await wb.saveFile(false)).toBe(false);
+    expect(mock.saveDialog).not.toHaveBeenCalled();
+    expect(mock.writeFile).not.toHaveBeenCalled();
+  });
+
   it('formats, minifies and reverts CSV codec documents without JSON corruption', async () => {
     const { wb } = await createWorkbench();
     await wb.pluginManager.install({

@@ -23,6 +23,7 @@ import {
   readJsonKey,
   readJsonNumberRaw,
   readJsonString,
+  stringifyJsonValueLossless,
   type JsonTableConfig,
   type JsonViewStateStore,
 } from '../contracts.js';
@@ -137,7 +138,7 @@ function valueToSearchString(reader: DocReader, nodeId: NodeId): string {
   if (isJsonObject(reader, nodeId) || isJsonArray(reader, nodeId)) {
     try {
       const materialized = materializeJsonValue(reader, nodeId);
-      return JSON.stringify(materialized) ?? reader.rawText(nodeId);
+      return stringifyJsonValueLossless(materialized) || reader.rawText(nodeId);
     } catch {
       return reader.rawText(nodeId);
     }
@@ -211,6 +212,7 @@ export interface ProjectedTableModel {
   readonly totalRows: number;
   readonly frozenLeftCols: number;
   readonly hasExtra: boolean;
+  readonly hasExtraData: boolean;
   readonly hasMapKeyColumn: boolean;
   readonly extraCounts?: ReadonlyMap<NodeId, number>;
   readonly sortKey?: string;
@@ -279,6 +281,7 @@ function createEmptyProjectedTableModel(
     totalRows: 0,
     frozenLeftCols: 0,
     hasExtra: false,
+    hasExtraData: false,
     hasMapKeyColumn: false,
     rowKeyIdMap: emptyRowKeyMap,
     getRowKeyText: () => undefined,
@@ -1038,6 +1041,7 @@ export function buildProjectedTableModel(
     totalRows: viewRowOrder.length,
     frozenLeftCols,
     hasExtra,
+    hasExtraData: hasExtra,
     hasMapKeyColumn: mapKeyVisible,
     ...(extraCounts.size > 0 ? { extraCounts } : {}),
     ...(config?.sort !== undefined
