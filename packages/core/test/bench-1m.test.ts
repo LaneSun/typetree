@@ -150,6 +150,10 @@ describe('1,000,000-node performance gates', () => {
     });
     const lookupKind = NodeKind.Scalar;
     let lastLookup = '';
+    for (let i = 0; i < 20_000; i++) {
+      lastLookup = registry.first(facet, lookupKind) as string;
+    }
+    expect(lastLookup).toBe('user');
     const lookupStart = performance.now();
     for (let i = 0; i < 1_000_000; i++) {
       lastLookup = registry.first(facet, lookupKind) as string;

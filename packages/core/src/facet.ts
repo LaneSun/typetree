@@ -83,6 +83,7 @@ export class FacetRegistry {
   private readonly _context: Context | undefined;
   private readonly _contributions: Contribution[] = [];
   private _table: Array<readonly unknown[] | undefined> = [];
+  private _firstTable: Array<unknown> = [];
   private _byFacet: Array<readonly (readonly unknown[])[] | undefined> = [];
   private _seq = 0;
   private _compileCount = 0;
@@ -176,21 +177,29 @@ export class FacetRegistry {
       this._table.length,
       (maxFacetId + 1) * NODE_KIND_BUCKETS,
     );
-    const table: Array<readonly unknown[] | undefined> = new Array(tableLength);
-    const byFacet: Array<readonly (readonly unknown[])[] | undefined> = new Array(
-      Math.max(this._byFacet.length, maxFacetId + 1),
-    );
+    const table: Array<readonly unknown[] | undefined> = [];
+    const firstTable: Array<unknown> = [];
+    for (let i = 0; i < tableLength; i++) {
+      table.push(undefined);
+      firstTable.push(undefined);
+    }
+    const byFacetLength = Math.max(this._byFacet.length, maxFacetId + 1);
+    const byFacet: Array<readonly (readonly unknown[])[] | undefined> = [];
+    for (let i = 0; i < byFacetLength; i++) {
+      byFacet.push(undefined);
+    }
 
     for (const [key, bucket] of buckets) {
       bucket.sort((a, b) => b.prec - a.prec || a.seq - b.seq);
       const values = Object.freeze(bucket.map((entry) => entry.value));
       table[key] = values;
+      firstTable[key] = values[0];
       const facetId = key >> 4;
       const kind = key & 0x0f;
       let byKind = byFacet[facetId];
       if (byKind === undefined) {
-        const kinds = new Array<readonly unknown[]>(NODE_KIND_BUCKETS);
-        for (let i = 0; i < NODE_KIND_BUCKETS; i++) kinds[i] = EMPTY_ARRAY;
+        const kinds: Array<readonly unknown[]> = [];
+        for (let i = 0; i < NODE_KIND_BUCKETS; i++) kinds.push(EMPTY_ARRAY);
         byFacet[facetId] = kinds;
         byKind = kinds;
       }
@@ -203,6 +212,7 @@ export class FacetRegistry {
     }
 
     this._table = table;
+    this._firstTable = firstTable;
     this._byFacet = byFacet;
     this._compileCount++;
     this._dirty = false;
@@ -220,8 +230,7 @@ export class FacetRegistry {
 
   first<T>(facet: Facet<T>, kind: NodeKind): T | undefined {
     if (this._dirty) this._recompile();
-    const bucket = this._table[(facet.id << 4) | (kind & 0x0f)];
-    return bucket !== undefined ? (bucket[0] as T | undefined) : undefined;
+    return this._firstTable[(facet.id << 4) | (kind & 0x0f)] as T | undefined;
   }
 
   byKind<T>(facet: Facet<T>): readonly (readonly T[])[] {
