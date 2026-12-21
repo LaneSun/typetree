@@ -637,46 +637,6 @@
                 class="tt-ext-name"
                 title={`${plugin.manifest.name} (${plugin.id})`}
               >{plugin.manifest.name}</span>
-              <div class="tt-ext-actions tt-ext-actions--inline">
-                {#if plugin.enabled}
-                  <button
-                    type="button"
-                    class="tt-ext-btn"
-                    disabled={isBusy}
-                    onclick={() => handleDisable(plugin)}
-                  >
-                    {isEn ? 'Disable' : '禁用'}
-                  </button>
-                {:else}
-                  <button
-                    type="button"
-                    class="tt-ext-btn tt-ext-btn--primary"
-                    disabled={isBusy || requiresDesktop(plugin)}
-                    title={requiresDesktop(plugin)
-                      ? desktopRequirementTitle()
-                      : undefined}
-                    onclick={() => handleEnable(plugin)}
-                  >
-                    {isEn ? 'Enable' : '启用'}
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class="tt-ext-btn"
-                  disabled={isBusy}
-                  onclick={() => handleReload(plugin)}
-                >
-                  {isEn ? 'Reload' : '重载'}
-                </button>
-                <button
-                  type="button"
-                  class="tt-ext-btn tt-ext-btn--danger"
-                  disabled={isBusy}
-                  onclick={() => handleUninstall(plugin)}
-                >
-                  {isEn ? 'Uninstall' : '卸载'}
-                </button>
-              </div>
             </div>
             <div class="tt-ext-row-meta">
               <span class="tt-ext-badge tt-ext-badge--version">
@@ -721,6 +681,46 @@
                   {plugin.activateMs.toFixed(1)}ms
                 </span>
               {/if}
+            </div>
+            <div class="tt-ext-row-actions">
+              {#if plugin.enabled}
+                <button
+                  type="button"
+                  class="tt-ext-btn"
+                  disabled={isBusy}
+                  onclick={() => handleDisable(plugin)}
+                >
+                  {isEn ? 'Disable' : '禁用'}
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="tt-ext-btn tt-ext-btn--primary"
+                  disabled={isBusy || requiresDesktop(plugin)}
+                  title={requiresDesktop(plugin)
+                    ? desktopRequirementTitle()
+                    : undefined}
+                  onclick={() => handleEnable(plugin)}
+                >
+                  {isEn ? 'Enable' : '启用'}
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="tt-ext-btn"
+                disabled={isBusy}
+                onclick={() => handleReload(plugin)}
+              >
+                {isEn ? 'Reload' : '重载'}
+              </button>
+              <button
+                type="button"
+                class="tt-ext-btn tt-ext-btn--danger"
+                disabled={isBusy}
+                onclick={() => handleUninstall(plugin)}
+              >
+                {isEn ? 'Uninstall' : '卸载'}
+              </button>
             </div>
             {#if plugin.manifest.description.length > 0}
               <div
@@ -786,74 +786,6 @@
                 class="tt-ext-name"
                 title={`${item.entry.name} (${item.entry.id})`}
               >{item.entry.name}</span>
-              <div class="tt-ext-actions tt-ext-actions--inline">
-                {#if item.installed === undefined}
-                  <button
-                    type="button"
-                    class="tt-ext-btn tt-ext-btn--primary"
-                    disabled={isBusy || requiresDesktop(item.entry)}
-                    title={requiresDesktop(item.entry)
-                      ? desktopRequirementTitle()
-                      : undefined}
-                    onclick={() => handleInstall(item)}
-                  >
-                    {isEn ? 'Install' : '安装'}
-                  </button>
-                {:else if item.installed.enabled}
-                  <button
-                    type="button"
-                    class="tt-ext-btn"
-                    disabled={isBusy}
-                    onclick={() => handleDisableItem(item)}
-                  >
-                    {isEn ? 'Disable' : '禁用'}
-                  </button>
-                  <button
-                    type="button"
-                    class="tt-ext-btn"
-                    disabled={isBusy}
-                    onclick={() => handleReloadItem(item)}
-                  >
-                    {isEn ? 'Reload' : '重载'}
-                  </button>
-                  <button
-                    type="button"
-                    class="tt-ext-btn tt-ext-btn--danger"
-                    disabled={isBusy}
-                    onclick={() => handleUninstallItem(item)}
-                  >
-                    {isEn ? 'Uninstall' : '卸载'}
-                  </button>
-                {:else}
-                  <button
-                    type="button"
-                    class="tt-ext-btn tt-ext-btn--primary"
-                    disabled={isBusy || requiresDesktop(item.entry)}
-                    title={requiresDesktop(item.entry)
-                      ? desktopRequirementTitle()
-                      : undefined}
-                    onclick={() => handleEnableItem(item)}
-                  >
-                    {isEn ? 'Enable' : '启用'}
-                  </button>
-                  <button
-                    type="button"
-                    class="tt-ext-btn"
-                    disabled={isBusy}
-                    onclick={() => handleReloadItem(item)}
-                  >
-                    {isEn ? 'Reload' : '重载'}
-                  </button>
-                  <button
-                    type="button"
-                    class="tt-ext-btn tt-ext-btn--danger"
-                    disabled={isBusy}
-                    onclick={() => handleUninstallItem(item)}
-                  >
-                    {isEn ? 'Uninstall' : '卸载'}
-                  </button>
-                {/if}
-              </div>
             </div>
             <div class="tt-ext-row-meta">
               <span class="tt-ext-badge tt-ext-badge--version">
@@ -889,6 +821,74 @@
               <code class="tt-ext-mono tt-ext-plugin-id">{item.entry.id}</code>
               <span class="tt-ext-meta-sep">·</span>
               <span class="tt-ext-index-name">{item.indexName}</span>
+            </div>
+            <div class="tt-ext-row-actions">
+              {#if item.installed === undefined}
+                <button
+                  type="button"
+                  class="tt-ext-btn tt-ext-btn--primary"
+                  disabled={isBusy || requiresDesktop(item.entry)}
+                  title={requiresDesktop(item.entry)
+                    ? desktopRequirementTitle()
+                    : undefined}
+                  onclick={() => handleInstall(item)}
+                >
+                  {isEn ? 'Install' : '安装'}
+                </button>
+              {:else if item.installed.enabled}
+                <button
+                  type="button"
+                  class="tt-ext-btn"
+                  disabled={isBusy}
+                  onclick={() => handleDisableItem(item)}
+                >
+                  {isEn ? 'Disable' : '禁用'}
+                </button>
+                <button
+                  type="button"
+                  class="tt-ext-btn"
+                  disabled={isBusy}
+                  onclick={() => handleReloadItem(item)}
+                >
+                  {isEn ? 'Reload' : '重载'}
+                </button>
+                <button
+                  type="button"
+                  class="tt-ext-btn tt-ext-btn--danger"
+                  disabled={isBusy}
+                  onclick={() => handleUninstallItem(item)}
+                >
+                  {isEn ? 'Uninstall' : '卸载'}
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="tt-ext-btn tt-ext-btn--primary"
+                  disabled={isBusy || requiresDesktop(item.entry)}
+                  title={requiresDesktop(item.entry)
+                    ? desktopRequirementTitle()
+                    : undefined}
+                  onclick={() => handleEnableItem(item)}
+                >
+                  {isEn ? 'Enable' : '启用'}
+                </button>
+                <button
+                  type="button"
+                  class="tt-ext-btn"
+                  disabled={isBusy}
+                  onclick={() => handleReloadItem(item)}
+                >
+                  {isEn ? 'Reload' : '重载'}
+                </button>
+                <button
+                  type="button"
+                  class="tt-ext-btn tt-ext-btn--danger"
+                  disabled={isBusy}
+                  onclick={() => handleUninstallItem(item)}
+                >
+                  {isEn ? 'Uninstall' : '卸载'}
+                </button>
+              {/if}
             </div>
             {#if item.entry.description.length > 0}
               <div class="tt-ext-desc" title={item.entry.description}>
@@ -1468,6 +1468,14 @@
     gap: 3px;
     padding-left: 16px;
     min-width: 0;
+  }
+
+  .tt-ext-row-actions {
+    padding-left: 16px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 2px;
   }
 
   .tt-ext-chip-row {

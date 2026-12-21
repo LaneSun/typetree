@@ -47,6 +47,7 @@ import csvPluginDefault, {
   parseCsvToTape,
   serializeCsv,
   serializeNodeToCsv,
+  serializeTableToCsv,
 } from '../src/index.js';
 
 const encoder = new TextEncoder();
@@ -2126,5 +2127,111 @@ describe('multi-tab CSV delimiter isolation', () => {
     expect(tsvOut).toBe('Key\tRegion\nus\tus-east\neu\teu-west');
 
     mounted.dispose();
+  });
+});
+
+describe('serializeTableToCsv flattened and synthetic columns', () => {
+  it('exports flattened nested columns via callbacks and via dotted-path fallback', () => {
+    const store = storeFromValue({
+      users: [
+        {
+          id: 1,
+          name: 'Alice',
+          meta: { role: 'admin', score: 98 },
+        },
+        {
+          id: 2,
+          name: 'Bob',
+          meta: { role: 'editor', score: 87 },
+        },
+      ],
+    });
+    const reader = store.reader;
+    const usersId = mappingPairs(reader, reader.rootId).find(
+      (pair) => pair.key === 'users',
+    )!.valueId;
+    const rowIds: NodeId[] = [];
+    for (const child of reader.childrenOf(usersId)) rowIds.push(child);
+    const columns = [
+      { key: 'id', title: 'id' },
+      { key: 'name', title: 'name' },
+      { key: 'meta.role', title: 'meta.role' },
+      { key: 'meta.score', title: 'meta.score' },
+    ];
+    const resolveDotted = (
+      rowId: NodeId,
+      colKey: string,
+    ): NodeId | undefined => {
+      let current = rowId;
+      for (const segment of colKey.split('.')) {
+        if (reader.kind(current) !== NodeKind.Mapping) return undefined;
+        const pair = mappingPairs(reader, current).find(
+          (entry) => entry.key === segment,
+        );
+        if (pair === undefined) return undefined;
+        current = pair.valueId;
+      }
+      return current;
+    };
+    const expected =
+      'id,name,meta.role,meta.score\n1,Alice,admin,98\n2,Bob,editor,87';
+
+    const withCallback = serializeTableToCsv(
+      reader,
+      usersId,
+      columns,
+      rowIds,
+      { getCellNodeId: resolveDotted },
+    );
+    expect(withCallback).toBe(expected);
+
+    const fallback = serializeTableToCsv(reader, usersId, columns, rowIds);
+    expect(fallback).toBe(expected);
+  });
+
+  it('exports flat-object synthetic $key, $type, $value cells via getCellNodeId and getCellText', () => {
+    const store = storeFromValue({
+      host: 'localhost',
+      port: 8080,
+      tls: true,
+    });
+    const reader = store.reader;
+    const pairs = mappingPairs(reader, reader.rootId);
+    const keyByRow = new Map<NodeId, NodeId>();
+    for (const pair of pairs) keyByRow.set(pair.valueId, pair.keyId);
+    const rowIds = pairs.map((pair) => pair.valueId);
+    const columns = [
+      { key: '$key', title: 'Key' },
+      { key: '$type', title: 'Type' },
+      { key: '$value', title: 'Value' },
+    ];
+    const out = serializeTableToCsv(reader, reader.rootId, columns, rowIds, {
+      getCellNodeId: (rowId, colKey) => {
+        if (colKey === '$key') return keyByRow.get(rowId);
+        if (colKey === '$value') return rowId;
+        return undefined;
+      },
+      getCellText: (rowId, colKey) => {
+        if (colKey !== '$type') return '';
+        if (reader.kind(rowId) !== NodeKind.Scalar) return '';
+        switch (reader.subKind(rowId)) {
+          case ScalarSubKind.String:
+            return 'string';
+          case ScalarSubKind.Number:
+          case ScalarSubKind.BigInt:
+            return 'number';
+          case ScalarSubKind.BoolTrue:
+          case ScalarSubKind.BoolFalse:
+            return 'boolean';
+          case ScalarSubKind.Null:
+            return 'null';
+          default:
+            return '';
+        }
+      },
+    });
+    expect(out).toBe(
+      'Key,Type,Value\nhost,string,localhost\nport,number,8080\ntls,boolean,true',
+    );
   });
 });

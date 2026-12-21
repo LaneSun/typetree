@@ -29,9 +29,8 @@ export const OFFICIAL_BUILTIN_INDEX: PluginIndexDocument = deepFreeze<PluginInde
       entry: 'builtin://@typetree/plugin-csv',
       tags: ['codec', 'csv', 'tsv', 'table'],
       contributes: {
-        codecs: ['csv', 'tsv'],
+        codecs: ['csv'],
         commands: ['csv.importCsv', 'csv.exportCsv', 'csv.exportTsv'],
-        statusItems: ['csv.delimiter'],
         fileExtensions: ['.csv', '.tsv'],
       },
       builtin: true,

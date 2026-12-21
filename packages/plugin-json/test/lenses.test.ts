@@ -2316,6 +2316,27 @@ describe('JSON block lens & LensPlugins', () => {
     });
     expect(forcedTable.tableMeta).toBeDefined();
 
+    // Forced table mode on a projected viewRootId even for a small nested array.
+    const usersStore = buildJsonStoreFromText(
+      '{"users":[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]}',
+    );
+    const usersReader = usersStore.reader;
+    const usersId = valueIdForKey(usersReader, usersReader.rootId, 'users');
+    expect(usersId).not.toBe(usersReader.rootId);
+    const projectedTableDesc = createJsonNodeDescriber({
+      viewRootId: usersId,
+      rootViewMode: 'table',
+    })(usersReader, usersId);
+    expect(projectedTableDesc).toMatchObject({
+      surface: 'none',
+      decor: 'sbracket',
+      hue: 'purple',
+      container: 'data-table',
+    });
+    expect(
+      projectedTableDesc.tableMeta?.columns.map((col) => col.key),
+    ).toEqual(['id', 'name']);
+
     // Object array => data-table.
     const arrStore = buildJsonStoreFromText('[{"a":1},{"a":2}]');
     const arrRoot = arrStore.reader.rootId;
@@ -2351,6 +2372,38 @@ describe('JSON block lens & LensPlugins', () => {
       viewState: matrixViewState,
     })(matrixReader, matrixRoot);
     expect(customColsDesc.columns).toBe(5);
+  });
+
+  it('summarizes flattened nested columns and synthetic columns in the footer row', () => {
+    const usersStore = buildJsonStoreFromText(
+      '{"users":[{"id":1,"name":"Alice","meta":{"role":"admin","score":98}},{"id":2,"name":"Bob","meta":{"role":"editor","score":87}}]}',
+    );
+    const reader = usersStore.reader;
+    const usersId = valueIdForKey(reader, reader.rootId, 'users');
+    const viewState = createJsonViewStateStore();
+    viewState.updateTableConfig(usersId, (prev) => ({
+      ...prev,
+      flattenNestedPaths: true,
+    }));
+    const meta = buildJsonDataTableMeta(reader, usersId, {
+      viewState,
+      includeSummaryRow: true,
+    });
+    expect(meta.columns.map((col) => col.key)).toContain('meta.role');
+    expect(meta.columns.map((col) => col.key)).toContain('meta.score');
+    expect(meta.footerSummary?.['meta.role']?.text).toBe('2/2');
+    expect(meta.footerSummary?.['meta.score']?.text).toBe('Σ 185');
+
+    const flatStore = buildJsonStoreFromText(
+      '{"host":"localhost","port":8080,"tls":true}',
+    );
+    const flatReader = flatStore.reader;
+    const flatMeta = buildJsonDataTableMeta(flatReader, flatReader.rootId, {
+      includeSummaryRow: true,
+    });
+    expect(flatMeta.footerSummary?.['$key']?.text).toBe('3 rows');
+    expect(flatMeta.footerSummary?.['$type']?.text).toBe('3/3');
+    expect(flatMeta.footerSummary?.['$value']?.text).toBe('3/3');
   });
 
   it('supports widgetResolver, diagnosticsByNode, schemaColumnsResolver and tableFilterMatcher', () => {

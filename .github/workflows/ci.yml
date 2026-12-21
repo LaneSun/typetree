@@ -37,6 +37,9 @@ jobs:
       - name: Build workspace
         run: pnpm build
 
+      - name: Verify SDK bridge parity
+        run: node scripts/generate-sdk-bridge.mjs --check
+
       - name: Typecheck workspace
         run: pnpm typecheck
 

@@ -53,6 +53,7 @@ export interface JsonDescriberOptions {
     nodeId: NodeId,
   ) => readonly string[] | undefined;
   readonly rootViewMode?: JsonLensMode;
+  readonly viewRootId?: NodeId;
   readonly tableFilterMatcher?: (tableId: NodeId, rowId: NodeId) => boolean;
   readonly showTableSummaryRow?: boolean;
   readonly isDuplicateKey?: (nodeId: NodeId) => boolean;
@@ -705,9 +706,10 @@ export function createJsonNodeDescriber(
       }
     }
 
+    const effectiveRootId = options?.viewRootId ?? reader.rootId;
     const resolveMode = (targetId: NodeId): JsonLensMode =>
       options?.viewState?.get(targetId)?.lensMode ??
-      (targetId === reader.rootId && options?.rootViewMode !== undefined
+      (targetId === effectiveRootId && options?.rootViewMode !== undefined
         ? options.rootViewMode
         : 'auto');
 

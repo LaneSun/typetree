@@ -429,6 +429,9 @@ export class LayoutArena implements LayoutReader {
   private _leafMeasureMaxW = new Map<NodeId, number | undefined>();
   private _orderedIndexById = new Map<NodeId, number>();
   private _lastComputeMeta: {
+    readonly store: DocStore | undefined;
+    readonly tape: Uint32Array;
+    readonly sourceBytes: Uint8Array;
     readonly rootId: NodeId;
     readonly cacheKey: string;
     readonly measurerFontSize: number;
@@ -485,6 +488,9 @@ export class LayoutArena implements LayoutReader {
     domSlots: ReadonlyMap<string, DomSlotDescriptor> | undefined,
   ): boolean {
     if (
+      meta.store !== store ||
+      meta.tape !== reader.baseTape ||
+      meta.sourceBytes !== reader.sourceBytes ||
       meta.cacheKey !== cacheKey ||
       meta.rootId !== rootId ||
       meta.padding !== padding ||
@@ -524,6 +530,9 @@ export class LayoutArena implements LayoutReader {
       this._reader = reader;
       this._lastComputeMeta = {
         ...meta,
+        store,
+        tape: reader.baseTape,
+        sourceBytes: reader.sourceBytes,
         rev: reader.rev,
         lastIncrementalHit: true,
       };
@@ -739,6 +748,9 @@ export class LayoutArena implements LayoutReader {
     this._reader = reader;
     this._lastComputeMeta = {
       ...meta,
+      store,
+      tape: reader.baseTape,
+      sourceBytes: reader.sourceBytes,
       rev: reader.rev,
       lastIncrementalHit: true,
     };
@@ -2926,6 +2938,9 @@ export class LayoutArena implements LayoutReader {
     this._allCommentBoxes = allCommentBoxesList;
     this._outerExtraRects = outerExtraRects;
     this._lastComputeMeta = {
+      store,
+      tape: reader.baseTape,
+      sourceBytes: reader.sourceBytes,
       rootId,
       cacheKey: options?.layoutCacheKey ?? '',
       measurerFontSize: measurer.fontSize,

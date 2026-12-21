@@ -2828,6 +2828,8 @@ export function createJsonWorkbenchState(
     const currentStore = session.store;
     const currentReader = currentStore.reader;
     const currentRoot = currentReader.rootId;
+    const prevViewStateSnapshot =
+      session.viewState.exportByPointer(currentReader);
     const parsed = parseJsonText(nextText);
     const parsedStore = parsed.store;
     const parsedReader = parsedStore.reader;
@@ -2939,6 +2941,11 @@ export function createJsonWorkbenchState(
       } catch {
         return false;
       }
+      session.viewState.importByPointer(
+        currentStore.reader,
+        prevViewStateSnapshot,
+      );
+      viewStateVersionSignal.set(session.viewState.version);
       return true;
     }
 
@@ -2952,6 +2959,10 @@ export function createJsonWorkbenchState(
     tab.savedRevSignal.set(-1);
     tab.savedSignatureSignal.set('__dirty__');
     session.viewState.clear();
+    session.viewState.importByPointer(
+      session.store.reader,
+      prevViewStateSnapshot,
+    );
     resetDrillForTab(tab);
     bindTabRuntime(tab);
     syncActiveTabMirrors(tab);

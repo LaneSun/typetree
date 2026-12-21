@@ -1041,7 +1041,14 @@ export function createCsvPluginExtension(): ExtensionDefinition {
             ctx.tableId,
             ctx.columns,
             ctx.rowIds,
-            { delimiter: tableDelimiter(ctx, ',') },
+            {
+              delimiter: tableDelimiter(ctx, ','),
+              ...(ctx.getCellNodeId
+                ? { getCellNodeId: ctx.getCellNodeId }
+                : {}),
+              ...(ctx.getCellText ? { getCellText: ctx.getCellText } : {}),
+              ...(ctx.isGhostCell ? { isGhostCell: ctx.isGhostCell } : {}),
+            },
           );
         },
       });
@@ -1057,7 +1064,14 @@ export function createCsvPluginExtension(): ExtensionDefinition {
             ctx.tableId,
             ctx.columns,
             ctx.rowIds,
-            { delimiter: tableDelimiter(ctx, '\t') },
+            {
+              delimiter: tableDelimiter(ctx, '\t'),
+              ...(ctx.getCellNodeId
+                ? { getCellNodeId: ctx.getCellNodeId }
+                : {}),
+              ...(ctx.getCellText ? { getCellText: ctx.getCellText } : {}),
+              ...(ctx.isGhostCell ? { isGhostCell: ctx.isGhostCell } : {}),
+            },
           );
         },
       });

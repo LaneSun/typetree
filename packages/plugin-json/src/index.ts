@@ -178,8 +178,11 @@ function createJsonTableMeta(ctx: TableExportContext): DataTableMeta {
     })),
     rowIds: ctx.rowIds,
     totalRows: ctx.rowIds.length,
-    getCellNodeId,
-    getCellText,
+    getCellNodeId: ctx.getCellNodeId ?? getCellNodeId,
+    getCellText: ctx.getCellText ?? getCellText,
+    ...(ctx.isGhostCell !== undefined
+      ? { isGhostCell: ctx.isGhostCell }
+      : {}),
   };
 }
 

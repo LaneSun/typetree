@@ -270,6 +270,8 @@ export function mountJsonWorkbenchViewport(
   let diagMapEpoch = 0;
   let lastSchemaRef: Record<string, unknown> | null = null;
   let schemaEpoch = 0;
+  let lastStoreRef: DocStore | null = null;
+  let storeEpoch = 0;
 
   const resolveActiveRootId = (reader: DocReader): NodeId => {
     if (
@@ -491,6 +493,10 @@ export function mountJsonWorkbenchViewport(
     layoutDirty = false;
     if (!wb.hasOpenDocument.peek()) return;
     const store = wb.store.peek();
+    if (store !== lastStoreRef) {
+      lastStoreRef = store;
+      storeEpoch++;
+    }
     const reader = store.reader;
     const rootId = resolveActiveRootId(reader);
     if (rootId === NONE_ID || !reader.exists(rootId)) return;
@@ -655,6 +661,7 @@ export function mountJsonWorkbenchViewport(
       schemaColumnsResolver: (r, nid) => wb.inferSchemaColumns(r, nid),
       showTableSummaryRow: settings.showTableSummaryRow,
       showComments: settings.showComments,
+      viewRootId: rootId,
       rootViewMode: wb.viewMode.peek() === 'table' ? 'table' : 'auto',
       isDuplicateKey: (nid) => wb.isDuplicateKey(nid),
     });
@@ -677,6 +684,7 @@ export function mountJsonWorkbenchViewport(
       rootId,
       viewMode: wb.viewMode.peek(),
       viewStateVersion: wb.viewState.version,
+      storeEpoch,
       diagEpoch: diagMapEpoch,
       facetsVersion: wb.facets.version.peek(),
       showComments: settings.showComments,

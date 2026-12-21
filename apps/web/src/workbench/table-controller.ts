@@ -783,6 +783,15 @@ export function createTableController(
         title: column.title,
       })),
       rowIds: meta.rowIds,
+      ...(meta.getCellNodeId !== undefined
+        ? { getCellNodeId: meta.getCellNodeId }
+        : {}),
+      ...(meta.getCellText !== undefined
+        ? { getCellText: meta.getCellText }
+        : {}),
+      ...(meta.isGhostCell !== undefined
+        ? { isGhostCell: meta.isGhostCell }
+        : {}),
     });
     const extension = exporter.extension.replace(/^\./, '');
     const activeName =

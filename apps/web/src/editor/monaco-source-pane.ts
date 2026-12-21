@@ -217,6 +217,8 @@ export function createMonacoSourcePane(
   let languageSyncSequence = 0;
   let languageSyncChain: Promise<void> = Promise.resolve();
   let diagnosticsRequestSequence = 0;
+  let lastDiagnosticsConfigSig: string | null = null;
+  let jsonModeConfigured = false;
 
   const tabModels = new Map<string, TabModelEntry>();
   const bufferedTabs = new Map<string, BufferedTabState>();
@@ -263,6 +265,8 @@ export function createMonacoSourcePane(
       }
     }
 
+    const nextSig = JSON.stringify({ isStrictJson, schemas });
+
     void runtimeSnapshot
       .ensureJsonLanguage()
       .then((jsonDefaults) => {
@@ -273,27 +277,33 @@ export function createMonacoSourcePane(
         ) {
           return;
         }
-        if (typeof jsonDefaults.setModeConfiguration === 'function') {
-          jsonDefaults.setModeConfiguration({
-            documentFormattingEdits: true,
-            documentRangeFormattingEdits: true,
-            completionItems: true,
-            hovers: true,
-            documentSymbols: true,
-            tokens: true,
-            colors: true,
-            foldingRanges: true,
-            diagnostics: true,
-            selectionRanges: true,
-          });
+        if (!jsonModeConfigured) {
+          if (typeof jsonDefaults.setModeConfiguration === 'function') {
+            jsonDefaults.setModeConfiguration({
+              documentFormattingEdits: true,
+              documentRangeFormattingEdits: true,
+              completionItems: true,
+              hovers: true,
+              documentSymbols: true,
+              tokens: true,
+              colors: true,
+              foldingRanges: true,
+              diagnostics: true,
+              selectionRanges: true,
+            });
+          }
+          jsonModeConfigured = true;
         }
-        jsonDefaults.setDiagnosticsOptions({
-          validate: true,
-          allowComments: !isStrictJson,
-          trailingCommas: isStrictJson ? 'error' : 'ignore',
-          enableSchemaRequest: false,
-          schemas,
-        });
+        if (nextSig !== lastDiagnosticsConfigSig) {
+          jsonDefaults.setDiagnosticsOptions({
+            validate: true,
+            allowComments: !isStrictJson,
+            trailingCommas: isStrictJson ? 'error' : 'ignore',
+            enableSchemaRequest: false,
+            schemas,
+          });
+          lastDiagnosticsConfigSig = nextSig;
+        }
         if (!wasJsonLoaded) {
           const entry = tabModels.get(activeTabId);
           if (
@@ -971,6 +981,8 @@ export function createMonacoSourcePane(
       tabModels.clear();
       bufferedTabs.clear();
       markersByOwner.clear();
+      lastDiagnosticsConfigSig = null;
+      jsonModeConfigured = false;
       element.remove();
     },
   };

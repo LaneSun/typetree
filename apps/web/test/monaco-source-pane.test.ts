@@ -606,3 +606,174 @@ describe('computeMinimalTextDiff and incremental Monaco updates', () => {
     pane.dispose();
   });
 });
+
+describe('Monaco diagnostics config deduplication', () => {
+  it('only reapplies diagnostics options when strictness or schema actually changes', async () => {
+    class FakeRange {
+      constructor(
+        readonly startLineNumber: number,
+        readonly startColumn: number,
+        readonly endLineNumber: number,
+        readonly endColumn: number,
+      ) {}
+    }
+    class FakeModel {
+      disposed = false;
+      readonly updateOptions = vi.fn();
+      readonly dispose = vi.fn(() => {
+        this.disposed = true;
+      });
+      constructor(
+        public value: string,
+        public languageId: string,
+        readonly uri: unknown,
+      ) {}
+      getValue(): string {
+        return this.value;
+      }
+      getLanguageId(): string {
+        return this.languageId;
+      }
+      isDisposed(): boolean {
+        return this.disposed;
+      }
+    }
+    class FakeEditor {
+      currentModel: FakeModel | null;
+      readonly addCommand = vi.fn();
+      readonly addAction = vi.fn();
+      readonly onDidChangeModelContent = vi.fn(() => ({ dispose: vi.fn() }));
+      readonly onDidChangeCursorPosition = vi.fn(() => ({ dispose: vi.fn() }));
+      readonly focus = vi.fn();
+      readonly layout = vi.fn();
+      readonly dispose = vi.fn();
+      readonly updateOptions = vi.fn();
+      constructor(model: FakeModel | null) {
+        this.currentModel = model;
+      }
+      getModel(): FakeModel | null {
+        return this.currentModel;
+      }
+      setModel(model: FakeModel | null): void {
+        this.currentModel = model;
+      }
+      getPosition() {
+        return { lineNumber: 1, column: 1 };
+      }
+      hasTextFocus(): boolean {
+        return false;
+      }
+      saveViewState() {
+        return null;
+      }
+      restoreViewState(): void {}
+      getAction(): undefined {
+        return undefined;
+      }
+      setSelection(): void {}
+      revealRangeInCenter(): void {}
+      revealPositionInCenter(): void {}
+    }
+
+    const models: FakeModel[] = [];
+    const jsonDefaults = {
+      setDiagnosticsOptions: vi.fn(),
+      setModeConfiguration: vi.fn(),
+    };
+    const monaco = {
+      Uri: { parse: (value: string) => ({ toString: () => value }) },
+      Range: FakeRange,
+      MarkerSeverity: { Error: 8, Warning: 4, Info: 2 },
+      KeyMod: { CtrlCmd: 2048, Shift: 1024, Alt: 512 },
+      KeyCode: { Enter: 3, KeyF: 36 },
+      editor: {
+        createModel: (text: string, languageId: string, uri: unknown) => {
+          const model = new FakeModel(text, languageId, uri);
+          models.push(model);
+          return model;
+        },
+        getModel: (uri: unknown) =>
+          models.find((model) => model.uri === uri) ?? null,
+        create: (_surface: unknown, options: { model: FakeModel | null }) =>
+          new FakeEditor(options.model),
+        setModelLanguage: vi.fn(),
+        setModelMarkers: vi.fn(),
+        setTheme: vi.fn(),
+        remeasureFonts: vi.fn(),
+      },
+    };
+    mockMonacoState.runtime = {
+      monaco,
+      jsonDefaults,
+      getJsonDefaults: () => null,
+      ensureJsonLanguage: async () => jsonDefaults,
+    };
+
+    const baseDoc = createMinimalDoc() as unknown as Record<string, unknown>;
+    baseDoc.defaultView = {
+      ResizeObserver: class {
+        observe(): void {}
+        disconnect(): void {}
+      },
+      matchMedia: () => ({ matches: false }),
+      requestAnimationFrame: () => 1,
+      cancelAnimationFrame: () => {},
+    };
+    const flush = async (): Promise<void> => {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
+    };
+
+    vi.resetModules();
+    const { createMonacoSourcePane: createFreshMonacoSourcePane } =
+      await import('../src/editor/monaco-source-pane.js');
+    const pane = createFreshMonacoSourcePane({
+      doc: baseDoc as unknown as Document,
+      initialThemeMode: 'dark',
+      initialFontSizePx: 12,
+      initialLineHeightPx: 18,
+    });
+    pane.setActiveTab('tab', '{"name":"alpha"}', 'jsonc');
+    pane.setVisible(true);
+    for (let attempt = 0; attempt < 50 && !pane.isLoaded; attempt += 1) {
+      await new Promise((resolvePromise) => setTimeout(resolvePromise, 0));
+    }
+    expect(pane.isLoaded).toBe(true);
+    await flush();
+    expect(jsonDefaults.setModeConfiguration).toHaveBeenCalledTimes(1);
+    expect(jsonDefaults.setDiagnosticsOptions).toHaveBeenCalledTimes(1);
+
+    // Repeated identical config and tab switches without a schema do not
+    // reapply diagnostics options.
+    pane.syncSchema(null, null);
+    pane.setActiveTab('tab-2', '{"x":1}', 'jsonc');
+    pane.setActiveTab('tab', '{"name":"alpha"}', 'jsonc');
+    pane.syncSchema(null, null);
+    await flush();
+    expect(jsonDefaults.setDiagnosticsOptions).toHaveBeenCalledTimes(1);
+    expect(jsonDefaults.setModeConfiguration).toHaveBeenCalledTimes(1);
+
+    // A real schema change applies once, not on repeated identical syncs.
+    pane.syncSchema({ type: 'object' }, 'inmemory://schema.json');
+    await flush();
+    expect(jsonDefaults.setDiagnosticsOptions).toHaveBeenCalledTimes(2);
+    pane.syncSchema({ type: 'object' }, 'inmemory://schema.json');
+    await flush();
+    expect(jsonDefaults.setDiagnosticsOptions).toHaveBeenCalledTimes(2);
+
+    // Strict JSON mode changes diagnostics options.
+    pane.language = 'json';
+    await flush();
+    expect(jsonDefaults.setDiagnosticsOptions).toHaveBeenCalledTimes(3);
+    pane.language = 'jsonc';
+    await flush();
+    expect(jsonDefaults.setDiagnosticsOptions).toHaveBeenCalledTimes(4);
+
+    // A different schema changes diagnostics options again.
+    pane.syncSchema({ type: 'string' }, 'inmemory://schema-2.json');
+    await flush();
+    expect(jsonDefaults.setDiagnosticsOptions).toHaveBeenCalledTimes(5);
+
+    pane.dispose();
+  });
+});

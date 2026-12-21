@@ -191,6 +191,158 @@ function buildCjkDoc(entryCount = 2500): CjkDocFixture {
   };
 }
 
+function parseJsonStore(jsonText: string): DocStore {
+  const sourceBytes = textEncoder.encode(jsonText);
+  const keys = new KeyInternTable();
+  const builder = new TapeBuilder(64);
+  const byteAt = (charIndex: number): number =>
+    textEncoder.encode(jsonText.slice(0, charIndex)).byteLength;
+  let pos = 0;
+  const skipWs = (): void => {
+    while (pos < jsonText.length && /\s/.test(jsonText[pos]!)) pos += 1;
+  };
+  const parseStringToken = (): string => {
+    const start = pos;
+    pos += 1;
+    while (pos < jsonText.length) {
+      const ch = jsonText[pos];
+      if (ch === '\\') {
+        pos += 2;
+        continue;
+      }
+      if (ch === '"') {
+        pos += 1;
+        break;
+      }
+      pos += 1;
+    }
+    const decoded: unknown = JSON.parse(jsonText.slice(start, pos));
+    return typeof decoded === 'string' ? decoded : '';
+  };
+  const parseValue = (): NodeId => {
+    skipWs();
+    const start = pos;
+    const ch = jsonText[pos];
+    if (ch === '{') {
+      pos += 1;
+      const id = builder.addContainer(
+        NodeKind.Mapping,
+        byteAt(start),
+        byteAt(pos),
+      );
+      skipWs();
+      if (jsonText[pos] === '}') {
+        pos += 1;
+        builder.setSpan(id, byteAt(start), byteAt(pos));
+        return id;
+      }
+      while (pos < jsonText.length) {
+        skipWs();
+        const keyStart = pos;
+        const key = parseStringToken();
+        const keyId = builder.addKey(
+          keys.intern(key),
+          byteAt(keyStart),
+          byteAt(pos),
+        );
+        builder.appendChild(id, keyId);
+        skipWs();
+        if (jsonText[pos] === ':') pos += 1;
+        builder.appendChild(id, parseValue());
+        skipWs();
+        if (jsonText[pos] === ',') {
+          pos += 1;
+          continue;
+        }
+        if (jsonText[pos] === '}') {
+          pos += 1;
+          break;
+        }
+        break;
+      }
+      builder.setSpan(id, byteAt(start), byteAt(pos));
+      return id;
+    }
+    if (ch === '[') {
+      pos += 1;
+      const id = builder.addContainer(
+        NodeKind.Sequence,
+        byteAt(start),
+        byteAt(pos),
+      );
+      skipWs();
+      if (jsonText[pos] === ']') {
+        pos += 1;
+        builder.setSpan(id, byteAt(start), byteAt(pos));
+        return id;
+      }
+      while (pos < jsonText.length) {
+        builder.appendChild(id, parseValue());
+        skipWs();
+        if (jsonText[pos] === ',') {
+          pos += 1;
+          continue;
+        }
+        if (jsonText[pos] === ']') {
+          pos += 1;
+          break;
+        }
+        break;
+      }
+      builder.setSpan(id, byteAt(start), byteAt(pos));
+      return id;
+    }
+    if (ch === '"') {
+      parseStringToken();
+      return builder.addScalar(
+        ScalarSubKind.String,
+        byteAt(start),
+        byteAt(pos),
+      );
+    }
+    if (jsonText.startsWith('true', pos)) {
+      pos += 4;
+      return builder.addScalar(
+        ScalarSubKind.BoolTrue,
+        byteAt(start),
+        byteAt(pos),
+      );
+    }
+    if (jsonText.startsWith('false', pos)) {
+      pos += 5;
+      return builder.addScalar(
+        ScalarSubKind.BoolFalse,
+        byteAt(start),
+        byteAt(pos),
+      );
+    }
+    if (jsonText.startsWith('null', pos)) {
+      pos += 4;
+      return builder.addScalar(
+        ScalarSubKind.Null,
+        byteAt(start),
+        byteAt(pos),
+      );
+    }
+    while (pos < jsonText.length && /[-+0-9.eE]/.test(jsonText[pos]!)) {
+      pos += 1;
+    }
+    return builder.addScalar(
+      ScalarSubKind.Number,
+      byteAt(start),
+      byteAt(pos),
+    );
+  };
+  const rootId = parseValue();
+  const finished = builder.finish(rootId);
+  return DocStore.fromTape(
+    finished.tape,
+    finished.rootId,
+    sourceBytes,
+    keys,
+  );
+}
+
 function makeMeasurer(): TextMeasurer {
   return new TextMeasurer({
     fontSize: 12,
@@ -337,6 +489,57 @@ describe('CJK / UTF-8 large-document performance gate', () => {
       expect(arena.getExtras(a.nodeId)?.text).toBe(
         fresh.getExtras(b.nodeId)?.text,
       );
+    }
+  });
+
+  it('does not reuse incremental layout cache across a replaced DocStore/tape', () => {
+    const storeA = parseJsonStore('{}');
+    const storeB = parseJsonStore('{"a":1,"b":2}');
+    expect(storeB.reader.rootId).toBe(storeA.reader.rootId);
+    expect(storeA.reader.rev).toBe(0);
+    expect(storeB.reader.rev).toBe(0);
+
+    const measurer = makeMeasurer();
+    const arena = new LayoutArena(measurer);
+    const describer: NodeDescriber = (reader, nodeId) => {
+      if (reader.kind(nodeId) !== NodeKind.Scalar) {
+        return {
+          nodeId,
+          surface: 'none',
+          decor: 'none',
+          hue: 'neutral',
+          container: 'stack',
+        };
+      }
+      return {
+        nodeId,
+        surface: 'inline',
+        decor: 'none',
+        hue: 'neutral',
+        mono: true,
+        text: reader.rawText(nodeId),
+      };
+    };
+
+    arena.compute(storeA.reader, describer, {
+      store: storeA,
+      measurer,
+      padding: 0,
+      layoutCacheKey: 'same',
+    });
+    expect(arena.lastComputeWasIncremental).toBe(false);
+    const boxesA = arena.allBoxes().length;
+
+    arena.compute(storeB.reader, describer, {
+      store: storeB,
+      measurer,
+      padding: 0,
+      layoutCacheKey: 'same',
+    });
+    expect(arena.lastComputeWasIncremental).toBe(false);
+    expect(arena.allBoxes().length).toBeGreaterThan(boxesA);
+    for (const childId of storeB.reader.childrenOf(storeB.reader.rootId)) {
+      expect(arena.getBox(childId)).toBeDefined();
     }
   });
 

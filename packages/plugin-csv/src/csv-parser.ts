@@ -1,4 +1,5 @@
 import {
+  FLAG_IS_KEY,
   NONE_ID,
   NodeKind,
   ScalarSubKind,
@@ -32,6 +33,9 @@ export interface InferredCsvCell {
 export interface CsvSerializeOptions {
   readonly delimiter?: ',' | '\t' | ';';
   readonly lineEnding?: '\n' | '\r\n';
+  readonly getCellNodeId?: (rowId: NodeId, colKey: string) => NodeId | undefined;
+  readonly getCellText?: (rowId: NodeId, colKey: string) => string;
+  readonly isGhostCell?: (rowId: NodeId, colKey: string) => boolean;
 }
 
 const CANDIDATE_DELIMITERS: readonly CsvDelimiter[] = [',', '\t', ';'];
@@ -799,7 +803,28 @@ export function serializeTableToCsv(
     const cells: string[] = [];
     for (const col of columns) {
       let text = '';
-      if (col.key === '$key') {
+      if (options?.isGhostCell?.(rowId, col.key) === true) {
+        text = '';
+      } else if (options?.getCellNodeId !== undefined) {
+        const cellId = options.getCellNodeId(rowId, col.key);
+        if (
+          cellId !== undefined &&
+          cellId !== NONE_ID &&
+          reader.exists(cellId)
+        ) {
+          if ((reader.flags(cellId) & FLAG_IS_KEY) !== 0) {
+            const interned = reader.keyOf(cellId);
+            text =
+              interned !== undefined
+                ? interned
+                : unquoteCsvString(reader.rawText(cellId));
+          } else {
+            text = cellText(reader, cellId);
+          }
+        } else if (options.getCellText !== undefined) {
+          text = options.getCellText(rowId, col.key);
+        }
+      } else if (col.key === '$key') {
         const direct = parentKeyByRow?.get(rowId);
         if (direct !== undefined) {
           text = direct;
@@ -819,7 +844,34 @@ export function serializeTableToCsv(
           }
         }
       } else if (rowMap !== undefined) {
-        const valueId = rowMap.get(col.key);
+        let valueId = rowMap.get(col.key);
+        if (valueId === undefined && col.key.includes('.')) {
+          let current: NodeId = rowId;
+          let resolved = true;
+          for (const segment of col.key.split('.')) {
+            if (
+              current === NONE_ID ||
+              !reader.exists(current) ||
+              reader.kind(current) !== NodeKind.Mapping
+            ) {
+              resolved = false;
+              break;
+            }
+            let nextId: NodeId | undefined;
+            for (const pair of readMappingPairs(reader, current)) {
+              if (pair.key === segment) {
+                nextId = pair.valueId;
+                break;
+              }
+            }
+            if (nextId === undefined) {
+              resolved = false;
+              break;
+            }
+            current = nextId;
+          }
+          if (resolved) valueId = current;
+        }
         if (valueId !== undefined) {
           text = cellText(reader, valueId);
         }

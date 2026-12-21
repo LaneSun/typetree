@@ -12,6 +12,9 @@ export interface TableExportContext {
   readonly columns: readonly TableExporterColumn[];
   readonly rowIds: readonly NodeId[];
   readonly delimiter?: string;
+  readonly getCellNodeId?: (rowId: NodeId, colKey: string) => NodeId | undefined;
+  readonly getCellText?: (rowId: NodeId, colKey: string) => string;
+  readonly isGhostCell?: (rowId: NodeId, colKey: string) => boolean;
 }
 
 export interface TableExporterContribution {

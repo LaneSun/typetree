@@ -252,6 +252,7 @@ export interface ViewportLayoutCacheKeyInput {
   readonly rootId: NodeId;
   readonly viewMode: string;
   readonly viewStateVersion: number;
+  readonly storeEpoch: number;
   readonly diagEpoch: number;
   readonly facetsVersion: number;
   readonly showComments: boolean;
@@ -291,6 +292,7 @@ export function buildViewportLayoutCacheKey(
     input.rootId,
     input.viewMode,
     input.viewStateVersion,
+    input.storeEpoch,
     input.diagEpoch,
     input.facetsVersion,
     input.showComments,

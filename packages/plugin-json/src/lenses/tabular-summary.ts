@@ -102,10 +102,12 @@ export function defaultColumnAggMode(
   rowIds: readonly NodeId[],
   colKey: string,
   mapKeyMode: boolean,
+  getCellNodeId?: (rowId: NodeId, colKey: string) => NodeId | undefined,
 ): TableAggMode {
   if (
     (mapKeyMode && colKey === MAP_KEY_COL) ||
     colKey === MAP_KEY_COL ||
+    colKey === '$index' ||
     COUNT_KEY_RE.test(colKey)
   ) {
     return 'count';
@@ -117,7 +119,10 @@ export function defaultColumnAggMode(
   for (let i = 0; i < sampleCount; i++) {
     const rowId = rowIds[i];
     if (rowId === undefined) continue;
-    const cellId = findRowCellId(reader, rowId, colKey);
+    const cellId =
+      getCellNodeId !== undefined
+        ? getCellNodeId(rowId, colKey)
+        : findRowCellId(reader, rowId, colKey);
     if (cellId === undefined) continue;
     if (!isNonEmptyCell(reader, cellId)) continue;
     nonEmpty++;
@@ -397,7 +402,13 @@ export function computeTableFooterSummary(
     }
     const mode: TableAggMode =
       configured ??
-      defaultColumnAggMode(reader, tableMeta.rowIds, col.key, isMapMode);
+      defaultColumnAggMode(
+        reader,
+        tableMeta.rowIds,
+        col.key,
+        isMapMode,
+        tableMeta.getCellNodeId,
+      );
 
     let accum: AggAccum | undefined;
     if (!isKey) {
@@ -432,7 +443,30 @@ export function computeTableFooterSummary(
       }
 
       if (activeDataCols.length === 0) continue;
-      if (!reader.exists(rowId) || !isJsonObject(reader, rowId)) continue;
+      if (!reader.exists(rowId)) continue;
+
+      if (tableMeta.getCellNodeId !== undefined) {
+        for (const meta of activeDataCols) {
+          if (tableMeta.isGhostCell?.(rowId, meta.col.key) === true) continue;
+          const cellId = tableMeta.getCellNodeId(rowId, meta.col.key);
+          if (
+            cellId !== undefined &&
+            cellId !== NONE_ID &&
+            reader.exists(cellId)
+          ) {
+            accumulateCell(reader, cellId, meta.accum!);
+          } else if (
+            !meta.accum!.needsNumeric &&
+            tableMeta.getCellText !== undefined
+          ) {
+            const text = tableMeta.getCellText(rowId, meta.col.key);
+            if (text.length > 0) meta.accum!.nonEmpty++;
+          }
+        }
+        continue;
+      }
+
+      if (!isJsonObject(reader, rowId)) continue;
 
       let keyId = reader.firstChild(rowId);
       while (keyId !== NONE_ID) {
