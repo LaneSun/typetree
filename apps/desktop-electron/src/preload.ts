@@ -25,6 +25,8 @@ const WATCHER_CHANGE_CHANNEL = 'typetree:watcher:change';
 const WINDOW_MINIMIZE_CHANNEL = 'typetree:window:minimize';
 const WINDOW_TOGGLE_MAXIMIZE_CHANNEL = 'typetree:window:toggleMaximize';
 const WINDOW_CLOSE_CHANNEL = 'typetree:window:close';
+const WINDOW_GET_STATE_CHANNEL = 'typetree:window:getState';
+const WINDOW_STATE_CHANGE_CHANNEL = 'typetree:window:stateChange';
 const WINDOW_SET_TITLE_CHANNEL = 'typetree:window:setTitle';
 const WINDOW_SET_DOCUMENT_EDITED_CHANNEL = 'typetree:window:setDocumentEdited';
 const WINDOW_REQUEST_CLOSE_CHANNEL = 'typetree:window:requestClose';
@@ -121,10 +123,18 @@ export interface HostWatcherBridge {
   ): Promise<UnwatchFile>;
 }
 
+export interface HostWindowState {
+  readonly isMaximized: boolean;
+  readonly isFocused: boolean;
+  readonly isFullScreen: boolean;
+}
+
 export interface HostWindowBridge {
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
   close(): Promise<void>;
+  getState(): Promise<HostWindowState>;
+  onStateChange(callback: (state: HostWindowState) => void): () => void;
   setTitle(title: string): Promise<void>;
   setDocumentEdited(edited: boolean): Promise<void>;
   onRequestClose(callback: () => void): () => void;
@@ -173,6 +183,18 @@ function isWatcherChangePayload(value: unknown): value is WatcherChangePayload {
   if (typeof value !== 'object' || value === null) return false;
   const record = value as Record<string, unknown>;
   return typeof record.watchId === 'string' && 'event' in record;
+}
+
+function normalizeHostWindowState(value: unknown): HostWindowState | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const record = value as Record<string, unknown>;
+  return {
+    isMaximized: record.isMaximized === true,
+    isFocused: record.isFocused !== false,
+    isFullScreen: record.isFullScreen === true,
+  };
 }
 
 export function createHostBridge(
@@ -329,6 +351,34 @@ export function createHostBridge(
 
     close(): Promise<void> {
       return invokeVoid(WINDOW_CLOSE_CHANNEL);
+    },
+
+    async getState(): Promise<HostWindowState> {
+      const result = await ipcRenderer.invoke(WINDOW_GET_STATE_CHANNEL);
+      return (
+        normalizeHostWindowState(result) ?? {
+          isMaximized: false,
+          isFocused: true,
+          isFullScreen: false,
+        }
+      );
+    },
+
+    onStateChange(callback: (state: HostWindowState) => void): () => void {
+      const handler = (
+        _event: ElectronIpcRendererEvent,
+        ...args: unknown[]
+      ): void => {
+        const next = normalizeHostWindowState(args[0]);
+        if (next !== null) callback(next);
+      };
+      ipcRenderer.on(WINDOW_STATE_CHANGE_CHANNEL, handler);
+      let disposed = false;
+      return () => {
+        if (disposed) return;
+        disposed = true;
+        ipcRenderer.removeListener(WINDOW_STATE_CHANGE_CHANNEL, handler);
+      };
     },
 
     setTitle(title: string): Promise<void> {

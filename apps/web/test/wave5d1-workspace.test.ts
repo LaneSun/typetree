@@ -93,6 +93,7 @@ function bytesOf(text: string): Uint8Array {
 function createRawBridge() {
   let watchListener: ((event: unknown) => void) | null = null;
   let closeListener: (() => void) | null = null;
+  let windowStateListener: ((state: unknown) => void) | null = null;
   let openFilesListener: ((paths: readonly string[]) => void) | null = null;
   let menuListener: ((commandId: string) => void) | null = null;
   const unwatch = vi.fn(async () => undefined);
@@ -129,6 +130,18 @@ function createRawBridge() {
       ),
     },
     window: {
+      minimize: vi.fn(async () => undefined),
+      toggleMaximize: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+      getState: vi.fn(async () => ({
+        isMaximized: false,
+        isFocused: true,
+        isFullScreen: false,
+      })),
+      onStateChange: vi.fn((callback: (state: unknown) => void) => {
+        windowStateListener = callback;
+        return () => undefined;
+      }),
       setTitle: vi.fn(async () => undefined),
       setDocumentEdited: vi.fn(async () => undefined),
       onRequestClose: vi.fn((callback: () => void) => {
@@ -164,6 +177,7 @@ function createRawBridge() {
       watchListener?.(event);
     },
     emitClose: () => closeListener?.(),
+    emitWindowState: (state: unknown) => windowStateListener?.(state),
     emitOpenFiles: (paths: readonly string[]) => openFilesListener?.(paths),
     emitMenu: (id: string) => menuListener?.(id),
   };
@@ -304,6 +318,29 @@ describe('PlatformHost abstraction', () => {
     expect(closeCallback).toHaveBeenCalledTimes(1);
     await host.window.confirmClose(false);
     expect(bridge.raw.window.confirmClose).toHaveBeenCalledWith(false);
+    await host.window.minimize?.();
+    expect(bridge.raw.window.minimize).toHaveBeenCalledTimes(1);
+    await host.window.toggleMaximize?.();
+    expect(bridge.raw.window.toggleMaximize).toHaveBeenCalledTimes(1);
+    await host.window.close?.();
+    expect(bridge.raw.window.close).toHaveBeenCalledTimes(1);
+    expect(await host.window.getState?.()).toEqual({
+      isMaximized: false,
+      isFocused: true,
+      isFullScreen: false,
+    });
+    const stateCallback = vi.fn();
+    host.window.onStateChange?.(stateCallback);
+    bridge.emitWindowState({
+      isMaximized: true,
+      isFocused: false,
+      isFullScreen: false,
+    });
+    expect(stateCallback).toHaveBeenCalledWith({
+      isMaximized: true,
+      isFocused: false,
+      isFullScreen: false,
+    });
 
     await host.app.signalReady();
     expect(bridge.raw.app.signalReady).toHaveBeenCalledTimes(1);

@@ -9,6 +9,7 @@ import type {
 import {
   attachDesktopWindowLifecycle,
   createApplicationMenuTemplate,
+  createMainWindow,
   extractCliFilePaths,
   registerHostIpcHandlers,
   sanitizeWindowState,
@@ -69,6 +70,9 @@ class FakeWindow implements Pick<
   | 'maximize'
   | 'unmaximize'
   | 'isMaximized'
+  | 'isFocused'
+  | 'isFullScreen'
+  | 'setFullScreen'
   | 'close'
   | 'setTitle'
   | 'on'
@@ -77,6 +81,8 @@ class FakeWindow implements Pick<
   readonly webContents = new FakeWebContents();
   closeCalls = 0;
   private maximized = false;
+  private focused = true;
+  private fullScreen = false;
   private readonly listeners = new Map<string, Set<Listener>>();
 
   async loadURL(): Promise<void> {}
@@ -84,12 +90,28 @@ class FakeWindow implements Pick<
   minimize(): void {}
   maximize(): void {
     this.maximized = true;
+    this.emit('maximize');
   }
   unmaximize(): void {
     this.maximized = false;
+    this.emit('unmaximize');
   }
   isMaximized(): boolean {
     return this.maximized;
+  }
+  isFocused(): boolean {
+    return this.focused;
+  }
+  setFocused(next: boolean): void {
+    this.focused = next;
+    this.emit(next ? 'focus' : 'blur');
+  }
+  isFullScreen(): boolean {
+    return this.fullScreen;
+  }
+  setFullScreen(flag: boolean): void {
+    this.fullScreen = flag;
+    this.emit(flag ? 'enter-full-screen' : 'leave-full-screen');
   }
   close(): void {
     this.closeCalls++;
@@ -350,6 +372,75 @@ describe('desktop lifecycle handshakes', () => {
     window.webContents.emit('render-process-gone');
     expect(window.emitClose().prevented).toBe(false);
     controller.dispose();
+  });
+
+  it('creates a frameless BrowserWindow and streams maximize/focus/fullscreen chrome state', async () => {
+    const capturedOptions: Array<Record<string, unknown>> = [];
+    const createdWindow = new FakeWindow();
+    class MockBrowserWindow {
+      constructor(options: Record<string, unknown>) {
+        capturedOptions.push(options);
+        return createdWindow as unknown as MockBrowserWindow;
+      }
+      static fromWebContents(sender: ElectronWebContents) {
+        return sender === createdWindow.webContents ? createdWindow : null;
+      }
+      static getAllWindows() {
+        return [createdWindow];
+      }
+    }
+
+    const { electron, ipcMain } = createFakeElectron();
+    const runtime = {
+      ...electron,
+      app: { getPath: () => '/tmp/user-data' },
+      BrowserWindow: MockBrowserWindow,
+      dialog: {},
+      shell: {},
+    } as unknown as ElectronMainRuntime;
+
+    const win = await createMainWindow(runtime, 'http://localhost:5173');
+    expect(win).toBe(createdWindow);
+    expect(capturedOptions[0]?.frame).toBe(false);
+
+    const disposeIpc = registerHostIpcHandlers(runtime);
+    const controller = attachDesktopWindowLifecycle(
+      runtime,
+      createdWindow as unknown as ElectronBrowserWindow,
+    );
+
+    expect(
+      ipcMain.invoke('typetree:window:getState', createdWindow.webContents),
+    ).toEqual({
+      isMaximized: false,
+      isFocused: true,
+      isFullScreen: false,
+    });
+
+    ipcMain.invoke('typetree:window:toggleMaximize', createdWindow.webContents);
+    expect(createdWindow.isMaximized()).toBe(true);
+    expect(createdWindow.webContents.sent.at(-1)).toEqual({
+      channel: 'typetree:window:stateChange',
+      args: [{ isMaximized: true, isFocused: true, isFullScreen: false }],
+    });
+
+    createdWindow.setFocused(false);
+    expect(createdWindow.webContents.sent.at(-1)).toEqual({
+      channel: 'typetree:window:stateChange',
+      args: [{ isMaximized: true, isFocused: false, isFullScreen: false }],
+    });
+
+    createdWindow.setFullScreen(true);
+    expect(createdWindow.webContents.sent.at(-1)).toEqual({
+      channel: 'typetree:window:stateChange',
+      args: [{ isMaximized: true, isFocused: false, isFullScreen: true }],
+    });
+
+    ipcMain.invoke('typetree:window:toggleMaximize', createdWindow.webContents);
+    expect(createdWindow.isFullScreen()).toBe(false);
+
+    controller.dispose();
+    disposeIpc();
   });
 });
 

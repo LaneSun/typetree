@@ -498,5 +498,26 @@ describe('Wave 5B-2 Svelte surface regressions', () => {
     expect(tokensCss).toContain('.tt-tree-row');
     expect(tokensCss).toContain('.tt-list-row');
     expect(tokensCss).toContain('.tt-tab-row');
+    expect(tokensCss).toContain('--tt-window-border-size: 3px;');
+    expect(tokensCss).toContain('--tt-window-border:');
+  });
+
+  it('implements TypeTree frameless thick outer border and fused window controls', () => {
+    const workbenchSource = readComponent('workbench/Workbench.svelte');
+    expect(workbenchSource).toContain('tt-workbench--frameless');
+    expect(workbenchSource).toContain('tt-workbench--maximized');
+    expect(workbenchSource).toContain('var(--tt-window-border-size, 3px) solid var(--tt-window-border)');
+
+    const headerSource = readComponent('workbench/Header.svelte');
+    expect(headerSource).toContain('tt-header--frameless');
+    expect(headerSource).toContain('-webkit-app-region: drag');
+    expect(headerSource).toContain('-webkit-app-region: no-drag');
+    expect(headerSource).toContain('tt-win-controls');
+    expect(headerSource).toContain('data-window-control="minimize"');
+    expect(headerSource).toContain('data-window-control="maximize"');
+    expect(headerSource).toContain('data-window-control="close"');
+    expect(headerSource).toContain('window-minimize');
+    expect(headerSource).toContain('window-maximize');
+    expect(headerSource).toContain('window-restore');
   });
 });

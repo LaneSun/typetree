@@ -41,6 +41,8 @@ export const IPC_CHANNELS = {
   windowMinimize: 'typetree:window:minimize',
   windowToggleMaximize: 'typetree:window:toggleMaximize',
   windowClose: 'typetree:window:close',
+  windowGetState: 'typetree:window:getState',
+  windowStateChange: 'typetree:window:stateChange',
   windowSetTitle: 'typetree:window:setTitle',
   windowSetDocumentEdited: 'typetree:window:setDocumentEdited',
   windowRequestClose: 'typetree:window:requestClose',
@@ -161,8 +163,15 @@ export interface ElectronBrowserWindowOptions {
   readonly minHeight: number;
   readonly backgroundColor: string;
   readonly icon?: string;
+  readonly frame?: boolean;
   readonly autoHideMenuBar?: boolean;
   readonly webPreferences: ElectronWebPreferences;
+}
+
+export interface ElectronWindowChromeState {
+  readonly isMaximized: boolean;
+  readonly isFocused: boolean;
+  readonly isFullScreen: boolean;
 }
 
 export interface ElectronBounds {
@@ -184,6 +193,9 @@ export interface ElectronBrowserWindow {
   focus?(): void;
   isMinimized?(): boolean;
   isMaximized(): boolean;
+  isFocused?(): boolean;
+  isFullScreen?(): boolean;
+  setFullScreen?(flag: boolean): void;
   getBounds?(): ElectronBounds;
   close(): void;
   setTitle(title: string): void;
@@ -522,6 +534,19 @@ export interface DesktopWindowController {
   dispose(): void;
 }
 
+function readWindowChromeState(
+  window: ElectronBrowserWindow,
+): ElectronWindowChromeState {
+  return {
+    isMaximized:
+      typeof window.isMaximized === 'function' ? window.isMaximized() : false,
+    isFocused:
+      typeof window.isFocused === 'function' ? window.isFocused() : true,
+    isFullScreen:
+      typeof window.isFullScreen === 'function' ? window.isFullScreen() : false,
+  };
+}
+
 export function attachDesktopWindowLifecycle(
   electron: ElectronMainRuntime,
   window: ElectronBrowserWindow,
@@ -601,6 +626,22 @@ export function attachDesktopWindowLifecycle(
   };
   window.on?.('close', handleClose);
 
+  const emitWindowState = (): void => {
+    if (disposed || contents === undefined || contents.isDestroyed()) return;
+    contents.send(IPC_CHANNELS.windowStateChange, readWindowChromeState(window));
+  };
+  const stateEvents = [
+    'maximize',
+    'unmaximize',
+    'focus',
+    'blur',
+    'enter-full-screen',
+    'leave-full-screen',
+  ] as const;
+  for (const eventName of stateEvents) {
+    window.on?.(eventName, emitWindowState);
+  }
+
   const handleRenderProcessGone = (): void => {
     rendererCrashed = true;
     rendererReady = false;
@@ -617,6 +658,9 @@ export function attachDesktopWindowLifecycle(
     ipcMain.removeHandler(IPC_CHANNELS.appRendererReady);
     ipcMain.removeHandler(IPC_CHANNELS.windowConfirmClose);
     window.removeListener?.('close', handleClose);
+    for (const eventName of stateEvents) {
+      window.removeListener?.(eventName, emitWindowState);
+    }
     contents?.removeListener?.('render-process-gone', handleRenderProcessGone);
     contents?.removeListener?.('destroyed', handleDestroyed);
     pendingOpenFiles.length = 0;
@@ -1292,7 +1336,9 @@ export function registerHostIpcHandlers(
     (event) => {
       const window = resolveWindow(event);
       if (window === null) return;
-      if (typeof window.isMaximized === 'function' && window.isMaximized()) {
+      if (typeof window.isFullScreen === 'function' && window.isFullScreen()) {
+        window.setFullScreen?.(false);
+      } else if (typeof window.isMaximized === 'function' && window.isMaximized()) {
         window.unmaximize();
       } else {
         window.maximize();
@@ -1304,6 +1350,17 @@ export function registerHostIpcHandlers(
     IPC_CHANNELS.windowClose,
     (event) => {
       resolveWindow(event)?.close();
+    },
+  );
+
+  registerHandler(
+    IPC_CHANNELS.windowGetState,
+    (event) => {
+      const window = resolveWindow(event);
+      if (window === null) {
+        return { isMaximized: false, isFocused: true, isFullScreen: false };
+      }
+      return readWindowChromeState(window);
     },
   );
 
@@ -1390,7 +1447,8 @@ export async function createMainWindow(
     height: windowState.height,
     minWidth: MIN_WINDOW_WIDTH,
     minHeight: MIN_WINDOW_HEIGHT,
-    backgroundColor: '#141519',
+    backgroundColor: '#1a1a1a',
+    frame: false,
     autoHideMenuBar: true,
     ...position,
     ...(existsSync(iconPath) ? { icon: iconPath } : {}),

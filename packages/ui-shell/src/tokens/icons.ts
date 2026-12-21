@@ -107,6 +107,9 @@ export const ICON_PATHS = {
   outline: 'M8 6h13 M11 12h10 M11 18h10 M4 5v13h4 M4 12h4',
   'list-tree': 'M8 6h13 M11 12h10 M11 18h10 M4 5v13h4 M4 12h4',
   'clipboard-paste': 'M9 2h6v4H9z M9 4H5v16h14v-5 M15 4h4v5 M11 12h10 M18 9l3 3-3 3',
+  'window-minimize': 'M5 12h14',
+  'window-maximize': 'M16 4h4v4 M14 10l6-6 M8 20H4v-4 M4 20l6-6',
+  'window-restore': 'M18 10h-4V6 M20 4l-6 6 M6 14h4v4 M10 14l-6 6',
 } as const satisfies Record<string, string>;
 
 export type IconName = keyof typeof ICON_PATHS;

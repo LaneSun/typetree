@@ -30,6 +30,12 @@
     showPanelToggles?: boolean;
     onToggleBottomPanel?: () => void;
     onToggleInspector?: () => void;
+    framelessWindow?: boolean;
+    windowMaximized?: boolean;
+    windowFocused?: boolean;
+    onMinimizeWindow?: () => void;
+    onToggleMaximizeWindow?: () => void;
+    onCloseWindow?: () => void;
   }
 
   let {
@@ -48,6 +54,12 @@
     showPanelToggles = false,
     onToggleBottomPanel,
     onToggleInspector,
+    framelessWindow = false,
+    windowMaximized = false,
+    windowFocused = true,
+    onMinimizeWindow,
+    onToggleMaximizeWindow,
+    onCloseWindow,
   }: Props = $props();
 
   function detectMacPlatform(): boolean {
@@ -119,7 +131,9 @@
   );
 </script>
 
-<header class="tt-header">
+<header
+  class={`tt-header${framelessWindow ? ' tt-header--frameless' : ''}${framelessWindow && !windowFocused ? ' tt-header--unfocused' : ''}`}
+>
   <div class="tt-hdr-left">
     {#if menubar}
       {@render menubar()}
@@ -229,6 +243,60 @@
       </div>
     {/if}
   </div>
+
+  {#if framelessWindow}
+    <div
+      class="tt-win-controls"
+      role="group"
+      aria-label={isZh ? '窗口控制' : 'Window controls'}
+    >
+      <button
+        type="button"
+        class="tt-win-btn"
+        data-window-control="minimize"
+        aria-label={isZh ? '最小化窗口' : 'Minimize window'}
+        title={isZh ? '最小化' : 'Minimize'}
+        onclick={() => onMinimizeWindow?.()}
+      >
+        {@html renderIconSvg('window-minimize', 13)}
+      </button>
+      <button
+        type="button"
+        class="tt-win-btn"
+        data-window-control="maximize"
+        aria-label={windowMaximized
+          ? isZh
+            ? '还原窗口'
+            : 'Restore window'
+          : isZh
+            ? '最大化窗口'
+            : 'Maximize window'}
+        title={windowMaximized
+          ? isZh
+            ? '还原'
+            : 'Restore'
+          : isZh
+            ? '最大化'
+            : 'Maximize'}
+        onclick={() => onToggleMaximizeWindow?.()}
+      >
+        {@html renderIconSvg(
+          windowMaximized ? 'window-restore' : 'window-maximize',
+          13,
+        )}
+      </button>
+      <button
+        type="button"
+        class="tt-win-btn tt-win-btn--close"
+        data-window-control="close"
+        aria-label={isZh ? '关闭窗口' : 'Close window'}
+        title={isZh ? '关闭' : 'Close'}
+        onclick={() => onCloseWindow?.()}
+      >
+        {@html renderIconSvg('x', 13)}
+      </button>
+    </div>
+  {/if}
 </header>
 
 <style>
@@ -384,6 +452,97 @@
     display: inline-flex;
     align-items: center;
     gap: 1px;
+    flex: 0 0 auto;
+  }
+
+  .tt-header--frameless {
+    padding: 0 0 0 4px;
+    user-select: none;
+    -webkit-app-region: drag;
+  }
+
+  .tt-header--frameless :global(button),
+  .tt-header--frameless :global(a),
+  .tt-header--frameless :global(input),
+  .tt-header--frameless :global([role='button']),
+  .tt-header--frameless :global([role='menuitem']),
+  .tt-header--frameless :global(.tt-menubar),
+  .tt-header--frameless :global(.tt-wb-seg),
+  .tt-header--frameless .tt-hdr-layout-group,
+  .tt-header--frameless .tt-win-controls {
+    -webkit-app-region: no-drag;
+  }
+
+  .tt-win-controls {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    align-items: stretch;
+    align-self: flex-start;
+    flex: 0 0 auto;
+    height: calc(100% + 1px);
+    margin-bottom: -1px;
+    padding: 0;
+    background: var(--tt-window-border);
+    border-radius: var(--tt-radius, 0px);
+    box-shadow: none;
+  }
+
+  .tt-header--unfocused .tt-win-controls {
+    background: var(--tt-window-border-inactive, var(--tt-window-border));
+  }
+
+  .tt-win-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 36px;
+    width: 36px;
+    height: 100%;
+    padding: 0;
+    margin: 0;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: var(--tt-radius, 0px);
+    background: transparent;
+    color: var(--tt-window-ctrl-fg, var(--tt-fg));
+    cursor: pointer;
+    box-shadow: none;
+  }
+
+  .tt-header--unfocused .tt-win-btn {
+    color: var(--tt-fg-muted);
+  }
+
+  .tt-win-btn:hover {
+    background: var(--tt-window-ctrl-hover-bg);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-win-btn:active {
+    background: var(--tt-window-ctrl-active-bg);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-win-btn--close:hover {
+    background: var(--tt-window-close-hover-bg);
+    color: var(--tt-window-close-hover-fg);
+  }
+
+  .tt-win-btn--close:active {
+    background: var(--tt-window-close-active-bg);
+    color: var(--tt-window-close-hover-fg);
+  }
+
+  .tt-win-btn:focus-visible {
+    outline: 1px solid var(--tt-focus-ring);
+    outline-offset: -1px;
+  }
+
+  .tt-win-btn :global(svg) {
+    display: block;
+    width: 13px;
+    height: 13px;
     flex: 0 0 auto;
   }
 </style>

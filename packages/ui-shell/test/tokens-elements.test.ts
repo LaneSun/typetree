@@ -720,6 +720,9 @@ const REQUIRED_ICON_NAMES = [
   'outline',
   'list-tree',
   'clipboard-paste',
+  'window-minimize',
+  'window-maximize',
+  'window-restore',
 ] as const;
 
 function assertValidSvgPath(path: string): void {
@@ -731,8 +734,8 @@ function assertValidSvgPath(path: string): void {
 }
 
 describe('icons', () => {
-  it('defines all 79 required icon paths as valid SVG path strings', () => {
-    expect(REQUIRED_ICON_NAMES).toHaveLength(79);
+  it('defines all 82 required icon paths as valid SVG path strings', () => {
+    expect(REQUIRED_ICON_NAMES).toHaveLength(82);
     expect(Object.keys(ICON_PATHS).sort()).toEqual(
       [...REQUIRED_ICON_NAMES].sort(),
     );

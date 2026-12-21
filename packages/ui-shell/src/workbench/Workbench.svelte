@@ -122,6 +122,12 @@
     showFrameBudget?: boolean;
     showStatusSelectedPath?: boolean;
     showStatusLayoutToggles?: boolean;
+    framelessWindow?: boolean;
+    windowMaximized?: boolean;
+    windowFocused?: boolean;
+    onMinimizeWindow?: () => void;
+    onToggleMaximizeWindow?: () => void;
+    onCloseWindow?: () => void;
   }
 
   let {
@@ -200,6 +206,12 @@
     showFrameBudget = false,
     showStatusSelectedPath = false,
     showStatusLayoutToggles,
+    framelessWindow = false,
+    windowMaximized = false,
+    windowFocused = true,
+    onMinimizeWindow,
+    onToggleMaximizeWindow,
+    onCloseWindow,
   }: Props = $props();
 
   const internal = untrack(() => getUiShellInternalState(service));
@@ -469,7 +481,9 @@
   </div>
 {/snippet}
 
-<div class="tt-workbench">
+<div
+  class={`tt-workbench${framelessWindow ? ' tt-workbench--frameless' : ''}${framelessWindow && windowMaximized ? ' tt-workbench--maximized' : ''}${framelessWindow && !windowFocused ? ' tt-workbench--unfocused' : ''}`}
+>
   <Header
     {fileName}
     {dirty}
@@ -493,6 +507,12 @@
     editorTitleActions={editorTitleActions}
     actionContext={resolvedMenuCtx}
     focusStack={service.focusStack}
+    {framelessWindow}
+    {windowMaximized}
+    {windowFocused}
+    {onMinimizeWindow}
+    {onToggleMaximizeWindow}
+    {onCloseWindow}
     menubar={menubar ??
       (showMenuBar === true || menuBarEntries !== undefined
         ? defaultMenubar
@@ -740,6 +760,18 @@
     font-family: var(--tt-font-sans, system-ui, sans-serif);
     font-size: var(--tt-font-size, 12px);
     box-shadow: none;
+  }
+
+  .tt-workbench--frameless {
+    border: var(--tt-window-border-size, 3px) solid var(--tt-window-border);
+  }
+
+  .tt-workbench--frameless.tt-workbench--unfocused {
+    border-color: var(--tt-window-border-inactive, var(--tt-window-border));
+  }
+
+  .tt-workbench--frameless.tt-workbench--maximized {
+    border-width: 0;
   }
 
   .tt-wb-body {

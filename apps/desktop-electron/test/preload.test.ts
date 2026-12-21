@@ -125,6 +125,45 @@ describe('desktop-electron preload bridge', () => {
     expect(onRequestClose).toHaveBeenCalledTimes(1);
   });
 
+  it('reads and subscribes to window chrome state changes', async () => {
+    const ipc = new FakeIpcRenderer();
+    ipc.invokeResult = { isMaximized: true, isFocused: false, isFullScreen: false };
+    const bridge = createHostBridge(ipc);
+
+    await expect(bridge.window.getState()).resolves.toEqual({
+      isMaximized: true,
+      isFocused: false,
+      isFullScreen: false,
+    });
+    expect(ipc.invokeCalls[0]).toEqual({
+      channel: 'typetree:window:getState',
+      args: [],
+    });
+
+    const states: unknown[] = [];
+    const dispose = bridge.window.onStateChange((state) => {
+      states.push(state);
+    });
+    ipc.emit('typetree:window:stateChange', {
+      isMaximized: false,
+      isFocused: true,
+      isFullScreen: true,
+    });
+    ipc.emit('typetree:window:stateChange', 'ignored');
+    expect(states).toEqual([
+      { isMaximized: false, isFocused: true, isFullScreen: true },
+    ]);
+
+    dispose();
+    ipc.emit('typetree:window:stateChange', {
+      isMaximized: true,
+      isFocused: true,
+      isFullScreen: false,
+    });
+    expect(states).toHaveLength(1);
+    expect(ipc.listenerCount('typetree:window:stateChange')).toBe(0);
+  });
+
   it('forwards optional plugin install options', async () => {
     const ipc = new FakeIpcRenderer();
     ipc.invokeResult = { id: 'sample-plugin' };

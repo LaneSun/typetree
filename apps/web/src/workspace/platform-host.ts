@@ -23,6 +23,12 @@ export interface PlatformSaveDialogOptions {
   readonly filters?: readonly { readonly name: string; readonly extensions: readonly string[] }[];
 }
 
+export interface PlatformWindowState {
+  readonly isMaximized: boolean;
+  readonly isFocused: boolean;
+  readonly isFullScreen: boolean;
+}
+
 export interface PlatformHostPluginsBridge {
   list(): Promise<readonly unknown[]>;
   install(
@@ -56,6 +62,11 @@ export interface PlatformHost {
     openExternal(url: string): Promise<void>;
   };
   readonly window: {
+    minimize?(): Promise<void>;
+    toggleMaximize?(): Promise<void>;
+    close?(): Promise<void>;
+    getState?(): Promise<PlatformWindowState>;
+    onStateChange?(callback: (state: PlatformWindowState) => void): () => void;
     setTitle(title: string): Promise<void>;
     setDocumentEdited(edited: boolean): Promise<void>;
     onRequestClose(callback: () => void): () => void;
@@ -96,6 +107,11 @@ interface RawHostBridge {
     ): Promise<() => unknown>;
   };
   readonly window: {
+    minimize?(): Promise<void>;
+    toggleMaximize?(): Promise<void>;
+    close?(): Promise<void>;
+    getState?(): Promise<unknown>;
+    onStateChange?(callback: (state: unknown) => void): () => void;
     setTitle(title: string): Promise<void>;
     setDocumentEdited(edited: boolean): Promise<void>;
     onRequestClose(callback: () => void): () => void;
@@ -177,6 +193,17 @@ function normalizeWatchEvent(value: unknown): PlatformWatchEvent {
     kind: 'error',
     ...(path !== undefined ? { path } : {}),
     ...(typeof message === 'string' ? { message } : {}),
+  };
+}
+
+function normalizeWindowState(value: unknown): PlatformWindowState {
+  if (!isObjectRecord(value)) {
+    return { isMaximized: false, isFocused: true, isFullScreen: false };
+  }
+  return {
+    isMaximized: value['isMaximized'] === true,
+    isFocused: value['isFocused'] !== false,
+    isFullScreen: value['isFullScreen'] === true,
   };
 }
 
@@ -306,6 +333,33 @@ export function createElectronPlatformHost(rawHost: unknown): PlatformHost {
       openExternal: (url) => raw.shell.openExternal(url),
     },
     window: {
+      minimize: async () => {
+        if (typeof raw.window.minimize === 'function') {
+          await raw.window.minimize();
+        }
+      },
+      toggleMaximize: async () => {
+        if (typeof raw.window.toggleMaximize === 'function') {
+          await raw.window.toggleMaximize();
+        }
+      },
+      close: async () => {
+        if (typeof raw.window.close === 'function') {
+          await raw.window.close();
+        }
+      },
+      getState: async () => {
+        if (typeof raw.window.getState !== 'function') {
+          return { isMaximized: false, isFocused: true, isFullScreen: false };
+        }
+        return normalizeWindowState(await raw.window.getState());
+      },
+      onStateChange: (callback) =>
+        typeof raw.window.onStateChange === 'function'
+          ? raw.window.onStateChange((state) => {
+              callback(normalizeWindowState(state));
+            })
+          : () => undefined,
       setTitle: (title) => raw.window.setTitle(title),
       setDocumentEdited: (edited) => raw.window.setDocumentEdited(edited),
       onRequestClose: (callback) => raw.window.onRequestClose(callback),
@@ -394,6 +448,15 @@ export function createWebPlatformHost(): PlatformHost {
       },
     },
     window: {
+      minimize: async () => undefined,
+      toggleMaximize: async () => undefined,
+      close: async () => undefined,
+      getState: async () => ({
+        isMaximized: false,
+        isFocused: true,
+        isFullScreen: false,
+      }),
+      onStateChange: () => () => undefined,
       setTitle: async (title) => {
         try {
           if (typeof document !== 'undefined') {

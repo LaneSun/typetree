@@ -79,6 +79,8 @@
   const errorCount = fromSignal(wb.errorCount);
   const warningCount = fromSignal(wb.warningCount);
   const activeTabExternalChange = fromSignal(wb.activeTabExternalChange);
+  const windowMaximized = fromSignal(wb.windowMaximized);
+  const windowFocused = fromSignal(wb.windowFocused);
 
   // Multi-tab, Breadcrumbs, Table & Zoom signals
   const tabs = fromSignal(wb.tabs);
@@ -872,6 +874,14 @@
     showFrameBudget={false}
     showStatusSelectedPath={false}
     showStatusLayoutToggles={false}
+    framelessWindow={wb.isDesktop}
+    windowMaximized={windowMaximized()}
+    windowFocused={windowFocused()}
+    onMinimizeWindow={wb.isDesktop ? () => wb.minimizeWindow() : undefined}
+    onToggleMaximizeWindow={
+      wb.isDesktop ? () => wb.toggleMaximizeWindow() : undefined
+    }
+    onCloseWindow={wb.isDesktop ? () => wb.closeWindow() : undefined}
   >
     {#snippet menubar()}
       <span class="tt-brand-mark" title="TypeTree">

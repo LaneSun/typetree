@@ -1197,6 +1197,11 @@ export interface JsonWorkbenchState {
   readonly theme: ThemeService;
   readonly platformHost: PlatformHost;
   readonly isDesktop: boolean;
+  readonly windowMaximized: ReadonlySignal<boolean>;
+  readonly windowFocused: ReadonlySignal<boolean>;
+  minimizeWindow(): void;
+  toggleMaximizeWindow(): void;
+  closeWindow(): void;
   readonly keymapDispatcher: KeymapDispatcher;
   readonly viewState: JsonViewStateStore;
   readonly drillStack: TableDrillStack;
@@ -1584,6 +1589,8 @@ export function createJsonWorkbenchState(
 ): JsonWorkbenchState {
   const platformHost = options?.platformHost ?? resolvePlatformHost();
   const isDesktop = platformHost.isDesktop;
+  const windowMaximizedSignal = signal<boolean>(false);
+  const windowFocusedSignal = signal<boolean>(true);
   const isMacPlatform = (): boolean =>
     /mac|darwin|iphone|ipad|ipod/i.test(platformHost.platform);
   const kernelCtx = new Context('typetree-web');
@@ -11404,6 +11411,40 @@ export function createJsonWorkbenchState(
     });
   });
 
+  const disposeWindowStateListener =
+    platformHost.isDesktop && typeof platformHost.window.onStateChange === 'function'
+      ? platformHost.window.onStateChange((state) => {
+          if (disposed) return;
+          windowMaximizedSignal.set(state.isMaximized || state.isFullScreen);
+          windowFocusedSignal.set(state.isFocused);
+        })
+      : () => {};
+
+  if (platformHost.isDesktop && typeof platformHost.window.getState === 'function') {
+    void Promise.resolve(platformHost.window.getState())
+      .then((state) => {
+        if (disposed) return;
+        windowMaximizedSignal.set(state.isMaximized || state.isFullScreen);
+        windowFocusedSignal.set(state.isFocused);
+      })
+      .catch(() => {});
+  }
+
+  function minimizeWindow(): void {
+    if (!platformHost.isDesktop) return;
+    void Promise.resolve(platformHost.window.minimize?.()).catch(() => {});
+  }
+
+  function toggleMaximizeWindow(): void {
+    if (!platformHost.isDesktop) return;
+    void Promise.resolve(platformHost.window.toggleMaximize?.()).catch(() => {});
+  }
+
+  function closeWindow(): void {
+    if (!platformHost.isDesktop) return;
+    void Promise.resolve(platformHost.window.close?.()).catch(() => {});
+  }
+
   void (async () => {
     try {
       await pluginManager.boot();
@@ -11448,6 +11489,11 @@ export function createJsonWorkbenchState(
     theme,
     platformHost,
     isDesktop,
+    windowMaximized: windowMaximizedSignal,
+    windowFocused: windowFocusedSignal,
+    minimizeWindow,
+    toggleMaximizeWindow,
+    closeWindow,
     keymapDispatcher,
     viewState: delegatingViewState,
     get drillStack(): TableDrillStack {
@@ -11758,6 +11804,7 @@ export function createJsonWorkbenchState(
       disposeOpenFilesListener();
       disposeMenuCommandListener();
       disposeRequestCloseListener();
+      disposeWindowStateListener();
       frameMetricListeners.clear();
       tabClosedListeners.clear();
       pendingCloseConfirmSignal.set(null);
