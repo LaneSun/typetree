@@ -1440,6 +1440,106 @@ describe('paintBackgroundCanvas', () => {
     expect(isPainterCircuitBroken(alwaysFail)).toBe(false);
     expect(recoverErrors[3]?.broken).toBe(false);
   });
+
+  it('paints diagnostic borders AFTER frames, gridLines and decors (errors above warnings) and aligns gutter hairlines strictly outside box edges', () => {
+    const { ctx, rec } = createMockRecorder();
+    // Fractional zoom 1.09 reproduces the exact subpixel condition where
+    // Math.round(edge) - 0.5 used to collide with Math.floor(edge) + 0.5.
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1.09,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    };
+    const packet = createPacket({
+      frames: [
+        {
+          nodeId: 1,
+          rect: { x: 40, y: 85, width: 132, height: 18 },
+          surface: 'fill',
+          hue: 'cyan',
+          diagnosticSeverity: 'warning',
+        },
+        {
+          nodeId: 2,
+          rect: { x: 40, y: 104, width: 220, height: 18 },
+          surface: 'comment',
+          hue: 'neutral',
+        },
+        {
+          nodeId: 3,
+          rect: { x: 40, y: 66, width: 132, height: 18 },
+          surface: 'error',
+          hue: 'red',
+          diagnosticSeverity: 'error',
+        },
+      ],
+      gridLines: [
+        // Horizontal separator sitting at world y = 85 + 18 = 103 (top edge of 1px gutter below node 1)
+        { x1: 20, y1: 103, x2: 300, y2: 103, color: 'rgba(128, 128, 128, 0.22)' },
+      ],
+      decors: [
+        {
+          kind: 'comment-bar',
+          rect: { x: 40, y: 104, width: 2, height: 18 },
+          hue: 'neutral',
+        },
+      ],
+    });
+
+    paintBackgroundCanvas(ctx, camera, packet, defaultPalette, undefined, undefined, undefined, 1);
+
+    const gridStrokeIdx = rec.calls.findIndex(
+      (call) => call.op === 'stroke' && call.strokeStyle === defaultPalette.border,
+    );
+    const warnStrokeIdx = rec.calls.findIndex(
+      (call) => call.op === 'strokeRect' && call.strokeStyle === 'oklch(0.74 0.18 82)',
+    );
+    const errStrokeIdx = rec.calls.findIndex(
+      (call) => call.op === 'strokeRect' && call.strokeStyle === 'oklch(0.66 0.22 25)',
+    );
+    expect(gridStrokeIdx).toBeGreaterThan(-1);
+    expect(warnStrokeIdx).toBeGreaterThan(gridStrokeIdx);
+    expect(errStrokeIdx).toBeGreaterThan(warnStrokeIdx);
+
+    // Check exact pixel separation at fractional zoom 1.09:
+    // Node 1 bottom edge = Math.round(103 * 1.09) = Math.round(112.27) = 112 (or with 103.5 -> 113).
+    // Gridline must sit strictly at edge + 0.5, NEVER at edge - 0.5!
+    const warnCall = rec.calls[warnStrokeIdx]!;
+    const warnBottomCenter = (warnCall.args[1] as number) + (warnCall.args[3] as number);
+    const gridMove = rec.calls.find(
+      (call, idx) => idx < gridStrokeIdx && call.op === 'moveTo',
+    );
+    expect(gridMove).toBeDefined();
+    const gridY = gridMove!.args[1] as number;
+    expect(gridY).toBeGreaterThan(warnBottomCenter + 0.5);
+
+    // Also verify dpr=2: gutter gridline at y=103 sits at 103 + 0.5 = 103.5 (pixels [103, 104)),
+    // while box ending at y=103 has its bottom border centered at 102.5 (pixels [102, 103)).
+    const { ctx: ctx2, rec: rec2 } = createMockRecorder();
+    paintBackgroundCanvas(
+      ctx2,
+      { x: 0, y: 0, zoom: 1, viewportWidth: 800, viewportHeight: 600 },
+      packet,
+      defaultPalette,
+      undefined,
+      undefined,
+      undefined,
+      2,
+    );
+    const gridStrokeIdx2 = rec2.calls.findIndex(
+      (call) => call.op === 'stroke' && call.strokeStyle === defaultPalette.border,
+    );
+    const gridMove2 = rec2.calls.find(
+      (call, idx) => idx < gridStrokeIdx2 && call.op === 'moveTo',
+    );
+    const warnCall2 = rec2.calls.find(
+      (call) => call.op === 'strokeRect' && call.strokeStyle === 'oklch(0.74 0.18 82)',
+    );
+    expect(gridMove2!.args[1]).toBe(103.5);
+    expect((warnCall2!.args[1] as number) + (warnCall2!.args[3] as number)).toBe(102.5);
+  });
 });
 
 // ---------------------------------------------------------------------------

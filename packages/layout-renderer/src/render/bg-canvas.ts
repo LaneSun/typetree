@@ -428,9 +428,6 @@ function paintFrame(
             frame.diagnosticSeverity === 'warning' ? 'warning' : 'error';
           ctx.fillStyle = resolveDiagnosticFill(palette, severity);
           fillSharpOrRoundedRect(ctx, fx, fy, fw, fh, radius);
-          ctx.strokeStyle = resolveDiagnosticStroke(palette, severity);
-          ctx.lineWidth = strokeW;
-          strokeSharpOrRoundedRect(ctx, ix, iy, iw, ih, radius);
           break;
         }
         case 'comment': {
@@ -592,16 +589,6 @@ function paintFrame(
     } finally {
       ctx.restore();
     }
-  }
-
-  if (frame.diagnosticSeverity !== undefined && frame.surface !== 'error') {
-    ctx.globalAlpha = 1;
-    ctx.strokeStyle = resolveDiagnosticStroke(
-      palette,
-      frame.diagnosticSeverity,
-    );
-    ctx.lineWidth = strokeW;
-    strokeSharpOrRoundedRect(ctx, ix, iy, iw, ih, radius);
   }
 
   if (frame.customPainterId !== undefined && customPainters !== undefined) {
@@ -1190,6 +1177,80 @@ function matchesLayerFilter(
   return filter(layer ?? 'body');
 }
 
+function paintDiagnosticBordersPass(
+  ctx: CanvasRenderingContext2D,
+  camera: FrameCamera,
+  frames: readonly SceneFrameRect[],
+  palette: ThemePaletteSnapshot,
+  zoom: number,
+  safeDpr: number,
+  strokeW: number,
+  halfStroke: number,
+  layerFilter?: (layer: SceneRenderLayer) => boolean,
+): void {
+  const warnings: SceneFrameRect[] = [];
+  const errors: SceneFrameRect[] = [];
+  for (const frame of frames) {
+    if (!matchesLayerFilter(frame.layer, layerFilter)) continue;
+    if (frame.diagnosticSeverity === 'error') {
+      errors.push(frame);
+    } else if (frame.diagnosticSeverity === 'warning') {
+      warnings.push(frame);
+    } else if (frame.surface === 'error') {
+      errors.push(frame);
+    }
+  }
+  if (warnings.length === 0 && errors.length === 0) return;
+
+  const radius = Math.max(0, palette.radius);
+  const paintBatch = (
+    batch: readonly SceneFrameRect[],
+    severity: 'error' | 'warning',
+  ): void => {
+    if (batch.length === 0) return;
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = resolveDiagnosticStroke(palette, severity);
+    ctx.lineWidth = strokeW;
+    for (const frame of batch) {
+      const sx = (frame.rect.x - camera.x) * zoom;
+      const sy = (frame.rect.y - camera.y) * zoom;
+      const sw = frame.rect.width * zoom;
+      const sh = frame.rect.height * zoom;
+      if (
+        isOutsideViewport(
+          sx,
+          sy,
+          sw,
+          sh,
+          camera.viewportWidth,
+          camera.viewportHeight,
+        )
+      ) {
+        continue;
+      }
+      const { x: fx, y: fy, width: fw, height: fh } = snapRectEdges(
+        sx,
+        sy,
+        sw,
+        sh,
+        safeDpr,
+      );
+      if (fw <= 0 || fh <= 0) continue;
+      strokeSharpOrRoundedRect(
+        ctx,
+        fx + halfStroke,
+        fy + halfStroke,
+        Math.max(0, fw - strokeW),
+        Math.max(0, fh - strokeW),
+        radius,
+      );
+    }
+  };
+
+  paintBatch(warnings, 'warning');
+  paintBatch(errors, 'error');
+}
+
 function paintGridLinePass(
   ctx: CanvasRenderingContext2D,
   camera: FrameCamera,
@@ -1199,6 +1260,7 @@ function paintGridLinePass(
   safeDpr: number,
   strokeW: number,
   strokeDevPx: number,
+  halfStroke: number,
 ): void {
   const gridGroups = new Map<
     string,
@@ -1246,11 +1308,11 @@ function paintGridLinePass(
     ctx.beginPath();
     for (const seg of segments) {
       if (Math.abs(seg.x1 - seg.x2) <= 1e-6) {
-        const gx = snapStrokePx(seg.x1, strokeDevPx, safeDpr);
+        const gx = snapFillPx(seg.x1, safeDpr) + halfStroke;
         ctx.moveTo(gx, snapFillPx(seg.y1, safeDpr));
         ctx.lineTo(gx, snapFillPx(seg.y2, safeDpr));
       } else if (Math.abs(seg.y1 - seg.y2) <= 1e-6) {
-        const gy = snapStrokePx(seg.y1, strokeDevPx, safeDpr);
+        const gy = snapFillPx(seg.y1, safeDpr) + halfStroke;
         ctx.moveTo(snapFillPx(seg.x1, safeDpr), gy);
         ctx.lineTo(snapFillPx(seg.x2, safeDpr), gy);
       } else {
@@ -1334,6 +1396,7 @@ export function paintBackgroundCanvas(
       safeDpr,
       strokeW,
       strokeDevPx,
+      halfStroke,
     );
 
     for (const decor of packet.decors) {
@@ -1351,6 +1414,18 @@ export function paintBackgroundCanvas(
         hoveredFoldNodeId,
       );
     }
+
+    paintDiagnosticBordersPass(
+      ctx,
+      camera,
+      packet.frames,
+      palette,
+      zoom,
+      safeDpr,
+      strokeW,
+      halfStroke,
+      effectiveFilter,
+    );
   } finally {
     ctx.restore();
   }
@@ -1502,6 +1577,7 @@ function paintStickyLayerPrimitives(
     safeDpr,
     strokeW,
     strokeDevPx,
+    halfStroke,
   );
   for (const decor of packet.decors) {
     if ((decor.layer ?? 'body') !== layer) continue;
@@ -1673,6 +1749,17 @@ export function paintStickyCanvas(
         }
       }
     }
+    paintDiagnosticBordersPass(
+      ctx,
+      camera,
+      packet.frames,
+      palette,
+      zoom,
+      safeDpr,
+      strokeW,
+      halfStroke,
+      (layer) => layer === 'sticky-1d',
+    );
 
     // Pass 2 — sticky-2d 2D corners.
     if (sticky !== undefined) {
@@ -1743,6 +1830,17 @@ export function paintStickyCanvas(
         }
       }
     }
+    paintDiagnosticBordersPass(
+      ctx,
+      camera,
+      packet.frames,
+      palette,
+      zoom,
+      safeDpr,
+      strokeW,
+      halfStroke,
+      (layer) => layer === 'sticky-2d',
+    );
 
     // Pass 3 — ancestor sticky block headers.
     if (sticky !== undefined) {
@@ -1787,6 +1885,17 @@ export function paintStickyCanvas(
         );
       }
     }
+    paintDiagnosticBordersPass(
+      ctx,
+      camera,
+      packet.frames,
+      palette,
+      zoom,
+      safeDpr,
+      strokeW,
+      halfStroke,
+      (layer) => layer === 'sticky-ancestor',
+    );
 
     // Pass 4 — column resize guide on top.
     if (colResizeGuide !== undefined && colResizeGuide !== null) {
