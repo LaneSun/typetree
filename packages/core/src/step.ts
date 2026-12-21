@@ -1,7 +1,8 @@
 import type { DocReader } from './reader.js';
-import type {
-  PatchNode,
-  TriviaEntry,
+import {
+  normalizeTriviaEntry,
+  type PatchNode,
+  type TriviaEntry,
 } from './overlay.js';
 import {
   FLAG_HAS_TRIVIA,
@@ -79,6 +80,7 @@ export interface SetTriviaStep {
   readonly type: 'SetTrivia';
   readonly nodeId: NodeId;
   readonly trivia: TriviaEntry | undefined;
+  readonly clearTriviaOverride?: boolean;
   readonly prevFlags?: number;
 }
 
@@ -189,9 +191,10 @@ function cloneAttrs(attrs: Record<string, unknown>): Record<string, unknown> {
 }
 
 function cloneTrivia(trivia: TriviaEntry): TriviaEntry {
-  const out: { leading?: string; trailing?: string } = {};
+  const out: { leading?: string; trailing?: string; dangling?: string } = {};
   if (trivia.leading !== undefined) out.leading = trivia.leading;
   if (trivia.trailing !== undefined) out.trailing = trivia.trailing;
+  if (trivia.dangling !== undefined) out.dangling = trivia.dangling;
   return out;
 }
 
@@ -208,6 +211,7 @@ function copyPatchShallow(p: PatchNode, rev: number): PatchNode {
   if (p.keyId !== undefined) out.keyId = p.keyId;
   if (p.attrs !== undefined) out.attrs = p.attrs;
   if (p.trivia !== undefined) out.trivia = p.trivia;
+  if (p.clearTrivia !== undefined) out.clearTrivia = p.clearTrivia;
   if (p.spanStart !== undefined) out.spanStart = p.spanStart;
   if (p.spanEnd !== undefined) out.spanEnd = p.spanEnd;
   if (p.deleted !== undefined) out.deleted = p.deleted;
@@ -349,7 +353,15 @@ function materializeSubtree(
   if (sub.raw !== undefined) patch.raw = sub.raw;
   if (sub.keyId !== undefined) patch.keyId = sub.keyId;
   if (sub.attrs !== undefined) patch.attrs = cloneAttrs(sub.attrs);
-  if (sub.trivia !== undefined) patch.trivia = cloneTrivia(sub.trivia);
+  const normalizedTrivia = normalizeTriviaEntry(sub.trivia);
+  if (normalizedTrivia !== undefined) {
+    patch.trivia = cloneTrivia(normalizedTrivia);
+    patch.clearTrivia = false;
+    patch.flags = (patch.flags ?? 0) | FLAG_HAS_TRIVIA;
+  } else if (reader.hasBaseTrivia(sub.id)) {
+    patch.clearTrivia = true;
+    patch.flags = (patch.flags ?? 0) & ~FLAG_HAS_TRIVIA;
+  }
   reader.overlay.setPatch(sub.id, patch);
   reader.invalidateTextCache(sub.id);
   markDirty(reader, sub.id, observer);
@@ -962,19 +974,24 @@ function applySetTrivia(
   if (!reader.exists(step.nodeId)) {
     throw new Error(`SetTrivia node ${step.nodeId} does not exist`);
   }
-  const hasTrivia =
-    step.trivia !== undefined &&
-    (step.trivia.leading !== undefined || step.trivia.trailing !== undefined);
+  const normalized = normalizeTriviaEntry(step.trivia);
+  const effectiveHasTrivia =
+    step.clearTriviaOverride === true
+      ? reader.hasBaseTrivia(step.nodeId)
+      : normalized !== undefined;
   const currentFlags = reader.flags(step.nodeId);
   const nextFlags =
     step.prevFlags !== undefined
       ? step.prevFlags
-      : hasTrivia
+      : effectiveHasTrivia
         ? currentFlags | FLAG_HAS_TRIVIA
         : currentFlags & ~FLAG_HAS_TRIVIA;
   updatePatch(reader, step.nodeId, rev, observer, (patch) => {
-    if (step.trivia !== undefined) {
-      patch.trivia = cloneTrivia(step.trivia);
+    if (step.clearTriviaOverride === true) {
+      patch.trivia = undefined;
+      patch.clearTrivia = undefined;
+    } else if (normalized !== undefined) {
+      patch.trivia = cloneTrivia(normalized);
       patch.clearTrivia = false;
     } else {
       patch.trivia = undefined;
@@ -995,6 +1012,9 @@ function invertSetTrivia(reader: DocReader, step: SetTriviaStep): SetTriviaStep 
     type: 'SetTrivia',
     nodeId: step.nodeId,
     trivia: prev === undefined ? undefined : cloneTrivia(prev),
+    clearTriviaOverride: !reader.hasTriviaOverride(step.nodeId)
+      ? true
+      : undefined,
     prevFlags,
   };
 }

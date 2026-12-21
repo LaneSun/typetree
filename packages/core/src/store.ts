@@ -454,8 +454,16 @@ export class DocStore {
     sourceBytes?: Uint8Array,
     keys?: KeyInternTable,
     context?: Context,
+    initialTrivia?: ReadonlyMap<NodeId, TriviaEntry>,
   ): DocStore {
-    return new DocStore({ tape, rootId, sourceBytes, keys, context });
+    return new DocStore({
+      tape,
+      rootId,
+      sourceBytes,
+      keys,
+      context,
+      initialTrivia,
+    });
   }
 
   get rev(): number {

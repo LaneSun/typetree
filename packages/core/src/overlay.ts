@@ -120,9 +120,75 @@ export class PagedSlotMap {
   }
 }
 
+export type TriviaSlot = 'leading' | 'trailing' | 'dangling';
+
 export interface TriviaEntry {
   readonly leading?: string;
   readonly trailing?: string;
+  readonly dangling?: string;
+}
+
+export function normalizeTriviaEntry(
+  trivia: TriviaEntry | undefined,
+): TriviaEntry | undefined {
+  if (trivia === undefined) return undefined;
+  const out: { leading?: string; trailing?: string; dangling?: string } = {};
+  if (trivia.leading !== undefined && trivia.leading !== '') {
+    out.leading = trivia.leading;
+  }
+  if (trivia.trailing !== undefined && trivia.trailing !== '') {
+    out.trailing = trivia.trailing;
+  }
+  if (trivia.dangling !== undefined && trivia.dangling !== '') {
+    out.dangling = trivia.dangling;
+  }
+  return out.leading !== undefined ||
+    out.trailing !== undefined ||
+    out.dangling !== undefined
+    ? out
+    : undefined;
+}
+
+export function cloneTriviaEntry(trivia: TriviaEntry): TriviaEntry {
+  const out: { leading?: string; trailing?: string; dangling?: string } = {};
+  if (trivia.leading !== undefined) out.leading = trivia.leading;
+  if (trivia.trailing !== undefined) out.trailing = trivia.trailing;
+  if (trivia.dangling !== undefined) out.dangling = trivia.dangling;
+  return out;
+}
+
+export function updateTriviaSlot(
+  current: TriviaEntry | undefined,
+  slot: TriviaSlot,
+  value: string | undefined,
+): TriviaEntry | undefined {
+  const next: { leading?: string; trailing?: string; dangling?: string } = {};
+  if (current !== undefined) {
+    if (current.leading !== undefined) next.leading = current.leading;
+    if (current.trailing !== undefined) next.trailing = current.trailing;
+    if (current.dangling !== undefined) next.dangling = current.dangling;
+  }
+  if (value === undefined) {
+    delete next[slot];
+  } else {
+    next[slot] = value;
+  }
+  return normalizeTriviaEntry(next);
+}
+
+export function triviaEntriesEqual(
+  a: TriviaEntry | undefined,
+  b: TriviaEntry | undefined,
+): boolean {
+  const na = normalizeTriviaEntry(a);
+  const nb = normalizeTriviaEntry(b);
+  if (na === undefined && nb === undefined) return true;
+  if (na === undefined || nb === undefined) return false;
+  return (
+    na.leading === nb.leading &&
+    na.trailing === nb.trailing &&
+    na.dangling === nb.dangling
+  );
 }
 
 export interface PatchNode {
@@ -215,7 +281,7 @@ export function clonePatchNode(p: PatchNode): PatchNode {
   if (p.clearRaw !== undefined) out.clearRaw = p.clearRaw;
   if (p.keyId !== undefined) out.keyId = p.keyId;
   if (p.attrs !== undefined) out.attrs = cloneAttrsSafe(p.attrs);
-  if (p.trivia !== undefined) out.trivia = { ...p.trivia };
+  if (p.trivia !== undefined) out.trivia = cloneTriviaEntry(p.trivia);
   if (p.clearTrivia !== undefined) out.clearTrivia = p.clearTrivia;
   if (p.spanStart !== undefined) out.spanStart = p.spanStart;
   if (p.spanEnd !== undefined) out.spanEnd = p.spanEnd;
@@ -231,11 +297,17 @@ export class Overlay {
   readonly dirty = new DirtyBitset();
   readonly structureDirty = new DirtyBitset();
   childrenPatchCount = 0;
+  triviaPatchCount = 0;
 
   setPatch(id: NodeId, patch: PatchNode): void {
     const prev = this.patches.get(id);
     const hadChildren = prev !== undefined && prev.children !== undefined;
     const hasChildren = patch.children !== undefined;
+    const hadTrivia =
+      prev !== undefined &&
+      (prev.trivia !== undefined || prev.clearTrivia === true);
+    const hasTrivia =
+      patch.trivia !== undefined || patch.clearTrivia === true;
     this.patches.set(id, patch);
     this.patchedBits.markDirty(id);
     if (hasChildren) {
@@ -247,6 +319,11 @@ export class Overlay {
       this.childrenPatchCount++;
     } else if (hadChildren && !hasChildren) {
       this.childrenPatchCount = Math.max(0, this.childrenPatchCount - 1);
+    }
+    if (!hadTrivia && hasTrivia) {
+      this.triviaPatchCount++;
+    } else if (hadTrivia && !hasTrivia) {
+      this.triviaPatchCount = Math.max(0, this.triviaPatchCount - 1);
     }
   }
 
@@ -261,6 +338,9 @@ export class Overlay {
     if (prev.children !== undefined) {
       this.childrenPatchedBits.unmarkDirty(id);
       this.childrenPatchCount = Math.max(0, this.childrenPatchCount - 1);
+    }
+    if (prev.trivia !== undefined || prev.clearTrivia === true) {
+      this.triviaPatchCount = Math.max(0, this.triviaPatchCount - 1);
     }
   }
 }

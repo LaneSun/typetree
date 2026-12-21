@@ -9,16 +9,23 @@ import {
   strokeWidthForCssPx,
 } from './pixel-snap.js';
 import {
+  COMMENT_BAR_MARGIN_LEFT,
+  COMMENT_BAR_WIDTH,
+  COMMENT_DOG_EAR_SIZE,
   CELL_PAD_X,
   COLLAPSED_PREVIEW_GAP,
   DECOR_ARROW_RIGHT,
   DECOR_FOLD_GUTTER,
+  formatCommentPrefix,
+  formatCommentSuffix,
 } from '../layout/measure.js';
+import { resolveCommentPalette } from '../theme/palette.js';
 import { DEFAULT_GRID_LINE_COLOR } from '../layout/scene-compiler.js';
 import type {
   ColResizeGuide,
   CustomPainter,
   FrameCamera,
+  Rect,
   ResolvedHueColors,
   SceneDecor,
   SceneFrameRect,
@@ -424,6 +431,14 @@ function paintFrame(
           ctx.strokeStyle = resolveDiagnosticStroke(palette, severity);
           ctx.lineWidth = strokeW;
           strokeSharpOrRoundedRect(ctx, ix, iy, iw, ih, radius);
+          break;
+        }
+        case 'comment': {
+          const cPal = resolveCommentPalette(palette);
+          ctx.globalAlpha = 1;
+          ctx.fillStyle =
+            frame.isHovered === true ? cPal.bgHover : cPal.bg;
+          ctx.fillRect(fx, fy, fw, fh);
           break;
         }
       }
@@ -1102,6 +1117,53 @@ function paintDecor(
       } finally {
         ctx.restore();
       }
+      break;
+    }
+    case 'comment-bar': {
+      const cPal = resolveCommentPalette(palette);
+      const target: Rect =
+        decor.rect.width > COMMENT_BAR_WIDTH + 2
+          ? {
+              x: decor.rect.x + COMMENT_BAR_MARGIN_LEFT,
+              y: decor.rect.y + 1,
+              width: COMMENT_BAR_WIDTH,
+              height: Math.max(1, decor.rect.height - 2),
+            }
+          : decor.rect;
+      const snapped = snapRectEdges(
+        (target.x - camera.x) * zoom,
+        (target.y - camera.y) * zoom,
+        target.width * zoom,
+        target.height * zoom,
+        safeDpr,
+      );
+      if (snapped.width > 0 && snapped.height > 0) {
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = cPal.bar;
+        ctx.fillRect(snapped.x, snapped.y, snapped.width, snapped.height);
+      }
+      break;
+    }
+    case 'comment-dog-ear': {
+      const cPal = resolveCommentPalette(palette);
+      const inset = decor.hasDiagnostic === true ? 1 : 0;
+      const rx = snapFillPx(
+        (decor.rect.x + decor.rect.width - inset - camera.x) * zoom,
+        safeDpr,
+      );
+      const ry = snapFillPx(
+        (decor.rect.y + inset - camera.y) * zoom,
+        safeDpr,
+      );
+      const sz = Math.max(3, Math.round(COMMENT_DOG_EAR_SIZE * zoom));
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = cPal.marker;
+      ctx.beginPath();
+      ctx.moveTo(rx - sz, ry);
+      ctx.lineTo(rx, ry);
+      ctx.lineTo(rx, ry + sz);
+      ctx.closePath();
+      ctx.fill();
       break;
     }
   }
@@ -1837,6 +1899,89 @@ export function paintOverflowTextRuns(
         safeDpr,
       );
       const colors = palette.resolveHue(run.hue);
+      if (run.isComment === true) {
+        const cPal = resolveCommentPalette(palette);
+        const worldFont = Math.max(
+          10,
+          (palette.fontSizePx > 0 ? palette.fontSizePx : 12) - 1,
+        );
+        const scalarLineH =
+          palette.lineHeightPx > 0 ? palette.lineHeightPx : 18;
+        const inlineSingleLine =
+          !run.multiline && run.rect.height >= scalarLineH;
+        const worldLineH = inlineSingleLine
+          ? scalarLineH
+          : Math.max(15, scalarLineH - 2);
+        const fontPx = Math.max(3, Math.round(worldFont * zoom));
+        const lineH = Math.max(4, Math.round(worldLineH * zoom));
+        const font = `${fontPx}px ${palette.fontMono}`;
+        const lines = run.text.split(/\r\n|\r|\n/);
+        const hasBody = run.text.length > 0;
+        const prefixText = formatCommentPrefix(
+          run.commentPrefix ?? '',
+          hasBody,
+        );
+        const suffixText = formatCommentSuffix(run.commentSuffix, hasBody);
+        const textXStart =
+          run.align === 'left'
+            ? fx
+            : run.align === 'right'
+              ? fx + fw
+              : fx + fw / 2;
+        const baselineOffset = computeFontBaselineOffset(
+          ctx,
+          font,
+          fontPx,
+          lineH,
+        );
+        const firstBaseline = snapFillPx(fy + baselineOffset, safeDpr);
+        ctx.save();
+        try {
+          ctx.beginPath();
+          ctx.rect(fx, fy, fw, fh);
+          ctx.clip();
+          ctx.globalAlpha = 1;
+          ctx.font = font;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'alphabetic';
+          let startX = textXStart;
+          if (prefixText.length > 0) {
+            ctx.fillStyle = cPal.sigil;
+            ctx.fillText(prefixText, startX, firstBaseline);
+            startX += measureOverflowText(ctx, prefixText, fontPx);
+          }
+          ctx.fillStyle = cPal.fg;
+          let lastLineEndX = startX;
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i] ?? '';
+            const lineX = startX;
+            if (line.length > 0) {
+              ctx.fillText(line, lineX, firstBaseline + i * lineH);
+            }
+            lastLineEndX =
+              lineX + measureOverflowText(ctx, line, fontPx);
+          }
+          const lastBaseline =
+            firstBaseline + Math.max(0, lines.length - 1) * lineH;
+          if (
+            run.commentExpandHint !== undefined &&
+            run.commentExpandHint.length > 0
+          ) {
+            ctx.fillStyle = cPal.sigil;
+            ctx.fillText(
+              ' ' + run.commentExpandHint,
+              lastLineEndX,
+              lastBaseline,
+            );
+          } else if (suffixText.length > 0) {
+            ctx.fillStyle = cPal.sigil;
+            ctx.fillText(suffixText, lastLineEndX, lastBaseline);
+          }
+        } finally {
+          ctx.restore();
+        }
+        continue;
+      }
       const isCollapsedChip = run.isCollapsedChip === true;
       const opacity = isCollapsedChip
         ? 1

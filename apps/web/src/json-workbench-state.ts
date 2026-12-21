@@ -14,6 +14,7 @@ import {
   computed,
   effect,
   signal,
+  triviaEntriesEqual,
   type DocChangeEvent,
   type DocReader,
   type KeyInternTable,
@@ -26,6 +27,7 @@ import {
   type Step,
   type Transaction,
   type TriviaEntry,
+  type TriviaSlot,
   type ViewStateEffect,
   type WritableSignal,
 } from '@typetree/core';
@@ -99,6 +101,7 @@ import {
   buildRestructTransaction,
   buildSwitchTypeTransaction,
   buildToggleBooleanTransaction,
+  buildSetNodeCommentTransaction,
   buildVariantSwitchTransaction,
   childIdsOf,
   computeJsonPath,
@@ -127,6 +130,7 @@ import {
   isJsonArray,
   isJsonError,
   isJsonObject,
+  jsonCommentSyntax,
   mappingPairsOf,
   matchCatalogSchemaByFilename,
   minifyJsonDocument,
@@ -138,6 +142,7 @@ import {
   readJsonKey,
   registerRuntimeSchema,
   reorderTableColumns,
+  resolveJsonCommentTargets,
   resolveSchemaAtNode,
   schemaHasWidgets,
   searchJsonDocument,
@@ -181,6 +186,7 @@ import {
   type ContextMenuItem,
   type FileMenuAction,
   type ResolvedMenuEntry,
+  type ResolvedMenuItem,
   type ThemeService,
   type TimelineItemView,
   type UiShellServiceWithState,
@@ -362,6 +368,18 @@ export interface SelectedNodeStats {
     | 'null'
     | 'object'
     | 'array';
+  readonly comments?: {
+    readonly leadingTargetId: NodeId;
+    readonly trailingTargetId: NodeId;
+    readonly danglingTargetId: NodeId;
+    readonly leadingText: string;
+    readonly trailingText: string;
+    readonly danglingText: string;
+    readonly hasLeading: boolean;
+    readonly hasTrailing: boolean;
+    readonly hasDangling: boolean;
+    readonly isContainer: boolean;
+  };
 }
 
 export interface ViewportActions {
@@ -428,6 +446,10 @@ const APP_ZH_DICT: Readonly<Record<string, string>> = {
   'toolbar.format': '格式化',
   'toolbar.save': '保存',
   'toolbar.command': '命令面板',
+  'json.editLeadingComment': '添加 / 编辑注释',
+  'json.editInlineComment': '添加 / 编辑行内注释',
+  'json.removeComment': '删除注释',
+  'view.toggleComments': '视图：切换显示注释',
   'file.new': '新建',
   'file.open': '打开',
   'file.paste': '粘贴 JSONC',
@@ -480,6 +502,10 @@ const APP_EN_DICT: Readonly<Record<string, string>> = {
   'toolbar.format': 'Format',
   'toolbar.save': 'Save',
   'toolbar.command': 'Command Palette',
+  'json.editLeadingComment': 'Add / Edit Comment',
+  'json.editInlineComment': 'Add / Edit Inline Comment',
+  'json.removeComment': 'Remove Comment',
+  'view.toggleComments': 'View: Toggle Comments',
   'file.new': 'New',
   'file.open': 'Open',
   'file.paste': 'Paste JSONC',
@@ -995,6 +1021,7 @@ function cloneReaderSubtree(
       node.trivia = {
         ...(trivia.leading !== undefined ? { leading: trivia.leading } : {}),
         ...(trivia.trailing !== undefined ? { trailing: trivia.trailing } : {}),
+        ...(trivia.dangling !== undefined ? { dangling: trivia.dangling } : {}),
       };
     }
     return { node, children };
@@ -1195,6 +1222,7 @@ export interface JsonWorkbenchState {
   readonly rawDraftText: ReadonlySignal<string | null>;
   readonly dirty: ReadonlySignal<boolean>;
   readonly hasOpenDocument: ReadonlySignal<boolean>;
+  readonly hasComments: ReadonlySignal<boolean>;
   readonly viewMode: ReadonlySignal<WorkbenchViewMode>;
   readonly frameMs: ReadonlySignal<number>;
   readonly locale: ReadonlySignal<string>;
@@ -1372,6 +1400,7 @@ export interface JsonWorkbenchState {
   setTableFilter(tableId: NodeId, query: string): void;
   toggleTableColumnHidden(tableId: NodeId, colKey: string): void;
   moveTableColumn(tableId: NodeId, colKey: string, dir: -1 | 1): void;
+  reorderTableColumn(tableId: NodeId, colKey: string, toIndex: number): void;
   resetTableColumnWidths(tableId: NodeId): void;
   setTableColumnWidth(tableId: NodeId, colKey: string, width: number): void;
   autoFitTableColumn(tableId: NodeId, colKey: string): void;
@@ -1417,6 +1446,17 @@ export interface JsonWorkbenchState {
 
   // Editing & Overlays
   editScalar(nodeId: NodeId, nextText: string): string | null;
+  setNodeComment(
+    nodeId: NodeId,
+    slot: TriviaSlot,
+    plainText: string,
+    opts?: { readonly direct?: boolean },
+  ): boolean;
+  toggleCommentExpanded(ownerNodeId: NodeId, placement: TriviaSlot): boolean;
+  toggleShowComments(): void;
+  registerCommentEditorOpener(
+    fn: ((nodeId: NodeId, slot: TriviaSlot) => void) | null,
+  ): Disposer;
   commitWidgetScalar(nodeId: NodeId, nextValue: unknown): void;
   repairErrorNode(nodeId: NodeId, replacementJson: string): boolean;
   repairSyntaxError(nodeId: NodeId, replacementJson: string): boolean;
@@ -1464,6 +1504,11 @@ export interface JsonWorkbenchState {
       readonly colKey?: string;
       readonly isTableHeader?: boolean;
       readonly isTableCell?: boolean;
+    },
+    commentCtx?: {
+      readonly ownerNodeId: NodeId;
+      readonly placement: TriviaSlot;
+      readonly isTruncated: boolean;
     },
   ): {
     readonly entries: readonly ResolvedMenuEntry[];
@@ -1657,6 +1702,9 @@ export function createJsonWorkbenchState(
   let docStoreDisposer: Disposer | null = null;
   let viewportActions: ViewportActions | null = null;
   let viewportActionsToken = 0;
+  let commentEditorOpener: ((nodeId: NodeId, slot: TriviaSlot) => void) | null =
+    null;
+  let commentEditorOpenerToken = 0;
   let internalClipboardText = '';
   let pendingCloseTargetTabIds: readonly string[] = [];
   let lastProblemIndex = -1;
@@ -1715,6 +1763,33 @@ export function createJsonWorkbenchState(
     toggleCollapsed(nodeId: NodeId): boolean {
       return (
         activeTabRuntime?.session.viewState.toggleCollapsed(nodeId) ?? false
+      );
+    },
+    isCommentExpanded(nodeId: NodeId, placement: TriviaSlot): boolean {
+      return (
+        activeTabRuntime?.session.viewState.isCommentExpanded?.(
+          nodeId,
+          placement,
+        ) ?? false
+      );
+    },
+    setCommentExpanded(
+      nodeId: NodeId,
+      placement: TriviaSlot,
+      expanded: boolean,
+    ): void {
+      activeTabRuntime?.session.viewState.setCommentExpanded?.(
+        nodeId,
+        placement,
+        expanded,
+      );
+    },
+    toggleCommentExpanded(nodeId: NodeId, placement: TriviaSlot): boolean {
+      return (
+        activeTabRuntime?.session.viewState.toggleCommentExpanded?.(
+          nodeId,
+          placement,
+        ) ?? false
       );
     },
     foldAll(reader: DocReader, minDepth?: number): void {
@@ -3511,6 +3586,19 @@ export function createJsonWorkbenchState(
         };
         step = spliceStep;
       }
+      const steps: Step[] = [step];
+      if (
+        !triviaEntriesEqual(
+          currentReader.triviaOf(currentRoot),
+          parsedReader.triviaOf(nextRoot),
+        )
+      ) {
+        steps.push({
+          type: 'SetTrivia',
+          nodeId: currentRoot,
+          trivia: parsedReader.triviaOf(nextRoot),
+        });
+      }
       const previousOverride = exportTabText(tab);
       const nextStyle = parsed.style;
       currentStore.setViewStateDirect(
@@ -3538,7 +3626,7 @@ export function createJsonWorkbenchState(
         },
       ];
       const tx: Transaction = {
-        steps: [step],
+        steps,
         viewEffects,
         selectionBefore: currentStore.selection.peek(),
         selectionAfter: {
@@ -4027,6 +4115,152 @@ export function createJsonWorkbenchState(
     if (res.error !== undefined) return res.error;
     if (res.tx !== null) store.dispatch(res.tx);
     return null;
+  }
+
+  function setNodeComment(
+    nodeId: NodeId,
+    slot: TriviaSlot,
+    plainText: string,
+    opts?: { readonly direct?: boolean },
+  ): boolean {
+    const store = storeSignal.peek();
+    if (nodeId === NONE_ID || !store.reader.exists(nodeId)) return false;
+    const hadTriviaBefore = store.reader.hasAnyTrivia;
+    const tx = buildSetNodeCommentTransaction(
+      store,
+      nodeId,
+      slot,
+      plainText,
+      opts,
+    );
+    if (tx === null) return false;
+    markInteracted();
+    store.dispatch(tx);
+    if (!hadTriviaBefore && plainText.trim().length > 0) {
+      const fileName =
+        activeTabRuntime?.session.fileName ?? fileNameSignal.peek();
+      if (fileName.toLowerCase().endsWith('.json')) {
+        const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+        ui.notify(
+          isEn
+            ? 'Comment added (JSONC syntax)'
+            : '已添加注释（JSONC 语法）',
+          { hue: 'cyan' },
+        );
+      }
+    }
+    return true;
+  }
+
+  function toggleCommentExpanded(
+    ownerNodeId: NodeId,
+    placement: TriviaSlot,
+  ): boolean {
+    return (
+      delegatingViewState.toggleCommentExpanded?.(
+        ownerNodeId,
+        placement,
+      ) ?? false
+    );
+  }
+
+  function toggleShowComments(): void {
+    updateSettings({
+      showComments: !settingsSignal.peek().showComments,
+    });
+  }
+
+  function registerCommentEditorOpener(
+    fn: ((nodeId: NodeId, slot: TriviaSlot) => void) | null,
+  ): Disposer {
+    const token = ++commentEditorOpenerToken;
+    commentEditorOpener = fn;
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      if (commentEditorOpenerToken === token && commentEditorOpener === fn) {
+        commentEditorOpener = null;
+      }
+    };
+  }
+
+  function requestOpenCommentEditor(nodeId: NodeId, slot: TriviaSlot): void {
+    commentEditorOpener?.(nodeId, slot);
+  }
+
+  function resolveActiveCommentNodeId(): NodeId | null {
+    const sel = storeSignal.peek().selection.peek();
+    if (sel === null) return null;
+    if (sel.type === 'nodes') return sel.focusId;
+    if (sel.type === 'cells') return sel.focus.cellNodeId ?? sel.focus.rowId;
+    if (sel.type === 'text') return sel.nodeId;
+    if (sel.type === 'slot') return sel.parentId;
+    return null;
+  }
+
+  function readNodeCommentSlot(
+    reader: DocReader,
+    targetId: NodeId,
+    slot: TriviaSlot,
+  ): string | undefined {
+    if (targetId === NONE_ID || !reader.exists(targetId)) return undefined;
+    const raw = reader.triviaOf(targetId)?.[slot];
+    if (raw === undefined || raw.trim().length === 0) return undefined;
+    return raw;
+  }
+
+  function nodeHasAnyComment(reader: DocReader, nodeId: NodeId): boolean {
+    if (nodeId === NONE_ID || !reader.exists(nodeId)) return false;
+    const targets = resolveJsonCommentTargets(reader, nodeId);
+    return (
+      readNodeCommentSlot(reader, targets.leadingTargetId, 'leading') !==
+        undefined ||
+      readNodeCommentSlot(reader, targets.trailingTargetId, 'trailing') !==
+        undefined ||
+      readNodeCommentSlot(reader, targets.danglingTargetId, 'dangling') !==
+        undefined
+    );
+  }
+
+  function resolvePrimaryCommentSlot(
+    reader: DocReader,
+    nodeId: NodeId,
+  ): TriviaSlot {
+    const targets = resolveJsonCommentTargets(reader, nodeId);
+    const leading = readNodeCommentSlot(
+      reader,
+      targets.leadingTargetId,
+      'leading',
+    );
+    const trailing = readNodeCommentSlot(
+      reader,
+      targets.trailingTargetId,
+      'trailing',
+    );
+    return trailing !== undefined && leading === undefined
+      ? 'trailing'
+      : 'leading';
+  }
+
+  function removeNodeComments(nodeId: NodeId): boolean {
+    const reader = storeSignal.peek().reader;
+    if (nodeId === NONE_ID || !reader.exists(nodeId)) return false;
+    const targets = resolveJsonCommentTargets(reader, nodeId);
+    const slots: readonly TriviaSlot[] = ['leading', 'trailing', 'dangling'];
+    const targetBySlot: Readonly<Record<TriviaSlot, NodeId>> = {
+      leading: targets.leadingTargetId,
+      trailing: targets.trailingTargetId,
+      dangling: targets.danglingTargetId,
+    };
+    let removed = false;
+    for (const slot of slots) {
+      if (readNodeCommentSlot(reader, targetBySlot[slot], slot) === undefined) {
+        continue;
+      }
+      if (setNodeComment(nodeId, slot, '')) removed = true;
+    }
+    return removed;
   }
 
   function commitWidgetScalar(nodeId: NodeId, nextValue: unknown): void {
@@ -5656,6 +5890,11 @@ export function createJsonWorkbenchState(
       readonly isTableHeader?: boolean;
       readonly isTableCell?: boolean;
     },
+    commentCtx?: {
+      readonly ownerNodeId: NodeId;
+      readonly placement: TriviaSlot;
+      readonly isTruncated: boolean;
+    },
   ): {
     readonly entries: readonly ResolvedMenuEntry[];
     readonly context: EditorContextMenuContext;
@@ -5681,7 +5920,149 @@ export function createJsonWorkbenchState(
         };
         return wrapped;
       });
-    return { entries: wrapEntries(rawEntries), context };
+    const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+    const commentEntries: ResolvedMenuEntry[] = [];
+    const makeCommentItem = (
+      id: string,
+      label: string,
+      icon: string,
+      shortcut: string | undefined,
+      run: () => void,
+      danger = false,
+    ): ResolvedMenuItem => ({
+      kind: 'item',
+      id,
+      group: '0_comment',
+      order: (commentEntries.length + 1) * 10,
+      label,
+      ...(shortcut !== undefined ? { shortcut } : {}),
+      icon,
+      disabled: false,
+      danger,
+      run,
+    });
+    if (commentCtx !== undefined) {
+      commentEntries.push(
+        makeCommentItem(
+          'editor.ctx.comment.edit',
+          isEn ? 'Edit Comment' : '编辑注释',
+          'edit',
+          'Ctrl+/',
+          () => {
+            requestOpenCommentEditor(
+              commentCtx.ownerNodeId,
+              commentCtx.placement,
+            );
+          },
+        ),
+      );
+      if (commentCtx.isTruncated) {
+        commentEntries.push(
+          makeCommentItem(
+            'editor.ctx.comment.toggleExpanded',
+            isEn ? 'Expand / Collapse Comment' : '展开 / 折叠注释',
+            'chevron-down',
+            undefined,
+            () => {
+              toggleCommentExpanded(
+                commentCtx.ownerNodeId,
+                commentCtx.placement,
+              );
+            },
+          ),
+        );
+      }
+      commentEntries.push(
+        makeCommentItem(
+          'editor.ctx.comment.remove',
+          isEn ? 'Remove Comment' : '删除注释',
+          'trash',
+          undefined,
+          () => {
+            setNodeComment(commentCtx.ownerNodeId, commentCtx.placement, '', {
+              direct: true,
+            });
+          },
+          true,
+        ),
+      );
+      commentEntries.push({
+        kind: 'separator',
+        id: 'sep:comment',
+      });
+      return {
+        entries: [...commentEntries, ...wrapEntries(rawEntries)],
+        context,
+      };
+    }
+    const wrappedRaw = wrapEntries(rawEntries);
+    if (context.isTableHeader) {
+      return {
+        entries: wrappedRaw,
+        context,
+      };
+    }
+    const store = storeSignal.peek();
+    const reader = store.reader;
+    if (nodeId !== NONE_ID && reader.exists(nodeId)) {
+      commentEntries.push(
+        makeCommentItem(
+          'editor.ctx.comment.edit',
+          isEn ? 'Add / Edit Comment' : '添加 / 编辑注释',
+          'edit',
+          'Ctrl+/',
+          () => {
+            const activeStore = storeSignal.peek();
+            const activeReader = activeStore.reader;
+            if (!activeReader.exists(nodeId)) return;
+            requestOpenCommentEditor(
+              nodeId,
+              resolvePrimaryCommentSlot(activeReader, nodeId),
+            );
+          },
+        ),
+        makeCommentItem(
+          'editor.ctx.comment.editInline',
+          isEn ? 'Add / Edit Inline Comment' : '添加 / 编辑行内注释',
+          'edit',
+          'Ctrl+Shift+/',
+          () => {
+            requestOpenCommentEditor(nodeId, 'trailing');
+          },
+        ),
+      );
+      if (nodeHasAnyComment(reader, nodeId)) {
+        commentEntries.push(
+          makeCommentItem(
+            'editor.ctx.comment.remove',
+            isEn ? 'Remove Comment' : '删除注释',
+            'trash',
+            undefined,
+            () => {
+              removeNodeComments(nodeId);
+            },
+            true,
+          ),
+        );
+      }
+      if (commentEntries.length > 0 && wrappedRaw.length > 0) {
+        return {
+          entries: [
+            ...wrappedRaw,
+            {
+              kind: 'separator',
+              id: 'sep:comment',
+            },
+            ...commentEntries,
+          ],
+          context,
+        };
+      }
+    }
+    return {
+      entries: [...wrappedRaw, ...commentEntries],
+      context,
+    };
   }
 
   function resolvedEntriesToContextItems(
@@ -8017,31 +8398,86 @@ export function createJsonWorkbenchState(
     }
   }
 
+  function reorderTableColumn(
+    tableId: NodeId,
+    colKey: string,
+    toIndex: number,
+  ): void {
+    const store = storeSignal.peek();
+    const reader = store.reader;
+    if (tableId === NONE_ID || !reader.exists(tableId)) return;
+    if (!Number.isInteger(toIndex)) return;
+    const schemaColumns = inferSchemaColumns(reader, tableId);
+    const meta = buildJsonDataTableMeta(reader, tableId, {
+      viewState: delegatingViewState,
+      ...(schemaColumns !== undefined ? { schemaColumns } : {}),
+    });
+    const visibleCols = meta.columns.filter(
+      (column) => column.key !== '_extra' && column.isExtra !== true,
+    );
+    let pinnedCount = 0;
+    for (const column of visibleCols) {
+      if (column.pinned === 'left') pinnedCount += 1;
+      else break;
+    }
+    const visibleKeys = visibleCols.map((column) => column.key);
+    const fromIndex = visibleKeys.indexOf(colKey);
+    if (
+      fromIndex < pinnedCount ||
+      fromIndex < 0 ||
+      toIndex < pinnedCount ||
+      toIndex >= visibleKeys.length ||
+      toIndex === fromIndex
+    ) {
+      return;
+    }
+    const nextVisible = visibleKeys.slice();
+    const [moved] = nextVisible.splice(fromIndex, 1);
+    if (moved === undefined) return;
+    nextVisible.splice(toIndex, 0, moved);
+    const config = delegatingViewState.getTableConfig(tableId);
+    const hiddenKeys: string[] = [];
+    const seen = new Set<string>(nextVisible);
+    const appendHidden = (key: string): void => {
+      if (key === '_extra' || seen.has(key)) return;
+      seen.add(key);
+      hiddenKeys.push(key);
+    };
+    if (config?.columnOrder !== undefined) {
+      for (const key of config.columnOrder) appendHidden(key);
+    }
+    if (config?.hiddenColumns !== undefined) {
+      for (const key of config.hiddenColumns) appendHidden(key);
+    }
+    reorderTableColumns(delegatingViewState, tableId, [
+      ...nextVisible,
+      ...hiddenKeys,
+    ]);
+  }
+
   function moveTableColumn(tableId: NodeId, colKey: string, dir: -1 | 1): void {
-    const info = getActiveTableInfo();
-    const keys =
-      info !== null && info.tableId === tableId
-        ? info.columns.map((column) => column.key)
-        : (() => {
-            const store = storeSignal.peek();
-            const meta = buildJsonDataTableMeta(store.reader, tableId, {
-              viewState: delegatingViewState,
-            });
-            return meta.columns
-              .filter((column) => column.key !== '_extra' && !column.isExtra)
-              .map((column) => column.key);
-          })();
+    const store = storeSignal.peek();
+    const reader = store.reader;
+    if (tableId === NONE_ID || !reader.exists(tableId)) return;
+    const schemaColumns = inferSchemaColumns(reader, tableId);
+    const meta = buildJsonDataTableMeta(reader, tableId, {
+      viewState: delegatingViewState,
+      ...(schemaColumns !== undefined ? { schemaColumns } : {}),
+    });
+    const visibleCols = meta.columns.filter(
+      (column) => column.key !== '_extra' && column.isExtra !== true,
+    );
+    let pinnedCount = 0;
+    for (const column of visibleCols) {
+      if (column.pinned === 'left') pinnedCount += 1;
+      else break;
+    }
+    const keys = visibleCols.map((column) => column.key);
     const index = keys.indexOf(colKey);
-    if (index < 0) return;
+    if (index < 0 || index < pinnedCount) return;
     const targetIndex = index + dir;
-    if (targetIndex < 0 || targetIndex >= keys.length) return;
-    const next = keys.slice();
-    const moved = next[index];
-    const swapped = next[targetIndex];
-    if (moved === undefined || swapped === undefined) return;
-    next[index] = swapped;
-    next[targetIndex] = moved;
-    reorderTableColumns(delegatingViewState, tableId, next);
+    if (targetIndex < pinnedCount || targetIndex >= keys.length) return;
+    reorderTableColumn(tableId, colKey, targetIndex);
   }
 
   function resetTableColumnWidths(tableId: NodeId): void {
@@ -8689,6 +9125,13 @@ export function createJsonWorkbenchState(
   }
 
   const revSignal = computed<number>(() => storeSignal().revSignal());
+  const hasCommentsSignal = computed<boolean>(() => {
+    if (!hasOpenDocumentSignal()) return false;
+    const store = storeSignal();
+    revSignal();
+    const reader = store.reader;
+    return reader.hasAnyTrivia && !reader.triviaEntries().next().done;
+  });
   const activeSavedRevSignal = computed<number>(() => {
     tabStateVersionSignal();
     activeTabIdSignal();
@@ -9235,6 +9678,35 @@ export function createJsonWorkbenchState(
     }
     const raw = reader.rawText(nodeId);
     const rawPreview = raw.length > 80 ? `${raw.slice(0, 80)}…` : raw;
+    const commentTargets = resolveJsonCommentTargets(reader, nodeId);
+    const readSlot = (targetId: NodeId, slot: TriviaSlot): string | undefined => {
+      if (targetId === NONE_ID || !reader.exists(targetId)) return undefined;
+      const slotRaw = reader.triviaOf(targetId)?.[slot];
+      if (slotRaw === undefined || slotRaw.trim().length === 0) {
+        return undefined;
+      }
+      return slotRaw;
+    };
+    const leadingRaw = readSlot(commentTargets.leadingTargetId, 'leading');
+    const trailingRaw = readSlot(commentTargets.trailingTargetId, 'trailing');
+    const danglingRaw = readSlot(commentTargets.danglingTargetId, 'dangling');
+    const comments = {
+      leadingTargetId: commentTargets.leadingTargetId,
+      trailingTargetId: commentTargets.trailingTargetId,
+      danglingTargetId: commentTargets.danglingTargetId,
+      leadingText:
+        leadingRaw !== undefined ? jsonCommentSyntax.decode(leadingRaw) : '',
+      trailingText:
+        trailingRaw !== undefined ? jsonCommentSyntax.decode(trailingRaw) : '',
+      danglingText:
+        danglingRaw !== undefined ? jsonCommentSyntax.decode(danglingRaw) : '',
+      hasLeading: leadingRaw !== undefined,
+      hasTrailing: trailingRaw !== undefined,
+      hasDangling: danglingRaw !== undefined,
+      isContainer:
+        commentTargets.danglingTargetId !== NONE_ID &&
+        reader.exists(commentTargets.danglingTargetId),
+    };
     return {
       nodeId,
       path: computeJsonPath(reader, nodeId),
@@ -9251,6 +9723,7 @@ export function createJsonWorkbenchState(
       isKey,
       canSwitchType: !isKey,
       ...(currentTypeKind !== undefined ? { currentTypeKind } : {}),
+      comments,
     };
   });
 
@@ -10273,6 +10746,55 @@ export function createJsonWorkbenchState(
       },
     },
     {
+      id: 'json.editLeadingComment',
+      titleKey: 'json.editLeadingComment',
+      category: 'Edit',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        const nodeId = resolveActiveCommentNodeId();
+        if (nodeId === null || nodeId === NONE_ID) return;
+        const reader = storeSignal.peek().reader;
+        if (!reader.exists(nodeId)) return;
+        requestOpenCommentEditor(
+          nodeId,
+          resolvePrimaryCommentSlot(reader, nodeId),
+        );
+      },
+    },
+    {
+      id: 'json.editInlineComment',
+      titleKey: 'json.editInlineComment',
+      category: 'Edit',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        const nodeId = resolveActiveCommentNodeId();
+        if (nodeId === null || nodeId === NONE_ID) return;
+        const reader = storeSignal.peek().reader;
+        if (!reader.exists(nodeId)) return;
+        requestOpenCommentEditor(nodeId, 'trailing');
+      },
+    },
+    {
+      id: 'json.removeComment',
+      titleKey: 'json.removeComment',
+      category: 'Edit',
+      when: () => !isAnyOverlayOpen() && hasOpenDocumentSignal.peek(),
+      execute: () => {
+        const nodeId = resolveActiveCommentNodeId();
+        if (nodeId === null || nodeId === NONE_ID) return;
+        removeNodeComments(nodeId);
+      },
+    },
+    {
+      id: 'view.toggleComments',
+      titleKey: 'view.toggleComments',
+      category: 'View',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        toggleShowComments();
+      },
+    },
+    {
       id: 'workbench.tab.next',
       titleKey: 'workbench.cmd.tab.next',
       category: 'Navigation',
@@ -10361,6 +10883,8 @@ export function createJsonWorkbenchState(
     { key: 'Mod++', commandId: 'workbench.view.zoomIn', allowInEditable: true, prec: Prec.Core },
     { key: 'Mod+-', commandId: 'workbench.view.zoomOut', allowInEditable: true, prec: Prec.Core },
     { key: 'Mod+0', commandId: 'workbench.view.zoomReset', allowInEditable: true, prec: Prec.Core },
+    { key: 'Mod+/', commandId: 'json.editLeadingComment', allowInEditable: false, prec: Prec.Core },
+    { key: 'Mod+Shift+/', commandId: 'json.editInlineComment', allowInEditable: false, prec: Prec.Core },
     { key: 'Ctrl+Tab', commandId: 'workbench.tab.next', allowInEditable: true, prec: Prec.Core },
     { key: 'Ctrl+Shift+Tab', commandId: 'workbench.tab.prev', allowInEditable: true, prec: Prec.Core },
     ...Array.from({ length: 9 }, (_, index): KeymapBinding => ({
@@ -10947,6 +11471,7 @@ export function createJsonWorkbenchState(
     rawDraftText: rawDraftTextSignal,
     dirty: dirtySignal,
     hasOpenDocument: hasOpenDocumentSignal,
+    hasComments: hasCommentsSignal,
     viewMode: viewModeSignal,
     frameMs: frameMsSignal,
     locale: i18n.locale,
@@ -11115,6 +11640,7 @@ export function createJsonWorkbenchState(
     setTableFilter,
     toggleTableColumnHidden,
     moveTableColumn,
+    reorderTableColumn,
     resetTableColumnWidths,
     setTableColumnWidth,
     autoFitTableColumn,
@@ -11144,6 +11670,10 @@ export function createJsonWorkbenchState(
     getDocumentColors,
 
     editScalar,
+    setNodeComment,
+    toggleCommentExpanded,
+    toggleShowComments,
+    registerCommentEditorOpener,
     commitWidgetScalar,
     repairErrorNode: repairSyntaxError,
     repairSyntaxError,
@@ -11253,6 +11783,7 @@ export function createJsonWorkbenchState(
       }
       for (const release of i18nAppDisposers) release();
       viewportActions = null;
+      commentEditorOpener = null;
     },
   };
 }

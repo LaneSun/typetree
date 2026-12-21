@@ -1,4 +1,10 @@
-import type { DocReader, KeyInternTable, NodeId, TriviaEntry } from '@typetree/core';
+import type {
+  DocReader,
+  KeyInternTable,
+  NodeId,
+  TriviaEntry,
+  TriviaSlot,
+} from '@typetree/core';
 import { defineFacet } from '@typetree/core';
 import { createServiceKey } from '@typetree/kernel';
 
@@ -26,6 +32,14 @@ export interface CodecFormatOptions {
   readonly preserveTrivia?: boolean;
 }
 
+export interface CodecCommentSyntax {
+  readonly linePrefix?: string;
+  readonly blockStart?: string;
+  readonly blockEnd?: string;
+  decode(raw: string): string;
+  encode(text: string, slot: TriviaSlot): string | undefined;
+}
+
 export interface CodecPlugin {
   readonly id: string;
   readonly name: string;
@@ -33,6 +47,7 @@ export interface CodecPlugin {
   readonly mimeTypes: readonly string[];
   readonly badgeLabel?: string;
   readonly editorLanguage?: string;
+  readonly comments?: CodecCommentSyntax;
   detect?(bytes: Uint8Array, fileName?: string): number;
   parse(bytes: Uint8Array): CodecParseResult;
   printSubtree(

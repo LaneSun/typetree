@@ -5,10 +5,12 @@ import {
   Overlay,
   PagedSlotMap,
   clonePatchNode,
+  cloneTriviaEntry,
   getTapeNodeCount,
   setTapeNodeCount,
   type NodeId,
   type PatchNode,
+  type TriviaEntry,
 } from '@typetree/core';
 import { compactDocument } from './compactor.js';
 import {
@@ -37,6 +39,7 @@ export interface SerializedDocSnapshot {
   readonly patches: ReadonlyArray<SerializedPatchEntry>;
   readonly dirtyWords: Uint32Array;
   readonly structureDirtyWords: Uint32Array;
+  readonly baseTrivia?: ReadonlyArray<readonly [NodeId, TriviaEntry]>;
 }
 
 function addTransferBuffer(
@@ -118,6 +121,13 @@ export function serializeDocSnapshot(
     patches.push([id, clonePatchNode(patch)]);
   }
 
+  const baseTrivia: Array<readonly [NodeId, TriviaEntry]> = [];
+  if (reader.baseTrivia !== undefined && reader.baseTrivia.size > 0) {
+    for (const [id, trivia] of reader.baseTrivia) {
+      baseTrivia.push([id, cloneTriviaEntry(trivia)]);
+    }
+  }
+
   const snapshot: SerializedDocSnapshot = {
     rev: reader.rev,
     rootId: reader.rootId,
@@ -131,6 +141,7 @@ export function serializeDocSnapshot(
     patches,
     dirtyWords,
     structureDirtyWords,
+    ...(baseTrivia.length > 0 ? { baseTrivia } : {}),
   };
 
   return { snapshot, transfer };
@@ -171,6 +182,10 @@ export function hydrateDocReader(snapshot: SerializedDocSnapshot): DocReader {
     overlay,
     idToSlot,
     rev: snapshot.rev,
+    baseTrivia:
+      snapshot.baseTrivia !== undefined
+        ? new Map(snapshot.baseTrivia)
+        : undefined,
   });
 }
 

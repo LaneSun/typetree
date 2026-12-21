@@ -26,6 +26,7 @@ import {
   allocJsonScalarSubtree,
   buildJsonSubtreeFromValue,
   childIdsOf,
+  cloneJsonKeySubtree,
   encodeJsonStringLiteral,
   isJsonArray,
   isJsonBigIntLexeme,
@@ -567,10 +568,26 @@ function cloneSubtreeWithFreshIds(
     const isLeaf =
       sub.kind === NodeKind.Scalar || sub.kind === NodeKind.Error;
     const raw = isLeaf ? reader.rawText(sub.id) : undefined;
+    const trivia = sub.trivia;
+    let copiedTrivia: SerializedSubtree['trivia'];
+    if (trivia !== undefined) {
+      const copy: {
+        leading?: string;
+        trailing?: string;
+        dangling?: string;
+      } = {};
+      if (trivia.leading !== undefined) copy.leading = trivia.leading;
+      if (trivia.trailing !== undefined) copy.trailing = trivia.trailing;
+      if (trivia.dangling !== undefined) copy.dangling = trivia.dangling;
+      copiedTrivia = copy;
+    }
     return {
       ...sub,
       id: store.allocId(),
+      spanStart: 0,
+      spanEnd: 0,
       ...(raw !== undefined ? { raw } : {}),
+      ...(copiedTrivia !== undefined ? { trivia: copiedTrivia } : {}),
       children: sub.children.map(clone),
     };
   };
@@ -1686,7 +1703,7 @@ export function buildDuplicateTableRowsTransaction(
     const usedKeys = new Set(pairs.map((pair) => pair.key));
     const clones = selected.map((pair) => {
       const key = makeUniqueMapKey(pair.key, usedKeys);
-      const keySub = allocJsonKeySubtree(store, key);
+      const keySub = cloneJsonKeySubtree(store, reader, pair.keyId, key);
       const valueClone = cloneSubtreeWithFreshIds(
         store,
         reader,

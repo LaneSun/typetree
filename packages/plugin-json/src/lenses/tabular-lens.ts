@@ -154,6 +154,7 @@ export interface BuildJsonDataTableOptions {
   readonly diagnosticMap?: ReadonlyMap<NodeId, CellDiagnostic>;
   readonly pinnedColumns?: readonly string[];
   readonly frozenLeftCols?: number;
+  readonly showComments?: boolean;
 }
 
 export function buildJsonDataTableMeta(
@@ -182,6 +183,9 @@ export function buildJsonDataTableMeta(
       ...(options?.frozenLeftCols !== undefined
         ? { frozenLeftCols: options.frozenLeftCols }
         : {}),
+      ...(options?.showComments !== undefined
+        ? { showComments: options.showComments }
+        : {}),
     },
   );
 
@@ -207,6 +211,12 @@ export function buildJsonDataTableMeta(
     getCellText: model.getCellText,
     getCellHue: model.getCellHue,
     getCellDiagnostic: model.getCellDiagnostic,
+    ...(model.getCellComment !== undefined
+      ? { getCellComment: model.getCellComment }
+      : {}),
+    ...(model.getRowComment !== undefined
+      ? { getRowComment: model.getRowComment }
+      : {}),
     frozenLeftCols: model.frozenLeftCols,
     stickyHeader: true,
     stickyFooter: true,

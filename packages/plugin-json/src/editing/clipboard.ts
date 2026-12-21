@@ -1,11 +1,11 @@
 import {
+  DocReader,
   FLAG_IS_KEY,
   NONE_ID,
   NodeKind,
   ScalarSubKind,
   type CellCoord,
   type CellSelection,
-  type DocReader,
   type DocStore,
   type NodeId,
   type NodeSelection,
@@ -15,14 +15,12 @@ import {
   type Step,
   type Transaction,
 } from '@typetree/core';
-import { parseTree, type Node as JsoncNode, type ParseError } from 'jsonc-parser';
 import {
   allocJsonContainerSubtree,
   allocJsonKeySubtree,
   allocJsonScalarSubtree,
   childIdsOf,
   isJsonArray,
-  isJsonBigIntLexeme,
   isJsonObject,
   mappingPairsOf,
   materializeJsonValue,
@@ -41,6 +39,11 @@ import {
   parseLooseScalar,
   validateKeyInput,
 } from '../codec/scalar-codec.js';
+import { printJsonDirtySubtree } from '../codec/printer.js';
+import {
+  convertSubtreeToSerialized,
+  parseJsoncWithMeta,
+} from '../codec/parser.js';
 import { deriveTableColumns } from './navigation.js';
 import {
   filterTopLevelNodes,
@@ -152,9 +155,14 @@ function serializeSubtreePortable(
   }
   const trivia = reader.triviaOf(nodeId);
   if (trivia !== undefined) {
-    const nextTrivia: { leading?: string; trailing?: string } = {};
+    const nextTrivia: {
+      leading?: string;
+      trailing?: string;
+      dangling?: string;
+    } = {};
     if (trivia.leading !== undefined) nextTrivia.leading = trivia.leading;
     if (trivia.trailing !== undefined) nextTrivia.trailing = trivia.trailing;
+    if (trivia.dangling !== undefined) nextTrivia.dangling = trivia.dangling;
     out.trivia = nextTrivia;
   }
 
@@ -230,17 +238,71 @@ function cloneSerializedWithFreshIds(
     sub.trivia !== null &&
     typeof sub.trivia === 'object'
   ) {
-    const nextTrivia: { leading?: string; trailing?: string } = {};
+    const nextTrivia: {
+      leading?: string;
+      trailing?: string;
+      dangling?: string;
+    } = {};
     if (sub.trivia.leading !== undefined) {
       nextTrivia.leading = sub.trivia.leading;
     }
     if (sub.trivia.trailing !== undefined) {
       nextTrivia.trailing = sub.trivia.trailing;
     }
+    if (sub.trivia.dangling !== undefined) {
+      nextTrivia.dangling = sub.trivia.dangling;
+    }
     out.trivia = nextTrivia;
   }
 
   return out;
+}
+
+const sharedEncoder = new TextEncoder();
+const sharedDecoder = new TextDecoder();
+
+function subtreeHasTrivia(reader: DocReader, nodeId: NodeId): boolean {
+  const trivia = reader.triviaOf(nodeId);
+  if (
+    trivia !== undefined &&
+    ((trivia.leading !== undefined && trivia.leading.trim().length > 0) ||
+      (trivia.trailing !== undefined && trivia.trailing.trim().length > 0) ||
+      (trivia.dangling !== undefined && trivia.dangling.trim().length > 0))
+  ) {
+    return true;
+  }
+  for (const child of reader.childrenOf(nodeId)) {
+    if (subtreeHasTrivia(reader, child)) return true;
+  }
+  return false;
+}
+
+function printSubtreeWithTrivia(
+  reader: DocReader,
+  nodeId: NodeId,
+  trailingComma = false,
+): string {
+  return sharedDecoder.decode(
+    printJsonDirtySubtree(reader, nodeId, {
+      indent: 2,
+      includeSelfTrivia: true,
+      trailingComma,
+    }),
+  );
+}
+
+function indentLines(text: string, indent: string): string {
+  return text
+    .split('\n')
+    .map((line) => indent + line)
+    .join('\n');
+}
+
+function indentContinuationLines(text: string, indent: string): string {
+  return text
+    .split('\n')
+    .map((line, index) => (index === 0 || line.length === 0 ? line : indent + line))
+    .join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -297,15 +359,18 @@ function buildCellsPayload(
 
   const subtrees: SerializedSubtree[] = [];
   const matrix: unknown[][] = [];
+  const cellNodeMatrix: Array<Array<NodeId | undefined>> = [];
 
   for (let r = rMin; r <= rMax; r++) {
     const rowId = rowIds[r];
     if (rowId === undefined) continue;
     const rowValues: unknown[] = [];
+    const rowCellIds: Array<NodeId | undefined> = [];
     for (let c = cMin; c <= cMax; c++) {
       const colKey = colKeys[c];
       if (colKey === undefined || colKey === TABLE_EXTRA_COL) {
         rowValues.push(null);
+        rowCellIds.push(undefined);
         continue;
       }
       const cellNodeId = model.getCellNodeId(rowId, colKey);
@@ -321,12 +386,15 @@ function buildCellsPayload(
           value = materializeJsonValue(reader, cellNodeId);
         }
         rowValues.push(value);
+        rowCellIds.push(cellNodeId);
         subtrees.push(serializeSubtreePortable(reader, cellNodeId));
       } else {
         rowValues.push(null);
+        rowCellIds.push(undefined);
       }
     }
     matrix.push(rowValues);
+    cellNodeMatrix.push(rowCellIds);
   }
 
   if (subtrees.length === 0 || matrix.length === 0) return null;
@@ -339,8 +407,72 @@ function buildCellsPayload(
     .map((row) => row.map((cell) => formatTsvCell(cell)).join('\t'))
     .join('\n');
 
+  const hasAnyTrivia = cellNodeMatrix.some((row) =>
+    row.some((id) => id !== undefined && subtreeHasTrivia(reader, id)),
+  );
   let jsonText: string;
-  if (rowCount === 1 && colCount === 1) {
+  if (hasAnyTrivia) {
+    const printCell = (
+      id: NodeId | undefined,
+      trailingComma = false,
+    ): string =>
+      id === undefined
+        ? `null${trailingComma ? ',' : ''}`
+        : printSubtreeWithTrivia(reader, id, trailingComma);
+    if (rowCount === 1 && colCount === 1) {
+      jsonText = printCell(cellNodeMatrix[0]?.[0]);
+    } else if (rowCount === 1) {
+      const row = cellNodeMatrix[0] ?? [];
+      jsonText =
+        '[\n' +
+        row
+          .map((id, index) =>
+            indentLines(
+              printCell(id, index < row.length - 1),
+              '  ',
+            ),
+          )
+          .join('\n') +
+        '\n]';
+    } else if (colCount === 1) {
+      jsonText =
+        '[\n' +
+        cellNodeMatrix
+          .map((row, index) =>
+            indentLines(
+              printCell(row[0], index < cellNodeMatrix.length - 1),
+              '  ',
+            ),
+          )
+          .join('\n') +
+        '\n]';
+    } else {
+      jsonText =
+        '[\n' +
+        cellNodeMatrix
+          .map((row, rowIndex) => {
+            const rowText =
+              '[\n' +
+              row
+                .map((id, colIndex) =>
+                  indentLines(
+                    printCell(id, colIndex < row.length - 1),
+                    '    ',
+                  ),
+                )
+                .join('\n') +
+              '\n  ]';
+            return indentLines(
+              rowIndex < cellNodeMatrix.length - 1
+                ? rowText + ','
+                : rowText,
+              '  ',
+            );
+          })
+          .join('\n') +
+        '\n]';
+    }
+  } else if (rowCount === 1 && colCount === 1) {
     jsonText = JSON.stringify(matrix[0]?.[0] ?? null, null, 2);
   } else if (rowCount === 1) {
     jsonText = JSON.stringify(matrix[0] ?? [], null, 2);
@@ -423,8 +555,16 @@ function buildMappingEntriesPayload(
   const subtrees: SerializedSubtree[] = [];
   const obj: Record<string, unknown> = {};
   const tsvLines: string[] = [];
+  let hasAnyTrivia = false;
 
   for (const pair of entries) {
+    if (
+      !hasAnyTrivia &&
+      (subtreeHasTrivia(reader, pair.keyId) ||
+        subtreeHasTrivia(reader, pair.valueId))
+    ) {
+      hasAnyTrivia = true;
+    }
     subtrees.push(
       serializeSubtreePortable(reader, pair.keyId),
       serializeSubtreePortable(reader, pair.valueId),
@@ -439,13 +579,38 @@ function buildMappingEntriesPayload(
     tsvLines.push(`${formatTsvCell(pair.key)}\t${formatTsvCell(value)}`);
   }
 
+  let jsonText: string;
+  if (hasAnyTrivia) {
+    const members = entries.map((pair, index) => {
+      const keyText = printSubtreeWithTrivia(reader, pair.keyId);
+      const valueText = printSubtreeWithTrivia(
+        reader,
+        pair.valueId,
+        index < entries.length - 1,
+      );
+      const keyTrailing = reader.triviaOf(pair.keyId)?.trailing?.trim();
+      const sep =
+        keyTrailing !== undefined && keyTrailing.startsWith('//')
+          ? '\n  : '
+          : ': ';
+      return (
+        indentLines(keyText, '  ') +
+        sep +
+        indentContinuationLines(valueText, '  ')
+      );
+    });
+    jsonText = `{\n${members.join('\n')}\n}`;
+  } else {
+    jsonText = JSON.stringify(obj, null, 2);
+  }
+
   return {
     mime: TYPETREE_CLIPBOARD_MIME,
     version: 1,
     subtrees,
     sourceKind: 'mapping-entries',
     tsv: tsvLines.join('\n'),
-    jsonText: JSON.stringify(obj, null, 2),
+    jsonText,
   };
 }
 
@@ -505,10 +670,26 @@ function buildNodesPayload(
 
   const subtrees = nodes.map((id) => serializeSubtreePortable(reader, id));
   const values = nodes.map((id) => materializeJsonValue(reader, id));
-  const jsonText =
-    nodes.length === 1
-      ? JSON.stringify(values[0], null, 2)
-      : JSON.stringify(values, null, 2);
+  const hasAnyTrivia = nodes.some((id) => subtreeHasTrivia(reader, id));
+  let jsonText: string;
+  if (hasAnyTrivia) {
+    const printed = nodes.map((id, index) =>
+      printSubtreeWithTrivia(reader, id, index < nodes.length - 1),
+    );
+    if (printed.length === 1) {
+      jsonText = printed[0]!;
+    } else {
+      jsonText =
+        '[\n' +
+        printed.map((text) => indentLines(text, '  ')).join('\n') +
+        '\n]';
+    }
+  } else {
+    jsonText =
+      nodes.length === 1
+        ? JSON.stringify(values[0], null, 2)
+        : JSON.stringify(values, null, 2);
+  }
 
   let tsv: string | undefined;
   if (nodes.length === 1) {
@@ -570,74 +751,6 @@ interface ParsedClipboard {
   readonly isMappingEntries: boolean;
 }
 
-function convertJsoncNode(
-  store: DocStore,
-  text: string,
-  node: JsoncNode,
-): SerializedSubtree | null {
-  switch (node.type) {
-    case 'object': {
-      const children: SerializedSubtree[] = [];
-      for (const prop of node.children ?? []) {
-        if (prop.type !== 'property') continue;
-        const propKids = prop.children ?? [];
-        const keyNode = propKids[0];
-        const valueNode = propKids[1];
-        if (keyNode === undefined) continue;
-        const keyText =
-          typeof keyNode.value === 'string'
-            ? keyNode.value
-            : unquoteJsonString(
-                text.slice(
-                  keyNode.offset,
-                  keyNode.offset + keyNode.length,
-                ),
-              );
-        if (valueNode === undefined) continue;
-        const valueSub = convertJsoncNode(store, text, valueNode);
-        if (valueSub === null) continue;
-        children.push(allocJsonKeySubtree(store, keyText), valueSub);
-      }
-      return allocJsonContainerSubtree(store, NodeKind.Mapping, children);
-    }
-    case 'array': {
-      const children: SerializedSubtree[] = [];
-      for (const child of node.children ?? []) {
-        const sub = convertJsoncNode(store, text, child);
-        if (sub !== null) children.push(sub);
-      }
-      return allocJsonContainerSubtree(store, NodeKind.Sequence, children);
-    }
-    case 'string': {
-      const raw = text.slice(node.offset, node.offset + node.length);
-      return allocJsonScalarSubtree(store, ScalarSubKind.String, raw, true);
-    }
-    case 'number': {
-      const raw = text.slice(node.offset, node.offset + node.length);
-      const subKind = isJsonBigIntLexeme(raw)
-        ? ScalarSubKind.BigInt
-        : ScalarSubKind.Number;
-      return allocJsonScalarSubtree(store, subKind, raw, true);
-    }
-    case 'boolean': {
-      const isTrue = node.value === true;
-      return allocJsonScalarSubtree(
-        store,
-        isTrue ? ScalarSubKind.BoolTrue : ScalarSubKind.BoolFalse,
-        isTrue ? 'true' : 'false',
-      );
-    }
-    case 'null':
-      return allocJsonScalarSubtree(store, ScalarSubKind.Null, 'null');
-    case 'property': {
-      const valueNode = node.children?.[1];
-      return valueNode !== undefined
-        ? convertJsoncNode(store, text, valueNode)
-        : null;
-    }
-  }
-}
-
 function parseClipboardWithMeta(
   store: DocStore,
   text: string,
@@ -676,22 +789,29 @@ function parseClipboardWithMeta(
     }
   }
 
-  // Tier 2: JSON / JSONC through jsonc-parser.
-  const errors: ParseError[] = [];
-  let tree: JsoncNode | undefined;
+  // Tier 2: JSON / JSONC through the core JSONC parser (preserves comments).
   try {
-    tree = parseTree(text, errors, {
-      allowTrailingComma: true,
-      disallowComments: false,
-    });
-  } catch {
-    tree = undefined;
-  }
-  if (errors.length === 0 && tree !== undefined) {
-    const subtree = convertJsoncNode(store, text, tree);
-    if (subtree !== null) {
+    const parsed = parseJsoncWithMeta(sharedEncoder.encode(text));
+    if (
+      parsed.rootId !== NONE_ID &&
+      !parsed.diagnostics.some((diagnostic) => diagnostic.severity === 'error')
+    ) {
+      const subReader = new DocReader({
+        tape: parsed.tape,
+        rootId: parsed.rootId,
+        sourceBytes: parsed.sourceBytes,
+        keys: parsed.keys,
+        baseTrivia: parsed.trivia,
+      });
+      const subtree = convertSubtreeToSerialized(
+        store,
+        subReader,
+        parsed.rootId,
+      );
       return { subtrees: [subtree], isMappingEntries: false };
     }
+  } catch {
+    // Fall through to plain text.
   }
 
   // Tier 3: Plain text fallback.

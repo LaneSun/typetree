@@ -23,6 +23,7 @@ import {
   snapCameraToDevicePixels,
   snapFillPx,
 } from '../render/pixel-snap.js';
+import { resolveCommentPalette } from '../theme/palette.js';
 
 export interface FloatingInlineEditorOptions {
   readonly host: HTMLElement;
@@ -652,8 +653,11 @@ export class FloatingInlineEditor {
   private readonly _wrapper: HTMLDivElement;
   private readonly _input: HTMLTextAreaElement;
   private readonly _error: HTMLDivElement;
+  private readonly _prefix: HTMLSpanElement;
 
   private _active: InlineEditRequest | null = null;
+  private _styleVariant: 'default' | 'comment' = 'default';
+  private _prefixText = '';
   private _popFocus: Disposer | null = null;
   private _palette: ThemePaletteSnapshot | null = null;
   private _decor: FrameDecorKind | undefined;
@@ -859,6 +863,12 @@ export class FloatingInlineEditor {
 
     if (e.key === 'Enter') {
       if (e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        if (!this._isMultiline && req.styleVariant === 'comment') {
+          e.preventDefault();
+          e.stopPropagation();
+          this._promoteCommentToMultiline();
+          return;
+        }
         if (req.multiline !== false && this._isMultiline) {
           return;
         }
@@ -1027,6 +1037,10 @@ export class FloatingInlineEditor {
       '0 0 var(--tt-radius, 0px) var(--tt-radius, 0px)';
     this._error.style.display = 'none';
 
+    this._prefix = doc.createElement('span');
+    this._prefix.className = 'tt-inline-editor-prefix';
+    this._prefix.style.display = 'none';
+
     this._wrapper.appendChild(this._input);
     this._wrapper.appendChild(this._error);
     this._host.appendChild(this._wrapper);
@@ -1149,6 +1163,10 @@ export class FloatingInlineEditor {
     this._lastTextRect = context?.textRect ?? request.textRect;
     this._lastCamera = context?.camera;
     this._lastDpr = context?.dpr ?? 1;
+    this._styleVariant =
+      request.styleVariant === 'comment' ? 'comment' : 'default';
+    this._prefixText =
+      this._styleVariant === 'comment' ? (request.prefixText ?? '') : '';
     const requestSafeInsets = (
       request as InlineEditRequest & {
         readonly safeInsets?: Partial<ViewportSafeInsets>;
@@ -1401,27 +1419,53 @@ export class FloatingInlineEditor {
     const zoom = screen.zoom;
     const palette = this._palette;
     const hasScrub = req.numericStep !== undefined;
+    const isComment = req.styleVariant === 'comment';
+    this._styleVariant = isComment ? 'comment' : 'default';
+    this._prefixText = isComment ? (req.prefixText ?? '') : '';
+    const cPal = palette !== null ? resolveCommentPalette(palette) : null;
 
-    const fontFamily =
-      palette !== null
+    const fontFamily = isComment
+      ? palette !== null
+        ? palette.fontMono
+        : 'var(--tt-font-mono)'
+      : palette !== null
         ? req.mono
           ? palette.fontMono
           : palette.fontSans
         : req.mono
           ? 'var(--tt-font-mono)'
           : 'var(--tt-font-sans)';
-    const color =
-      palette !== null ? palette.resolveHue(req.hue).fg : 'var(--tt-fg)';
+    const color = isComment
+      ? (cPal?.fg ?? 'var(--tt-comment-fg, oklch(0.62 0.032 165))')
+      : palette !== null
+        ? palette.resolveHue(req.hue).fg
+        : 'var(--tt-fg)';
 
-    const fontSizePx = Math.max(
-      8,
-      Math.round((palette?.fontSizePx ?? DEFAULT_FONT_SIZE) * zoom),
-    );
-    const baseLineH = Math.max(
-      10,
-      Math.round((palette?.lineHeightPx ?? DEFAULT_LINE_HEIGHT) * zoom),
-    );
-    const lineHeightPx = this._isMultiline
+    const fontSizePx = isComment
+      ? Math.max(
+          8,
+          Math.round(
+            Math.max(10, (palette?.fontSizePx ?? DEFAULT_FONT_SIZE) - 1) *
+              zoom,
+          ),
+        )
+      : Math.max(
+          8,
+          Math.round((palette?.fontSizePx ?? DEFAULT_FONT_SIZE) * zoom),
+        );
+    const baseLineH = isComment
+      ? Math.max(
+          10,
+          Math.round(
+            Math.max(15, (palette?.lineHeightPx ?? DEFAULT_LINE_HEIGHT) - 2) *
+              zoom,
+          ),
+        )
+      : Math.max(
+          10,
+          Math.round((palette?.lineHeightPx ?? DEFAULT_LINE_HEIGHT) * zoom),
+        );
+    const lineHeightPx = this._isMultiline || isComment
       ? baseLineH
       : screen.th > 0
         ? screen.th
@@ -1435,14 +1479,34 @@ export class FloatingInlineEditor {
       this._validationError !== null
         ? (palette !== null ? palette.resolveHue('red').stroke : '') ||
           'var(--tt-error-stroke, oklch(0.66 0.22 25))'
-        : palette !== null
-          ? palette.selection
-          : 'var(--tt-accent, var(--tt-selection))';
-    this._wrapper.style.backgroundColor =
-      palette !== null ? palette.bgSunken : 'var(--tt-bg-sunken)';
-    this._wrapper.style.borderRadius = 'var(--tt-radius, 0px)';
-    this._wrapper.style.border = `1px solid ${focusBorderColor}`;
-    this._wrapper.style.boxShadow = 'none';
+        : isComment
+          ? (cPal?.bar ?? 'var(--tt-comment-bar, oklch(0.40 0.035 165))')
+          : palette !== null
+            ? palette.selection
+            : 'var(--tt-accent, var(--tt-selection))';
+    if (isComment) {
+      this._wrapper.style.backgroundColor =
+        cPal?.bg ?? 'var(--tt-comment-bg, oklch(0.205 0.006 165))';
+      this._wrapper.style.borderRadius = '0px';
+      this._wrapper.style.border = `1px solid ${focusBorderColor}`;
+      const leftBar =
+        this._validationError !== null
+          ? focusBorderColor
+          : (cPal?.bar ?? 'var(--tt-comment-bar, oklch(0.40 0.035 165))');
+      this._wrapper.style.borderLeft = `2px solid ${leftBar}`;
+      this._wrapper.style.boxShadow = 'none';
+      this._wrapper.style.display = 'flex';
+      this._wrapper.style.alignItems = 'stretch';
+    } else {
+      this._wrapper.style.backgroundColor =
+        palette !== null ? palette.bgSunken : 'var(--tt-bg-sunken)';
+      this._wrapper.style.borderRadius = 'var(--tt-radius, 0px)';
+      this._wrapper.style.border = `1px solid ${focusBorderColor}`;
+      this._wrapper.style.borderLeft = '';
+      this._wrapper.style.boxShadow = 'none';
+      this._wrapper.style.display = 'block';
+      this._wrapper.style.alignItems = '';
+    }
 
     this._input.style.border = '0';
     this._input.style.padding = '0';
@@ -1456,6 +1520,7 @@ export class FloatingInlineEditor {
     this._input.style.boxShadow = 'none';
     this._input.style.resize = 'none';
     this._input.style.fontWeight = '400';
+    this._input.style.fontStyle = isComment ? 'normal' : '';
     this._input.style.letterSpacing = '0';
     this._input.style.textIndent = '0';
     this._input.style.fontFamily = fontFamily;
@@ -1463,6 +1528,43 @@ export class FloatingInlineEditor {
     this._input.style.lineHeight = `${lineHeightPx}px`;
     this._input.style.color = color;
     this._input.style.textAlign = req.align ?? 'left';
+
+    const showPrefix = isComment && this._prefixText.length > 0;
+    this._syncPrefixMounted(showPrefix);
+    if (showPrefix) {
+      this._prefix.style.display = 'inline-block';
+      this._prefix.style.fontFamily = fontFamily;
+      this._prefix.style.fontSize = `${fontSizePx}px`;
+      this._prefix.style.lineHeight = `${lineHeightPx}px`;
+      this._prefix.style.height = `${lineHeightPx}px`;
+      this._prefix.style.color =
+        cPal?.sigil ?? 'var(--tt-comment-sigil, oklch(0.48 0.028 165))';
+      this._prefix.style.fontStyle = 'normal';
+      this._prefix.style.userSelect = 'none';
+      this._prefix.style.border = '0';
+      this._prefix.style.borderRadius = '0px';
+      this._prefix.style.boxShadow = 'none';
+      this._prefix.style.backgroundColor = 'transparent';
+      this._prefix.style.background = 'transparent';
+      this._prefix.style.padding = '0';
+      this._prefix.style.margin = '0';
+      this._prefix.style.whiteSpace = 'pre';
+      this._prefix.style.flexShrink = '0';
+      this._prefix.style.alignSelf = 'flex-start';
+      if (this._prefix.textContent !== this._prefixText) {
+        this._prefix.textContent = this._prefixText;
+      }
+      this._input.style.flex = '1 1 auto';
+      this._input.style.minWidth = '0';
+      this._input.style.width = 'auto';
+    } else {
+      if (this._prefix.parentNode !== null) {
+        this._prefix.style.display = 'none';
+      }
+      this._input.style.flex = '';
+      this._input.style.minWidth = '';
+      this._input.style.width = '100%';
+    }
 
     if (!this._isMultiline) {
       this._input.className = 'tt-inline-editor-input tt-inline-single';
@@ -1482,12 +1584,13 @@ export class FloatingInlineEditor {
     this._input.style.resize = 'none';
 
     const borderPx = 1;
-    const padL = hasScrub ? 12 : 4;
-    const padR = 4;
+    const borderLeftPx = isComment ? 2 : 1;
+    const padL = hasScrub ? 12 : isComment ? 0 : 4;
+    const padR = isComment ? 4 : 4;
     const padT = 2;
     const padB = 2;
     this._wrapper.style.padding = `${padT}px ${padR}px ${padB}px ${padL}px`;
-    const chromeW = borderPx * 2 + padL + padR;
+    const chromeW = borderPx + borderLeftPx + padL + padR;
 
     const vp = this._getHostViewportSize(camera);
     const desiredW = Math.max(screen.tw + chromeW, 220);
@@ -1504,7 +1607,7 @@ export class FloatingInlineEditor {
             (finalW - chromeW) / 2 -
             padL -
             borderPx
-          : screen.tx0 - borderPx - padL;
+          : screen.tx0 - borderLeftPx - padL;
 
     let finalLeft = rawLeft;
     if (!this._anchorOffscreen) {
@@ -1521,6 +1624,31 @@ export class FloatingInlineEditor {
     this._wrapper.style.left = `${this._wrapperLeft}px`;
     this._wrapper.style.width = `${this._wrapperWidth}px`;
     this._syncAutoHeight();
+  }
+
+  private _syncPrefixMounted(mounted: boolean): void {
+    if (mounted) {
+      if (this._prefix.parentNode === this._wrapper) return;
+      const errorInWrapper = this._error.parentNode === this._wrapper;
+      if (this._input.parentNode !== null) {
+        detachNode(this._input);
+      }
+      if (errorInWrapper) {
+        detachNode(this._error);
+      }
+      if (this._prefix.parentNode !== null) {
+        detachNode(this._prefix);
+      }
+      appendChildNode(this._wrapper, this._prefix);
+      appendChildNode(this._wrapper, this._input);
+      if (errorInWrapper) {
+        appendChildNode(this._wrapper, this._error);
+      }
+      return;
+    }
+    if (this._prefix.parentNode === this._wrapper) {
+      detachNode(this._prefix);
+    }
   }
 
   private _getSafeInsetsPx(zoom: number): {
@@ -1541,7 +1669,8 @@ export class FloatingInlineEditor {
 
   private _syncWrapperStickyVisibility(): void {
     const hidden = this._anchorBehindSticky;
-    const display = hidden ? 'none' : 'block';
+    const visibleDisplay = this._styleVariant === 'comment' ? 'flex' : 'block';
+    const display = hidden ? 'none' : visibleDisplay;
     if (this._wrapper.style.display !== display) {
       this._wrapper.style.display = display;
     }
@@ -1712,14 +1841,16 @@ export class FloatingInlineEditor {
     const { tx0, ty0, tx1, tw, safeDpr } = resolved;
     const vp = this._getHostViewportSize(this._lastCamera);
     const hasScrub = req.numericStep !== undefined;
+    const isComment = req.styleVariant === 'comment';
 
     const borderPx = 1;
-    const padL = hasScrub ? 12 : 3;
-    const padR = 3;
+    const borderLeftPx = isComment ? 2 : 1;
+    const padL = hasScrub ? 12 : isComment ? 0 : 3;
+    const padR = isComment ? 4 : 3;
     const padT = 0;
     const padB = 0;
     this._wrapper.style.padding = `${padT}px ${padR}px ${padB}px ${padL}px`;
-    const chromeW = borderPx * 2 + padL + padR;
+    const chromeW = borderPx + borderLeftPx + padL + padR;
     const chromeH = borderPx * 2 + padT + padB;
 
     const textW = this._measureSingleLineWidth(
@@ -1727,7 +1858,15 @@ export class FloatingInlineEditor {
       this._fontFamily,
       this._fontSizePx,
     );
-    const desiredContentW = Math.max(24, tw, textW + 8);
+    const prefixW =
+      isComment && this._prefixText.length > 0
+        ? this._measureSingleLineWidth(
+            this._prefixText,
+            this._fontFamily,
+            this._fontSizePx,
+          )
+        : 0;
+    const desiredContentW = Math.max(24, tw, prefixW + textW + 8);
     const maxWrapperW = Math.max(chromeW + 24, vp.width - 8);
     const wrapperW = snapFillPx(
       Math.min(maxWrapperW, Math.ceil(desiredContentW) + chromeW),
@@ -1740,9 +1879,13 @@ export class FloatingInlineEditor {
     if (align === 'right') {
       rawLeft = tx1 + padR + borderPx - wrapperW;
     } else if (align === 'center') {
-      rawLeft = (tx0 + tx1) / 2 - contentW / 2 - padL - borderPx;
+      rawLeft =
+        (tx0 + tx1) / 2 -
+        contentW / 2 -
+        padL -
+        (borderLeftPx + borderPx) / 2;
     } else {
-      rawLeft = tx0 - borderPx - padL;
+      rawLeft = tx0 - borderLeftPx - padL;
     }
 
     const wrapperH = snapFillPx(this._lineHeightPx + chromeH, safeDpr);
@@ -1847,6 +1990,7 @@ export class FloatingInlineEditor {
         : null;
     this._validationError = error;
 
+    const isComment = req?.styleVariant === 'comment';
     if (error !== null) {
       const palette = this._palette;
       const redStroke =
@@ -1865,18 +2009,82 @@ export class FloatingInlineEditor {
       this._error.style.color = '#ffffff';
       this._error.style.border = `1px solid ${borderRed}`;
       this._wrapper.style.border = `1px solid ${borderRed}`;
+      if (isComment) {
+        this._wrapper.style.borderLeft = `2px solid ${borderRed}`;
+        this._wrapper.style.borderRadius = '0px';
+        this._wrapper.style.boxShadow = 'none';
+      }
     } else {
       this._error.style.display = 'none';
       this._error.textContent = '';
       const palette = this._palette;
-      this._wrapper.style.border =
-        palette !== null
-          ? `1px solid ${palette.selection}`
-          : '1px solid var(--tt-accent, var(--tt-selection))';
+      if (isComment) {
+        const cPal =
+          palette !== null ? resolveCommentPalette(palette) : null;
+        const bar =
+          cPal?.bar ?? 'var(--tt-comment-bar, oklch(0.40 0.035 165))';
+        this._wrapper.style.border = `1px solid ${bar}`;
+        this._wrapper.style.borderLeft = `2px solid ${bar}`;
+        this._wrapper.style.borderRadius = '0px';
+        this._wrapper.style.boxShadow = 'none';
+        if (cPal !== null) {
+          this._wrapper.style.backgroundColor = cPal.bg;
+          this._input.style.color = cPal.fg;
+          if (this._prefix.parentNode === this._wrapper) {
+            this._prefix.style.color = cPal.sigil;
+          }
+        }
+      } else {
+        this._wrapper.style.border =
+          palette !== null
+            ? `1px solid ${palette.selection}`
+            : '1px solid var(--tt-accent, var(--tt-selection))';
+        this._wrapper.style.borderLeft = '';
+      }
     }
 
     this._repositionOverlays();
     return error;
+  }
+
+  private _promoteCommentToMultiline(): void {
+    const req = this._active;
+    if (req === null) return;
+    const input = this._input;
+    const value = input.value;
+    const selectionStart = (
+      input as HTMLTextAreaElement & { selectionStart?: number }
+    ).selectionStart;
+    const selectionEnd = (
+      input as HTMLTextAreaElement & { selectionEnd?: number }
+    ).selectionEnd;
+    const start =
+      typeof selectionStart === 'number' && Number.isFinite(selectionStart)
+        ? Math.max(0, Math.min(value.length, selectionStart))
+        : value.length;
+    const end =
+      typeof selectionEnd === 'number' && Number.isFinite(selectionEnd)
+        ? Math.max(start, Math.min(value.length, selectionEnd))
+        : start;
+    const next = value.slice(0, start) + '\n' + value.slice(end);
+    input.value = next;
+    this._isMultiline = true;
+    try {
+      input.setSelectionRange?.(start + 1, start + 1);
+    } catch {
+      // Selection restoration is best-effort in synthetic environments.
+    }
+    this._validate(next);
+    this._applyLayout(
+      this._lastRect ?? req.rect,
+      this._lastCamera,
+      this._decor,
+      this._activeQuotesInsetPx,
+      this._lastTextRect,
+      this._lastDpr,
+    );
+    this._focusInput();
+    this._refreshCompletions();
   }
 
   private _repositionOverlays(): void {
@@ -2166,6 +2374,9 @@ export class FloatingInlineEditor {
     this._input.style.textIndent = '0';
     this._palette = null;
     this._decor = undefined;
+    this._styleVariant = 'default';
+    this._prefixText = '';
+    this._syncPrefixMounted(false);
     this._currentHeight = null;
     this._isMultiline = false;
     this._lastRect = null;

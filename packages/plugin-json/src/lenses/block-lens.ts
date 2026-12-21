@@ -14,6 +14,7 @@ import type {
 } from '@typetree/layout-renderer';
 import type { LensPlugin } from '@typetree/plugin-sdk';
 import {
+  buildJsonCommentDescriptor,
   childIdsOf,
   hasDuplicateKeyFlag,
   isJsonArray,
@@ -51,6 +52,7 @@ export interface JsonDescriberOptions {
   readonly tableFilterMatcher?: (tableId: NodeId, rowId: NodeId) => boolean;
   readonly showTableSummaryRow?: boolean;
   readonly isDuplicateKey?: (nodeId: NodeId) => boolean;
+  readonly showComments?: boolean;
 }
 
 const COLLAPSED_PREVIEW_MAX_CHARS = 40;
@@ -381,7 +383,51 @@ function buildCollapsedArraySummaryAndPreview(
 export function createJsonNodeDescriber(
   options?: JsonDescriberOptions,
 ): NodeDescriber {
-  return (
+  const showComments = options?.showComments !== false;
+
+  const attachNodeComments = (
+    reader: DocReader,
+    nodeId: NodeId,
+    desc: PrimitiveDescriptor,
+    includeDangling: boolean,
+  ): PrimitiveDescriptor => {
+    if (!showComments || !reader.hasAnyTrivia) return desc;
+    const trivia = reader.triviaOf(nodeId);
+    if (trivia === undefined) return desc;
+    const viewState = options?.viewState;
+    const leadingComment = buildJsonCommentDescriptor(
+      trivia.leading,
+      nodeId,
+      viewState?.isCommentExpanded?.(nodeId, 'leading'),
+    );
+    const trailingComment = buildJsonCommentDescriptor(
+      trivia.trailing,
+      nodeId,
+      viewState?.isCommentExpanded?.(nodeId, 'trailing'),
+    );
+    const danglingComment = includeDangling
+      ? buildJsonCommentDescriptor(
+          trivia.dangling,
+          nodeId,
+          viewState?.isCommentExpanded?.(nodeId, 'dangling'),
+        )
+      : undefined;
+    if (
+      leadingComment === undefined &&
+      trailingComment === undefined &&
+      danglingComment === undefined
+    ) {
+      return desc;
+    }
+    return {
+      ...desc,
+      ...(leadingComment !== undefined ? { leadingComment } : {}),
+      ...(trailingComment !== undefined ? { trailingComment } : {}),
+      ...(danglingComment !== undefined ? { danglingComment } : {}),
+    };
+  };
+
+  const describeNode = (
     reader: DocReader,
     nodeId: NodeId,
   ): PrimitiveDescriptor => {
@@ -518,6 +564,7 @@ export function createJsonNodeDescriber(
         : options?.showTableSummaryRow;
       return buildJsonDataTableMeta(reader, nodeId, {
         frozenLeftCols: 1,
+        showComments,
         ...(options?.viewState !== undefined
           ? { viewState: options.viewState }
           : {}),
@@ -723,6 +770,16 @@ export function createJsonNodeDescriber(
       mono: true,
       ...diagProp,
     };
+  };
+
+  return (reader: DocReader, nodeId: NodeId): PrimitiveDescriptor => {
+    const desc = describeNode(reader, nodeId);
+    const includeDangling =
+      nodeId !== NONE_ID &&
+      reader.exists(nodeId) &&
+      (isJsonObject(reader, nodeId) || isJsonArray(reader, nodeId)) &&
+      desc.collapsed !== true;
+    return attachNodeComments(reader, nodeId, desc, includeDangling);
   };
 }
 

@@ -1,5 +1,10 @@
 import type { DocReader, NodeId } from '@typetree/core';
-import { COLLAPSED_PREVIEW_GAP } from '../layout/measure.js';
+import {
+  COLLAPSED_PREVIEW_GAP,
+  formatCommentPrefix,
+  formatCommentSuffix,
+} from '../layout/measure.js';
+import { resolveCommentPalette } from '../theme/palette.js';
 import type {
   DomSlotDescriptor,
   FrameCamera,
@@ -71,6 +76,13 @@ interface TextLeafNode {
   lastMultiline: boolean | null;
   summaryEl: HTMLSpanElement | null;
   previewEl: HTMLSpanElement | null;
+  lastIsComment: boolean | null;
+  lastCommentShape: string | null;
+  commentPrefixEl: HTMLSpanElement | null;
+  commentBodyEl: HTMLSpanElement | null;
+  commentMoreEl: HTMLSpanElement | null;
+  commentSuffixEl: HTMLSpanElement | null;
+  commentContentEl: HTMLSpanElement | null;
 }
 
 interface WidgetNode {
@@ -692,12 +704,17 @@ export class FlatDomPool {
 
     for (const run of packet.textRuns) {
       const nodeKey = String(run.nodeId);
-      const occ = occurrenceByNode.get(nodeKey) ?? 0;
-      occurrenceByNode.set(nodeKey, occ + 1);
-      const rawKey =
-        run.colKey !== undefined
-          ? `${nodeKey}:${run.rowId === undefined ? '' : String(run.rowId)}:${run.colKey}`
-          : `${nodeKey}:${occ}`;
+      let rawKey: string;
+      if (run.isComment === true) {
+        rawKey = `${nodeKey}:c:${run.commentPlacement ?? 'leading'}`;
+      } else {
+        const occ = occurrenceByNode.get(nodeKey) ?? 0;
+        occurrenceByNode.set(nodeKey, occ + 1);
+        rawKey =
+          run.colKey !== undefined
+            ? `${nodeKey}:${run.rowId === undefined ? '' : String(run.rowId)}:${run.colKey}`
+            : `${nodeKey}:${occ}`;
+      }
 
       const sx = (run.rect.x - camera.x) * zoom;
       const sy = (run.rect.y - camera.y) * zoom;
@@ -1001,6 +1018,13 @@ export class FlatDomPool {
       lastMultiline: null,
       summaryEl: null,
       previewEl: null,
+      lastIsComment: null,
+      lastCommentShape: null,
+      commentPrefixEl: null,
+      commentBodyEl: null,
+      commentMoreEl: null,
+      commentSuffixEl: null,
+      commentContentEl: null,
     };
     this.container.appendChild(el);
     this.totalDomNodes += 1;
@@ -1122,9 +1146,38 @@ export class FlatDomPool {
       leaf.lastHeight = height;
     }
 
+    const isComment = run.isComment === true;
+    if (leaf.lastIsComment !== isComment) {
+      const wasComment = leaf.lastIsComment === true;
+      this.clearElementChildren(leaf.el);
+      leaf.el.textContent = '';
+      leaf.summaryEl = null;
+      leaf.previewEl = null;
+      leaf.commentPrefixEl = null;
+      leaf.commentBodyEl = null;
+      leaf.commentMoreEl = null;
+      leaf.commentSuffixEl = null;
+      leaf.commentContentEl = null;
+      leaf.lastCommentShape = null;
+      leaf.lastText = null;
+      leaf.lastPreview = null;
+      leaf.lastMultiline = null;
+      leaf.lastIsComment = isComment;
+      if (wasComment && !isComment) {
+        leaf.el.style.display = '';
+        leaf.el.style.alignItems = '';
+        leaf.el.style.fontStyle = '';
+        leaf.el.style.overflow = '';
+        leaf.el.style.whiteSpace = '';
+        leaf.lastDisplay = '';
+      }
+    }
+
     const className = run.isCollapsedChip
       ? 'tt-dom-leaf tt-collapsed-chip'
-      : 'tt-dom-leaf';
+      : isComment
+        ? 'tt-dom-leaf tt-dom-comment'
+        : 'tt-dom-leaf';
     if (leaf.lastClassName !== className) {
       leaf.el.className = className;
       leaf.lastClassName = className;
@@ -1133,6 +1186,179 @@ export class FlatDomPool {
     if (leaf.lastMultiline !== run.multiline) {
       setDataMultilineAttribute(leaf.el, run.multiline);
       leaf.lastMultiline = run.multiline;
+    }
+
+    if (isComment) {
+      const cPal = resolveCommentPalette(palette);
+      const worldFont = Math.max(10, palette.fontSizePx - 1);
+      const scalarLineH =
+        palette.lineHeightPx > 0 ? palette.lineHeightPx : 18;
+      const inlineSingleLine =
+        !run.multiline && run.rect.height >= scalarLineH;
+      const worldLineHeight = inlineSingleLine
+        ? scalarLineH
+        : Math.max(15, scalarLineH - 2);
+      const fontSize = Math.max(3, Math.round(worldFont * zoom));
+      const lineHeight = Math.max(4, Math.round(worldLineHeight * zoom));
+      const font = `${fontSize}px/${formatCssNumber(lineHeight)}px ${palette.fontMono}`;
+      const rawPrefix = run.commentPrefix ?? '';
+      const rawSuffix = run.commentSuffix;
+      const hasBody = run.text.length > 0;
+      const prefix = formatCommentPrefix(rawPrefix, hasBody);
+      const suffix = formatCommentSuffix(rawSuffix, hasBody);
+      const hint = run.commentExpandHint;
+      const hasPrefix = prefix.length > 0;
+      const hasSuffix = suffix.length > 0;
+      const hasHint = hint !== undefined && hint.length > 0;
+      const shape = `${run.multiline ? 'm' : 's'}|${hasPrefix ? '1' : '0'}|${hasHint ? '1' : '0'}|${hasSuffix ? '1' : '0'}`;
+      if (leaf.lastCommentShape !== shape) {
+        this.clearElementChildren(leaf.el);
+        leaf.commentPrefixEl = null;
+        leaf.commentBodyEl = null;
+        leaf.commentMoreEl = null;
+        leaf.commentSuffixEl = null;
+        leaf.commentContentEl = null;
+        if (hasPrefix) {
+          const prefixEl = this.createElement('span');
+          prefixEl.className = 'tt-comment-sigil';
+          leaf.el.appendChild(prefixEl);
+          leaf.commentPrefixEl = prefixEl;
+        }
+        let containerEl: HTMLElement = leaf.el;
+        if (run.multiline) {
+          const contentEl = this.createElement('span');
+          contentEl.className = 'tt-comment-content';
+          leaf.el.appendChild(contentEl);
+          leaf.commentContentEl = contentEl;
+          containerEl = contentEl;
+        }
+        const bodyEl = this.createElement('span');
+        bodyEl.className = 'tt-comment-body';
+        containerEl.appendChild(bodyEl);
+        leaf.commentBodyEl = bodyEl;
+        if (hasHint) {
+          const moreEl = this.createElement('span');
+          moreEl.className = 'tt-comment-more';
+          containerEl.appendChild(moreEl);
+          leaf.commentMoreEl = moreEl;
+        }
+        if (hasSuffix) {
+          const suffixEl = this.createElement('span');
+          suffixEl.className = 'tt-comment-sigil tt-comment-suffix';
+          containerEl.appendChild(suffixEl);
+          leaf.commentSuffixEl = suffixEl;
+        }
+        leaf.lastCommentShape = shape;
+      }
+      const styleSigilChild = (el: HTMLSpanElement): void => {
+        if (el.style.color !== cPal.sigil) el.style.color = cPal.sigil;
+        if (el.style.fontStyle !== 'normal') el.style.fontStyle = 'normal';
+        if (el.style.borderRadius !== '0px') el.style.borderRadius = '0px';
+        if (el.style.boxShadow !== 'none') el.style.boxShadow = 'none';
+        if (el.style.border !== '0') el.style.border = '0';
+        if (el.style.padding !== '0') el.style.padding = '0';
+        if (el.style.margin !== '0') el.style.margin = '0';
+        if (el.style.background !== 'transparent') {
+          el.style.background = 'transparent';
+        }
+      };
+      if (leaf.commentPrefixEl !== null) {
+        if (leaf.commentPrefixEl.textContent !== prefix) {
+          leaf.commentPrefixEl.textContent = prefix;
+        }
+        styleSigilChild(leaf.commentPrefixEl);
+        if (leaf.commentPrefixEl.style.flexShrink !== '0') {
+          leaf.commentPrefixEl.style.flexShrink = '0';
+        }
+        if (leaf.commentPrefixEl.style.whiteSpace !== 'pre') {
+          leaf.commentPrefixEl.style.whiteSpace = 'pre';
+        }
+      }
+      if (leaf.commentContentEl !== null) {
+        const contentStyle = leaf.commentContentEl.style;
+        if (contentStyle.flex !== '1 1 auto') contentStyle.flex = '1 1 auto';
+        if (contentStyle.minWidth !== '0') contentStyle.minWidth = '0';
+        if (contentStyle.whiteSpace !== 'pre-wrap') {
+          contentStyle.whiteSpace = 'pre-wrap';
+        }
+      }
+      if (leaf.commentBodyEl !== null) {
+        if (leaf.commentBodyEl.textContent !== run.text) {
+          leaf.commentBodyEl.textContent = run.text;
+        }
+        if (leaf.commentBodyEl.style.color !== cPal.fg) {
+          leaf.commentBodyEl.style.color = cPal.fg;
+        }
+        if (leaf.commentBodyEl.style.fontStyle !== 'normal') {
+          leaf.commentBodyEl.style.fontStyle = 'normal';
+        }
+        if (leaf.commentBodyEl.style.borderRadius !== '0px') {
+          leaf.commentBodyEl.style.borderRadius = '0px';
+        }
+        if (leaf.commentBodyEl.style.boxShadow !== 'none') {
+          leaf.commentBodyEl.style.boxShadow = 'none';
+        }
+      }
+      if (leaf.commentMoreEl !== null && hint !== undefined) {
+        if (leaf.commentMoreEl.textContent !== hint) {
+          leaf.commentMoreEl.textContent = hint;
+        }
+        leaf.commentMoreEl.style.marginLeft = `${formatCssNumber(fontSize * 0.35)}px`;
+        styleSigilChild(leaf.commentMoreEl);
+      }
+      if (leaf.commentSuffixEl !== null && suffix.length > 0) {
+        if (leaf.commentSuffixEl.textContent !== suffix) {
+          leaf.commentSuffixEl.textContent = suffix;
+        }
+        styleSigilChild(leaf.commentSuffixEl);
+      }
+
+      const style = leaf.el.style;
+      if (style.font !== font) style.font = font;
+      if (style.fontSize !== `${fontSize}px`) {
+        style.fontSize = `${fontSize}px`;
+      }
+      if (style.lineHeight !== `${formatCssNumber(lineHeight)}px`) {
+        style.lineHeight = `${formatCssNumber(lineHeight)}px`;
+      }
+      if (style.fontStyle !== 'normal') style.fontStyle = 'normal';
+      if (style.color !== cPal.fg) style.color = cPal.fg;
+      if (style.textAlign !== run.align) style.textAlign = run.align;
+      const whiteSpace = run.multiline ? 'pre-wrap' : 'pre';
+      if (style.whiteSpace !== whiteSpace) style.whiteSpace = whiteSpace;
+      if (style.overflow !== 'hidden') style.overflow = 'hidden';
+      if (style.borderRadius !== '0px') style.borderRadius = '0px';
+      if (style.boxShadow !== 'none') style.boxShadow = 'none';
+      const desiredAlignItems = run.multiline ? 'flex-start' : '';
+      if (style.alignItems !== desiredAlignItems) {
+        style.alignItems = desiredAlignItems;
+      }
+      const desiredDisplay = run.multiline ? 'flex' : '';
+      if (leaf.lastDisplay !== desiredDisplay) {
+        style.display = desiredDisplay;
+        leaf.lastDisplay = desiredDisplay;
+      }
+      leaf.lastText = run.text;
+      leaf.lastColor = cPal.fg;
+      leaf.lastFont = font;
+      leaf.lastTextAlign = run.align;
+      leaf.lastOpacity = '1';
+
+      const clip = computeOcclusionClip(x0, y0, w, h, occlusions);
+      const visibility = clip.hidden ? 'hidden' : '';
+      if (leaf.lastVisibility !== visibility) {
+        leaf.el.style.visibility = visibility;
+        leaf.lastVisibility = visibility;
+      }
+      if (leaf.lastClipPath !== clip.clipPath) {
+        leaf.el.style.clipPath = clip.clipPath;
+        leaf.lastClipPath = clip.clipPath;
+      }
+      return;
+    }
+
+    if (leaf.el.style.whiteSpace !== '') {
+      leaf.el.style.whiteSpace = '';
     }
 
     const preview = run.collapsedPreview;

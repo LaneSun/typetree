@@ -1,4 +1,4 @@
-import type { FrameDecorKind } from '../contracts.js';
+import type { FrameDecorKind, NodeCommentDescriptor } from '../contracts.js';
 
 export const DEFAULT_FONT_SIZE = 12;
 export const DEFAULT_LINE_HEIGHT = 18;
@@ -16,6 +16,408 @@ export const COLLAPSED_PREVIEW_MAX_WIDTH = 220;
 export const COLLAPSED_PREVIEW_GAP = 8;
 export const MIN_PLACEHOLDER_WIDTH = 28;
 export const MIN_PLACEHOLDER_HEIGHT = 18;
+
+// Comment layout constants (Wave 6B)
+export const COMMENT_BAR_WIDTH = 2;
+export const COMMENT_BAR_MARGIN_LEFT = 2;
+export const COMMENT_BAR_GAP = 5;
+export const COMMENT_LEADING_PAD_LEFT = 9;
+export const COMMENT_LEADING_PAD_RIGHT = 6;
+export const COMMENT_LEADING_PAD_Y = 1;
+export const COMMENT_TRAILING_GAP = 8;
+export const COMMENT_TRAILING_PAD_RIGHT = 4;
+export const COMMENT_MIN_WRAP_WIDTH = 280;
+export const COMMENT_LEADING_MAX_WIDTH = 560;
+export const COMMENT_TRAILING_MAX_WIDTH = 320;
+export const COMMENT_MAX_PREVIEW_LINES = 3;
+export const COMMENT_DOG_EAR_SIZE = 4;
+export const COMMENT_ROW_BAR_WIDTH = 2;
+
+export interface MeasuredComment {
+  readonly width: number;
+  readonly height: number;
+  readonly lineCount: number;
+  readonly totalLineCount: number;
+  readonly isTruncated: boolean;
+  readonly displayText: string;
+  readonly lines: readonly string[];
+  readonly expandHintText?: string;
+}
+
+export function getCommentFontSize(measurer: TextMeasurer): number {
+  return Math.max(10, measurer.fontSize - 1);
+}
+
+export function getCommentLineHeight(measurer: TextMeasurer): number {
+  return Math.max(15, measurer.lineHeight - 2);
+}
+
+function measureCommentScaled(
+  measurer: TextMeasurer,
+  text: string,
+  scale: number,
+): number {
+  if (text.length === 0) return 0;
+  return measurer.measureLineWidth(text, true) * scale;
+}
+
+function truncateCommentToWidth(
+  measurer: TextMeasurer,
+  text: string,
+  maxWidth: number,
+  scale: number,
+): string {
+  if (text.length === 0) return '';
+  if (measureCommentScaled(measurer, text, scale) <= maxWidth) return text;
+  const ellipsis = '…';
+  if (measureCommentScaled(measurer, ellipsis, scale) > maxWidth) {
+    return ellipsis;
+  }
+  const boundaries: number[] = [0];
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i);
+    const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+    i += step;
+    boundaries.push(i);
+  }
+  let lo = 0;
+  let hi = boundaries.length - 1;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const end = boundaries[mid] ?? 0;
+    const prefix = text.slice(0, end);
+    if (
+      measureCommentScaled(measurer, prefix + ellipsis, scale) <=
+      maxWidth + 1e-9
+    ) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  const end = boundaries[best] ?? 0;
+  const prefix = text.slice(0, end);
+  const trimmed = prefix.trimEnd();
+  return (trimmed.length > 0 ? trimmed : prefix) + ellipsis;
+}
+
+function trimCommentToWidth(
+  measurer: TextMeasurer,
+  text: string,
+  maxWidth: number,
+  scale: number,
+): string {
+  if (measureCommentScaled(measurer, text, scale) <= maxWidth + 1e-9) {
+    return text;
+  }
+  const codepoints: string[] = [];
+  for (let i = 0; i < text.length; ) {
+    const cp = text.codePointAt(i);
+    if (cp === undefined) break;
+    const step = cp > 0xffff ? 2 : 1;
+    codepoints.push(text.slice(i, i + step));
+    i += step;
+  }
+  let lo = 0;
+  let hi = codepoints.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const candidate = codepoints.slice(0, mid).join('');
+    if (measureCommentScaled(measurer, candidate, scale) <= maxWidth + 1e-9) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return codepoints.slice(0, lo).join('').trimEnd();
+}
+
+function isCjkLineStartForbidden(cp: number): boolean {
+  return (
+    cp === 0x3001 || // 、
+    cp === 0x3002 || // 。
+    cp === 0x3009 || // 〉
+    cp === 0x300b || // 》
+    cp === 0x300d || // 」
+    cp === 0x300f || // 』
+    cp === 0x3011 || // 】
+    cp === 0x3015 || // 〕
+    cp === 0xff01 || // ！
+    cp === 0xff09 || // ）
+    cp === 0xff0c || // ，
+    cp === 0xff0e || // ．
+    cp === 0xff1a || // ：
+    cp === 0xff1b || // ；
+    cp === 0xff1f || // ？
+    cp === 0xff3d || // ］
+    cp === 0xff5d // ｝
+  );
+}
+
+function wrapCommentText(
+  measurer: TextMeasurer,
+  text: string,
+  wrapLimit: number,
+  scale: number,
+): string[] {
+  const result: string[] = [];
+  const hardLines = text.split(/\r\n|\r|\n/);
+  const limit = Math.max(1, wrapLimit);
+
+  for (const hardLine of hardLines) {
+    if (hardLine.length === 0) {
+      result.push('');
+      continue;
+    }
+    const tokens: Array<{ readonly text: string; readonly isSpace: boolean }> = [];
+    let word = '';
+    const flushWord = (): void => {
+      if (word.length > 0) {
+        tokens.push({ text: word, isSpace: false });
+        word = '';
+      }
+    };
+    for (let i = 0; i < hardLine.length; ) {
+      const cp = hardLine.codePointAt(i);
+      if (cp === undefined) break;
+      const step = cp > 0xffff ? 2 : 1;
+      const ch = hardLine.slice(i, i + step);
+      i += step;
+      if (cp === 0x20 || cp === 0x09) {
+        flushWord();
+        tokens.push({ text: ch, isSpace: true });
+      } else if (isWideCodePoint(cp)) {
+        if (isCjkLineStartForbidden(cp)) {
+          if (word.length > 0) {
+            word += ch;
+          } else if (
+            tokens.length > 0 &&
+            !tokens[tokens.length - 1]!.isSpace
+          ) {
+            const prev = tokens[tokens.length - 1]!;
+            tokens[tokens.length - 1] = {
+              text: prev.text + ch,
+              isSpace: false,
+            };
+          } else {
+            tokens.push({ text: ch, isSpace: false });
+          }
+        } else {
+          flushWord();
+          tokens.push({ text: ch, isSpace: false });
+        }
+      } else if (isZeroWidthCodePoint(cp)) {
+        word += ch;
+      } else {
+        word += ch;
+      }
+    }
+    flushWord();
+
+    const startCount = result.length;
+    let current = '';
+    const emit = (): void => {
+      result.push(current.trimEnd());
+      current = '';
+    };
+    for (const token of tokens) {
+      if (token.isSpace) {
+        if (current.length === 0) continue;
+        const candidate = current + token.text;
+        if (measureCommentScaled(measurer, candidate, scale) <= limit + 1e-9) {
+          current = candidate;
+        } else {
+          emit();
+        }
+        continue;
+      }
+      const candidate = current + token.text;
+      if (
+        current.length === 0 ||
+        measureCommentScaled(measurer, candidate, scale) <= limit + 1e-9
+      ) {
+        if (measureCommentScaled(measurer, candidate, scale) <= limit + 1e-9) {
+          current = candidate;
+          continue;
+        }
+      }
+      if (current.length > 0) {
+        emit();
+      }
+      if (measureCommentScaled(measurer, token.text, scale) <= limit + 1e-9) {
+        current = token.text;
+        continue;
+      }
+      // Hard-break an overly long token at code-point boundaries.
+      for (let i = 0; i < token.text.length; ) {
+        const cp = token.text.codePointAt(i);
+        if (cp === undefined) break;
+        const step = cp > 0xffff ? 2 : 1;
+        const piece = token.text.slice(i, i + step);
+        i += step;
+        if (
+          current.length > 0 &&
+          measureCommentScaled(measurer, current + piece, scale) >
+            limit + 1e-9
+        ) {
+          emit();
+        }
+        current += piece;
+      }
+    }
+    if (current.length > 0 || result.length === startCount) {
+      emit();
+    }
+  }
+  return result.length > 0 ? result : [''];
+}
+
+export function formatCommentPrefix(
+  prefix: string,
+  hasBody: boolean,
+): string {
+  return prefix.length > 0 && hasBody && !/\s$/.test(prefix)
+    ? prefix + ' '
+    : prefix;
+}
+
+export function formatCommentSuffix(
+  suffix: string | undefined,
+  hasBody: boolean,
+): string {
+  return suffix !== undefined &&
+    suffix.length > 0 &&
+    hasBody &&
+    !/^\s/.test(suffix)
+    ? ' ' + suffix
+    : (suffix ?? '');
+}
+
+export function measureCommentText(
+  measurer: TextMeasurer,
+  descriptor: NodeCommentDescriptor,
+  visualMode: 'strip' | 'inline',
+  maxWidth: number,
+): MeasuredComment {
+  const commentFontSize = getCommentFontSize(measurer);
+  const commentLineHeight = getCommentLineHeight(measurer);
+  const scale = commentFontSize / Math.max(1, measurer.fontSize);
+  const hasBody = descriptor.text.length > 0;
+  const prefix = formatCommentPrefix(descriptor.prefix ?? '', hasBody);
+  const suffix = formatCommentSuffix(descriptor.suffix, hasBody);
+  const prefixW = measureCommentScaled(measurer, prefix, scale);
+  const suffixW = measureCommentScaled(measurer, suffix, scale);
+  const safeMaxWidth = Number.isFinite(maxWidth) && maxWidth > 0 ? maxWidth : 1;
+
+  if (visualMode === 'inline') {
+    const budget = Math.max(
+      1,
+      Math.min(safeMaxWidth, COMMENT_TRAILING_MAX_WIDTH),
+    );
+    const rawLines = descriptor.text.split(/\r\n|\r|\n/);
+    const totalLineCount = Math.max(1, rawLines.length);
+    const collapsed = rawLines.join(' ↵ ');
+    const availBody = Math.max(
+      1,
+      budget - prefixW - suffixW - COMMENT_TRAILING_PAD_RIGHT,
+    );
+    let body = collapsed;
+    let isTruncated = false;
+    if (measureCommentScaled(measurer, body, scale) > availBody + 1e-9) {
+      body = truncateCommentToWidth(measurer, body, availBody, scale);
+      isTruncated = true;
+    }
+    const contentW =
+      prefixW +
+      measureCommentScaled(measurer, body, scale) +
+      suffixW +
+      COMMENT_TRAILING_PAD_RIGHT;
+    const width = Math.min(budget, Math.ceil(contentW));
+    return {
+      width,
+      height: measurer.lineHeight,
+      lineCount: 1,
+      totalLineCount,
+      isTruncated,
+      displayText: body,
+      lines: [body],
+    };
+  }
+
+  const innerBodyWidth = Math.max(
+    40,
+    safeMaxWidth -
+      COMMENT_LEADING_PAD_LEFT -
+      COMMENT_LEADING_PAD_RIGHT -
+      prefixW,
+  );
+  const wrapped = wrapCommentText(measurer, descriptor.text, innerBodyWidth, scale);
+  const totalLineCount = Math.max(1, wrapped.length);
+  let displayLines = wrapped;
+  let isTruncated = false;
+  let expandHintText: string | undefined;
+
+  if (
+    descriptor.expanded !== true &&
+    totalLineCount > COMMENT_MAX_PREVIEW_LINES
+  ) {
+    isTruncated = true;
+    const hiddenCount = totalLineCount - COMMENT_MAX_PREVIEW_LINES;
+    expandHintText = `… (+${hiddenCount} ${hiddenCount === 1 ? 'line' : 'lines'})`;
+    displayLines = wrapped.slice(0, COMMENT_MAX_PREVIEW_LINES);
+    const hintW = measureCommentScaled(
+      measurer,
+      ' ' + expandHintText,
+      scale,
+    );
+    const lastBudget = Math.max(0, innerBodyWidth - hintW);
+    const lastLine = displayLines[COMMENT_MAX_PREVIEW_LINES - 1] ?? '';
+    if (measureCommentScaled(measurer, lastLine, scale) > lastBudget + 1e-9) {
+      const trimmed = trimCommentToWidth(measurer, lastLine, lastBudget, scale);
+      displayLines = [
+        displayLines[0] ?? '',
+        displayLines[1] ?? '',
+        trimmed,
+      ];
+    }
+  }
+
+  const lineCount = Math.max(1, displayLines.length);
+  let maxLineW = 0;
+  for (const line of displayLines) {
+    const w = measureCommentScaled(measurer, line, scale);
+    if (w > maxLineW) maxLineW = w;
+  }
+  const suffixOrHintW =
+    isTruncated && expandHintText !== undefined
+      ? measureCommentScaled(measurer, ' ' + expandHintText, scale)
+      : suffixW;
+  const width = Math.min(
+    safeMaxWidth,
+    Math.ceil(
+      COMMENT_LEADING_PAD_LEFT +
+        prefixW +
+        maxLineW +
+        suffixOrHintW +
+        COMMENT_LEADING_PAD_RIGHT,
+    ),
+  );
+  const height =
+    lineCount * commentLineHeight + COMMENT_LEADING_PAD_Y * 2;
+
+  return {
+    width,
+    height,
+    lineCount,
+    totalLineCount,
+    isTruncated,
+    displayText: displayLines.join('\n'),
+    lines: displayLines,
+    ...(expandHintText !== undefined ? { expandHintText } : {}),
+  };
+}
 
 export interface TextMetrics {
   readonly width: number;
@@ -487,6 +889,8 @@ export function getDecorInsets(
         bottom: 0,
       };
     case 'none':
+    case 'comment-bar':
+    case 'comment-dog-ear':
       return { left: foldLeft, right: arrowRight, top: 0, bottom: 0 };
     case 'hint-bar':
       return {

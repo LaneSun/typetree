@@ -4,6 +4,7 @@ import {
   type DocReader,
   type DocStore,
   type NodeId,
+  type TriviaSlot,
 } from '@typetree/core';
 import type { Disposer } from '@typetree/kernel';
 import {
@@ -184,8 +185,12 @@ function resolveJsonPointerLocal(
 
 export function createJsonViewStateStore(): JsonViewStateStore {
   const entries = new Map<NodeId, JsonNodeViewState>();
+  const expandedComments = new Set<string>();
   const listeners = new Set<() => void>();
   let version = 0;
+
+  const commentKey = (nodeId: NodeId, placement: TriviaSlot): string =>
+    `${nodeId}:${placement}`;
 
   const writeState = (nodeId: NodeId, state: JsonNodeViewState): void => {
     const pruned = pruneEmpty(state);
@@ -288,6 +293,37 @@ export function createJsonViewStateStore(): JsonViewStateStore {
       return next;
     },
 
+    isCommentExpanded(nodeId: NodeId, placement: TriviaSlot): boolean {
+      return expandedComments.has(commentKey(nodeId, placement));
+    },
+
+    setCommentExpanded(
+      nodeId: NodeId,
+      placement: TriviaSlot,
+      expanded: boolean,
+    ): void {
+      const key = commentKey(nodeId, placement);
+      if (expandedComments.has(key) === expanded) return;
+      if (expanded) {
+        expandedComments.add(key);
+      } else {
+        expandedComments.delete(key);
+      }
+      notify();
+    },
+
+    toggleCommentExpanded(nodeId: NodeId, placement: TriviaSlot): boolean {
+      const key = commentKey(nodeId, placement);
+      const next = !expandedComments.has(key);
+      if (next) {
+        expandedComments.add(key);
+      } else {
+        expandedComments.delete(key);
+      }
+      notify();
+      return next;
+    },
+
     foldAll(reader: DocReader, minDepth = 1): void {
       if (reader.rootId === NONE_ID || !reader.exists(reader.rootId)) return;
       const threshold = Number.isFinite(minDepth)
@@ -344,8 +380,9 @@ export function createJsonViewStateStore(): JsonViewStateStore {
     },
 
     clear(): void {
-      if (entries.size === 0) return;
+      if (entries.size === 0 && expandedComments.size === 0) return;
       entries.clear();
+      expandedComments.clear();
       notify();
     },
 

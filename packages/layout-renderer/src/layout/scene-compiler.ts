@@ -19,7 +19,10 @@ import {
   resolveTableExtraCount,
   type TableCellLayout,
 } from './containers.js';
-import { CELL_PAD_X } from './measure.js';
+import {
+  CELL_PAD_X,
+  COMMENT_ROW_BAR_WIDTH,
+} from './measure.js';
 import { solveStickyLayout } from './sticky-solver.js';
 
 export const VIEWPORT_CULL_BUFFER = 200;
@@ -328,13 +331,30 @@ export function compileSceneIR(
       }
     }
 
+    // Node-level comment dog-ear markers (multi-column matrix / inline-flow).
+    if (extras?.commentDogEar === true) {
+      decors.push({
+        nodeId: box.nodeId,
+        kind: 'comment-dog-ear',
+        rect: box.rect,
+        hue: descriptor.hue,
+        hasDiagnostic:
+          descriptor.diagnosticSeverity !== undefined ||
+          descriptor.surface === 'error',
+      });
+    }
+
     // 5. Text Run
+    const danglingCommentBox = arena.getCommentBox(box.nodeId, 'dangling');
+    const suppressPlaceholderRun =
+      extras?.isEmptyContainer === true && danglingCommentBox !== undefined;
     if (
-      isCollapsed ||
-      (descriptor.domSlotId === undefined &&
-        descriptor.customPainterId === undefined &&
-        (descriptor.container === undefined ||
-          extras?.isEmptyContainer === true))
+      !suppressPlaceholderRun &&
+      (isCollapsed ||
+        (descriptor.domSlotId === undefined &&
+          descriptor.customPainterId === undefined &&
+          (descriptor.container === undefined ||
+            extras?.isEmptyContainer === true)))
     ) {
       const text =
         extras?.text ??
@@ -509,6 +529,31 @@ export function compileSceneIR(
           if (ry >= cullBottom) break;
           const rowId = table.rows[r];
           if (rowId === undefined) continue;
+          const rowComment = table.meta.getRowComment?.(rowId);
+          if (
+            rowComment !== undefined &&
+            (rowComment.leading !== undefined ||
+              rowComment.trailing !== undefined) &&
+            table.columns.length > 0
+          ) {
+            const col0OriginalX = table.colX[0] ?? table.rect.x;
+            const col0VisualX = colRenderX(0, col0OriginalX);
+            const col0Frozen = isFrozenColAt(0);
+            decors.push({
+              nodeId: table.tableId,
+              kind: 'comment-bar',
+              rect: {
+                x: col0VisualX,
+                y: ry + 1,
+                width: COMMENT_ROW_BAR_WIDTH,
+                height: Math.max(1, table.rowHeight - 2),
+              },
+              hue: descriptor.hue,
+              layer: col0Frozen ? 'sticky-1d' : 'body',
+              commentPlacement:
+                rowComment.leading !== undefined ? 'leading' : 'trailing',
+            });
+          }
           for (let c = 0; c < table.columns.length; c++) {
             const col = table.columns[c];
             if (col === undefined) continue;
@@ -707,6 +752,27 @@ export function compileSceneIR(
                 y2: bottomY,
                 color: DEFAULT_GRID_LINE_COLOR,
                 layer: 'sticky-1d',
+              });
+            }
+
+            const cellComment = table.meta.getCellComment?.(
+              cell.rowId,
+              cell.colKey,
+            );
+            if (
+              cellComment !== undefined &&
+              (cellComment.leading !== undefined ||
+                cellComment.trailing !== undefined)
+            ) {
+              decors.push({
+                nodeId: cell.cellNodeId ?? table.tableId,
+                kind: 'comment-dog-ear',
+                rect: cell.rect,
+                hue: descriptor.hue,
+                layer: isFrozenCol ? 'sticky-1d' : 'body',
+                hasDiagnostic: cellDiag !== undefined,
+                commentPlacement:
+                  cellComment.leading !== undefined ? 'leading' : 'trailing',
               });
             }
           }
@@ -1108,6 +1174,65 @@ export function compileSceneIR(
   }
 
   compileNode(rootId);
+
+  // 8b. Layout comment boxes (leading / trailing / dangling / inline).
+  for (const cbox of arena.getAllCommentBoxes()) {
+    if (!rectsIntersect(cbox.rect, cullRect)) continue;
+    const isHoveredComment =
+      hover?.hoveredComment !== undefined &&
+      hover.hoveredComment !== null &&
+      hover.hoveredComment.ownerNodeId === cbox.ownerNodeId &&
+      hover.hoveredComment.placement === cbox.placement;
+    const isEditingComment =
+      hover?.editingComment !== undefined &&
+      hover.editingComment !== null &&
+      hover.editingComment.ownerNodeId === cbox.ownerNodeId &&
+      hover.editingComment.placement === cbox.placement;
+    if (cbox.visualMode === 'strip' || isHoveredComment) {
+      frames.push({
+        nodeId: cbox.ownerNodeId,
+        rect: cbox.rect,
+        surface: 'comment',
+        hue: 'neutral',
+        commentPlacement: cbox.placement,
+        ...(isHoveredComment ? { isHovered: true } : {}),
+      });
+    }
+    if (cbox.visualMode === 'strip') {
+      decors.push({
+        nodeId: cbox.ownerNodeId,
+        kind: 'comment-bar',
+        rect: cbox.rect,
+        hue: 'neutral',
+        commentPlacement: cbox.placement,
+      });
+    }
+    const prefix = cbox.descriptor.prefix;
+    const suffix = cbox.descriptor.suffix;
+    const hint = cbox.expandHintText;
+    if (
+      !isEditingComment &&
+      (cbox.displayText.length > 0 ||
+        prefix.length > 0 ||
+        suffix !== undefined ||
+        hint !== undefined)
+    ) {
+      textRuns.push({
+        nodeId: cbox.ownerNodeId,
+        rect: cbox.textRect,
+        text: cbox.displayText,
+        hue: 'neutral',
+        mono: true,
+        align: 'left',
+        multiline: cbox.lineCount > 1 || cbox.displayText.includes('\n'),
+        isComment: true,
+        commentPlacement: cbox.placement,
+        ...(prefix.length > 0 ? { commentPrefix: prefix } : {}),
+        ...(suffix !== undefined ? { commentSuffix: suffix } : {}),
+        ...(hint !== undefined ? { commentExpandHint: hint } : {}),
+      });
+    }
+  }
 
   // 9. Ancestor sticky block headers (top-most sticky layer)
   for (const bh of sticky.blockHeaders) {

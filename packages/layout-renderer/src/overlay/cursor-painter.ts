@@ -253,6 +253,15 @@ export function computeCursorVisual(
     return visual ?? makeEmptyCursor('horizontal', parentBox.rect, focused);
   }
 
+  const parentColumns = Math.max(
+    1,
+    parentBox.columns ?? parentBox.descriptor.columns ?? 1,
+  );
+  const useOuterRect =
+    container === 'kv-grid' ||
+    container === 'stack' ||
+    (container === 'matrix-grid' && parentColumns === 1);
+
   const descriptorChildren = parentBox.descriptor.children;
   const childIds: readonly NodeId[] =
     descriptorChildren !== undefined && descriptorChildren.length > 0
@@ -266,7 +275,10 @@ export function computeCursorVisual(
     const id = childIds[i]!;
     const box = layout.getBox(id);
     if (box !== undefined) {
-      entries.push({ id, rect: box.rect });
+      const rect = useOuterRect
+        ? (layout.getOuterRect?.(id) ?? box.rect)
+        : box.rect;
+      entries.push({ id, rect });
       if (i < idx) effectiveIdx++;
     }
   }

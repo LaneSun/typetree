@@ -1,6 +1,9 @@
 <script lang="ts">
   import { mount, unmount, untrack } from 'svelte';
-  import { effect as runCoreEffect } from '@typetree/core';
+  import {
+    effect as runCoreEffect,
+    type TriviaSlot,
+  } from '@typetree/core';
   import type { Disposer } from '@typetree/kernel';
   import {
     MenuBar,
@@ -68,6 +71,7 @@
   const selectedPath = fromSignal(wb.selectedPath);
   const selectionSummary = fromSignal(wb.selectionSummary);
   const hasOpenDocument = fromSignal(wb.hasOpenDocument);
+  const hasComments = fromSignal(wb.hasComments);
   const recentFiles = fromSignal(wb.recentFiles);
   const pendingCloseConfirm = fromSignal(wb.pendingCloseConfirm);
   const documentOutline = fromSignal(wb.documentOutline);
@@ -221,6 +225,7 @@
     onInsertMissingKey: (key: string) => void;
     onSwitchVariant: (variant: ReturnType<typeof selectedNodeVariants>[number]) => void;
     onLoadSchema: () => void;
+    onSetComment: (nodeId: number, slot: TriviaSlot, text: string) => void;
   }>({
     node: null,
     activeSchemaUri: null,
@@ -254,6 +259,9 @@
     },
     onSwitchVariant: (variant) => wb.switchSelectedVariant(variant.schema),
     onLoadSchema: () => wb.openLoadSchemaModal(),
+    onSetComment: (nodeId, slot, text) => {
+      wb.setNodeComment(nodeId, slot, text);
+    },
   });
 
   const problemsPanelProps = $state<{
@@ -906,6 +914,22 @@
 
       <span class="tt-wb-sep" aria-hidden="true"></span>
 
+      {#if hasOpenDocument()}
+        <button
+          type="button"
+          class={`tt-wb-btn tt-wb-btn--icon tt-hdr-comments${settings().showComments ? ' is-active' : ''}`}
+          title={isEn ? 'Toggle comments (//)' : '切换显示注释 (//)'}
+          aria-label={isEn ? 'Toggle comments' : '切换显示注释'}
+          aria-pressed={settings().showComments}
+          onclick={() => wb.toggleShowComments()}
+        >
+          <span class="tt-hdr-comments-glyph" aria-hidden="true">//</span>
+          {#if hasComments()}
+            <span class="tt-hdr-comments-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
+      {/if}
+
       <button
         type="button"
         class={`tt-wb-btn tt-wb-btn--icon${searchOpen() ? ' is-active' : ''}`}
@@ -1339,6 +1363,33 @@
   .tt-wb-btn:focus-visible {
     outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
     outline-offset: -1px;
+  }
+
+  .tt-hdr-comments {
+    position: relative;
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+  }
+
+  .tt-hdr-comments-glyph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: inherit;
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    line-height: 1;
+    font-style: normal;
+  }
+
+  .tt-hdr-comments-dot {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 4px;
+    height: 4px;
+    border-radius: 0px;
+    background: var(--tt-comment-marker);
+    pointer-events: none;
   }
 
   .tt-bc-lens-group {

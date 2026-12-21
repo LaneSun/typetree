@@ -16,6 +16,7 @@ import {
   encodeJsonStringLiteral,
   isJsonArray,
   isJsonObject,
+  jsonCommentSyntax,
   readJsonKey,
   readJsonNumberRaw,
   readJsonString,
@@ -65,6 +66,7 @@ export interface JsonPrintOptions extends CodecFormatOptions {
   readonly eol?: '\n' | '\r\n';
   readonly trailingNewline?: boolean;
   readonly includeSelfTrivia?: boolean;
+  readonly trailingComma?: boolean;
 }
 
 function resolveIndent(options?: JsonPrintOptions): string {
@@ -97,10 +99,30 @@ function formatLeadingTrivia(
   let out = '';
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.trim();
-    if (i > 0) out += eol + indent;
-    out += line;
+    if (i > 0) out += eol;
+    if (line.length > 0) {
+      if (i > 0) out += indent;
+      out += line;
+    }
   }
   return out + eol + indent;
+}
+
+function formatCommentBlock(
+  raw: string | undefined,
+  indent: string,
+  eol: string,
+): string {
+  if (raw === undefined) return '';
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return '';
+  return trimmed
+    .split(/\r?\n/)
+    .map((line) => {
+      const content = line.trim();
+      return content.length === 0 ? '' : indent + content;
+    })
+    .join(eol);
 }
 
 function formatTrailingTrivia(
@@ -132,12 +154,18 @@ function printJsonSubtreeInternal(
   initialDepth: number,
   preserveTrivia: boolean,
   includeSelfTrivia: boolean,
+  rootTrailingComma = false,
 ): Uint8Array {
   if (!reader.exists(rootNodeId)) return new Uint8Array(0);
 
   const parts: string[] = [];
   const stack: PrintTask[] = [
-    { kind: 'node', id: rootNodeId, depth: initialDepth },
+    {
+      kind: 'node',
+      id: rootNodeId,
+      depth: initialDepth,
+      ...(rootTrailingComma ? { trailingComma: true } : {}),
+    },
   ];
   const compact = indentUnit.length === 0;
   const triviaEnabled = preserveTrivia && !compact;
@@ -154,22 +182,37 @@ function printJsonSubtreeInternal(
 
     const emitSelfTrivia =
       triviaEnabled && (id !== rootNodeId || includeSelfTrivia);
-    const selfTrivia = emitSelfTrivia ? reader.triviaOf(id) : undefined;
+    const fullTrivia = triviaEnabled ? reader.triviaOf(id) : undefined;
+    const selfTrivia = emitSelfTrivia ? fullTrivia : undefined;
+    const danglingTrivia = fullTrivia?.dangling;
+    const isDocumentRoot = id === reader.rootId;
     if (
       selfTrivia?.leading !== undefined &&
       selfTrivia.leading.trim().length > 0
     ) {
       parts.push(formatLeadingTrivia(selfTrivia.leading, indentUnit, depth, eol));
     }
-    const suffix = (trailingComma: boolean | undefined): string =>
-      formatTrailingTrivia(
+    const suffix = (trailingComma: boolean | undefined): string => {
+      const base = formatTrailingTrivia(
         selfTrivia?.trailing,
         trailingComma,
         indentUnit,
         depth,
         eol,
-        emitSelfTrivia,
+        emitSelfTrivia && !isDocumentRoot,
       );
+      if (emitSelfTrivia && isDocumentRoot) {
+        const trailing = selfTrivia?.trailing;
+        if (trailing !== undefined && trailing.trim().length > 0) {
+          return (
+            base +
+            eol +
+            formatCommentBlock(trailing, indentUnit.repeat(depth), eol)
+          );
+        }
+      }
+      return base;
+    };
 
     const flags = reader.flags(id);
     if ((flags & FLAG_IS_KEY) !== 0) {
@@ -218,7 +261,24 @@ function printJsonSubtreeInternal(
         if (reader.exists(child)) kids.push(child);
       }
       if (kids.length === 0) {
-        parts.push('{}' + suffix(task.trailingComma));
+        const danglingBlock = formatCommentBlock(
+          danglingTrivia,
+          indentUnit.repeat(depth + 1),
+          eol,
+        );
+        if (!compact && danglingBlock.length > 0) {
+          parts.push(
+            '{' +
+              eol +
+              danglingBlock +
+              eol +
+              indentUnit.repeat(depth) +
+              '}' +
+              suffix(task.trailingComma),
+          );
+        } else {
+          parts.push('{}' + suffix(task.trailingComma));
+        }
         continue;
       }
       parts.push('{');
@@ -260,6 +320,16 @@ function printJsonSubtreeInternal(
         }
         content.push({ kind: 'node', id: lastId, depth: depth + 1 });
       }
+      if (!compact && danglingTrivia !== undefined) {
+        const danglingBlock = formatCommentBlock(
+          danglingTrivia,
+          childIndent,
+          eol,
+        );
+        if (danglingBlock.length > 0) {
+          content.push({ kind: 'text', text: eol + danglingBlock });
+        }
+      }
       content.push({
         kind: 'text',
         text:
@@ -278,7 +348,24 @@ function printJsonSubtreeInternal(
         if (reader.exists(child)) kids.push(child);
       }
       if (kids.length === 0) {
-        parts.push('[]' + suffix(task.trailingComma));
+        const danglingBlock = formatCommentBlock(
+          danglingTrivia,
+          indentUnit.repeat(depth + 1),
+          eol,
+        );
+        if (!compact && danglingBlock.length > 0) {
+          parts.push(
+            '[' +
+              eol +
+              danglingBlock +
+              eol +
+              indentUnit.repeat(depth) +
+              ']' +
+              suffix(task.trailingComma),
+          );
+        } else {
+          parts.push('[]' + suffix(task.trailingComma));
+        }
         continue;
       }
       parts.push('[');
@@ -296,6 +383,16 @@ function printJsonSubtreeInternal(
           depth: depth + 1,
           trailingComma: i < kids.length - 1,
         });
+      }
+      if (!compact && danglingTrivia !== undefined) {
+        const danglingBlock = formatCommentBlock(
+          danglingTrivia,
+          childIndent,
+          eol,
+        );
+        if (danglingBlock.length > 0) {
+          content.push({ kind: 'text', text: eol + danglingBlock });
+        }
       }
       content.push({
         kind: 'text',
@@ -338,6 +435,7 @@ export function printJsonDirtySubtree(
   const eol = options?.eol ?? '\n';
   const preserveTrivia = options?.preserveTrivia !== false;
   const includeSelfTrivia = options?.includeSelfTrivia !== false;
+  const trailingComma = options?.trailingComma === true;
   return printJsonSubtreeInternal(
     reader,
     nodeId,
@@ -346,6 +444,7 @@ export function printJsonDirtySubtree(
     0,
     preserveTrivia,
     includeSelfTrivia,
+    trailingComma,
   );
 }
 
@@ -354,19 +453,39 @@ export function patchJsonDocument(
   style?: JsonFormatStyle,
 ): Uint8Array {
   const effectiveStyle = style ?? sniffJsonStyle(reader.sourceBytes);
-  const indentUnit = effectiveStyle.isMinified ? '' : effectiveStyle.indent;
+  const indentUnit = effectiveStyle.isMinified
+    ? reader.hasAnyTrivia
+      ? '  '
+      : ''
+    : effectiveStyle.indent;
   const eol = effectiveStyle.eol;
-  return patchDocumentBytes(reader, (r, id) =>
-    printJsonSubtreeInternal(
-      r,
-      id,
-      indentUnit,
-      eol,
-      effectiveStyle.isMinified ? 0 : ancestorDepth(r, id),
-      true,
-      false,
-    ),
-  );
+  return patchDocumentBytes(reader, {
+    reprintParentOnChildTrivia: true,
+    printDirtySubtree: (r, id, depth) =>
+      printJsonSubtreeInternal(
+        r,
+        id,
+        indentUnit,
+        eol,
+        depth ?? ancestorDepth(r, id),
+        true,
+        id === r.rootId && r.hasOuterTriviaOverride(id),
+      ),
+    formatOuterTrivia: (r, id, side) => {
+      const trivia = r.triviaOf(id);
+      if (trivia === undefined) return new Uint8Array(0);
+      const raw = side === 'leading' ? trivia.leading : trivia.trailing;
+      if (raw === undefined || raw.trim().length === 0) {
+        return new Uint8Array(0);
+      }
+      if (side === 'leading') {
+        return sharedEncoder.encode(
+          formatLeadingTrivia(raw, indentUnit, 0, eol),
+        );
+      }
+      return sharedEncoder.encode(eol + formatCommentBlock(raw, '', eol));
+    },
+  });
 }
 
 export function formatJsonDocument(
@@ -397,7 +516,7 @@ export function formatJsonDocument(
 }
 
 export function minifyJsonDocument(reader: DocReader): Uint8Array {
-  return formatJsonDocument(reader, { indent: '' });
+  return formatJsonDocument(reader, { indent: '', preserveTrivia: false });
 }
 
 function hasJsonExtension(fileName: string | undefined): boolean {
@@ -469,6 +588,7 @@ export const jsonCodecPlugin: CodecPlugin = {
   mimeTypes: JSON_MIME_TYPES,
   badgeLabel: 'JSON',
   editorLanguage: 'json',
+  comments: jsonCommentSyntax,
   detect: (bytes: Uint8Array, fileName?: string): number =>
     detectJsonScore(bytes, fileName),
   parse: parseJsonc,

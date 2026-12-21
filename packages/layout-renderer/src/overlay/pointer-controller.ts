@@ -8,7 +8,9 @@ import type {
 } from '@typetree/core';
 import { NONE_ID, selectionEquals } from '@typetree/core';
 import type {
+  ColReorderGuide,
   ColResizeGuide,
+  CommentTargetKey,
   DataTableMeta,
   FrameCamera,
   HandleGeometry,
@@ -19,10 +21,14 @@ import type {
   OverlayRangeVisual,
   Point,
   Rect,
+  StickyFrameState,
+  StickyTableGeometry,
   TableColumnDef,
   ViewportControllerCallbacks,
   ViewportSafeInsets,
 } from '../contracts.js';
+import { LayoutArena } from '../layout/arena.js';
+import { solveStickyLayout } from '../layout/sticky-solver.js';
 import {
   collectScalableNodeIds,
   hitTestHandles,
@@ -34,13 +40,16 @@ export type PointerMode =
   | 'pressing'
   | 'dragging-select'
   | 'dragging-scaler'
-  | 'dragging-col-resize';
+  | 'dragging-col-resize'
+  | 'dragging-col-reorder';
 
 export interface PointerOverlaySnapshot {
   readonly hoveredHandle: HandleKind | null;
   readonly activeHandle: HandleKind | null;
   readonly scalerBadge?: string;
   readonly colResizeGuide?: ColResizeGuide | null;
+  readonly colReorderGuide?: ColReorderGuide | null;
+  readonly hoveredComment?: CommentTargetKey | null;
   readonly hoveredFoldNodeId?: NodeId | null;
 }
 
@@ -50,6 +59,7 @@ export interface PointerControllerCallbacks extends ViewportControllerCallbacks 
   onActiveHandleChange?(handle: HandleKind | null): void;
   onScalerBadgeChange?(badge: string | undefined): void;
   onColResizeGuideChange?(guide: ColResizeGuide | null): void;
+  onColReorderGuideChange?(guide: ColReorderGuide | null): void;
   onOverlayChange?(snapshot: PointerOverlaySnapshot): void;
 }
 
@@ -68,6 +78,7 @@ export interface PointerControllerOptions {
   readonly isPanning?: () => boolean;
   readonly scrollBy?: (dxWorld: number, dyWorld: number) => void;
   readonly getSafeInsets?: () => ViewportSafeInsets;
+  readonly getStickyState?: () => StickyFrameState;
 }
 
 type PressKind =
@@ -77,6 +88,8 @@ type PressKind =
   | 'node'
   | 'cell'
   | 'col-resize'
+  | 'col-reorder'
+  | 'comment'
   | 'none';
 type CellHitTarget = Extract<HitTarget, { readonly kind: 'cell' }>;
 
@@ -96,8 +109,22 @@ interface ColResizeState {
   readonly maxWidth: number;
   previewWidth: number;
   readonly startEdgeX: number;
+  readonly startWorldX: number;
+  readonly isFrozenCol: boolean;
   readonly guideY1: number;
   readonly guideY2: number;
+}
+
+interface ColReorderState {
+  readonly tableId: NodeId;
+  readonly colKey: string;
+  readonly title: string;
+  readonly fromIndex: number;
+  readonly minSlot: number;
+  readonly maxSlot: number;
+  readonly sourceHeaderRect: Rect;
+  readonly grabOffsetX: number;
+  targetSlot: number;
 }
 
 interface TableRegionLike {
@@ -169,6 +196,21 @@ function isIgnoredControlTarget(target: EventTarget | null): boolean {
 
 function safeZoom(camera: FrameCamera): number {
   return camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+}
+
+function isStrictAncestor(
+  reader: DocReader,
+  candidateAncestor: NodeId,
+  nodeId: NodeId,
+): boolean {
+  if (candidateAncestor === nodeId) return false;
+  let current = reader.parent(nodeId);
+  for (let depth = 0; depth < MAX_ANCESTOR_DEPTH; depth++) {
+    if (current === NONE_ID) return false;
+    if (current === candidateAncestor) return true;
+    current = reader.parent(current);
+  }
+  return false;
 }
 
 function buildAncestorChain(reader: DocReader, startId: NodeId): NodeId[] {
@@ -322,6 +364,13 @@ function hitTargetsSame(a: HitTarget, b: HitTarget): boolean {
       >;
       return a.nodeId === other.nodeId;
     }
+    case 'comment': {
+      const other = b as Extract<HitTarget, { readonly kind: 'comment' }>;
+      return (
+        a.ownerNodeId === other.ownerNodeId &&
+        a.placement === other.placement
+      );
+    }
     default:
       return false;
   }
@@ -425,10 +474,12 @@ export class PointerController {
     | ((dxWorld: number, dyWorld: number) => void)
     | undefined;
   private readonly _getSafeInsets: (() => ViewportSafeInsets) | undefined;
+  private readonly _getStickyState: (() => StickyFrameState) | undefined;
 
   private _mode: PointerMode = 'idle';
   private _hoveredHandle: HandleKind | null = null;
   private _hoveredFoldNodeId: NodeId | null = null;
+  private _hoveredComment: CommentTargetKey | null = null;
   private _activeHandle: HandleKind | null = null;
   private _scalerBadge: string | undefined = undefined;
   private _disposed = false;
@@ -438,9 +489,22 @@ export class PointerController {
   private _pressStartX = 0;
   private _pressStartY = 0;
   private _pressStartWorld = { x: 0, y: 0 };
+  private _pressCommentArmed = false;
+  private _capturedPointerId: number | null = null;
 
   private _colResizeState: ColResizeState | null = null;
   private _colResizeGuide: ColResizeGuide | null = null;
+  private _colReorderState: ColReorderState | null = null;
+  private _colReorderGuide: ColReorderGuide | null = null;
+
+  private _keydownDoc: Document | null = null;
+  private readonly _onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key !== 'Escape') return;
+    if (this.cancelActiveDrag()) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+    }
+  };
 
   private _scalableIds: NodeId[] = [];
   private _baseCols = 1;
@@ -488,11 +552,20 @@ export class PointerController {
       return;
     }
     if (this._pressKind === 'col-resize') {
-      this._handleColResizeMove(dx, dy);
+      this._updateColResizeAtClient(e.clientX, e.clientY);
       this._updateEdgeScroll();
       return;
     }
-    if (this._pressKind === 'node' || this._pressKind === 'cell') {
+    if (this._pressKind === 'col-reorder') {
+      this._handleColReorderMove(e, dx, dy);
+      this._updateEdgeScroll();
+      return;
+    }
+    if (
+      this._pressKind === 'node' ||
+      this._pressKind === 'cell' ||
+      this._pressKind === 'comment'
+    ) {
       this._handleSelectionDragMove(e, dx, dy);
       this._updateEdgeScroll();
     }
@@ -543,6 +616,7 @@ export class PointerController {
             this._setActiveHandle('scaler-right');
             this._host.style.cursor = 'ew-resize';
             this._capturePointer(e.pointerId);
+            this._attachKeydownListener();
             e.preventDefault?.();
             return;
           }
@@ -561,11 +635,50 @@ export class PointerController {
       // Corner handles fall through to layout hit-testing.
     }
 
-    const target = layout.hitTest(world.x, world.y, camera);
+    let target = layout.hitTest(world.x, world.y, camera);
+    if (target.kind === 'node') {
+      target = this._applyPointerDownSeamGuard(
+        target,
+        world.x,
+        world.y,
+        camera,
+      );
+    }
+
+    // Shift+Click on a DataTable sub-hit extends node range to the table node.
+    if (e.shiftKey) {
+      const currentSel = this._getSelection();
+      if (currentSel !== null && currentSel.type === 'nodes') {
+        let focusId: NodeId | null = null;
+        if (
+          target.kind === 'cell' ||
+          target.kind === 'table-header' ||
+          target.kind === 'table-summary' ||
+          target.kind === 'extra-badge' ||
+          target.kind === 'table-col-resize'
+        ) {
+          focusId = target.tableId;
+        } else if (target.kind === 'drill-down') {
+          focusId = target.nodeId;
+        }
+        if (focusId !== null) {
+          this._emitSelection(
+            computeCommonAncestorNodeSelection(
+              this._getReader(),
+              currentSel.anchorId,
+              focusId,
+            ),
+          );
+          return;
+        }
+      }
+    }
+
     switch (target.kind) {
       case 'table-col-resize': {
         const tableBox = layout.getBox(target.tableId);
         const region = this._getTableRegionLike(layout, target.tableId);
+        const stickyGeom = this._getStickyTableGeometry(target.tableId, camera);
         let guideY1: number;
         let guideY2: number;
         if (region !== undefined) {
@@ -597,15 +710,75 @@ export class PointerController {
           maxWidth: target.maxWidth,
           previewWidth: target.currentWidth,
           startEdgeX: target.rect.x + target.rect.width / 2,
+          startWorldX: world.x,
+          isFrozenCol:
+            stickyGeom?.isLeftFrozen === true &&
+            target.colIndex < stickyGeom.frozenColCount,
           guideY1,
           guideY2,
         };
         this._host.style.cursor = 'col-resize';
         this._capturePointer(e.pointerId);
+        this._attachKeydownListener();
         e.preventDefault?.();
         return;
       }
-      case 'table-header':
+      case 'table-header': {
+        const region = this._getTableRegionLike(layout, target.tableId);
+        if (region !== undefined) {
+          const columns = region.columns;
+          let normalCount = 0;
+          while (normalCount < columns.length) {
+            const col = columns[normalCount];
+            if (col === undefined || isExtraColumn(col)) break;
+            normalCount += 1;
+          }
+          let pinnedCount = 0;
+          for (let i = 0; i < normalCount; i++) {
+            const col = columns[i];
+            if (col !== undefined && col.pinned === 'left') {
+              pinnedCount += 1;
+            } else {
+              break;
+            }
+          }
+          const fromIndex = columns.findIndex(
+            (col) => col.key === target.colKey,
+          );
+          const draggable =
+            fromIndex >= pinnedCount &&
+            fromIndex < normalCount &&
+            normalCount - pinnedCount >= 2;
+          if (draggable) {
+            const col = columns[fromIndex];
+            if (col !== undefined) {
+              this._mode = 'pressing';
+              this._pressKind = 'col-reorder';
+              this._pressTarget = target;
+              this._colReorderState = {
+                tableId: target.tableId,
+                colKey: target.colKey,
+                title: col.title,
+                fromIndex,
+                minSlot: pinnedCount,
+                maxSlot: normalCount,
+                sourceHeaderRect: target.rect,
+                grabOffsetX: world.x - target.rect.x,
+                targetSlot: fromIndex,
+              };
+              this._host.style.cursor = 'pointer';
+              this._capturePointer(e.pointerId);
+              this._attachKeydownListener();
+              e.preventDefault?.();
+              return;
+            }
+          }
+        }
+        this._mode = 'pressing';
+        this._pressKind = 'action';
+        this._actionTarget = target;
+        return;
+      }
       case 'extra-badge':
       case 'drill-down':
       case 'fold-toggle':
@@ -618,6 +791,39 @@ export class PointerController {
       }
       case 'node': {
         const currentSel = this._getSelection();
+        const reader = this._getReader();
+        let effectiveNodeId = target.nodeId;
+        if (
+          e.shiftKey &&
+          currentSel !== null &&
+          currentSel.type === 'nodes' &&
+          isStrictAncestor(reader, target.nodeId, currentSel.anchorId) &&
+          this._isInsideContainerInnerRect(
+            layout,
+            target.nodeId,
+            world.x,
+            world.y,
+            target.rect,
+          )
+        ) {
+          const nearest = layout.hitTestNearestNode?.(
+            world.x,
+            world.y,
+            camera,
+            { mode: 'drag' },
+          );
+          if (nearest !== null && nearest !== undefined) {
+            effectiveNodeId = nearest.nodeId;
+          }
+        }
+        const resolvedTarget: HitTarget =
+          effectiveNodeId === target.nodeId
+            ? target
+            : {
+                ...target,
+                nodeId: effectiveNodeId,
+                rect: layout.getBox(effectiveNodeId)?.rect ?? target.rect,
+              };
         let nextSel: NodeSelection;
         if (
           e.shiftKey &&
@@ -625,24 +831,63 @@ export class PointerController {
           currentSel.type === 'nodes'
         ) {
           nextSel = computeCommonAncestorNodeSelection(
-            this._getReader(),
+            reader,
             currentSel.anchorId,
-            target.nodeId,
+            effectiveNodeId,
           );
         } else {
-          nextSel = singleNodeSelection(target.nodeId);
+          nextSel = singleNodeSelection(effectiveNodeId);
         }
         const wasArmed =
           !e.shiftKey &&
           this._isHostFocused() &&
-          this._isTargetSoleSelected(target, currentSel) &&
+          this._isTargetSoleSelected(resolvedTarget, currentSel) &&
           this._isEditing?.() !== true;
         this._emitSelection(nextSel);
         this._wasArmedOnDown = wasArmed;
         this._mode = 'pressing';
         this._pressKind = 'node';
         this._anchorNodeId = nextSel.anchorId;
+        this._pressTarget = resolvedTarget;
+        this._capturePointer(e.pointerId);
+        return;
+      }
+      case 'comment': {
+        const currentSel = this._getSelection();
+        const reader = this._getReader();
+        if (
+          e.shiftKey &&
+          currentSel !== null &&
+          currentSel.type === 'nodes'
+        ) {
+          const anchorId = currentSel.anchorId;
+          let focusId = target.ownerNodeId;
+          if (isStrictAncestor(reader, target.ownerNodeId, anchorId)) {
+            const nearest = layout.hitTestNearestNode?.(
+              world.x,
+              world.y,
+              camera,
+              { mode: 'drag' },
+            );
+            focusId = nearest?.nodeId ?? target.ownerNodeId;
+          }
+          this._emitSelection(
+            computeCommonAncestorNodeSelection(reader, anchorId, focusId),
+          );
+          return;
+        }
+        const wasArmed =
+          currentSel !== null &&
+          currentSel.type === 'nodes' &&
+          currentSel.nodeIds.length === 1 &&
+          currentSel.nodeIds[0] === target.ownerNodeId;
+        this._emitSelection(singleNodeSelection(target.ownerNodeId));
+        this._wasArmedOnDown = wasArmed;
+        this._mode = 'pressing';
+        this._pressKind = 'comment';
         this._pressTarget = target;
+        this._pressCommentArmed = wasArmed;
+        this._anchorNodeId = target.ownerNodeId;
         this._capturePointer(e.pointerId);
         return;
       }
@@ -720,6 +965,25 @@ export class PointerController {
         );
       }
       this._setColResizeGuide(null);
+    } else if (modeAtUp === 'dragging-col-reorder') {
+      const state = this._colReorderState;
+      if (
+        state !== null &&
+        state.targetSlot !== state.fromIndex &&
+        state.targetSlot !== state.fromIndex + 1
+      ) {
+        const toIndex =
+          state.targetSlot > state.fromIndex
+            ? state.targetSlot - 1
+            : state.targetSlot;
+        this._callbacks.onTableColumnReorder?.(
+          state.tableId,
+          state.colKey,
+          state.fromIndex,
+          toIndex,
+        );
+      }
+      this._setColReorderGuide(null);
     } else if (modeAtUp === 'pressing') {
       switch (this._pressKind) {
         case 'edge': {
@@ -728,6 +992,67 @@ export class PointerController {
               this._edgeHandle,
               this._edgeNodeIds,
             );
+          }
+          break;
+        }
+        case 'col-reorder': {
+          const state = this._colReorderState;
+          if (state !== null) {
+            const withinTolerance =
+              Math.hypot(
+                e.clientX - this._pressStartX,
+                e.clientY - this._pressStartY,
+              ) < this._dragThresholdPx;
+            if (withinTolerance) {
+              this._callbacks.onTableHeaderClick?.(
+                state.tableId,
+                state.colKey,
+                state.sourceHeaderRect,
+              );
+            }
+          }
+          break;
+        }
+        case 'comment': {
+          const target = this._pressTarget;
+          const withinTolerance =
+            Math.hypot(
+              e.clientX - this._pressStartX,
+              e.clientY - this._pressStartY,
+            ) < this._dragThresholdPx;
+          if (
+            withinTolerance &&
+            target !== null &&
+            target.kind === 'comment'
+          ) {
+            const now = Date.now();
+            const last = this._lastClick;
+            if (
+              last !== null &&
+              now - last.time <= this._doubleClickMs &&
+              Math.hypot(e.clientX - last.x, e.clientY - last.y) <=
+                DOUBLE_CLICK_DISTANCE_PX &&
+              hitTargetsSame(last.target, target)
+            ) {
+              this._lastClick = null;
+              this._lastDblClickHandledAt = now;
+              if (this._callbacks.onCommentDoubleClick !== undefined) {
+                this._callbacks.onCommentDoubleClick(target);
+              } else {
+                this._callbacks.onDoubleClick?.(target);
+              }
+            } else {
+              this._lastClick = {
+                time: now,
+                x: e.clientX,
+                y: e.clientY,
+                target,
+              };
+              this._callbacks.onCommentClick?.(target, {
+                armed: this._pressCommentArmed,
+                altKey: Boolean(e.altKey),
+              });
+            }
           }
           break;
         }
@@ -831,6 +1156,30 @@ export class PointerController {
     this._stopEdgeScroll();
     this._releasePointer(e.pointerId);
 
+    const state = this._colResizeState;
+    if (
+      state !== null &&
+      (this._mode === 'dragging-col-resize' ||
+        this._pressKind === 'col-resize')
+    ) {
+      this._callbacks.onTableColumnResizeCancel?.(
+        state.tableId,
+        state.colKey,
+      );
+    }
+    if (
+      (this._mode === 'dragging-scaler' || this._pressKind === 'scaler') &&
+      this._scalableIds.length > 0
+    ) {
+      this._callbacks.onColumnScaleCancel?.(this._scalableIds);
+    }
+    if (
+      this._mode === 'dragging-col-reorder' ||
+      this._pressKind === 'col-reorder'
+    ) {
+      this._setColReorderGuide(null);
+    }
+
     this._mode = 'idle';
     this._pressKind = null;
     this._setActiveHandle(null);
@@ -847,6 +1196,7 @@ export class PointerController {
     if (this._mode !== 'idle' || this._isPanning?.() === true) return;
     this._setHoveredHandle(null);
     this._setHoveredFoldNodeId(null);
+    this._setHoveredComment(null);
     this._host.style.cursor = 'default';
   };
 
@@ -888,6 +1238,13 @@ export class PointerController {
     if (target.kind === 'node' || target.kind === 'cell') {
       this._lastDblClickHandledAt = now;
       this._callbacks.onDoubleClick?.(target);
+    } else if (target.kind === 'comment') {
+      this._lastDblClickHandledAt = now;
+      if (this._callbacks.onCommentDoubleClick !== undefined) {
+        this._callbacks.onCommentDoubleClick(target);
+      } else {
+        this._callbacks.onDoubleClick?.(target);
+      }
     } else if (target.kind === 'table-col-resize') {
       this._lastDblClickHandledAt = now;
       this._callbacks.onTableColumnAutoFit?.(target.tableId, target.colKey);
@@ -932,6 +1289,18 @@ export class PointerController {
       if (!inside) {
         this._emitSelection(singleNodeSelection(target.nodeId));
       }
+    } else if (target.kind === 'comment') {
+      const ownerId = target.ownerNodeId;
+      const inside =
+        currentSel !== null &&
+        ((currentSel.type === 'nodes' &&
+          (currentSel.nodeIds.includes(ownerId) ||
+            currentSel.anchorId === ownerId ||
+            currentSel.focusId === ownerId)) ||
+          (currentSel.type === 'text' && currentSel.nodeId === ownerId));
+      if (!inside) {
+        this._emitSelection(singleNodeSelection(ownerId));
+      }
     } else if (target.kind === 'cell') {
       const inside = this._isCellInsideSelection(
         target.tableId,
@@ -970,6 +1339,7 @@ export class PointerController {
     this._isPanning = options.isPanning;
     this._scrollBy = options.scrollBy;
     this._getSafeInsets = options.getSafeInsets;
+    this._getStickyState = options.getStickyState;
 
     this._host.addEventListener('pointermove', this._onPointerMove);
     this._host.addEventListener('pointerdown', this._onPointerDown);
@@ -1008,10 +1378,75 @@ export class PointerController {
     return this._colResizeGuide;
   }
 
+  get colReorderGuide(): ColReorderGuide | null {
+    return this._colReorderGuide;
+  }
+
+  get hoveredComment(): CommentTargetKey | null {
+    return this._hoveredComment;
+  }
+
+  cancelActiveDrag(): boolean {
+    const mode = this._mode;
+    const pressKind = this._pressKind;
+    const active =
+      mode === 'dragging-select' ||
+      mode === 'dragging-scaler' ||
+      mode === 'dragging-col-resize' ||
+      mode === 'dragging-col-reorder' ||
+      (mode === 'pressing' &&
+        (pressKind === 'col-reorder' ||
+          pressKind === 'col-resize' ||
+          pressKind === 'scaler'));
+    if (!active) return false;
+
+    const colResizeState = this._colResizeState;
+    if (
+      colResizeState !== null &&
+      (mode === 'dragging-col-resize' || pressKind === 'col-resize')
+    ) {
+      this._callbacks.onTableColumnResizeCancel?.(
+        colResizeState.tableId,
+        colResizeState.colKey,
+      );
+    }
+    if (
+      (mode === 'dragging-scaler' || pressKind === 'scaler') &&
+      this._scalableIds.length > 0
+    ) {
+      this._callbacks.onColumnScaleCancel?.(this._scalableIds);
+    }
+    const isReorder =
+      mode === 'dragging-col-reorder' || pressKind === 'col-reorder';
+
+    this._stopEdgeScroll();
+    if (this._capturedPointerId !== null) {
+      this._releasePointer(this._capturedPointerId);
+    }
+    this._mode = 'idle';
+    this._pressKind = null;
+    this._setActiveHandle(null);
+    this._setScalerBadge(undefined);
+    this._setColResizeGuide(null);
+    if (isReorder) {
+      this._setColReorderGuide(null);
+    }
+    this._clearPressState();
+    this._emitOverlayChange();
+    this._host.style.cursor = 'default';
+    const world = this.clientToWorld(
+      this._lastPointerClientX,
+      this._lastPointerClientY,
+    );
+    this._updateHover(world.x, world.y);
+    return true;
+  }
+
   dispose(): void {
     if (this._disposed) return;
     this._disposed = true;
     this._stopEdgeScroll();
+    this._detachKeydownListener();
 
     this._host.removeEventListener('pointermove', this._onPointerMove);
     this._host.removeEventListener('pointerdown', this._onPointerDown);
@@ -1029,8 +1464,11 @@ export class PointerController {
     this._pressKind = null;
     this._hoveredHandle = null;
     this._hoveredFoldNodeId = null;
+    this._hoveredComment = null;
     this._activeHandle = null;
     this._scalerBadge = undefined;
+    this._colReorderGuide = null;
+    this._colReorderState = null;
     this._clearPressState();
     this._host.style.cursor = 'default';
   }
@@ -1099,6 +1537,7 @@ export class PointerController {
 
     if (handleHit !== null) {
       this._setHoveredFoldNodeId(null);
+      this._setHoveredComment(null);
       this._setHoveredHandle(handleHit.kind);
       this._host.style.cursor = handleHit.cursor;
       return;
@@ -1107,6 +1546,20 @@ export class PointerController {
     this._setHoveredHandle(null);
     const layout = this._getLayout();
     const target = layout.hitTest(worldX, worldY, camera);
+    if (target.kind === 'comment') {
+      this._setHoveredFoldNodeId(null);
+      this._setHoveredComment({
+        ownerNodeId: target.ownerNodeId,
+        placement: target.placement,
+      });
+      this._host.style.cursor = target.isTruncated
+        ? 'pointer'
+        : target.editable
+          ? 'text'
+          : 'default';
+      return;
+    }
+    this._setHoveredComment(null);
     if (target.kind === 'fold-toggle') {
       this._host.style.cursor = 'pointer';
       this._setHoveredFoldNodeId(target.nodeId);
@@ -1148,6 +1601,22 @@ export class PointerController {
     this._emitOverlayChange();
   }
 
+  private _setHoveredComment(next: CommentTargetKey | null): void {
+    const current = this._hoveredComment;
+    if (current === null && next === null) return;
+    if (
+      current !== null &&
+      next !== null &&
+      current.ownerNodeId === next.ownerNodeId &&
+      current.placement === next.placement
+    ) {
+      return;
+    }
+    this._hoveredComment = next;
+    this._callbacks.onHoverCommentChange?.(next);
+    this._emitOverlayChange();
+  }
+
   private _setActiveHandle(next: HandleKind | null): void {
     if (this._activeHandle === next) return;
     this._activeHandle = next;
@@ -1179,6 +1648,13 @@ export class PointerController {
     this._emitOverlayChange();
   }
 
+  private _setColReorderGuide(next: ColReorderGuide | null): void {
+    if (this._colReorderGuide === next) return;
+    this._colReorderGuide = next;
+    this._callbacks.onColReorderGuideChange?.(next);
+    this._emitOverlayChange();
+  }
+
   private _emitOverlayChange(): void {
     const snapshot: PointerOverlaySnapshot = {
       hoveredHandle: this._hoveredHandle,
@@ -1188,6 +1664,12 @@ export class PointerController {
         : {}),
       ...(this._colResizeGuide !== null
         ? { colResizeGuide: this._colResizeGuide }
+        : {}),
+      ...(this._colReorderGuide !== null
+        ? { colReorderGuide: this._colReorderGuide }
+        : {}),
+      ...(this._hoveredComment !== null
+        ? { hoveredComment: this._hoveredComment }
         : {}),
       hoveredFoldNodeId: this._hoveredFoldNodeId,
     };
@@ -1256,6 +1738,119 @@ export class PointerController {
     return fallback;
   }
 
+  private _resolveDocument(): Document | null {
+    const doc = this._host.ownerDocument;
+    if (
+      doc !== null &&
+      doc !== undefined &&
+      typeof (doc as unknown as { addEventListener?: unknown }).addEventListener ===
+        'function'
+    ) {
+      return doc;
+    }
+    const globalDoc = (globalThis as { readonly document?: Document }).document;
+    if (
+      globalDoc !== undefined &&
+      typeof globalDoc.addEventListener === 'function'
+    ) {
+      return globalDoc;
+    }
+    return null;
+  }
+
+  private _attachKeydownListener(): void {
+    if (this._keydownDoc !== null) return;
+    const doc = this._resolveDocument();
+    if (doc === null) return;
+    this._keydownDoc = doc;
+    doc.addEventListener(
+      'keydown',
+      this._onKeyDown as unknown as EventListener,
+    );
+  }
+
+  private _detachKeydownListener(): void {
+    const doc = this._keydownDoc;
+    if (doc === null) return;
+    this._keydownDoc = null;
+    doc.removeEventListener(
+      'keydown',
+      this._onKeyDown as unknown as EventListener,
+    );
+  }
+
+  private _getStickyTableGeometry(
+    tableId: NodeId,
+    camera: FrameCamera,
+  ): StickyTableGeometry | undefined {
+    if (this._getStickyState !== undefined) {
+      return this._getStickyState()?.tables.get(tableId);
+    }
+    const layout = this._getLayout();
+    if (layout instanceof LayoutArena) {
+      return solveStickyLayout(layout, camera).tables.get(tableId);
+    }
+    return undefined;
+  }
+
+  private _nodeHasChildren(nodeId: NodeId): boolean {
+    const reader = this._getReader();
+    try {
+      if (
+        typeof reader.childCount === 'function' &&
+        reader.childCount(nodeId) > 0
+      ) {
+        return true;
+      }
+    } catch {
+      // Fall through to layout child inspection.
+    }
+    const layout = this._getLayout();
+    if (layout instanceof LayoutArena) {
+      return layout.getChildren(nodeId).length > 0;
+    }
+    return false;
+  }
+
+  private _applyPointerDownSeamGuard(
+    target: Extract<HitTarget, { readonly kind: 'node' }>,
+    worldX: number,
+    worldY: number,
+    camera: FrameCamera,
+  ): HitTarget {
+    if (!this._nodeHasChildren(target.nodeId)) return target;
+    const layout = this._getLayout();
+    if (layout.hitTestNearestNode === undefined) return target;
+    const nearest = layout.hitTestNearestNode(worldX, worldY, camera, {
+      mode: 'seam',
+      maxSeamDistanceWorld: 3,
+    });
+    return nearest ?? target;
+  }
+
+  private _isInsideContainerInnerRect(
+    layout: LayoutReader,
+    nodeId: NodeId,
+    worldX: number,
+    worldY: number,
+    fallbackRect: Rect,
+  ): boolean {
+    if (!(layout instanceof LayoutArena)) return false;
+    const box = layout.getBox(nodeId);
+    const rect = box?.rect ?? fallbackRect;
+    const insets = layout.getExtras(nodeId)?.decorInsets ?? {
+      left: 0,
+      right: 0,
+      top: 0,
+      bottom: 0,
+    };
+    const x0 = rect.x + insets.left;
+    const y0 = rect.y + insets.top;
+    const x1 = rect.x + rect.width - insets.right;
+    const y1 = rect.y + rect.height - insets.bottom;
+    return worldX >= x0 && worldX <= x1 && worldY >= y0 && worldY <= y1;
+  }
+
   private _getTableRegionLike(
     layout: LayoutReader,
     tableId: NodeId,
@@ -1295,7 +1890,9 @@ export class PointerController {
     if (
       this._pressKind !== 'node' &&
       this._pressKind !== 'cell' &&
+      this._pressKind !== 'comment' &&
       this._pressKind !== 'col-resize' &&
+      this._pressKind !== 'col-reorder' &&
       this._pressKind !== 'scaler'
     ) {
       return false;
@@ -1303,6 +1900,7 @@ export class PointerController {
     return (
       this._mode === 'dragging-select' ||
       this._mode === 'dragging-col-resize' ||
+      this._mode === 'dragging-col-reorder' ||
       this._mode === 'dragging-scaler'
     );
   }
@@ -1347,8 +1945,17 @@ export class PointerController {
       }
       return 0;
     };
-    const vx = computeAxis(px, leftPx, width - rightPx);
-    const vy = computeAxis(py, topPx, height - bottomPx);
+    let vx = computeAxis(px, leftPx, width - rightPx);
+    let vy = computeAxis(py, topPx, height - bottomPx);
+    if (this._mode === 'dragging-col-reorder') {
+      vy = 0;
+    }
+    if (
+      this._mode === 'dragging-col-resize' &&
+      this._colResizeState?.isFrozenCol === true
+    ) {
+      vx = 0;
+    }
     return { vx, vy };
   }
 
@@ -1399,42 +2006,27 @@ export class PointerController {
     }
     this._scrollBy?.(velocity.vx, velocity.vy);
 
-    if (this._pressKind === 'node' || this._pressKind === 'cell') {
+    if (
+      this._pressKind === 'node' ||
+      this._pressKind === 'cell' ||
+      this._pressKind === 'comment'
+    ) {
       const world = this.clientToWorld(
         this._lastPointerClientX,
         this._lastPointerClientY,
       );
       this._applySelectionDragAtWorld(world.x, world.y);
     } else if (this._pressKind === 'col-resize') {
-      const state = this._colResizeState;
-      if (state !== null) {
-        const world = this.clientToWorld(
-          this._lastPointerClientX,
-          this._lastPointerClientY,
-        );
-        const previewWidth = Math.max(
-          state.minWidth,
-          Math.min(
-            state.maxWidth,
-            Math.round(state.startWidth + (world.x - state.startEdgeX)),
-          ),
-        );
-        const guideX =
-          state.startEdgeX + (previewWidth - state.startWidth);
-        this._setColResizeGuide({
-          x: guideX,
-          y1: state.guideY1,
-          y2: state.guideY2,
-        });
-        if (previewWidth !== state.previewWidth) {
-          state.previewWidth = previewWidth;
-          this._callbacks.onTableColumnResize?.(
-            state.tableId,
-            state.colKey,
-            previewWidth,
-          );
-        }
-      }
+      this._updateColResizeAtClient(
+        this._lastPointerClientX,
+        this._lastPointerClientY,
+      );
+    } else if (this._pressKind === 'col-reorder') {
+      const world = this.clientToWorld(
+        this._lastPointerClientX,
+        this._lastPointerClientY,
+      );
+      this._updateColReorderAtWorld(world.x, world.y);
     } else if (this._pressKind === 'scaler') {
       const camera = this._getCamera();
       const zoom = safeZoom(camera);
@@ -1493,16 +2085,91 @@ export class PointerController {
   private _applySelectionDragAtWorld(worldX: number, worldY: number): void {
     const layout = this._getLayout();
     const camera = this._getCamera();
-    if (this._pressKind === 'node' && this._anchorNodeId !== null) {
+    if (
+      (this._pressKind === 'node' || this._pressKind === 'comment') &&
+      this._anchorNodeId !== null
+    ) {
+      const anchorId = this._anchorNodeId;
+      const reader = this._getReader();
       const cur = layout.hitTest(worldX, worldY, camera);
-      if (cur.kind === 'node') {
-        const nextSel = computeCommonAncestorNodeSelection(
-          this._getReader(),
-          this._anchorNodeId,
-          cur.nodeId,
+      const resolveNearest = (): NodeId | null => {
+        const nearest = layout.hitTestNearestNode?.(
+          worldX,
+          worldY,
+          camera,
+          { mode: 'drag' },
         );
-        this._emitSelection(nextSel);
+        return nearest?.nodeId ?? null;
+      };
+      let focusId: NodeId | null = null;
+      switch (cur.kind) {
+        case 'sticky-ancestor':
+          return;
+        case 'cell':
+        case 'table-header':
+        case 'table-col-resize':
+        case 'table-summary':
+        case 'extra-badge':
+          focusId = cur.tableId;
+          break;
+        case 'drill-down':
+          focusId = cur.nodeId;
+          break;
+        case 'fold-toggle': {
+          if (!isStrictAncestor(reader, cur.nodeId, anchorId)) {
+            focusId = cur.nodeId;
+          } else {
+            const nearest = resolveNearest();
+            if (nearest === null) return;
+            focusId = nearest;
+          }
+          break;
+        }
+        case 'comment': {
+          if (!isStrictAncestor(reader, cur.ownerNodeId, anchorId)) {
+            focusId = cur.ownerNodeId;
+          } else {
+            const nearest = resolveNearest();
+            if (nearest === null) return;
+            focusId = nearest;
+          }
+          break;
+        }
+        case 'node': {
+          if (isStrictAncestor(reader, cur.nodeId, anchorId)) {
+            const nearest = resolveNearest();
+            if (nearest === null) {
+              if (layout.hitTestNearestNode === undefined) {
+                focusId = cur.nodeId;
+              } else {
+                return;
+              }
+            } else {
+              focusId = nearest;
+            }
+          } else {
+            focusId = cur.nodeId;
+          }
+          break;
+        }
+        case 'none': {
+          const nearest = resolveNearest();
+          if (nearest === null) return;
+          focusId = nearest;
+          break;
+        }
+        case 'handle':
+          return;
+        default:
+          return;
       }
+      if (focusId === null) return;
+      const nextSel = computeCommonAncestorNodeSelection(
+        reader,
+        anchorId,
+        focusId,
+      );
+      this._emitSelection(nextSel);
       return;
     }
     if (
@@ -1519,6 +2186,7 @@ export class PointerController {
           this._anchorTableId,
           worldX,
           worldY,
+          camera,
         );
       }
       if (focusCoord !== null) {
@@ -1539,6 +2207,7 @@ export class PointerController {
       Math.hypot(dx, dy) >= this._dragThresholdPx
     ) {
       this._mode = 'dragging-scaler';
+      this._attachKeydownListener();
       this._setScalerBadge('×' + String(this._baseCols));
     }
 
@@ -1566,27 +2235,67 @@ export class PointerController {
     }
   }
 
-  private _handleColResizeMove(dx: number, dy: number): void {
+  private _updateColResizeAtClient(clientX: number, clientY: number): void {
     const state = this._colResizeState;
     if (state === null) return;
     if (
       this._mode === 'pressing' &&
-      Math.hypot(dx, dy) >= this._dragThresholdPx
+      Math.hypot(
+        clientX - this._pressStartX,
+        clientY - this._pressStartY,
+      ) >= this._dragThresholdPx
     ) {
       this._mode = 'dragging-col-resize';
+      this._attachKeydownListener();
     }
     if (this._mode !== 'dragging-col-resize') return;
 
-    const dxWorld = dx / safeZoom(this._getCamera());
-    const previewWidth = Math.max(
-      state.minWidth,
-      Math.min(state.maxWidth, Math.round(state.startWidth + dxWorld)),
-    );
-    const guideX = state.startEdgeX + (previewWidth - state.startWidth);
+    const camera = this._getCamera();
+    const zoom = safeZoom(camera);
+    const world = this.clientToWorld(clientX, clientY);
+    const region = this._getTableRegionLike(this._getLayout(), state.tableId);
+    const stickyGeom = this._getStickyTableGeometry(state.tableId, camera);
+    const isLeftFrozen = stickyGeom?.isLeftFrozen === true;
+    const tableOriginX = region?.rect?.x ?? 0;
+
+    let previewWidth: number;
+    let guideX: number;
+    if (state.isFrozenCol) {
+      const deltaWorld = (clientX - this._pressStartX) / Math.max(0.01, zoom);
+      previewWidth = Math.max(
+        state.minWidth,
+        Math.min(state.maxWidth, Math.round(state.startWidth + deltaWorld)),
+      );
+      const colStartX =
+        isLeftFrozen && region !== undefined && stickyGeom !== undefined
+          ? stickyGeom.frozenOriginX +
+            ((region.colX[state.colIndex] ?? tableOriginX) - tableOriginX)
+          : state.startEdgeX - state.startWidth;
+      guideX = colStartX + previewWidth;
+    } else {
+      const deltaWorld = world.x - state.startWorldX;
+      previewWidth = Math.max(
+        state.minWidth,
+        Math.min(state.maxWidth, Math.round(state.startWidth + deltaWorld)),
+      );
+      const colStartX =
+        region?.colX[state.colIndex] ?? (state.startEdgeX - state.startWidth);
+      guideX = colStartX + previewWidth;
+    }
+
+    const guideY1 = stickyGeom?.headerY ?? state.guideY1;
+    const stickyFooterBottom =
+      stickyGeom?.isFooterSticky === true &&
+      stickyGeom.footerY !== undefined &&
+      region?.footerRect !== undefined
+        ? stickyGeom.footerY + region.footerRect.height
+        : Infinity;
+    const guideY2 = Math.min(state.guideY2, stickyFooterBottom);
+
     this._setColResizeGuide({
       x: guideX,
-      y1: state.guideY1,
-      y2: state.guideY2,
+      y1: guideY1,
+      y2: guideY2,
     });
     if (previewWidth !== state.previewWidth) {
       state.previewWidth = previewWidth;
@@ -1596,6 +2305,167 @@ export class PointerController {
         previewWidth,
       );
     }
+  }
+
+  private _handleColReorderMove(
+    e: PointerEvent,
+    dx: number,
+    dy: number,
+  ): void {
+    const state = this._colReorderState;
+    if (state === null) return;
+    if (
+      this._mode === 'pressing' &&
+      Math.hypot(dx, dy) >= this._dragThresholdPx
+    ) {
+      this._mode = 'dragging-col-reorder';
+      this._attachKeydownListener();
+      this._host.style.cursor = 'grabbing';
+    }
+    if (this._mode !== 'dragging-col-reorder') return;
+    const world = this.clientToWorld(e.clientX, e.clientY);
+    this._updateColReorderAtWorld(world.x, world.y);
+  }
+
+  private _updateColReorderAtWorld(worldX: number, worldY: number): void {
+    const state = this._colReorderState;
+    if (state === null) return;
+    const camera = this._getCamera();
+    const region = this._getTableRegionLike(this._getLayout(), state.tableId);
+    if (region === undefined) return;
+    const stickyGeom = this._getStickyTableGeometry(state.tableId, camera);
+    const headerY =
+      stickyGeom?.headerY ?? region.rect?.y ?? state.sourceHeaderRect.y;
+    const headerHeight =
+      region.headerHeight ?? state.sourceHeaderRect.height;
+    const tableOriginX = region.rect?.x ?? 0;
+    const isLeftFrozen = stickyGeom?.isLeftFrozen === true;
+    const frozenColCount = isLeftFrozen
+      ? Math.min(stickyGeom?.frozenColCount ?? 0, state.maxSlot)
+      : 0;
+    const frozenOriginX = stickyGeom?.frozenOriginX ?? tableOriginX;
+    const frozenRight = isLeftFrozen
+      ? frozenOriginX + (stickyGeom?.frozenWidth ?? 0)
+      : -Infinity;
+    const colVisualX = (c: number): number => {
+      const rawX = region.colX[c] ?? tableOriginX;
+      return isLeftFrozen && c < frozenColCount
+        ? frozenOriginX + (rawX - tableOriginX)
+        : rawX;
+    };
+    const colWidth = (c: number): number => region.colWidths[c] ?? 0;
+
+    let targetSlot: number;
+    if (isLeftFrozen && worldX < frozenRight) {
+      if (state.minSlot >= frozenColCount) {
+        targetSlot = state.minSlot;
+      } else {
+        targetSlot = frozenColCount;
+        for (let c = state.minSlot; c < frozenColCount; c++) {
+          if (worldX < colVisualX(c) + colWidth(c) / 2) {
+            targetSlot = c;
+            break;
+          }
+        }
+      }
+    } else {
+      const cStart = Math.max(state.minSlot, frozenColCount);
+      targetSlot = state.maxSlot;
+      for (let c = cStart; c < state.maxSlot; c++) {
+        const rawX = region.colX[c] ?? tableOriginX;
+        const w = colWidth(c);
+        if (isLeftFrozen && rawX + w <= frozenRight) continue;
+        const visLeft = isLeftFrozen ? Math.max(rawX, frozenRight) : rawX;
+        const visRight = rawX + w;
+        if (worldX < (visLeft + visRight) / 2) {
+          targetSlot = c;
+          break;
+        }
+      }
+    }
+
+    let dropLineX: number;
+    if (targetSlot === 0) {
+      dropLineX = colVisualX(0);
+    } else if (isLeftFrozen && targetSlot <= frozenColCount) {
+      dropLineX =
+        colVisualX(targetSlot - 1) + colWidth(targetSlot - 1);
+    } else if (targetSlot < state.maxSlot) {
+      const rawX = region.colX[targetSlot] ?? tableOriginX;
+      dropLineX = isLeftFrozen ? Math.max(frozenRight, rawX) : rawX;
+    } else {
+      dropLineX =
+        colVisualX(state.maxSlot - 1) + colWidth(state.maxSlot - 1);
+    }
+
+    const dropLineY1 = headerY;
+    const dataBottom =
+      region.footerRect !== undefined
+        ? region.footerRect.y + region.footerRect.height
+        : region.visibleRowCount > 0
+          ? region.rowsStartY +
+            (region.visibleRowCount - 1) * region.rowStepY +
+            (region.rowHeight ?? region.rowStepY)
+          : (region.rect?.y ?? headerY) + headerHeight;
+    const stickyFooterBottom =
+      stickyGeom?.isFooterSticky === true &&
+      stickyGeom.footerY !== undefined &&
+      region.footerRect !== undefined
+        ? stickyGeom.footerY + region.footerRect.height
+        : Infinity;
+    const dropLineY2 = Math.min(dataBottom, stickyFooterBottom);
+
+    const sourceW =
+      region.colWidths[state.fromIndex] ?? state.sourceHeaderRect.width;
+    const sourceRect: Rect = {
+      x: colVisualX(state.fromIndex),
+      y: headerY,
+      width: sourceW,
+      height: headerHeight,
+    };
+    const zoom = safeZoom(camera);
+    const viewW = camera.viewportWidth / Math.max(0.01, zoom);
+    const ghostWidth = Math.min(sourceW, Math.max(48, viewW - 16));
+    const lastNormalRight =
+      colVisualX(state.maxSlot - 1) +
+      (region.colWidths[state.maxSlot - 1] ?? 0);
+    let minGhostX = Math.max(tableOriginX, camera.x);
+    if (state.minSlot > 0) {
+      minGhostX = Math.max(
+        minGhostX,
+        colVisualX(state.minSlot - 1) + colWidth(state.minSlot - 1),
+      );
+    }
+    const maxGhostX = Math.max(
+      minGhostX,
+      Math.min(lastNormalRight, camera.x + viewW) - ghostWidth,
+    );
+    const ghostX = Math.min(
+      maxGhostX,
+      Math.max(minGhostX, worldX - state.grabOffsetX),
+    );
+    const ghostRect: Rect = {
+      x: ghostX,
+      y: headerY,
+      width: ghostWidth,
+      height: headerHeight,
+    };
+    const showDropLine =
+      targetSlot !== state.fromIndex &&
+      targetSlot !== state.fromIndex + 1;
+
+    state.targetSlot = targetSlot;
+    this._setColReorderGuide({
+      tableId: state.tableId,
+      colKey: state.colKey,
+      title: state.title,
+      sourceRect,
+      ghostRect,
+      dropLineX,
+      dropLineY1,
+      dropLineY2,
+      showDropLine,
+    });
   }
 
   private _handleSelectionDragMove(
@@ -1608,58 +2478,19 @@ export class PointerController {
       Math.hypot(dx, dy) >= this._dragThresholdPx
     ) {
       this._mode = 'dragging-select';
+      this._attachKeydownListener();
     }
     if (this._mode !== 'dragging-select') return;
 
     const world = this.clientToWorld(e.clientX, e.clientY);
-    const layout = this._getLayout();
-    const camera = this._getCamera();
-
-    if (this._pressKind === 'node' && this._anchorNodeId !== null) {
-      const cur = layout.hitTest(world.x, world.y, camera);
-      if (cur.kind === 'node') {
-        const nextSel = computeCommonAncestorNodeSelection(
-          this._getReader(),
-          this._anchorNodeId,
-          cur.nodeId,
-        );
-        this._emitSelection(nextSel);
-      }
-      return;
-    }
-
-    if (
-      this._pressKind === 'cell' &&
-      this._anchorTableId !== null &&
-      this._anchorCell !== null
-    ) {
-      const cur = layout.hitTest(world.x, world.y, camera);
-      let focusCoord: CellCoord | null = null;
-      if (cur.kind === 'cell' && cur.tableId === this._anchorTableId) {
-        focusCoord = cellCoordFromTarget(cur);
-      } else {
-        focusCoord = this._findNearestCell(
-          this._anchorTableId,
-          world.x,
-          world.y,
-        );
-      }
-      if (focusCoord !== null) {
-        const nextSel: CellSelection = {
-          type: 'cells',
-          containerId: this._anchorTableId,
-          anchor: this._anchorCell,
-          focus: focusCoord,
-        };
-        this._emitSelection(nextSel);
-      }
-    }
+    this._applySelectionDragAtWorld(world.x, world.y);
   }
 
   private _findNearestCell(
     tableId: NodeId,
     worldX: number,
     worldY: number,
+    camera: FrameCamera,
   ): CellCoord | null {
     const layout = this._getLayout();
     const tableBox = layout.getBox(tableId);
@@ -1699,14 +2530,11 @@ export class PointerController {
       region.visibleRowCount > 0 &&
       region.columns.length > 0
     ) {
-      let normalCount = region.columns.length;
-      while (normalCount > 0) {
-        const col = region.columns[normalCount - 1];
-        if (col !== undefined && isExtraColumn(col)) {
-          normalCount -= 1;
-        } else {
-          break;
-        }
+      let normalCount = 0;
+      while (normalCount < region.columns.length) {
+        const col = region.columns[normalCount];
+        if (col === undefined || isExtraColumn(col)) break;
+        normalCount += 1;
       }
       if (normalCount <= 0) return null;
 
@@ -1738,12 +2566,68 @@ export class PointerController {
       const rowId = region.rows[r];
       if (rowId === undefined) return null;
 
-      const bestColIndex = findNearestColumnIndexByEdges(
-        region.colX,
-        region.colWidths,
-        normalCount,
-        worldX,
-      );
+      const stickyGeom = this._getStickyTableGeometry(tableId, camera);
+      let bestColIndex: number;
+      if (stickyGeom?.isLeftFrozen === true && stickyGeom.frozenColCount > 0) {
+        const frozenOriginX = stickyGeom.frozenOriginX;
+        const frozenRight = frozenOriginX + stickyGeom.frozenWidth;
+        const frozenCount = Math.min(stickyGeom.frozenColCount, normalCount);
+        const tableOriginX = region.rect?.x ?? 0;
+        if (worldX < frozenRight) {
+          let bestDist = Infinity;
+          bestColIndex = 0;
+          for (let c = 0; c < frozenCount; c++) {
+            const rawX = region.colX[c];
+            const width = region.colWidths[c];
+            if (rawX === undefined || width === undefined) continue;
+            const visualX = frozenOriginX + (rawX - tableOriginX);
+            let dist = 0;
+            if (worldX < visualX) dist = visualX - worldX;
+            else if (worldX > visualX + width) dist = worldX - (visualX + width);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestColIndex = c;
+            }
+          }
+        } else {
+          let bestDist = Infinity;
+          bestColIndex = -1;
+          for (let c = frozenCount; c < normalCount; c++) {
+            const x = region.colX[c];
+            const width = region.colWidths[c];
+            if (x === undefined || width === undefined) continue;
+            if (x + width <= frozenRight) continue;
+            let dist = 0;
+            if (worldX < x) dist = x - worldX;
+            else if (worldX > x + width) dist = worldX - (x + width);
+            if (dist < bestDist) {
+              bestDist = dist;
+              bestColIndex = c;
+            }
+          }
+          if (bestColIndex < 0) {
+            bestColIndex = Math.max(
+              frozenCount,
+              Math.min(
+                normalCount - 1,
+                findNearestColumnIndexByEdges(
+                  region.colX,
+                  region.colWidths,
+                  normalCount,
+                  worldX,
+                ),
+              ),
+            );
+          }
+        }
+      } else {
+        bestColIndex = findNearestColumnIndexByEdges(
+          region.colX,
+          region.colWidths,
+          normalCount,
+          worldX,
+        );
+      }
       const col = region.columns[bestColIndex];
       if (col === undefined) return null;
       const cellNodeId = (region.meta ?? tableMeta)?.getCellNodeId?.(
@@ -2079,6 +2963,7 @@ export class PointerController {
   private _capturePointer(pointerId: number): void {
     try {
       this._host.setPointerCapture?.(pointerId);
+      this._capturedPointerId = pointerId;
     } catch {
       // Pointer capture is best-effort.
     }
@@ -2092,12 +2977,20 @@ export class PointerController {
     } catch {
       // Pointer capture is best-effort.
     }
+    if (this._capturedPointerId === pointerId) {
+      this._capturedPointerId = null;
+    }
   }
 
   private _clearPressState(): void {
     this._stopEdgeScroll();
+    this._detachKeydownListener();
     this._setColResizeGuide(null);
+    if (this._colReorderGuide !== null) {
+      this._setColReorderGuide(null);
+    }
     this._colResizeState = null;
+    this._colReorderState = null;
     this._scalableIds = [];
     this._baseCols = 1;
     this._lastDeltaCols = 0;
@@ -2110,5 +3003,7 @@ export class PointerController {
     this._anchorCell = null;
     this._pressTarget = null;
     this._wasArmedOnDown = false;
+    this._pressCommentArmed = false;
+    this._capturedPointerId = null;
   }
 }

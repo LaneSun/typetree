@@ -465,3 +465,109 @@ body,
   background: var(--tt-hue-red-fill);
   color: var(--tt-hue-red-fg);
 }
+
+/* ------------------------------------------------------------------------- */
+/* Comment hover preview and actions (crisp 0px, upright mono)               */
+/* ------------------------------------------------------------------------- */
+
+.tt-hover-comment {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  padding: 3px 0 3px 0;
+  padding-left: 6px;
+  border-left: 2px solid var(--tt-comment-bar);
+  border-radius: 0px;
+  background: var(--tt-comment-bg);
+  color: var(--tt-comment-fg);
+  box-shadow: none;
+  font-family: var(--tt-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 15px;
+  font-style: normal;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.tt-hover-comment-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+  border-radius: 0px;
+  box-shadow: none;
+}
+
+.tt-hover-comment-label {
+  flex: 0 0 auto;
+  color: var(--tt-comment-marker);
+  font-family: var(--tt-font-mono, ui-monospace, monospace);
+  font-size: 9px;
+  line-height: 15px;
+  font-style: normal;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+  border-radius: 0px;
+  box-shadow: none;
+}
+
+.tt-hover-comment-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--tt-comment-fg);
+  font-family: var(--tt-font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  line-height: 15px;
+  font-style: normal;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  word-break: normal;
+  border-radius: 0px;
+  box-shadow: none;
+}
+
+.tt-hover-comment-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  border-radius: 0px;
+  box-shadow: none;
+}
+
+.tt-hover-comment-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 18px;
+  min-height: 18px;
+  margin: 0;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border: 1px solid var(--tt-comment-bar);
+  border-radius: 0px;
+  background: var(--tt-bg);
+  color: var(--tt-comment-fg);
+  box-shadow: none;
+  font-family: var(--tt-font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  line-height: 16px;
+  font-style: normal;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+
+.tt-hover-comment-btn:hover {
+  border-color: var(--tt-comment-bar);
+  background: var(--tt-comment-bg-hover);
+  color: var(--tt-fg-bright);
+}
+
+.tt-hover-comment-btn:focus-visible {
+  outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+  outline-offset: -1px;
+}

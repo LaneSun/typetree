@@ -1,12 +1,16 @@
 import { NONE_ID } from '@typetree/core';
 import type { DocReader, DocStore, NodeId } from '@typetree/core';
 import type {
+  CommentPlacement,
   CustomPainter,
   DomSlotDescriptor,
   FrameCamera,
   HitTarget,
+  LayoutCommentBox,
   LayoutNodeBox,
   LayoutReader,
+  NearestNodeHitOptions,
+  NodeCommentDescriptor,
   NodeDescriber,
   PrimitiveDescriptor,
   Rect,
@@ -27,19 +31,34 @@ import {
   type LayoutChildInput,
   type MatrixGridResult,
 } from './containers.js';
-import { hitTestLayout } from './hit-test.js';
+import {
+  hitTestLayout,
+  hitTestNearestNode as hitTestNearestNodeImpl,
+  pointInRect,
+} from './hit-test.js';
 import { solveStickyLayout, type StickySolverConfig } from './sticky-solver.js';
 import {
   CELL_PAD_X,
   COLLAPSED_PREVIEW_GAP,
   COLLAPSED_PREVIEW_MAX_WIDTH,
+  COMMENT_LEADING_MAX_WIDTH,
+  COMMENT_LEADING_PAD_LEFT,
+  COMMENT_LEADING_PAD_RIGHT,
+  COMMENT_LEADING_PAD_Y,
+  COMMENT_MIN_WRAP_WIDTH,
+  COMMENT_TRAILING_GAP,
+  COMMENT_TRAILING_MAX_WIDTH,
+  COMMENT_TRAILING_PAD_RIGHT,
   DECOR_FOLD_GUTTER,
+  MICRO_GUTTER,
   MIN_PLACEHOLDER_HEIGHT,
   MIN_PLACEHOLDER_WIDTH,
   TextMeasurer,
   getDecorInsets,
+  measureCommentText,
   truncateTextToWidth,
   type DecorInsets,
+  type MeasuredComment,
   type TextMetrics,
 } from './measure.js';
 
@@ -79,12 +98,26 @@ export interface ContainerGridLine {
   readonly y2: number;
 }
 
+export interface KvLayoutMeta {
+  readonly rowTops: readonly number[];
+  readonly rowBottoms: readonly number[];
+  readonly rowGroupTops: readonly number[];
+  readonly rowGroupBottoms: readonly number[];
+}
+
+export interface StackLayoutMeta {
+  readonly rowGroupTops: readonly number[];
+  readonly rowGroupBottoms: readonly number[];
+}
+
 export interface MatrixLayoutMeta {
   readonly cols: number;
   readonly rowY: readonly number[];
   readonly rowHeights: readonly number[];
   readonly colX: readonly number[];
   readonly colWidths: readonly number[];
+  readonly rowGroupTops?: readonly number[];
+  readonly rowGroupBottoms?: readonly number[];
 }
 
 export interface LayoutNodeExtras {
@@ -101,9 +134,122 @@ export interface LayoutNodeExtras {
   readonly decorInsets: DecorInsets;
   readonly customPainter?: CustomPainter;
   readonly matrixMeta?: MatrixLayoutMeta;
+  readonly kvMeta?: KvLayoutMeta;
+  readonly stackMeta?: StackLayoutMeta;
+  readonly rowGroupTops?: readonly number[];
+  readonly rowGroupBottoms?: readonly number[];
+  readonly commentDogEar?: boolean;
   readonly foldRect?: Rect;
   readonly isCollapsed?: boolean;
   readonly collapsedPreview?: string;
+}
+
+interface LocalCommentPlace {
+  readonly ownerNodeId: NodeId;
+  readonly placement: CommentPlacement;
+  readonly visualMode: 'strip' | 'inline';
+  readonly descriptor: NodeCommentDescriptor;
+  readonly measured: MeasuredComment;
+  readonly rect: Rect;
+}
+
+interface LocalChildPlace {
+  readonly nodeId: NodeId;
+  readonly index: number;
+  readonly x: number;
+  readonly y: number;
+  readonly forcedWidth?: number;
+  readonly forcedHeight?: number;
+  readonly kv?: {
+    readonly rowTop: number;
+    readonly rowBottom: number;
+    readonly labelHeight: number;
+  };
+  readonly dogEar?: boolean;
+}
+
+interface LocalGridLine {
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+}
+
+interface LocalMatrixMeta {
+  readonly cols: number;
+  readonly rowY: readonly number[];
+  readonly rowHeights: readonly number[];
+  readonly colX: readonly number[];
+  readonly colWidths: readonly number[];
+  readonly rowGroupTops?: readonly number[];
+  readonly rowGroupBottoms?: readonly number[];
+}
+
+interface CommentLayout {
+  readonly width: number;
+  readonly height: number;
+  readonly childPlaces: readonly LocalChildPlace[];
+  readonly commentPlaces: readonly LocalCommentPlace[];
+  readonly gridLines?: readonly LocalGridLine[];
+  readonly matrixMetaLocal?: LocalMatrixMeta;
+  readonly kvMetaLocal?: KvLayoutMeta;
+  readonly stackMetaLocal?: StackLayoutMeta;
+}
+
+const EMPTY_COMMENT_BOXES: readonly LayoutCommentBox[] = [];
+
+function commentBoxTextRect(
+  rect: Rect,
+  visualMode: 'strip' | 'inline',
+  measured: MeasuredComment,
+): Rect {
+  if (visualMode === 'strip') {
+    const contentW = Math.max(
+      0,
+      measured.width - COMMENT_LEADING_PAD_LEFT - COMMENT_LEADING_PAD_RIGHT,
+    );
+    const availW = Math.max(
+      0,
+      rect.width - COMMENT_LEADING_PAD_LEFT - COMMENT_LEADING_PAD_RIGHT,
+    );
+    return {
+      x: rect.x + COMMENT_LEADING_PAD_LEFT,
+      y: rect.y + COMMENT_LEADING_PAD_Y,
+      width: Math.min(availW, contentW),
+      height: Math.max(0, rect.height - COMMENT_LEADING_PAD_Y * 2),
+    };
+  }
+  const contentW = Math.max(0, measured.width - COMMENT_TRAILING_PAD_RIGHT);
+  const availW = Math.max(0, rect.width - COMMENT_TRAILING_PAD_RIGHT);
+  return {
+    x: rect.x,
+    y: rect.y,
+    width: Math.min(availW, contentW),
+    height: rect.height,
+  };
+}
+
+function unionRectsForOuter(rects: readonly Rect[]): Rect | undefined {
+  if (rects.length === 0) return undefined;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const r of rects) {
+    if (r.x < minX) minX = r.x;
+    if (r.y < minY) minY = r.y;
+    const right = r.x + r.width;
+    const bottom = r.y + r.height;
+    if (right > maxX) maxX = right;
+    if (bottom > maxY) maxY = bottom;
+  }
+  if (!Number.isFinite(minX)) return undefined;
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(0, maxX - minX),
+    height: Math.max(0, maxY - minY),
+  };
 }
 
 type NodeLayoutKind =
@@ -152,6 +298,8 @@ interface MeasureNode {
   readonly matrixResult?: MatrixGridResult;
   readonly tableResult?: DataTableLayoutResult;
   readonly placements?: readonly ContainerPlacement[];
+  readonly commentLayout?: CommentLayout;
+  readonly danglingPlace?: LocalCommentPlace;
 }
 
 const EMPTY_NODE_IDS: readonly NodeId[] = [];
@@ -180,6 +328,12 @@ export class LayoutArena implements LayoutReader {
   private _measurer: TextMeasurer;
   private _reader: DocReader | undefined;
   private _stickyConfig: StickySolverConfig | undefined = undefined;
+  private _rootComments: readonly LayoutCommentBox[] = EMPTY_COMMENT_BOXES;
+  private _commentBoxesByKey = new Map<string, LayoutCommentBox>();
+  private _commentBoxesByOwner = new Map<NodeId, LayoutCommentBox[]>();
+  private _commentBoxesByContainer = new Map<NodeId, LayoutCommentBox[]>();
+  private _allCommentBoxes: readonly LayoutCommentBox[] = EMPTY_COMMENT_BOXES;
+  private _outerExtraRects = new Map<NodeId, Rect[]>();
 
   constructor(measurer?: TextMeasurer) {
     this._measurer = measurer ?? new TextMeasurer();
@@ -213,6 +367,12 @@ export class LayoutArena implements LayoutReader {
       this._contentSize = { width: 0, height: 0 };
       this._measurer = measurer;
       this._reader = reader;
+      this._rootComments = EMPTY_COMMENT_BOXES;
+      this._commentBoxesByKey = new Map();
+      this._commentBoxesByOwner = new Map();
+      this._commentBoxesByContainer = new Map();
+      this._allCommentBoxes = EMPTY_COMMENT_BOXES;
+      this._outerExtraRects = new Map();
       return;
     }
 
@@ -223,6 +383,63 @@ export class LayoutArena implements LayoutReader {
     const tables = new Map<NodeId, DataTableLayoutResult>();
     const tableList: DataTableLayoutResult[] = [];
     const gridLinesMap = new Map<NodeId, readonly ContainerGridLine[]>();
+    const rootCommentsList: LayoutCommentBox[] = [];
+    const commentBoxesByKey = new Map<string, LayoutCommentBox>();
+    const commentBoxesByOwner = new Map<NodeId, LayoutCommentBox[]>();
+    const commentBoxesByContainer = new Map<NodeId, LayoutCommentBox[]>();
+    const allCommentBoxesList: LayoutCommentBox[] = [];
+    const outerExtraRects = new Map<NodeId, Rect[]>();
+    const commentKey = (ownerNodeId: NodeId, placement: CommentPlacement): string =>
+      `${String(ownerNodeId)}:${placement}`;
+
+    function registerCommentBox(
+      box: LayoutCommentBox,
+      toContainerMap: boolean,
+    ): void {
+      allCommentBoxesList.push(box);
+      commentBoxesByKey.set(commentKey(box.ownerNodeId, box.placement), box);
+      let ownerList = commentBoxesByOwner.get(box.ownerNodeId);
+      if (ownerList === undefined) {
+        ownerList = [];
+        commentBoxesByOwner.set(box.ownerNodeId, ownerList);
+      }
+      ownerList.push(box);
+      if (toContainerMap) {
+        let containerList = commentBoxesByContainer.get(box.containerId);
+        if (containerList === undefined) {
+          containerList = [];
+          commentBoxesByContainer.set(box.containerId, containerList);
+        }
+        containerList.push(box);
+      }
+    }
+
+    function makeLayoutCommentBox(
+      containerId: NodeId,
+      ownerNodeId: NodeId,
+      placement: CommentPlacement,
+      visualMode: 'strip' | 'inline',
+      descriptor: NodeCommentDescriptor,
+      measured: MeasuredComment,
+      rect: Rect,
+    ): LayoutCommentBox {
+      return {
+        ownerNodeId,
+        placement,
+        containerId,
+        rect,
+        textRect: commentBoxTextRect(rect, visualMode, measured),
+        visualMode,
+        descriptor,
+        displayText: measured.displayText,
+        lineCount: measured.lineCount,
+        totalLineCount: measured.totalLineCount,
+        isTruncated: measured.isTruncated,
+        ...(measured.expandHintText !== undefined
+          ? { expandHintText: measured.expandHintText }
+          : {}),
+      };
+    }
 
     const maxWidthOption = options?.maxWidth;
     const maxHeightOption = options?.maxHeight;
@@ -259,6 +476,598 @@ export class LayoutArena implements LayoutReader {
         textMetrics,
         isEmptyContainer: false,
         isCycle: true,
+      };
+    }
+
+    function measureStripComment(
+      descriptor: NodeCommentDescriptor,
+      wrapWidth: number,
+    ): MeasuredComment {
+      return measureCommentText(measurer, descriptor, 'strip', wrapWidth);
+    }
+
+    function measureInlineComment(
+      descriptor: NodeCommentDescriptor,
+    ): MeasuredComment {
+      return measureCommentText(
+        measurer,
+        descriptor,
+        'inline',
+        COMMENT_TRAILING_MAX_WIDTH,
+      );
+    }
+
+    function isExpandedContainerChild(child: MeasureNode): boolean {
+      const d = child.descriptor;
+      if (d.container === undefined || child.isCollapsed === true) return false;
+      if (child.layout === 'empty' && d.danglingComment === undefined) {
+        return false;
+      }
+      return true;
+    }
+
+    function layoutStackLikeWithComments(
+      containerId: NodeId,
+      children: readonly MeasureNode[],
+      danglingDesc: NodeCommentDescriptor | undefined,
+      variant: 'stack' | 'matrix1',
+    ): CommentLayout {
+      let maxChildWidth = 0;
+      for (const child of children) {
+        if (child.size.width > maxChildWidth) maxChildWidth = child.size.width;
+      }
+      const wrapW = Math.min(
+        COMMENT_LEADING_MAX_WIDTH,
+        Math.max(COMMENT_MIN_WRAP_WIDTH, maxChildWidth),
+      );
+      interface ChildInfo {
+        readonly child: MeasureNode;
+        readonly leadingM?: MeasuredComment;
+        readonly trailingM?: MeasuredComment;
+        readonly trailingMode?: 'inline' | 'strip';
+      }
+      const infos: ChildInfo[] = [];
+      let totalWidth = maxChildWidth;
+      const inlineColumnBase = variant === 'matrix1' ? maxChildWidth : undefined;
+      for (const child of children) {
+        const leadDesc = child.descriptor.leadingComment;
+        const leadM =
+          leadDesc !== undefined
+            ? measureStripComment(leadDesc, wrapW)
+            : undefined;
+        if (leadM !== undefined && leadM.width > totalWidth) {
+          totalWidth = leadM.width;
+        }
+        const trailDesc = child.descriptor.trailingComment;
+        let trailM: MeasuredComment | undefined;
+        let trailMode: 'inline' | 'strip' | undefined;
+        if (trailDesc !== undefined) {
+          if (isExpandedContainerChild(child)) {
+            trailMode = 'strip';
+            trailM = measureStripComment(trailDesc, wrapW);
+            if (trailM.width > totalWidth) totalWidth = trailM.width;
+          } else {
+            trailMode = 'inline';
+            trailM = measureInlineComment(trailDesc);
+            const baseW = inlineColumnBase ?? child.size.width;
+            const extent = baseW + COMMENT_TRAILING_GAP + trailM.width;
+            if (extent > totalWidth) totalWidth = extent;
+          }
+        }
+        infos.push({
+          child,
+          ...(leadM !== undefined ? { leadingM: leadM } : {}),
+          ...(trailM !== undefined ? { trailingM: trailM } : {}),
+          ...(trailMode !== undefined ? { trailingMode: trailMode } : {}),
+        });
+      }
+      const danglingM =
+        danglingDesc !== undefined
+          ? measureStripComment(danglingDesc, wrapW)
+          : undefined;
+      if (danglingM !== undefined && danglingM.width > totalWidth) {
+        totalWidth = danglingM.width;
+      }
+
+      const childPlaces: LocalChildPlace[] = [];
+      const commentPlaces: LocalCommentPlace[] = [];
+      const rowGroupTops: number[] = [];
+      const rowGroupBottoms: number[] = [];
+      const matrixRowY: number[] = [];
+      const matrixRowHeights: number[] = [];
+      let y = 0;
+      for (let i = 0; i < infos.length; i++) {
+        const info = infos[i];
+        if (info === undefined) continue;
+        const child = info.child;
+        const groupTop = y;
+        const leadDesc = child.descriptor.leadingComment;
+        if (leadDesc !== undefined && info.leadingM !== undefined) {
+          commentPlaces.push({
+            ownerNodeId: child.nodeId,
+            placement: 'leading',
+            visualMode: 'strip',
+            descriptor: leadDesc,
+            measured: info.leadingM,
+            rect: {
+              x: 0,
+              y,
+              width: totalWidth,
+              height: info.leadingM.height,
+            },
+          });
+          y += info.leadingM.height;
+        }
+        const childTop = y;
+        const forceLeaf =
+          variant === 'matrix1' && child.textMetrics !== undefined;
+        childPlaces.push({
+          nodeId: child.nodeId,
+          index: i,
+          x: 0,
+          y: childTop,
+          ...(forceLeaf
+            ? {
+                forcedWidth: maxChildWidth,
+                forcedHeight: child.size.height,
+              }
+            : {}),
+        });
+        y += child.size.height;
+        const trailDesc = child.descriptor.trailingComment;
+        if (trailDesc !== undefined && info.trailingM !== undefined) {
+          if (info.trailingMode === 'strip') {
+            commentPlaces.push({
+              ownerNodeId: child.nodeId,
+              placement: 'trailing',
+              visualMode: 'strip',
+              descriptor: trailDesc,
+              measured: info.trailingM,
+              rect: {
+                x: 0,
+                y,
+                width: totalWidth,
+                height: info.trailingM.height,
+              },
+            });
+            y += info.trailingM.height;
+          } else {
+            const baseW = inlineColumnBase ?? child.size.width;
+            commentPlaces.push({
+              ownerNodeId: child.nodeId,
+              placement: 'trailing',
+              visualMode: 'inline',
+              descriptor: trailDesc,
+              measured: info.trailingM,
+              rect: {
+                x: baseW + COMMENT_TRAILING_GAP,
+                y: childTop,
+                width: info.trailingM.width,
+                height: measurer.lineHeight,
+              },
+            });
+          }
+        }
+        rowGroupTops.push(groupTop);
+        rowGroupBottoms.push(y);
+        matrixRowY.push(childTop);
+        matrixRowHeights.push(child.size.height);
+        if (i < infos.length - 1) y += MICRO_GUTTER;
+      }
+      let danglingTop: number | undefined;
+      if (danglingDesc !== undefined && danglingM !== undefined) {
+        if (infos.length > 0) y += MICRO_GUTTER;
+        danglingTop = y;
+        commentPlaces.push({
+          ownerNodeId: containerId,
+          placement: 'dangling',
+          visualMode: 'strip',
+          descriptor: danglingDesc,
+          measured: danglingM,
+          rect: { x: 0, y: danglingTop, width: totalWidth, height: danglingM.height },
+        });
+        y += danglingM.height;
+      }
+      const gridLines: LocalGridLine[] = [];
+      if (variant === 'matrix1') {
+        for (let i = 0; i < rowGroupBottoms.length - 1; i++) {
+          const gy = rowGroupBottoms[i];
+          if (gy === undefined) continue;
+          gridLines.push({
+            x1: 0,
+            y1: gy,
+            x2: totalWidth,
+            y2: gy,
+          });
+        }
+        if (danglingTop !== undefined && infos.length > 0) {
+          const separatorY = danglingTop - MICRO_GUTTER;
+          gridLines.push({
+            x1: 0,
+            y1: separatorY,
+            x2: totalWidth,
+            y2: separatorY,
+          });
+        }
+      }
+      const height = y;
+      if (variant === 'matrix1') {
+        return {
+          width: totalWidth,
+          height,
+          childPlaces,
+          commentPlaces,
+          gridLines,
+          matrixMetaLocal: {
+            cols: 1,
+            rowY: matrixRowY,
+            rowHeights: matrixRowHeights,
+            colX: [0],
+            colWidths: [maxChildWidth],
+            rowGroupTops,
+            rowGroupBottoms,
+          },
+        };
+      }
+      return {
+        width: totalWidth,
+        height,
+        childPlaces,
+        commentPlaces,
+        stackMetaLocal: { rowGroupTops, rowGroupBottoms },
+      };
+    }
+
+    function layoutKvWithCommentsLayout(
+      containerId: NodeId,
+      children: readonly MeasureNode[],
+      danglingDesc: NodeCommentDescriptor | undefined,
+    ): CommentLayout {
+      const pairCount = Math.ceil(children.length / 2);
+      interface KvPairInfo {
+        readonly rowIndex: number;
+        readonly key: MeasureNode;
+        readonly value?: MeasureNode;
+        readonly keyLeadDesc?: NodeCommentDescriptor;
+        readonly valLeadDesc?: NodeCommentDescriptor;
+        readonly valTrailDesc?: NodeCommentDescriptor;
+        readonly keyDogEar: boolean;
+        readonly valExpanded: boolean;
+        readonly valInlineM?: MeasuredComment;
+      }
+      let keyColWidth = 0;
+      let valueColWidth = 0;
+      let hasAnyValue = false;
+      const infos: KvPairInfo[] = [];
+      for (let r = 0; r < pairCount; r++) {
+        const key = children[r * 2];
+        if (key === undefined) continue;
+        const value = children[r * 2 + 1];
+        if (key.size.width > keyColWidth) keyColWidth = key.size.width;
+        let valExpanded = false;
+        let valInlineM: MeasuredComment | undefined;
+        if (value !== undefined) {
+          hasAnyValue = true;
+          valExpanded = isExpandedContainerChild(value);
+          const trailDesc = value.descriptor.trailingComment;
+          if (trailDesc !== undefined && !valExpanded) {
+            valInlineM = measureInlineComment(trailDesc);
+          }
+          const trailingW =
+            valInlineM !== undefined
+              ? COMMENT_TRAILING_GAP + valInlineM.width
+              : 0;
+          const w = value.size.width + trailingW;
+          if (w > valueColWidth) valueColWidth = w;
+        }
+        const keyLeadDesc = key.descriptor.leadingComment;
+        const valLeadDesc = value?.descriptor.leadingComment;
+        const valTrailDesc = value?.descriptor.trailingComment;
+        infos.push({
+          rowIndex: r,
+          key,
+          ...(value !== undefined ? { value } : {}),
+          ...(keyLeadDesc !== undefined ? { keyLeadDesc } : {}),
+          ...(valLeadDesc !== undefined ? { valLeadDesc } : {}),
+          ...(valTrailDesc !== undefined ? { valTrailDesc } : {}),
+          keyDogEar: key.descriptor.trailingComment !== undefined,
+          valExpanded,
+          ...(valInlineM !== undefined ? { valInlineM } : {}),
+        });
+      }
+      const valueX = keyColWidth + MICRO_GUTTER;
+      const stripWrapW = Math.min(
+        COMMENT_LEADING_MAX_WIDTH,
+        Math.max(
+          COMMENT_MIN_WRAP_WIDTH,
+          keyColWidth + MICRO_GUTTER + valueColWidth,
+        ),
+      );
+      let maxStripW = 0;
+      let minDualTotalWidth = 0;
+      const strips = infos.map((info) => {
+        const dualLeading =
+          info.keyLeadDesc !== undefined && info.valLeadDesc !== undefined;
+        const keyLeadM =
+          info.keyLeadDesc !== undefined
+            ? measureStripComment(info.keyLeadDesc, stripWrapW)
+            : undefined;
+        const valWrapW = dualLeading
+          ? Math.max(COMMENT_MIN_WRAP_WIDTH, valueColWidth)
+          : stripWrapW;
+        const valLeadM =
+          info.valLeadDesc !== undefined
+            ? measureStripComment(info.valLeadDesc, valWrapW)
+            : undefined;
+        const valFooterM =
+          info.valTrailDesc !== undefined && info.valExpanded
+            ? measureStripComment(info.valTrailDesc, stripWrapW)
+            : undefined;
+        for (const m of [keyLeadM, valLeadM, valFooterM]) {
+          if (m !== undefined && m.width > maxStripW) maxStripW = m.width;
+        }
+        if (dualLeading && valLeadM !== undefined) {
+          minDualTotalWidth = Math.max(
+            minDualTotalWidth,
+            valueX + valLeadM.width,
+          );
+        }
+        return { keyLeadM, valLeadM, valFooterM };
+      });
+      const danglingM =
+        danglingDesc !== undefined
+          ? measureStripComment(danglingDesc, stripWrapW)
+          : undefined;
+      if (danglingM !== undefined && danglingM.width > maxStripW) {
+        maxStripW = danglingM.width;
+      }
+      const dataRowWidth = hasAnyValue
+        ? keyColWidth + MICRO_GUTTER + valueColWidth
+        : keyColWidth;
+      const totalWidth = Math.max(
+        dataRowWidth,
+        maxStripW,
+        minDualTotalWidth,
+      );
+
+      const childPlaces: LocalChildPlace[] = [];
+      const commentPlaces: LocalCommentPlace[] = [];
+      const rowTops: number[] = [];
+      const rowBottoms: number[] = [];
+      const rowGroupTops: number[] = [];
+      const rowGroupBottoms: number[] = [];
+      const rowSegments: Array<{ readonly top: number; readonly bottom: number }> =
+        [];
+      let y = 0;
+      for (let r = 0; r < infos.length; r++) {
+        const info = infos[r];
+        if (info === undefined) continue;
+        const sd = strips[r];
+        if (sd === undefined) continue;
+        const pairTop = y;
+        let leadingH = 0;
+        if (
+          info.keyLeadDesc !== undefined &&
+          sd.keyLeadM !== undefined
+        ) {
+          leadingH = sd.keyLeadM.height;
+          commentPlaces.push({
+            ownerNodeId: info.key.nodeId,
+            placement: 'leading',
+            visualMode: 'strip',
+            descriptor: info.keyLeadDesc,
+            measured: sd.keyLeadM,
+            rect: { x: 0, y: pairTop, width: totalWidth, height: leadingH },
+          });
+        } else if (
+          info.valLeadDesc !== undefined &&
+          sd.valLeadM !== undefined &&
+          info.value !== undefined
+        ) {
+          leadingH = sd.valLeadM.height;
+          commentPlaces.push({
+            ownerNodeId: info.value.nodeId,
+            placement: 'leading',
+            visualMode: 'strip',
+            descriptor: info.valLeadDesc,
+            measured: sd.valLeadM,
+            rect: { x: 0, y: pairTop, width: totalWidth, height: leadingH },
+          });
+        }
+        y += leadingH;
+        const rowTop = y;
+        let subH = 0;
+        if (
+          info.keyLeadDesc !== undefined &&
+          info.valLeadDesc !== undefined &&
+          sd.valLeadM !== undefined &&
+          info.value !== undefined
+        ) {
+          subH = sd.valLeadM.height;
+          const subW = Math.max(
+            0,
+            Math.min(
+              totalWidth - valueX,
+              Math.max(info.value.size.width, sd.valLeadM.width),
+            ),
+          );
+          commentPlaces.push({
+            ownerNodeId: info.value.nodeId,
+            placement: 'leading',
+            visualMode: 'strip',
+            descriptor: info.valLeadDesc,
+            measured: sd.valLeadM,
+            rect: { x: valueX, y: rowTop, width: subW, height: subH },
+          });
+        }
+        const keyH = info.key.size.height;
+        const valH = info.value !== undefined ? info.value.size.height : 0;
+        const inlineH =
+          info.valInlineM !== undefined ? measurer.lineHeight : 0;
+        const rowHeight = Math.max(keyH, subH + valH, inlineH);
+        const rowBottom = rowTop + rowHeight;
+        childPlaces.push({
+          nodeId: info.key.nodeId,
+          index: info.rowIndex * 2,
+          x: 0,
+          y: rowTop,
+          forcedWidth: keyColWidth,
+          forcedHeight: rowHeight,
+          kv: {
+            rowTop,
+            rowBottom,
+            labelHeight: info.key.size.height,
+          },
+          ...(info.keyDogEar ? { dogEar: true } : {}),
+        });
+        const valTop = rowTop + subH;
+        if (info.value !== undefined) {
+          childPlaces.push({
+            nodeId: info.value.nodeId,
+            index: info.rowIndex * 2 + 1,
+            x: valueX,
+            y: valTop,
+          });
+        }
+        let groupBottom = rowBottom;
+        if (
+          info.valTrailDesc !== undefined &&
+          info.value !== undefined
+        ) {
+          if (info.valExpanded && sd.valFooterM !== undefined) {
+            commentPlaces.push({
+              ownerNodeId: info.value.nodeId,
+              placement: 'trailing',
+              visualMode: 'strip',
+              descriptor: info.valTrailDesc,
+              measured: sd.valFooterM,
+              rect: {
+                x: 0,
+                y: rowBottom,
+                width: totalWidth,
+                height: sd.valFooterM.height,
+              },
+            });
+            groupBottom = rowBottom + sd.valFooterM.height;
+          } else if (info.valInlineM !== undefined) {
+            commentPlaces.push({
+              ownerNodeId: info.value.nodeId,
+              placement: 'trailing',
+              visualMode: 'inline',
+              descriptor: info.valTrailDesc,
+              measured: info.valInlineM,
+              rect: {
+                x: valueX + info.value.size.width + COMMENT_TRAILING_GAP,
+                y: valTop,
+                width: info.valInlineM.width,
+                height: measurer.lineHeight,
+              },
+            });
+          }
+        }
+        y = groupBottom;
+        rowTops.push(rowTop);
+        rowBottoms.push(rowBottom);
+        rowGroupTops.push(pairTop);
+        rowGroupBottoms.push(groupBottom);
+        rowSegments.push({ top: rowTop, bottom: rowBottom });
+        if (r < infos.length - 1) y += MICRO_GUTTER;
+      }
+      let danglingTop: number | undefined;
+      if (danglingDesc !== undefined && danglingM !== undefined) {
+        if (infos.length > 0) y += MICRO_GUTTER;
+        danglingTop = y;
+        commentPlaces.push({
+          ownerNodeId: containerId,
+          placement: 'dangling',
+          visualMode: 'strip',
+          descriptor: danglingDesc,
+          measured: danglingM,
+          rect: { x: 0, y: danglingTop, width: totalWidth, height: danglingM.height },
+        });
+        y += danglingM.height;
+      }
+      const height = y;
+      const gridLines: LocalGridLine[] = [];
+      for (let r = 0; r < infos.length - 1; r++) {
+        const gy = rowGroupBottoms[r];
+        if (gy === undefined) continue;
+        gridLines.push({ x1: 0, y1: gy, x2: totalWidth, y2: gy });
+      }
+      if (danglingTop !== undefined) {
+        const separatorY =
+          infos.length > 0 ? danglingTop - MICRO_GUTTER : danglingTop;
+        gridLines.push({
+          x1: 0,
+          y1: separatorY,
+          x2: totalWidth,
+          y2: separatorY,
+        });
+      }
+      if (hasAnyValue) {
+        let segStart: number | undefined;
+        let segEnd: number | undefined;
+        for (const seg of rowSegments) {
+          if (segStart === undefined) {
+            segStart = seg.top;
+            segEnd = seg.bottom;
+            continue;
+          }
+          if (
+            seg.top - (segEnd ?? 0) <=
+            MICRO_GUTTER + 1e-6
+          ) {
+            segEnd = seg.bottom;
+          } else {
+            gridLines.push({
+              x1: keyColWidth,
+              y1: segStart,
+              x2: keyColWidth,
+              y2: segEnd ?? segStart,
+            });
+            segStart = seg.top;
+            segEnd = seg.bottom;
+          }
+        }
+        if (segStart !== undefined && segEnd !== undefined) {
+          gridLines.push({
+            x1: keyColWidth,
+            y1: segStart,
+            x2: keyColWidth,
+            y2: segEnd,
+          });
+        }
+      }
+      return {
+        width: totalWidth,
+        height,
+        childPlaces,
+        commentPlaces,
+        gridLines,
+        kvMetaLocal: {
+          rowTops,
+          rowBottoms,
+          rowGroupTops,
+          rowGroupBottoms,
+        },
+      };
+    }
+
+    function makeLocalCommentPlace(
+      ownerNodeId: NodeId,
+      placement: CommentPlacement,
+      visualMode: 'strip' | 'inline',
+      descriptor: NodeCommentDescriptor,
+      measured: MeasuredComment,
+      rect: Rect,
+    ): LocalCommentPlace {
+      return {
+        ownerNodeId,
+        placement,
+        visualMode,
+        descriptor,
+        measured,
+        rect,
       };
     }
 
@@ -487,14 +1296,43 @@ export class LayoutArena implements LayoutReader {
             measurer,
             { originX: 0, originY: 0 },
           );
+          let tableDanglingPlace: LocalCommentPlace | undefined;
+          let tableContentWidth = tableResult.width;
+          let tableContentHeight = tableResult.height;
+          if (descriptor.danglingComment !== undefined) {
+            const wrapW = Math.min(
+              COMMENT_LEADING_MAX_WIDTH,
+              Math.max(COMMENT_MIN_WRAP_WIDTH, tableResult.width),
+            );
+            const danglingM = measureStripComment(
+              descriptor.danglingComment,
+              wrapW,
+            );
+            const finalWidth = Math.max(tableResult.width, danglingM.width);
+            tableContentWidth = finalWidth;
+            tableContentHeight = tableResult.height + 2 + danglingM.height;
+            tableDanglingPlace = makeLocalCommentPlace(
+              nodeId,
+              'dangling',
+              'strip',
+              descriptor.danglingComment,
+              danglingM,
+              {
+                x: 0,
+                y: tableResult.height + 2,
+                width: finalWidth,
+                height: danglingM.height,
+              },
+            );
+          }
           const size: Size = {
             width: Math.max(
               MIN_PLACEHOLDER_WIDTH,
-              tableResult.width + decorInsets.left + decorInsets.right,
+              tableContentWidth + decorInsets.left + decorInsets.right,
             ),
             height: Math.max(
               MIN_PLACEHOLDER_HEIGHT,
-              tableResult.height + decorInsets.top + decorInsets.bottom,
+              tableContentHeight + decorInsets.top + decorInsets.bottom,
             ),
           };
           return {
@@ -502,6 +1340,9 @@ export class LayoutArena implements LayoutReader {
             size,
             layout: 'table',
             tableResult,
+            ...(tableDanglingPlace !== undefined
+              ? { danglingPlace: tableDanglingPlace }
+              : {}),
           };
         }
 
@@ -513,6 +1354,47 @@ export class LayoutArena implements LayoutReader {
               : Array.from(reader.childrenOf(nodeId));
 
           if (childIds.length === 0) {
+            const danglingDesc = descriptor.danglingComment;
+            if (danglingDesc !== undefined) {
+              const danglingM = measureStripComment(
+                danglingDesc,
+                COMMENT_MIN_WRAP_WIDTH,
+              );
+              const size: Size = {
+                width: Math.max(
+                  MIN_PLACEHOLDER_WIDTH,
+                  decorInsets.left + danglingM.width + decorInsets.right,
+                ),
+                height: Math.max(
+                  MIN_PLACEHOLDER_HEIGHT,
+                  decorInsets.top + danglingM.height + decorInsets.bottom,
+                ),
+              };
+              return {
+                ...base,
+                size,
+                layout: 'empty',
+                padLeft: decorInsets.left,
+                padRight: decorInsets.right,
+                text: '',
+                isEmptyContainer: true,
+                commentLayout: {
+                  width: danglingM.width,
+                  height: danglingM.height,
+                  childPlaces: [],
+                  commentPlaces: [
+                    makeLocalCommentPlace(
+                      nodeId,
+                      'dangling',
+                      'strip',
+                      danglingDesc,
+                      danglingM,
+                      { x: 0, y: 0, width: danglingM.width, height: danglingM.height },
+                    ),
+                  ],
+                },
+              };
+            }
             const text =
               descriptor.placeholderText ?? descriptor.text ?? '';
             const mono = descriptor.mono ?? true;
@@ -552,6 +1434,41 @@ export class LayoutArena implements LayoutReader {
           );
 
           if (descriptor.container === 'kv-grid') {
+            const hasDirectKvComments =
+              descriptor.danglingComment !== undefined ||
+              measuredChildren.some((child, index) => {
+                if (index % 2 === 0) {
+                  return (
+                    child.descriptor.leadingComment !== undefined ||
+                    child.descriptor.trailingComment !== undefined
+                  );
+                }
+                return (
+                  child.descriptor.leadingComment !== undefined ||
+                  child.descriptor.trailingComment !== undefined
+                );
+              });
+            if (hasDirectKvComments) {
+              const layout = layoutKvWithCommentsLayout(
+                nodeId,
+                measuredChildren,
+                descriptor.danglingComment,
+              );
+              const size: Size = {
+                width:
+                  decorInsets.left + layout.width + decorInsets.right,
+                height:
+                  decorInsets.top + layout.height + decorInsets.bottom,
+              };
+              return {
+                ...base,
+                size,
+                layout: 'kv',
+                childIds,
+                measuredChildren,
+                commentLayout: layout,
+              };
+            }
             const pairs: KvPairInput[] = [];
             for (let i = 0; i < measuredChildren.length; i += 2) {
               const key = measuredChildren[i];
@@ -651,11 +1568,70 @@ export class LayoutArena implements LayoutReader {
               toChildInputs(effectiveChildren),
               { columns: cols },
             );
+            const hasDirectMatrixComments =
+              cols === 1 &&
+              (descriptor.danglingComment !== undefined ||
+                effectiveChildren.some(
+                  (child) =>
+                    child.descriptor.leadingComment !== undefined ||
+                    child.descriptor.trailingComment !== undefined,
+                ));
+            if (hasDirectMatrixComments) {
+              const layout = layoutStackLikeWithComments(
+                nodeId,
+                effectiveChildren,
+                descriptor.danglingComment,
+                'matrix1',
+              );
+              const size: Size = {
+                width:
+                  decorInsets.left + layout.width + decorInsets.right,
+                height:
+                  decorInsets.top + layout.height + decorInsets.bottom,
+              };
+              return {
+                ...base,
+                size,
+                layout: 'matrix',
+                childIds,
+                measuredChildren: effectiveChildren,
+                matrixResult,
+                commentLayout: layout,
+              };
+            }
+            let danglingPlace: LocalCommentPlace | undefined;
+            let finalMatrixWidth = matrixResult.width;
+            let finalMatrixHeight = matrixResult.height;
+            if (descriptor.danglingComment !== undefined) {
+              const wrapW = Math.min(
+                COMMENT_LEADING_MAX_WIDTH,
+                Math.max(COMMENT_MIN_WRAP_WIDTH, matrixResult.width),
+              );
+              const danglingM = measureStripComment(
+                descriptor.danglingComment,
+                wrapW,
+              );
+              finalMatrixWidth = Math.max(matrixResult.width, danglingM.width);
+              finalMatrixHeight = matrixResult.height + danglingM.height;
+              danglingPlace = makeLocalCommentPlace(
+                nodeId,
+                'dangling',
+                'strip',
+                descriptor.danglingComment,
+                danglingM,
+                {
+                  x: 0,
+                  y: matrixResult.height,
+                  width: finalMatrixWidth,
+                  height: danglingM.height,
+                },
+              );
+            }
             const size: Size = {
               width:
-                decorInsets.left + matrixResult.width + decorInsets.right,
+                decorInsets.left + finalMatrixWidth + decorInsets.right,
               height:
-                decorInsets.top + matrixResult.height + decorInsets.bottom,
+                decorInsets.top + finalMatrixHeight + decorInsets.bottom,
             };
             return {
               ...base,
@@ -664,6 +1640,7 @@ export class LayoutArena implements LayoutReader {
               childIds,
               measuredChildren: effectiveChildren,
               matrixResult,
+              ...(danglingPlace !== undefined ? { danglingPlace } : {}),
             };
           }
 
@@ -672,10 +1649,38 @@ export class LayoutArena implements LayoutReader {
               toChildInputs(measuredChildren),
               { maxWidth: childMaxW },
             );
+            let danglingPlace: LocalCommentPlace | undefined;
+            let finalFlowWidth = flowResult.width;
+            let finalFlowHeight = flowResult.height;
+            if (descriptor.danglingComment !== undefined) {
+              const wrapW = Math.min(
+                COMMENT_LEADING_MAX_WIDTH,
+                Math.max(COMMENT_MIN_WRAP_WIDTH, flowResult.width),
+              );
+              const danglingM = measureStripComment(
+                descriptor.danglingComment,
+                wrapW,
+              );
+              finalFlowWidth = Math.max(flowResult.width, danglingM.width);
+              finalFlowHeight = flowResult.height + danglingM.height;
+              danglingPlace = makeLocalCommentPlace(
+                nodeId,
+                'dangling',
+                'strip',
+                descriptor.danglingComment,
+                danglingM,
+                {
+                  x: 0,
+                  y: flowResult.height,
+                  width: finalFlowWidth,
+                  height: danglingM.height,
+                },
+              );
+            }
             const size: Size = {
-              width: decorInsets.left + flowResult.width + decorInsets.right,
+              width: decorInsets.left + finalFlowWidth + decorInsets.right,
               height:
-                decorInsets.top + flowResult.height + decorInsets.bottom,
+                decorInsets.top + finalFlowHeight + decorInsets.bottom,
             };
             return {
               ...base,
@@ -684,6 +1689,35 @@ export class LayoutArena implements LayoutReader {
               childIds,
               measuredChildren,
               placements: flowResult.items,
+              ...(danglingPlace !== undefined ? { danglingPlace } : {}),
+            };
+          }
+
+          const hasDirectStackComments =
+            descriptor.danglingComment !== undefined ||
+            measuredChildren.some(
+              (child) =>
+                child.descriptor.leadingComment !== undefined ||
+                child.descriptor.trailingComment !== undefined,
+            );
+          if (hasDirectStackComments) {
+            const layout = layoutStackLikeWithComments(
+              nodeId,
+              measuredChildren,
+              descriptor.danglingComment,
+              'stack',
+            );
+            const size: Size = {
+              width: decorInsets.left + layout.width + decorInsets.right,
+              height: decorInsets.top + layout.height + decorInsets.bottom,
+            };
+            return {
+              ...base,
+              size,
+              layout: 'stack',
+              childIds,
+              measuredChildren,
+              commentLayout: layout,
             };
           }
 
@@ -758,6 +1792,7 @@ export class LayoutArena implements LayoutReader {
       forcedW?: number,
       forcedH?: number,
       kv?: KvPlacementOverride,
+      dogEar = false,
     ): void {
       const rect: Rect = {
         x: worldX,
@@ -768,6 +1803,8 @@ export class LayoutArena implements LayoutReader {
       if (m.isCycle === true) {
         return;
       }
+      const innerX = worldX + m.decorInsets.left;
+      const innerY = worldY + m.decorInsets.top;
       const descriptor = m.descriptor;
       const box: LayoutNodeBox = {
         nodeId: m.nodeId,
@@ -795,6 +1832,8 @@ export class LayoutArena implements LayoutReader {
         ...(m.customPainter !== undefined
           ? { customPainter: m.customPainter }
           : {}),
+        ...(dogEar ? { commentDogEar: true } : {}),
+        ...(m.isEmptyContainer === true ? { isEmptyContainer: true } : {}),
       };
 
       if (m.isCollapsible === true) {
@@ -864,9 +1903,37 @@ export class LayoutArena implements LayoutReader {
         };
       }
 
-      if (m.layout === 'matrix' && m.matrixResult !== undefined) {
-        const innerX = worldX + m.decorInsets.left;
-        const innerY = worldY + m.decorInsets.top;
+      const layoutMeta = m.commentLayout;
+      if (layoutMeta?.matrixMetaLocal !== undefined) {
+        const localMeta = layoutMeta.matrixMetaLocal;
+        const matrixMeta: MatrixLayoutMeta = {
+          cols: localMeta.cols,
+          rowY: localMeta.rowY.map((y) => innerY + y),
+          rowHeights: localMeta.rowHeights,
+          colX: localMeta.colX.map((x) => innerX + x),
+          colWidths: localMeta.colWidths,
+          ...(localMeta.rowGroupTops !== undefined
+            ? { rowGroupTops: localMeta.rowGroupTops.map((y) => innerY + y) }
+            : {}),
+          ...(localMeta.rowGroupBottoms !== undefined
+            ? {
+                rowGroupBottoms: localMeta.rowGroupBottoms.map(
+                  (y) => innerY + y,
+                ),
+              }
+            : {}),
+        };
+        extras = {
+          ...extras,
+          matrixMeta,
+          ...(matrixMeta.rowGroupTops !== undefined
+            ? { rowGroupTops: matrixMeta.rowGroupTops }
+            : {}),
+          ...(matrixMeta.rowGroupBottoms !== undefined
+            ? { rowGroupBottoms: matrixMeta.rowGroupBottoms }
+            : {}),
+        };
+      } else if (m.layout === 'matrix' && m.matrixResult !== undefined) {
         const matrixMeta: MatrixLayoutMeta = {
           cols: m.matrixResult.columns,
           rowY: m.matrixResult.rowY.map((y) => innerY + y),
@@ -876,15 +1943,147 @@ export class LayoutArena implements LayoutReader {
         };
         extras = { ...extras, matrixMeta };
       }
+      if (layoutMeta?.kvMetaLocal !== undefined) {
+        const local = layoutMeta.kvMetaLocal;
+        const kvMeta: KvLayoutMeta = {
+          rowTops: local.rowTops.map((y) => innerY + y),
+          rowBottoms: local.rowBottoms.map((y) => innerY + y),
+          rowGroupTops: local.rowGroupTops.map((y) => innerY + y),
+          rowGroupBottoms: local.rowGroupBottoms.map((y) => innerY + y),
+        };
+        extras = {
+          ...extras,
+          kvMeta,
+          rowGroupTops: kvMeta.rowGroupTops,
+          rowGroupBottoms: kvMeta.rowGroupBottoms,
+        };
+      }
+      if (layoutMeta?.stackMetaLocal !== undefined) {
+        const local = layoutMeta.stackMetaLocal;
+        const stackMeta: StackLayoutMeta = {
+          rowGroupTops: local.rowGroupTops.map((y) => innerY + y),
+          rowGroupBottoms: local.rowGroupBottoms.map((y) => innerY + y),
+        };
+        extras = {
+          ...extras,
+          stackMeta,
+          rowGroupTops: stackMeta.rowGroupTops,
+          rowGroupBottoms: stackMeta.rowGroupBottoms,
+        };
+      }
 
       nodeMeta.set(m.nodeId, extras);
+
+      if (m.commentLayout !== undefined) {
+        const layout = m.commentLayout;
+        for (const cp of layout.commentPlaces) {
+          const rectWorld: Rect = {
+            x: innerX + cp.rect.x,
+            y: innerY + cp.rect.y,
+            width: cp.rect.width,
+            height: cp.rect.height,
+          };
+          const commentBox = makeLayoutCommentBox(
+            m.nodeId,
+            cp.ownerNodeId,
+            cp.placement,
+            cp.visualMode,
+            cp.descriptor,
+            cp.measured,
+            rectWorld,
+          );
+          registerCommentBox(commentBox, true);
+        }
+        if (
+          m.layout === 'kv' ||
+          m.layout === 'matrix' ||
+          m.layout === 'table' ||
+          m.layout === 'flow' ||
+          m.layout === 'stack'
+        ) {
+          childrenMap.set(m.nodeId, m.childIds ?? []);
+        }
+        for (const childPlace of layout.childPlaces) {
+          const childM = m.measuredChildren?.[childPlace.index];
+          if (childM === undefined) continue;
+          const childKv =
+            childPlace.kv !== undefined
+              ? {
+                  kvRowTop: innerY + childPlace.kv.rowTop,
+                  kvRowBottom: innerY + childPlace.kv.rowBottom,
+                  kvLabelHeight: childPlace.kv.labelHeight,
+                }
+              : undefined;
+          placeNode(
+            childM,
+            innerX + childPlace.x,
+            innerY + childPlace.y,
+            m.nodeId,
+            childPlace.forcedWidth,
+            childPlace.forcedHeight,
+            childKv,
+            childPlace.dogEar === true,
+          );
+        }
+        if (m.layout === 'kv') {
+          const childIds = m.childIds ?? [];
+          const pairCount = Math.ceil(childIds.length / 2);
+          for (let r = 0; r < pairCount; r++) {
+            const keyId = childIds[r * 2];
+            if (keyId === undefined) continue;
+            const valueId = childIds[r * 2 + 1];
+            for (const cp of layout.commentPlaces) {
+              if (cp.placement !== 'leading') continue;
+              if (cp.ownerNodeId !== keyId && cp.ownerNodeId !== valueId) {
+                continue;
+              }
+              const rectWorld: Rect = {
+                x: innerX + cp.rect.x,
+                y: innerY + cp.rect.y,
+                width: cp.rect.width,
+                height: cp.rect.height,
+              };
+              let keyExtras = outerExtraRects.get(keyId);
+              if (keyExtras === undefined) {
+                keyExtras = [];
+                outerExtraRects.set(keyId, keyExtras);
+              }
+              keyExtras.push(rectWorld);
+              if (valueId !== undefined) {
+                let valExtras = outerExtraRects.get(valueId);
+                if (valExtras === undefined) {
+                  valExtras = [];
+                  outerExtraRects.set(valueId, valExtras);
+                }
+                valExtras.push(rectWorld);
+              }
+            }
+          }
+        }
+        if (
+          layout.gridLines !== undefined &&
+          layout.gridLines.length > 0
+        ) {
+          gridLinesMap.set(
+            m.nodeId,
+            layout.gridLines.map((line) => ({
+              x1: innerX + line.x1,
+              y1: innerY + line.y1,
+              x2: innerX + line.x2,
+              y2: innerY + line.y2,
+            })),
+          );
+        }
+        return;
+      }
 
       if (textMetrics !== undefined) {
         return;
       }
 
-      const innerX = worldX + m.decorInsets.left;
-      const innerY = worldY + m.decorInsets.top;
+      if (m.danglingPlace !== undefined) {
+        // Registered after child placement below for matrix/flow branches.
+      }
 
       if (
         m.layout === 'kv' ||
@@ -928,6 +2127,7 @@ export class LayoutArena implements LayoutReader {
                 kvRowBottom: innerY + row.rowBottom,
                 kvLabelHeight: row.keyLabelHeight,
               },
+              keyM.descriptor.trailingComment !== undefined,
             );
           }
           if (valueM !== undefined && row.valueRect !== undefined) {
@@ -988,6 +2188,12 @@ export class LayoutArena implements LayoutReader {
         for (const cell of matrixResult.cells) {
           const childM = measuredChildren[cell.index];
           if (childM === undefined) continue;
+          const multiColMatrix =
+            (descriptor.columns ?? 1) > 1 || matrixResult.columns > 1;
+          const childDogEar =
+            multiColMatrix &&
+            (childM.descriptor.leadingComment !== undefined ||
+              childM.descriptor.trailingComment !== undefined);
           if (childM.textMetrics !== undefined) {
             placeNode(
               childM,
@@ -996,6 +2202,8 @@ export class LayoutArena implements LayoutReader {
               m.nodeId,
               cell.rect.width,
               cell.rect.height,
+              undefined,
+              childDogEar,
             );
           } else {
             placeNode(
@@ -1003,8 +2211,32 @@ export class LayoutArena implements LayoutReader {
               innerX + cell.rect.x,
               innerY + cell.rect.y,
               m.nodeId,
+              undefined,
+              undefined,
+              undefined,
+              childDogEar,
             );
           }
+        }
+        if (m.danglingPlace !== undefined) {
+          const dp = m.danglingPlace;
+          registerCommentBox(
+            makeLayoutCommentBox(
+              m.nodeId,
+              dp.ownerNodeId,
+              dp.placement,
+              dp.visualMode,
+              dp.descriptor,
+              dp.measured,
+              {
+                x: innerX + dp.rect.x,
+                y: innerY + dp.rect.y,
+                width: dp.rect.width,
+                height: dp.rect.height,
+              },
+            ),
+            true,
+          );
         }
         return;
       }
@@ -1019,6 +2251,26 @@ export class LayoutArena implements LayoutReader {
         );
         tables.set(m.nodeId, worldTable);
         tableList.push(worldTable);
+        if (m.danglingPlace !== undefined) {
+          const dp = m.danglingPlace;
+          registerCommentBox(
+            makeLayoutCommentBox(
+              m.nodeId,
+              dp.ownerNodeId,
+              dp.placement,
+              dp.visualMode,
+              dp.descriptor,
+              dp.measured,
+              {
+                x: innerX + dp.rect.x,
+                y: innerY + dp.rect.y,
+                width: dp.rect.width,
+                height: dp.rect.height,
+              },
+            ),
+            true,
+          );
+        }
         return;
       }
 
@@ -1030,20 +2282,144 @@ export class LayoutArena implements LayoutReader {
         for (const placement of placements) {
           const childM = measuredChildren[placement.index];
           if (childM === undefined) continue;
+          const flowDogEar =
+            m.layout === 'flow' &&
+            (childM.descriptor.leadingComment !== undefined ||
+              childM.descriptor.trailingComment !== undefined);
           placeNode(
             childM,
             innerX + placement.rect.x,
             innerY + placement.rect.y,
             m.nodeId,
+            undefined,
+            undefined,
+            undefined,
+            flowDogEar,
+          );
+        }
+        if (m.danglingPlace !== undefined) {
+          const dp = m.danglingPlace;
+          registerCommentBox(
+            makeLayoutCommentBox(
+              m.nodeId,
+              dp.ownerNodeId,
+              dp.placement,
+              dp.visualMode,
+              dp.descriptor,
+              dp.measured,
+              {
+                x: innerX + dp.rect.x,
+                y: innerY + dp.rect.y,
+                width: dp.rect.width,
+                height: dp.rect.height,
+              },
+            ),
+            true,
           );
         }
       }
     }
 
-    placeNode(rootMeasure, padding, padding, NONE_ID);
+    const rootDescriptor = rootMeasure.descriptor;
+    let rootY = padding;
+    const rootCommentBoxes: LayoutCommentBox[] = [];
+    if (rootDescriptor.leadingComment !== undefined) {
+      const wrapW = Math.min(
+        COMMENT_LEADING_MAX_WIDTH,
+        Math.max(COMMENT_MIN_WRAP_WIDTH, rootMeasure.size.width),
+      );
+      const measured = measureStripComment(
+        rootDescriptor.leadingComment,
+        wrapW,
+      );
+      const rect: Rect = {
+        x: padding,
+        y: padding,
+        width: Math.max(rootMeasure.size.width, measured.width),
+        height: measured.height,
+      };
+      rootCommentBoxes.push(
+        makeLayoutCommentBox(
+          rootId,
+          rootId,
+          'leading',
+          'strip',
+          rootDescriptor.leadingComment,
+          measured,
+          rect,
+        ),
+      );
+      rootY = padding + measured.height + 2;
+    }
+
+    placeNode(rootMeasure, padding, rootY, NONE_ID);
+
+    let maxRight = padding + rootMeasure.size.width;
+    let maxBottom = rootY + rootMeasure.size.height;
+    if (rootDescriptor.trailingComment !== undefined) {
+      if (
+        rootDescriptor.container !== undefined &&
+        rootMeasure.isCollapsed !== true
+      ) {
+        const wrapW = Math.min(
+          COMMENT_LEADING_MAX_WIDTH,
+          Math.max(COMMENT_MIN_WRAP_WIDTH, rootMeasure.size.width),
+        );
+        const measured = measureStripComment(
+          rootDescriptor.trailingComment,
+          wrapW,
+        );
+        const rect: Rect = {
+          x: padding,
+          y: rootY + rootMeasure.size.height + 2,
+          width: Math.max(rootMeasure.size.width, measured.width),
+          height: measured.height,
+        };
+        rootCommentBoxes.push(
+          makeLayoutCommentBox(
+            rootId,
+            rootId,
+            'trailing',
+            'strip',
+            rootDescriptor.trailingComment,
+            measured,
+            rect,
+          ),
+        );
+      } else {
+        const measured = measureInlineComment(
+          rootDescriptor.trailingComment,
+        );
+        const rect: Rect = {
+          x: padding + rootMeasure.size.width + COMMENT_TRAILING_GAP,
+          y: rootY,
+          width: measured.width,
+          height: measurer.lineHeight,
+        };
+        rootCommentBoxes.push(
+          makeLayoutCommentBox(
+            rootId,
+            rootId,
+            'trailing',
+            'inline',
+            rootDescriptor.trailingComment,
+            measured,
+            rect,
+          ),
+        );
+      }
+    }
+    for (const box of rootCommentBoxes) {
+      registerCommentBox(box, false);
+      rootCommentsList.push(box);
+      const right = box.rect.x + box.rect.width;
+      const bottom = box.rect.y + box.rect.height;
+      if (right > maxRight) maxRight = right;
+      if (bottom > maxBottom) maxBottom = bottom;
+    }
     const contentSize: Size = {
-      width: rootMeasure.size.width + padding * 2,
-      height: rootMeasure.size.height + padding * 2,
+      width: maxRight + padding,
+      height: maxBottom + padding,
     };
 
     this._nodeBoxes = nodeBoxes;
@@ -1057,6 +2433,21 @@ export class LayoutArena implements LayoutReader {
     this._contentSize = contentSize;
     this._measurer = measurer;
     this._reader = reader;
+    this._rootComments = rootCommentsList;
+    this._commentBoxesByKey = commentBoxesByKey;
+    this._commentBoxesByOwner = commentBoxesByOwner;
+    for (const list of commentBoxesByContainer.values()) {
+      list.sort(
+        (a, b) =>
+          a.rect.y - b.rect.y ||
+          a.rect.x - b.rect.x ||
+          String(a.ownerNodeId).localeCompare(String(b.ownerNodeId)) ||
+          a.placement.localeCompare(b.placement),
+      );
+    }
+    this._commentBoxesByContainer = commentBoxesByContainer;
+    this._allCommentBoxes = allCommentBoxesList;
+    this._outerExtraRects = outerExtraRects;
   }
 
   get contentSize(): Size {
@@ -1147,6 +2538,106 @@ export class LayoutArena implements LayoutReader {
     return this._gridLinesMap.get(nodeId) ?? EMPTY_GRID_LINES;
   }
 
+  getRootComments(): readonly LayoutCommentBox[] {
+    return this._rootComments;
+  }
+
+  getCommentBox(
+    ownerNodeId: NodeId,
+    placement: CommentPlacement,
+  ): LayoutCommentBox | undefined {
+    return this._commentBoxesByKey.get(`${String(ownerNodeId)}:${placement}`);
+  }
+
+  getCommentBoxesForNode(ownerNodeId: NodeId): readonly LayoutCommentBox[] {
+    return this._commentBoxesByOwner.get(ownerNodeId) ?? EMPTY_COMMENT_BOXES;
+  }
+
+  getCommentBoxesForContainer(containerId: NodeId): readonly LayoutCommentBox[] {
+    return (
+      this._commentBoxesByContainer.get(containerId) ?? EMPTY_COMMENT_BOXES
+    );
+  }
+
+  hitTestContainerComments(
+    containerId: NodeId,
+    worldX: number,
+    worldY: number,
+  ): LayoutCommentBox | undefined {
+    const list = this._commentBoxesByContainer.get(containerId);
+    if (list === undefined || list.length === 0) return undefined;
+    let lo = 0;
+    let hi = list.length - 1;
+    let upper = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const box = list[mid];
+      if (box !== undefined && box.rect.y <= worldY) {
+        upper = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (upper < 0) return undefined;
+    const upperBox = list[upper];
+    if (upperBox === undefined) return undefined;
+    const bandY = upperBox.rect.y;
+    // Find the start of the equal-y band around the binary-search hit.
+    let bandLo = 0;
+    let bandHi = upper;
+    while (bandLo < bandHi) {
+      const mid = (bandLo + bandHi) >> 1;
+      const box = list[mid];
+      if (box !== undefined && box.rect.y < bandY) {
+        bandLo = mid + 1;
+      } else {
+        bandHi = mid;
+      }
+    }
+    for (let i = upper; i >= bandLo; i--) {
+      const box = list[i];
+      if (box !== undefined && pointInRect(worldX, worldY, box.rect)) {
+        return box;
+      }
+    }
+    // Check any immediately preceding tall boxes that may still overlap y.
+    for (let i = bandLo - 1; i >= 0; i--) {
+      const box = list[i];
+      if (box === undefined) continue;
+      if (box.rect.y + box.rect.height <= worldY) break;
+      if (pointInRect(worldX, worldY, box.rect)) return box;
+    }
+    return undefined;
+  }
+
+  getAllCommentBoxes(): readonly LayoutCommentBox[] {
+    return this._allCommentBoxes;
+  }
+
+  getOuterRect(nodeId: NodeId): Rect | undefined {
+    const box = this._nodeBoxes.get(nodeId);
+    if (box === undefined) return undefined;
+    const rects: Rect[] = [box.rect];
+    const owned = this._commentBoxesByOwner.get(nodeId);
+    if (owned !== undefined) {
+      for (const comment of owned) {
+        if (
+          comment.placement === 'leading' ||
+          (comment.placement === 'trailing' &&
+            comment.visualMode === 'strip')
+        ) {
+          rects.push(comment.rect);
+        }
+      }
+    }
+    const extra = this._outerExtraRects.get(nodeId);
+    if (extra !== undefined) {
+      for (const rect of extra) rects.push(rect);
+    }
+    return unionRectsForOuter(rects);
+  }
+
   hitTest(
     worldX: number,
     worldY: number,
@@ -1154,5 +2645,14 @@ export class LayoutArena implements LayoutReader {
     stickyState?: StickyFrameState,
   ): HitTarget {
     return hitTestLayout(this, worldX, worldY, camera, stickyState);
+  }
+
+  hitTestNearestNode(
+    worldX: number,
+    worldY: number,
+    camera: FrameCamera,
+    options?: NearestNodeHitOptions,
+  ): Extract<HitTarget, { readonly kind: 'node' }> | null {
+    return hitTestNearestNodeImpl(this, worldX, worldY, camera, options);
   }
 }

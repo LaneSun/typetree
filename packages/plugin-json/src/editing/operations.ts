@@ -3,6 +3,8 @@ import {
   NONE_ID,
   NodeKind,
   ScalarSubKind,
+  triviaEntriesEqual,
+  updateTriviaSlot,
   type CellSelection,
   type DocReader,
   type DocStore,
@@ -12,6 +14,8 @@ import {
   type SerializedSubtree,
   type Step,
   type Transaction,
+  type TriviaEntry,
+  type TriviaSlot,
   type ViewStateEffect,
 } from '@typetree/core';
 import {
@@ -21,6 +25,8 @@ import {
   allocJsonKeySubtree,
   allocJsonScalarSubtree,
   childIdsOf,
+  cloneJsonKeySubtree,
+  encodeJsonCommentPreservingStyle,
   encodeJsonStringLiteral,
   isJsonArray,
   isJsonBigIntLexeme,
@@ -31,6 +37,7 @@ import {
   readJsonKey,
   readJsonNumberRaw,
   readJsonString,
+  resolveJsonCommentTargets,
   type JsonMappingPair,
   type JsonTableConfig,
   type JsonViewStateStore,
@@ -414,9 +421,14 @@ export function cloneSubtreeWithFreshIds(
   }
   const trivia = reader.triviaOf(nodeId);
   if (trivia !== undefined) {
-    const nextTrivia: { leading?: string; trailing?: string } = {};
+    const nextTrivia: {
+      leading?: string;
+      trailing?: string;
+      dangling?: string;
+    } = {};
     if (trivia.leading !== undefined) nextTrivia.leading = trivia.leading;
     if (trivia.trailing !== undefined) nextTrivia.trailing = trivia.trailing;
+    if (trivia.dangling !== undefined) nextTrivia.dangling = trivia.dangling;
     out.trivia = nextTrivia;
   }
 
@@ -1437,6 +1449,31 @@ function buildSwitchScalarSpec(
   }
 }
 
+function stripSubtreeRootTrivia(sub: SerializedSubtree): SerializedSubtree {
+  if (sub.trivia === undefined) return sub;
+  const { trivia: _trivia, ...rest } = sub;
+  return rest;
+}
+
+function withOuterTrivia(
+  sub: SerializedSubtree,
+  trivia: TriviaEntry | undefined,
+): SerializedSubtree {
+  if (trivia === undefined) return sub;
+  const copy: { leading?: string; trailing?: string; dangling?: string } = {};
+  if (sub.trivia?.dangling !== undefined) copy.dangling = sub.trivia.dangling;
+  if (trivia.leading !== undefined) copy.leading = trivia.leading;
+  if (trivia.trailing !== undefined) copy.trailing = trivia.trailing;
+  if (
+    copy.leading === undefined &&
+    copy.trailing === undefined &&
+    copy.dangling === undefined
+  ) {
+    return stripSubtreeRootTrivia(sub);
+  }
+  return { ...sub, trivia: copy };
+}
+
 export function buildSwitchTypeTransaction(
   store: DocStore,
   nodeIds: readonly NodeId[],
@@ -1489,18 +1526,20 @@ export function buildSwitchTypeTransaction(
         resultIds.push(id);
         continue;
       }
+      const sourceTrivia = reader.triviaOf(id);
       const children: SerializedSubtree[] = [];
       if (isJsonObject(reader, id)) {
         for (const pair of mappingPairsOf(reader, id)) {
           children.push(cloneSubtreeWithFreshIds(store, reader, pair.valueId));
         }
       } else {
-        children.push(cloneSubtreeWithFreshIds(store, reader, id));
+        children.push(
+          stripSubtreeRootTrivia(cloneSubtreeWithFreshIds(store, reader, id)),
+        );
       }
-      const newSub = allocJsonContainerSubtree(
-        store,
-        NodeKind.Sequence,
-        children,
+      const newSub = withOuterTrivia(
+        allocJsonContainerSubtree(store, NodeKind.Sequence, children),
+        sourceTrivia,
       );
       steps.push({
         type: 'SpliceChildren',
@@ -1528,6 +1567,7 @@ export function buildSwitchTypeTransaction(
         resultIds.push(id);
         continue;
       }
+      const sourceTrivia = reader.triviaOf(id);
       const children: SerializedSubtree[] = [];
       if (isJsonArray(reader, id)) {
         const kids = childIdsOf(reader, id);
@@ -1537,12 +1577,13 @@ export function buildSwitchTypeTransaction(
         }
       } else {
         children.push(allocJsonKeySubtree(store, 'value'));
-        children.push(cloneSubtreeWithFreshIds(store, reader, id));
+        children.push(
+          stripSubtreeRootTrivia(cloneSubtreeWithFreshIds(store, reader, id)),
+        );
       }
-      const newSub = allocJsonContainerSubtree(
-        store,
-        NodeKind.Mapping,
-        children,
+      const newSub = withOuterTrivia(
+        allocJsonContainerSubtree(store, NodeKind.Mapping, children),
+        sourceTrivia,
       );
       steps.push({
         type: 'SpliceChildren',
@@ -1568,11 +1609,9 @@ export function buildSwitchTypeTransaction(
       continue;
     }
     const spec = buildSwitchScalarSpec(reader, id, target);
-    const newSub = allocJsonScalarSubtree(
-      store,
-      spec.subKind,
-      spec.raw,
-      true,
+    const newSub = withOuterTrivia(
+      allocJsonScalarSubtree(store, spec.subKind, spec.raw, true),
+      reader.triviaOf(id),
     );
     steps.push({
       type: 'SpliceChildren',
@@ -2191,7 +2230,12 @@ export function buildDuplicateSelectionTransaction(
           usedKeys,
         );
         usedKeys.add(uniqueKey);
-        const keySub = allocJsonKeySubtree(store, uniqueKey);
+        const keySub = cloneJsonKeySubtree(
+          store,
+          reader,
+          entry.pair.keyId,
+          uniqueKey,
+        );
         const valueClone = cloneSubtreeWithFreshIds(
           store,
           reader,
@@ -2570,5 +2614,75 @@ export function buildEditScalarTransaction(
       selectionAfter: singleNode(nodeId),
       label: 'Edit Scalar',
     },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Edit Comment
+// ---------------------------------------------------------------------------
+
+export function buildSetNodeCommentTransaction(
+  store: DocStore,
+  nodeId: NodeId,
+  slot: TriviaSlot,
+  plainText: string,
+  opts?: {
+    readonly raw?: boolean;
+    readonly preserveStyle?: boolean;
+    readonly direct?: boolean;
+  },
+): Transaction | null {
+  const reader = store.reader;
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return null;
+  let targetId: NodeId | undefined;
+  if (opts?.direct === true) {
+    targetId = nodeId;
+  } else {
+    const targets = resolveJsonCommentTargets(reader, nodeId);
+    targetId =
+      slot === 'leading'
+        ? targets.leadingTargetId
+        : slot === 'trailing'
+          ? targets.trailingTargetId
+          : targets.danglingTargetId;
+  }
+  if (
+    targetId === NONE_ID ||
+    targetId === undefined ||
+    !reader.exists(targetId)
+  ) {
+    return null;
+  }
+  const current = reader.triviaOf(targetId);
+  const existingRaw = current?.[slot];
+  const trimmedInput = plainText.trim();
+  let nextRaw: string | undefined;
+  if (trimmedInput.length === 0) {
+    nextRaw = undefined;
+  } else if (opts?.raw === true) {
+    nextRaw = plainText;
+  } else {
+    nextRaw = encodeJsonCommentPreservingStyle(
+      plainText,
+      slot,
+      opts?.preserveStyle === false ? undefined : existingRaw,
+    );
+  }
+  const nextTrivia = updateTriviaSlot(current, slot, nextRaw);
+  if (triviaEntriesEqual(current, nextTrivia)) return null;
+  const isRemove = nextRaw === undefined;
+  const selection = store.selection.peek();
+  return {
+    steps: [
+      {
+        type: 'SetTrivia',
+        nodeId: targetId,
+        trivia: nextTrivia,
+      },
+    ],
+    selectionBefore: selection,
+    selectionAfter: selection,
+    label: isRemove ? 'Remove comment' : 'Edit comment',
+    origin: 'json.edit.comment',
   };
 }

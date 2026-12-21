@@ -249,6 +249,13 @@ export class TapeBuilder {
     this._words[base + W_META] = ((meta & ~META_FLAGS_MASK) | (flags & META_FLAGS_MASK)) >>> 0;
   }
 
+  addFlags(id: NodeId, flagMask: number): void {
+    const base = id * NODE_STRIDE;
+    const meta = this._words[base + W_META]!;
+    this._words[base + W_META] =
+      (meta | (flagMask & META_FLAGS_MASK)) >>> 0;
+  }
+
   setAux(id: NodeId, auxIdx: number): void {
     this._words[id * NODE_STRIDE + W_AUX_IDX] = auxIdx >>> 0;
   }

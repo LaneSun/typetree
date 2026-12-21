@@ -7,6 +7,7 @@
     readonly defaultIndent: '2' | '4' | 'tab';
     readonly autoSaveEnabled: boolean;
     readonly showTableSummaryRow: boolean;
+    readonly showComments: boolean;
     readonly maxInlinePreviewRows: number;
   }
 </script>
@@ -310,6 +311,34 @@
                   onclick={() => patch({ showTableSummaryRow: false })}
                 >
                   {isEn ? 'Off' : '关闭'}
+                </button>
+              </div>
+            </div>
+
+            <div class="tt-field">
+              <span class="tt-field-label">
+                {isEn ? 'Show Comments' : '显示注释'}
+              </span>
+              <div
+                class="tt-seg"
+                role="group"
+                aria-label={isEn ? 'Show Comments' : '显示注释'}
+              >
+                <button
+                  type="button"
+                  class={['tt-seg-btn', settings.showComments && 'is-active']}
+                  aria-pressed={settings.showComments}
+                  onclick={() => patch({ showComments: true })}
+                >
+                  {isEn ? 'Show' : '显示'}
+                </button>
+                <button
+                  type="button"
+                  class={['tt-seg-btn', !settings.showComments && 'is-active']}
+                  aria-pressed={!settings.showComments}
+                  onclick={() => patch({ showComments: false })}
+                >
+                  {isEn ? 'Hide' : '隐藏'}
                 </button>
               </div>
             </div>

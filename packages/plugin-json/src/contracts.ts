@@ -10,9 +10,14 @@ import {
   type DocStore,
   type NodeId,
   type SerializedSubtree,
+  type TriviaSlot,
 } from '@typetree/core';
 import { createServiceKey } from '@typetree/kernel';
-import type { CodecDiagnostic } from '@typetree/plugin-sdk';
+import type { NodeCommentDescriptor } from '@typetree/layout-renderer';
+import type {
+  CodecCommentSyntax,
+  CodecDiagnostic,
+} from '@typetree/plugin-sdk';
 
 // ---------------------------------------------------------------------------
 // Strict RFC 8259 JSON Validation & Canonical Encoding Helpers
@@ -210,6 +215,31 @@ export function allocJsonContainerSubtree(
   };
 }
 
+/** Clones a `FLAG_IS_KEY` node into a fresh subtree, preserving its trivia. */
+export function cloneJsonKeySubtree(
+  store: DocStore,
+  reader: DocReader,
+  keyId: NodeId,
+  nextKey?: string,
+): SerializedSubtree {
+  const key = nextKey ?? readJsonKey(reader, keyId);
+  const sub = allocJsonKeySubtree(store, key);
+  const trivia = reader.triviaOf(keyId);
+  if (trivia === undefined) return sub;
+  const copy: { leading?: string; trailing?: string; dangling?: string } = {};
+  if (trivia.leading !== undefined) copy.leading = trivia.leading;
+  if (trivia.trailing !== undefined) copy.trailing = trivia.trailing;
+  if (trivia.dangling !== undefined) copy.dangling = trivia.dangling;
+  if (
+    copy.leading === undefined &&
+    copy.trailing === undefined &&
+    copy.dangling === undefined
+  ) {
+    return sub;
+  }
+  return { ...sub, trivia: copy };
+}
+
 /** Converts an arbitrary JS value into a `SerializedSubtree` with fresh IDs. */
 export function buildJsonSubtreeFromValue(
   store: DocStore,
@@ -376,6 +406,278 @@ export function computeJsonPointer(reader: DocReader, nodeId: NodeId): string {
 }
 
 // ---------------------------------------------------------------------------
+// Comment Targets & JSONC Comment Syntax (W6-A)
+// ---------------------------------------------------------------------------
+
+export interface JsonCommentTargets {
+  readonly leadingTargetId: NodeId;
+  readonly trailingTargetId: NodeId;
+  readonly danglingTargetId: NodeId;
+  readonly keyTrailing?: NodeId;
+  readonly valueLeading?: NodeId;
+}
+
+function isJsonContainerNode(reader: DocReader, nodeId: NodeId): boolean {
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return false;
+  return (reader.traits(nodeId) & TraitBit.Container) !== 0;
+}
+
+export function resolveJsonCommentTargets(
+  reader: DocReader,
+  nodeId: NodeId,
+): JsonCommentTargets {
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) {
+    return {
+      leadingTargetId: NONE_ID,
+      trailingTargetId: NONE_ID,
+      danglingTargetId: NONE_ID,
+    };
+  }
+  const flags = reader.flags(nodeId);
+  const isKey = (flags & FLAG_IS_KEY) !== 0;
+  const parentId = reader.parent(nodeId);
+  const parentIsMapping =
+    parentId !== NONE_ID &&
+    reader.exists(parentId) &&
+    isJsonObject(reader, parentId);
+  const next = reader.nextSibling(nodeId);
+
+  if (isKey) {
+    const trailingTargetId = next !== NONE_ID ? next : nodeId;
+    return {
+      leadingTargetId: nodeId,
+      trailingTargetId,
+      danglingTargetId: isJsonContainerNode(reader, trailingTargetId)
+        ? trailingTargetId
+        : NONE_ID,
+      keyTrailing: nodeId,
+      ...(next !== NONE_ID ? { valueLeading: next } : {}),
+    };
+  }
+
+  if (parentIsMapping) {
+    let prev: NodeId = NONE_ID;
+    for (const child of reader.childrenOf(parentId)) {
+      if (child === nodeId) break;
+      prev = child;
+    }
+    if (prev !== NONE_ID && (reader.flags(prev) & FLAG_IS_KEY) !== 0) {
+      return {
+        leadingTargetId: prev,
+        trailingTargetId: nodeId,
+        danglingTargetId: isJsonContainerNode(reader, nodeId)
+          ? nodeId
+          : NONE_ID,
+        keyTrailing: prev,
+        valueLeading: nodeId,
+      };
+    }
+  }
+
+  return {
+    leadingTargetId: nodeId,
+    trailingTargetId: nodeId,
+    danglingTargetId: isJsonContainerNode(reader, nodeId) ? nodeId : NONE_ID,
+  };
+}
+
+function decodeJsonBlockComment(inner: string): string {
+  const rawLines = inner.split(/\r?\n/);
+  const lines = rawLines.map((line, index) => {
+    let text = line;
+    if (index > 0) {
+      text = text.replace(/^\s*\*\s?/, '');
+    } else {
+      const trimmedStart = text.replace(/^\s+/, '');
+      if (/^\*(?:\s|$)/.test(trimmedStart)) {
+        text = trimmedStart.replace(/^\*\s?/, '');
+      }
+    }
+    return text.trim();
+  });
+  while (lines.length > 0 && lines[0] === '') lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines.join('\n');
+}
+
+function decodeJsonCommentRaw(raw: string): string {
+  const tokens: Array<{
+    readonly kind: 'line' | 'block';
+    readonly text: string;
+    readonly newlinesBefore: number;
+  }> = [];
+  const len = raw.length;
+  let i = 0;
+  let newlines = 0;
+  while (i < len) {
+    const ch = raw[i]!;
+    if (ch === '\n') {
+      newlines++;
+      i++;
+      continue;
+    }
+    if (ch === '\r') {
+      if (raw[i + 1] === '\n') i += 2;
+      else i += 1;
+      newlines++;
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
+      i++;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '/') {
+      let end = raw.indexOf('\n', i + 2);
+      if (end < 0) end = len;
+      let content = raw.slice(i + 2, end);
+      if (content.endsWith('\r')) content = content.slice(0, -1);
+      if (content.startsWith(' ')) content = content.slice(1);
+      tokens.push({
+        kind: 'line',
+        text: content,
+        newlinesBefore: tokens.length === 0 ? 0 : newlines,
+      });
+      newlines = 0;
+      i = end;
+      continue;
+    }
+    if (ch === '/' && raw[i + 1] === '*') {
+      const close = raw.indexOf('*/', i + 2);
+      const contentEnd = close < 0 ? len : close;
+      const text = decodeJsonBlockComment(raw.slice(i + 2, contentEnd));
+      tokens.push({
+        kind: 'block',
+        text,
+        newlinesBefore: tokens.length === 0 ? 0 : newlines,
+      });
+      newlines = 0;
+      i = close < 0 ? len : close + 2;
+      continue;
+    }
+    // Preserve any stray decoded text rather than dropping it.
+    let end = i;
+    while (end < len && raw[end] !== '\n' && raw[end] !== '\r') end++;
+    const text = raw.slice(i, end).trim();
+    if (text.length > 0) {
+      tokens.push({
+        kind: 'block',
+        text,
+        newlinesBefore: tokens.length === 0 ? 0 : newlines,
+      });
+    }
+    newlines = 0;
+    i = end;
+  }
+
+  let out = '';
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index]!;
+    if (index > 0) {
+      out += token.newlinesBefore >= 2 ? '\n\n' : '\n';
+    }
+    out += token.text;
+  }
+  return out;
+}
+
+function normalizeCommentTextLines(text: string): string[] {
+  const lines = text.split(/\r?\n/).map((line) => line.trim());
+  while (lines.length > 0 && lines[0] === '') lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+
+function encodeJsonBlockComment(text: string): string | undefined {
+  const lines = normalizeCommentTextLines(text);
+  if (lines.length === 0) return undefined;
+  const sanitized = lines.join('\n').replace(/\*\//g, '* /');
+  return `/* ${sanitized} */`;
+}
+
+function encodeJsonLineComments(text: string): string | undefined {
+  const lines = normalizeCommentTextLines(text);
+  if (lines.length === 0) return undefined;
+  return lines
+    .map((line) => (line.length === 0 ? '//' : `// ${line}`))
+    .join('\n');
+}
+
+export const jsonCommentSyntax: CodecCommentSyntax = {
+  linePrefix: '//',
+  blockStart: '/*',
+  blockEnd: '*/',
+  decode(raw: string): string {
+    return decodeJsonCommentRaw(raw);
+  },
+  encode(text: string, slot: TriviaSlot): string | undefined {
+    if (text.trim().length === 0) return undefined;
+    if (slot === 'trailing') {
+      const lines = normalizeCommentTextLines(text);
+      if (lines.length === 0) return undefined;
+      if (lines.length === 1) return `// ${lines[0]}`;
+      return encodeJsonBlockComment(text);
+    }
+    return encodeJsonLineComments(text);
+  },
+};
+
+function isJsonBlockOnlyComment(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('/*') || !trimmed.endsWith('*/')) return false;
+  const len = raw.length;
+  let i = 0;
+  let sawBlock = false;
+  while (i < len) {
+    while (i < len && /\s/.test(raw[i]!)) i++;
+    if (i >= len) break;
+    if (raw[i] === '/' && raw[i + 1] === '*') {
+      const close = raw.indexOf('*/', i + 2);
+      if (close < 0) return false;
+      sawBlock = true;
+      i = close + 2;
+      continue;
+    }
+    return false;
+  }
+  return sawBlock;
+}
+
+export function buildJsonCommentDescriptor(
+  raw: string | undefined,
+  ownerNodeId: NodeId,
+  expanded?: boolean,
+): NodeCommentDescriptor | undefined {
+  if (raw === undefined || raw.trim().length === 0) return undefined;
+  const decoded = jsonCommentSyntax.decode(raw);
+  const isBlock = isJsonBlockOnlyComment(raw);
+  const style = isBlock ? 'block' : 'line';
+  const prefix = isBlock ? '/*' : '//';
+  const suffix = isBlock ? '*/' : undefined;
+  return {
+    text: decoded,
+    raw,
+    prefix,
+    ...(suffix !== undefined ? { suffix } : {}),
+    style,
+    editable: true,
+    ownerNodeId,
+    ...(expanded === true ? { expanded: true } : {}),
+  };
+}
+
+export function encodeJsonCommentPreservingStyle(
+  text: string,
+  slot: TriviaSlot,
+  existingRaw?: string,
+): string | undefined {
+  if (text.trim().length === 0) return undefined;
+  if (existingRaw !== undefined && existingRaw.trim().startsWith('/*')) {
+    return encodeJsonBlockComment(text);
+  }
+  return jsonCommentSyntax.encode(text, slot);
+}
+
+// ---------------------------------------------------------------------------
 // Format Sniffing & Style Metadata (W3-A)
 // ---------------------------------------------------------------------------
 
@@ -466,6 +768,13 @@ export interface JsonViewStateStore {
   isCollapsed(nodeId: NodeId): boolean;
   setCollapsed(nodeId: NodeId, collapsed: boolean): void;
   toggleCollapsed(nodeId: NodeId): boolean;
+  isCommentExpanded?(nodeId: NodeId, placement: TriviaSlot): boolean;
+  setCommentExpanded?(
+    nodeId: NodeId,
+    placement: TriviaSlot,
+    expanded: boolean,
+  ): void;
+  toggleCommentExpanded?(nodeId: NodeId, placement: TriviaSlot): boolean;
   foldAll(reader: DocReader, minDepth?: number): void;
   unfoldAll(): void;
   clear(): void;
@@ -540,8 +849,9 @@ export interface JsonSchemaBinding {
 export interface JsonSearchMatch {
   readonly nodeId: NodeId;
   readonly path: string;
-  readonly matchKind: 'key' | 'value' | 'jsonpath';
+  readonly matchKind: 'key' | 'value' | 'jsonpath' | 'comment';
   readonly preview: string;
+  readonly commentSlot?: TriviaSlot;
 }
 
 export interface JsonClipboardPayload {

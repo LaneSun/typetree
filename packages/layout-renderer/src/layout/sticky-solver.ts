@@ -642,6 +642,33 @@ export function solveStickyLayout(
       }
 
       case 'kv-grid': {
+        const kvMeta = extras?.kvMeta;
+        if (kvMeta !== undefined) {
+          const starts = kvMeta.rowGroupTops;
+          const ends = kvMeta.rowGroupBottoms;
+          const rowCount = Math.min(starts.length, ends.length);
+          let lo = 0;
+          let hi = rowCount;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            const end = ends[mid];
+            if (end === undefined || end <= viewTop) {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          for (let r = lo; r < rowCount; r++) {
+            const start = starts[r];
+            if (start === undefined) continue;
+            if (start >= viewBottom) break;
+            const keyId = children[r * 2];
+            const valueId = children[r * 2 + 1];
+            visitChildIfVisible(keyId);
+            visitChildIfVisible(valueId);
+          }
+          break;
+        }
         const pairCount = Math.ceil(children.length / 2);
         let lo = 0;
         let hi = pairCount;

@@ -5,12 +5,14 @@ import {
   ScalarSubKind,
   type DocReader,
   type NodeId,
+  type TriviaSlot,
 } from '@typetree/core';
 import {
   childIdsOf,
   computeJsonPath,
   isJsonArray,
   isJsonObject,
+  jsonCommentSyntax,
   mappingPairsOf,
   readJsonKey,
   readJsonNumberRaw,
@@ -23,6 +25,7 @@ export interface JsonSearchOptions {
   readonly regex?: boolean;
   readonly keysOnly?: boolean;
   readonly valuesOnly?: boolean;
+  readonly includeComments?: boolean;
   readonly maxResults?: number;
 }
 
@@ -95,6 +98,8 @@ export function searchJsonDocument(
   const caseSensitive = options?.caseSensitive === true;
   const keysOnly = options?.keysOnly === true;
   const valuesOnly = options?.valuesOnly === true;
+  const includeComments =
+    options?.includeComments ?? (!keysOnly && !valuesOnly);
 
   let regex: RegExp | undefined;
   let needleLower = '';
@@ -147,6 +152,34 @@ export function searchJsonDocument(
           });
           if (matches.length >= maxResults) break;
         }
+      }
+    }
+
+    if (includeComments) {
+      const trivia = reader.triviaOf(id);
+      if (trivia !== undefined) {
+        const slots: readonly TriviaSlot[] = [
+          'leading',
+          'trailing',
+          'dangling',
+        ];
+        for (const slot of slots) {
+          const raw = trivia[slot];
+          if (raw === undefined || raw.trim().length === 0) continue;
+          const decoded = jsonCommentSyntax.decode(raw);
+          if (decoded.length === 0) continue;
+          if (matcherMatches(decoded, regex, caseSensitive, query, needleLower)) {
+            matches.push({
+              nodeId: id,
+              path: computeJsonPath(reader, id),
+              matchKind: 'comment',
+              commentSlot: slot,
+              preview: truncatePreview(decoded),
+            });
+            if (matches.length >= maxResults) break;
+          }
+        }
+        if (matches.length >= maxResults) break;
       }
     }
 

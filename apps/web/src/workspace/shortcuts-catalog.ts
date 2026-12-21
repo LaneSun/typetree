@@ -296,6 +296,16 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
     description: 'Copy JSON Pointer',
     group: 'Editing',
   },
+  {
+    keys: 'Ctrl/⌘ /',
+    description: 'Add / Edit Comment',
+    group: 'Editing',
+  },
+  {
+    keys: 'Ctrl/⌘ Shift+/',
+    description: 'Add / Edit Inline Comment',
+    group: 'Editing',
+  },
 
   // View & Fold
   {
@@ -531,6 +541,16 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
   {
     keys: 'Ctrl/⌘ Alt+C',
     description: '复制 JSON Pointer',
+    group: '编辑',
+  },
+  {
+    keys: 'Ctrl/⌘ /',
+    description: '添加或编辑注释',
+    group: '编辑',
+  },
+  {
+    keys: 'Ctrl/⌘ Shift+/',
+    description: '添加或编辑行内注释',
     group: '编辑',
   },
 

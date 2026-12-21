@@ -1,5 +1,6 @@
 import type { DocReader, NodeId } from '@typetree/core';
 import type {
+  ColReorderGuide,
   ColResizeGuide,
   CustomPainter,
   DomSlotDescriptor,
@@ -16,6 +17,7 @@ import type {
   ThemePaletteSnapshot,
 } from '../contracts.js';
 import { Z_LAYERS } from '../contracts.js';
+import { CELL_PAD_X } from '../layout/measure.js';
 import {
   paintBackgroundCanvas,
   paintOverflowTextRuns,
@@ -24,6 +26,7 @@ import {
 } from './bg-canvas.js';
 import { FlatDomPool } from './dom-pool.js';
 import {
+  computeFontBaselineOffset,
   snapCameraToDevicePixels,
   snapFillPx,
   snapStrokePx,
@@ -56,6 +59,12 @@ export interface OverlayPainterHooks {
     ctx: CanvasRenderingContext2D,
     camera: FrameCamera,
     guide: ColResizeGuide,
+    palette: ThemePaletteSnapshot,
+  ): void;
+  paintColReorderGuide?(
+    ctx: CanvasRenderingContext2D,
+    camera: FrameCamera,
+    guide: ColReorderGuide,
     palette: ThemePaletteSnapshot,
   ): void;
 }
@@ -325,8 +334,39 @@ export class HybridRenderer implements IRenderer {
         : this.hoveredFoldNodeId;
     const stickyActive = packet.sticky?.hasActiveSticky === true;
     const occlusionRects = packet.sticky?.occlusionRects;
+    const colReorderGuide =
+      overlay.colReorderGuide !== undefined &&
+      overlay.colReorderGuide !== null
+        ? overlay.colReorderGuide
+        : null;
+    const bodyOcclusionRects =
+      !stickyActive && colReorderGuide !== null
+        ? [
+            ...(occlusionRects ?? []),
+            {
+              rect: colReorderGuide.ghostRect,
+              layer: 'sticky-ancestor' as const,
+            },
+          ]
+        : occlusionRects;
     const occlusionOptions =
-      occlusionRects !== undefined ? { occlusionRects } : undefined;
+      bodyOcclusionRects !== undefined
+        ? { occlusionRects: bodyOcclusionRects }
+        : undefined;
+    const stickyOcclusionRects =
+      stickyActive && colReorderGuide !== null
+        ? [
+            ...(occlusionRects ?? []),
+            {
+              rect: colReorderGuide.ghostRect,
+              layer: 'sticky-ancestor' as const,
+            },
+          ]
+        : occlusionRects;
+    const stickyOcclusionOptions =
+      stickyOcclusionRects !== undefined
+        ? { occlusionRects: stickyOcclusionRects }
+        : undefined;
     const bodyTextRuns = packet.textRuns.filter(
       (run) => !isStickyPrimitiveLayer(run.layer),
     );
@@ -395,7 +435,7 @@ export class HybridRenderer implements IRenderer {
             this.domSlots,
             reader,
             this.dpr,
-            occlusionOptions,
+            stickyOcclusionOptions,
           )
         : null;
     const stickyOverflowRuns = stickySyncResult?.overflowTextRuns ?? [];
@@ -488,6 +528,14 @@ export class HybridRenderer implements IRenderer {
           palette,
         );
       }
+      if (colReorderGuide !== null && !stickyActive) {
+        this.paintColReorderGuideOn(
+          this.overlayCtx,
+          renderCamera,
+          colReorderGuide,
+          palette,
+        );
+      }
     }
 
     if (guide !== null && stickyActive && this.stickyCtx !== null) {
@@ -495,6 +543,14 @@ export class HybridRenderer implements IRenderer {
         this.stickyCtx,
         renderCamera,
         guide,
+        palette,
+      );
+    }
+    if (colReorderGuide !== null && stickyActive && this.stickyCtx !== null) {
+      this.paintColReorderGuideOn(
+        this.stickyCtx,
+        renderCamera,
+        colReorderGuide,
         palette,
       );
     }
@@ -528,6 +584,168 @@ export class HybridRenderer implements IRenderer {
       ctx.stroke();
     } finally {
       ctx.setLineDash?.([]);
+      ctx.restore();
+    }
+  }
+
+  private paintColReorderGuideOn(
+    ctx: CanvasRenderingContext2D,
+    camera: FrameCamera,
+    guide: ColReorderGuide,
+    palette: ThemePaletteSnapshot,
+  ): void {
+    if (this.overlayHooks.paintColReorderGuide !== undefined) {
+      this.overlayHooks.paintColReorderGuide(ctx, camera, guide, palette);
+      return;
+    }
+    const zoom =
+      camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+    const { lineWidth, devPx } = strokeWidthForCssPx(1, this.dpr);
+
+    const srcX0 = snapFillPx((guide.sourceRect.x - camera.x) * zoom, this.dpr);
+    const srcY0 = snapFillPx((guide.sourceRect.y - camera.y) * zoom, this.dpr);
+    const srcX1 = snapFillPx(
+      (guide.sourceRect.x + guide.sourceRect.width - camera.x) * zoom,
+      this.dpr,
+    );
+    const srcY1 = snapFillPx(
+      (guide.sourceRect.y + guide.sourceRect.height - camera.y) * zoom,
+      this.dpr,
+    );
+    const srcW = Math.max(0, srcX1 - srcX0);
+    const srcH = Math.max(0, srcY1 - srcY0);
+
+    // 1. Source header dim + dashed inner stroke.
+    ctx.save();
+    try {
+      ctx.shadowBlur = 0;
+      ctx.shadowColor = 'transparent';
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.globalAlpha = 0.55;
+      ctx.fillStyle = palette.bgSunken;
+      ctx.fillRect(srcX0, srcY0, srcW, srcH);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = palette.borderStrong;
+      ctx.lineWidth = lineWidth;
+      ctx.setLineDash?.([2, 2]);
+      const sx = snapStrokePx(srcX0 + lineWidth / 2, devPx, this.dpr);
+      const sy = snapStrokePx(srcY0 + lineWidth / 2, devPx, this.dpr);
+      const sw = Math.max(0, srcW - lineWidth);
+      const sh = Math.max(0, srcH - lineWidth);
+      if (typeof ctx.strokeRect === 'function') {
+        ctx.strokeRect(sx, sy, sw, sh);
+      } else {
+        ctx.beginPath();
+        ctx.rect(sx, sy, sw, sh);
+        ctx.stroke();
+      }
+    } finally {
+      ctx.setLineDash?.([]);
+      ctx.restore();
+    }
+
+    // 2. 2px accent drop line + downward caret notch.
+    if (guide.showDropLine) {
+      const x = snapFillPx((guide.dropLineX - camera.x) * zoom, this.dpr);
+      const y1 = snapFillPx((guide.dropLineY1 - camera.y) * zoom, this.dpr);
+      const y2 = snapFillPx((guide.dropLineY2 - camera.y) * zoom, this.dpr);
+      ctx.save();
+      try {
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = 'transparent';
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 0;
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = palette.selection;
+        ctx.fillRect(x - 1, y1, 2, Math.max(1, y2 - y1));
+        ctx.beginPath();
+        ctx.moveTo(x - 4, y1);
+        ctx.lineTo(x + 4, y1);
+        ctx.lineTo(x, y1 + 4);
+        ctx.closePath();
+        ctx.fill();
+      } finally {
+        ctx.restore();
+      }
+    }
+
+    // 3. Ghost header pill.
+    const gx0 = snapFillPx((guide.ghostRect.x - camera.x) * zoom, this.dpr);
+    const gy0 = snapFillPx((guide.ghostRect.y - camera.y) * zoom, this.dpr);
+    const gx1 = snapFillPx(
+      (guide.ghostRect.x + guide.ghostRect.width - camera.x) * zoom,
+      this.dpr,
+    );
+    const gy1 = snapFillPx(
+      (guide.ghostRect.y + guide.ghostRect.height - camera.y) * zoom,
+      this.dpr,
+    );
+    const gw = Math.max(0, gx1 - gx0);
+    const gh = Math.max(0, gy1 - gy0);
+    ctx.save();
+    try {
+      ctx.shadowBlur = 0;
+      ctx.shadowColor = 'transparent';
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 0;
+      ctx.globalAlpha = 0.94;
+      ctx.fillStyle = palette.bgElevated;
+      ctx.fillRect(gx0, gy0, gw, gh);
+
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = palette.selection;
+      ctx.lineWidth = lineWidth;
+      const bx = snapStrokePx(gx0 + lineWidth / 2, devPx, this.dpr);
+      const by = snapStrokePx(gy0 + lineWidth / 2, devPx, this.dpr);
+      const bw = Math.max(0, gw - lineWidth);
+      const bh = Math.max(0, gh - lineWidth);
+      if (typeof ctx.strokeRect === 'function') {
+        ctx.strokeRect(bx, by, bw, bh);
+      } else {
+        ctx.beginPath();
+        ctx.rect(bx, by, bw, bh);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = palette.selection;
+      ctx.fillRect(gx0, gy0, 2, gh);
+
+      ctx.save();
+      try {
+        const textInset = Math.max(CELL_PAD_X, 6);
+        const textX = gx0 + textInset;
+        const clipW = Math.max(0, gw - textInset - CELL_PAD_X);
+        if (
+          typeof ctx.beginPath === 'function' &&
+          typeof ctx.rect === 'function' &&
+          typeof ctx.clip === 'function'
+        ) {
+          ctx.beginPath();
+          ctx.rect(textX, gy0, clipW, gh);
+          ctx.clip();
+        }
+        const fontPx = Math.max(3, Math.round(palette.fontSizePx * zoom));
+        const font = fontPx + 'px ' + palette.fontMono;
+        const baseline = snapFillPx(
+          gy0 +
+            computeFontBaselineOffset(
+              ctx,
+              font,
+              fontPx,
+              Math.max(4, gh),
+            ),
+          this.dpr,
+        );
+        ctx.font = font;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillStyle = palette.fgBright;
+        ctx.fillText(guide.title, textX, baseline);
+      } finally {
+        ctx.restore();
+      }
+    } finally {
       ctx.restore();
     }
   }

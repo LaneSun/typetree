@@ -2,6 +2,7 @@ import {
   DocReader,
   FLAG_HAS_DUP_KEY,
   FLAG_HAS_ERROR,
+  FLAG_HAS_TRIVIA,
   FLAG_IS_KEY,
   KeyInternTable,
   NONE_ID,
@@ -256,9 +257,15 @@ class JsoncParser {
   private prevTokEnd = 0;
   private objectDepth = 0;
   private arrayDepth = 0;
-  private pendingLeadingComments: string[] = [];
+  private pendingLeadingComments: Array<{
+    readonly text: string;
+    readonly blankLineBefore: boolean;
+  }> = [];
+  private lastPendingCommentEnd = -1;
   private lastCompletedNodeId: NodeId = NONE_ID;
   private lineBreakSinceLastCompleted = true;
+  private lastCommaTrailingCandidate: NodeId = NONE_ID;
+  private afterComma = false;
 
   constructor(
     private readonly text: string,
@@ -274,7 +281,7 @@ class JsoncParser {
 
   private appendTrivia(
     id: NodeId,
-    side: 'leading' | 'trailing',
+    side: 'leading' | 'trailing' | 'dangling',
     comment: string,
   ): void {
     const previous = this.triviaMap.get(id);
@@ -283,17 +290,101 @@ class JsoncParser {
       existing !== undefined && existing.length > 0
         ? `${existing}\n${comment}`
         : comment;
-    const next: { leading?: string; trailing?: string } = {};
+    const next: { leading?: string; trailing?: string; dangling?: string } = {};
     if (previous?.leading !== undefined) next.leading = previous.leading;
     if (previous?.trailing !== undefined) next.trailing = previous.trailing;
+    if (previous?.dangling !== undefined) next.dangling = previous.dangling;
     next[side] = merged;
     this.triviaMap.set(id, next);
+    this.builder.addFlags(id, FLAG_HAS_TRIVIA);
+  }
+
+  private joinPendingLeadingComments(): string {
+    let out = '';
+    for (let i = 0; i < this.pendingLeadingComments.length; i++) {
+      const entry = this.pendingLeadingComments[i]!;
+      if (i > 0) out += entry.blankLineBefore ? '\n\n' : '\n';
+      out += entry.text;
+    }
+    return out;
+  }
+
+  private takePendingLeadingText(): string | undefined {
+    if (this.pendingLeadingComments.length === 0) return undefined;
+    const text = this.joinPendingLeadingComments();
+    this.pendingLeadingComments = [];
+    this.lastPendingCommentEnd = -1;
+    return text;
   }
 
   private attachPendingLeading(id: NodeId): void {
-    if (this.pendingLeadingComments.length === 0) return;
-    this.appendTrivia(id, 'leading', this.pendingLeadingComments.join('\n'));
-    this.pendingLeadingComments = [];
+    const text = this.takePendingLeadingText();
+    if (text === undefined) return;
+    this.appendTrivia(id, 'leading', text);
+  }
+
+  private flushPendingLeadingToDangling(id: NodeId): void {
+    const text = this.takePendingLeadingText();
+    if (text === undefined) return;
+    this.appendTrivia(id, 'dangling', text);
+  }
+
+  private pushPendingLeadingComment(
+    text: string,
+    offset: number,
+    length: number,
+  ): void {
+    let blankLineBefore = false;
+    if (
+      this.pendingLeadingComments.length > 0 &&
+      this.lastPendingCommentEnd >= 0
+    ) {
+      let newlines = 0;
+      for (let i = this.lastPendingCommentEnd; i < offset; i++) {
+        const ch = this.text.charCodeAt(i);
+        if (ch === 10) {
+          newlines++;
+        } else if (ch === 13 && this.text.charCodeAt(i + 1) !== 10) {
+          newlines++;
+        }
+      }
+      blankLineBefore = newlines >= 2;
+    }
+    this.pendingLeadingComments.push({ text, blankLineBefore });
+    this.lastPendingCommentEnd = offset + length;
+  }
+
+  private classifyAfterComment(
+    endUtf16: number,
+  ): 'value' | 'newline' | 'close' | 'eof' {
+    const probe = createScanner(this.text, false);
+    probe.setPosition(endUtf16);
+    let sawNewline = false;
+    for (;;) {
+      const k = probe.scan();
+      const off = probe.getTokenOffset();
+      const len = probe.getTokenLength();
+      if (k === TokenKind.LineBreakTrivia) {
+        sawNewline = true;
+        continue;
+      }
+      if (k === TokenKind.Trivia) {
+        const slice = this.text.slice(off, off + len);
+        if (slice.includes('\n') || slice.includes('\r')) sawNewline = true;
+        continue;
+      }
+      if (
+        k === TokenKind.LineCommentTrivia ||
+        k === TokenKind.BlockCommentTrivia
+      ) {
+        continue;
+      }
+      if (k === TokenKind.EOF) return sawNewline ? 'newline' : 'eof';
+      if (k === TokenKind.CloseBrace || k === TokenKind.CloseBracket) {
+        return 'close';
+      }
+      return sawNewline ? 'newline' : 'value';
+    }
   }
 
   private markCompleted(id: NodeId): void {
@@ -328,17 +419,41 @@ class JsoncParser {
           } else {
             const raw = this.text.slice(offset, offset + length).trim();
             if (raw.length > 0) {
-              const inline =
+              let attached = false;
+              if (this.afterComma && this.lastCommaTrailingCandidate !== NONE_ID) {
+                if (!this.lineBreakSinceLastCompleted) {
+                  if (k === TokenKind.LineCommentTrivia) {
+                    this.appendTrivia(
+                      this.lastCommaTrailingCandidate,
+                      'trailing',
+                      raw,
+                    );
+                    attached = true;
+                  } else {
+                    const after = this.classifyAfterComment(offset + length);
+                    if (after !== 'value') {
+                      this.appendTrivia(
+                        this.lastCommaTrailingCandidate,
+                        'trailing',
+                        raw,
+                      );
+                      attached = true;
+                    }
+                  }
+                }
+              } else if (
                 !this.lineBreakSinceLastCompleted &&
-                this.lastCompletedNodeId !== NONE_ID;
-              if (inline) {
+                this.lastCompletedNodeId !== NONE_ID
+              ) {
                 this.appendTrivia(
                   this.lastCompletedNodeId,
                   'trailing',
                   raw,
                 );
-              } else {
-                this.pendingLeadingComments.push(raw);
+                attached = true;
+              }
+              if (!attached) {
+                this.pushPendingLeadingComment(raw, offset, length);
               }
               if (raw.includes('\n') || raw.includes('\r')) {
                 this.lineBreakSinceLastCompleted = true;
@@ -353,6 +468,7 @@ class JsoncParser {
       this.tokEnd = offset + length;
       this.tokError = err;
       this.tokValue = this.scanner.getTokenValue();
+      this.afterComma = false;
       return;
     }
   }
@@ -362,7 +478,14 @@ class JsoncParser {
   }
 
   private advance(): void {
+    const wasComma = this.tok === TokenKind.Comma;
     this.prevTokEnd = this.tokEnd;
+    if (wasComma) {
+      this.lastCommaTrailingCandidate = this.lastCompletedNodeId;
+      this.lastCompletedNodeId = NONE_ID;
+      this.afterComma = true;
+      this.lineBreakSinceLastCompleted = false;
+    }
     this.loadNextToken();
   }
 
@@ -679,6 +802,7 @@ class JsoncParser {
 
         if (this.tok === TokenKind.CloseBrace) {
           const closeEnd = this.tokEnd;
+          this.flushPendingLeadingToDangling(objId);
           this.markCompleted(objId);
           this.advance();
           this.builder.setSpan(objId, objStartByte, this.toByte(closeEnd));
@@ -729,6 +853,7 @@ class JsoncParser {
               spanEnd: this.toByte(diagEnd),
               code: 'json.expectedCloseBrace',
             });
+            this.flushPendingLeadingToDangling(objId);
             const endPos = Math.max(objStartUtf16 + 1, this.prevTokEnd);
             this.builder.setSpan(objId, objStartByte, this.toByte(endPos));
             spanFinalized = true;
@@ -966,6 +1091,7 @@ class JsoncParser {
       }
 
       if (!spanFinalized) {
+        this.flushPendingLeadingToDangling(objId);
         const endPos = Math.max(objStartUtf16 + 1, this.prevTokEnd);
         this.builder.setSpan(objId, objStartByte, this.toByte(endPos));
         this.diagnostics.push({
@@ -1014,6 +1140,7 @@ class JsoncParser {
 
         if (this.tok === TokenKind.CloseBracket) {
           const closeEnd = this.tokEnd;
+          this.flushPendingLeadingToDangling(arrId);
           this.markCompleted(arrId);
           this.advance();
           this.builder.setSpan(arrId, arrStartByte, this.toByte(closeEnd));
@@ -1049,6 +1176,7 @@ class JsoncParser {
               break;
             }
             const endPos = Math.max(arrStartUtf16 + 1, this.prevTokEnd);
+            this.flushPendingLeadingToDangling(arrId);
             const errId = this.addError(
               endPos,
               endPos,
@@ -1126,6 +1254,7 @@ class JsoncParser {
       }
 
       if (!spanFinalized) {
+        this.flushPendingLeadingToDangling(arrId);
         const endPos = Math.max(arrStartUtf16 + 1, this.prevTokEnd);
         this.builder.setSpan(arrId, arrStartByte, this.toByte(endPos));
         this.diagnostics.push({
@@ -1174,13 +1303,9 @@ class JsoncParser {
         code: 'json.trailingContent',
       });
     }
-    if (this.pendingLeadingComments.length > 0) {
-      this.appendTrivia(
-        rootId,
-        'trailing',
-        this.pendingLeadingComments.join('\n'),
-      );
-      this.pendingLeadingComments = [];
+    const trailingPending = this.takePendingLeadingText();
+    if (trailingPending !== undefined) {
+      this.appendTrivia(rootId, 'trailing', trailingPending);
     }
     return rootId;
   }
@@ -1225,7 +1350,7 @@ export function parseJsonc(bytes: Uint8Array): CodecParseResult {
   };
 }
 
-function convertSubtreeToSerialized(
+export function convertSubtreeToSerialized(
   store: DocStore,
   subReader: DocReader,
   sourceId: NodeId,
@@ -1256,9 +1381,10 @@ function convertSubtreeToSerialized(
   }
   const trivia = subReader.triviaOf(sourceId);
   if (trivia !== undefined) {
-    const copy: { leading?: string; trailing?: string } = {};
+    const copy: { leading?: string; trailing?: string; dangling?: string } = {};
     if (trivia.leading !== undefined) copy.leading = trivia.leading;
     if (trivia.trailing !== undefined) copy.trailing = trivia.trailing;
+    if (trivia.dangling !== undefined) copy.dangling = trivia.dangling;
     result.trivia = copy;
   }
   const children: SerializedSubtree[] = [];
@@ -1295,12 +1421,13 @@ export function buildRepairErrorNodeTransaction(
     return null;
   }
 
-  const subReader = new DocReader(
-    parsed.tape,
-    parsed.rootId,
-    parsed.sourceBytes,
-    parsed.keys,
-  );
+  const subReader = new DocReader({
+    tape: parsed.tape,
+    rootId: parsed.rootId,
+    sourceBytes: parsed.sourceBytes,
+    keys: parsed.keys,
+    baseTrivia: parsed.trivia,
+  });
 
   let replacementSubtree: SerializedSubtree;
   if (isJsonObject(reader, parentId) && index % 2 === 0) {
@@ -1310,10 +1437,13 @@ export function buildRepairErrorNodeTransaction(
     ) {
       return null;
     }
-    replacementSubtree = allocJsonKeySubtree(
+    const keySub = allocJsonKeySubtree(
       store,
       readJsonString(subReader, parsed.rootId),
     );
+    const keyTrivia = subReader.triviaOf(parsed.rootId);
+    replacementSubtree =
+      keyTrivia !== undefined ? { ...keySub, trivia: keyTrivia } : keySub;
   } else {
     replacementSubtree = convertSubtreeToSerialized(
       store,

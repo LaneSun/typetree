@@ -11,6 +11,7 @@ import {
 import {
   patchDocumentBytes,
   type DirtySubtreePrinter,
+  type PatchDocumentOptions,
 } from './patcher.js';
 import {
   serializeDocSnapshot,
@@ -178,20 +179,20 @@ export class WorkerEngine {
 
   patchBytesSync(
     reader: DocReader,
-    printer?: DirtySubtreePrinter,
+    printerOrOptions?: DirtySubtreePrinter | PatchDocumentOptions,
   ): Uint8Array {
     this._assertNotDisposed();
-    return patchDocumentBytes(reader, printer);
+    return patchDocumentBytes(reader, printerOrOptions);
   }
 
   async patchBytes(
     reader: DocReader,
-    printer?: DirtySubtreePrinter,
+    printerOrOptions?: DirtySubtreePrinter | PatchDocumentOptions,
   ): Promise<Uint8Array> {
     this._assertNotDisposed();
     const worker = this._worker;
-    if (worker === null || printer !== undefined) {
-      return patchDocumentBytes(reader, printer);
+    if (worker === null || printerOrOptions !== undefined) {
+      return patchDocumentBytes(reader, printerOrOptions);
     }
 
     const id = this._nextRequestId++;

@@ -7,6 +7,48 @@ import type {
 } from '../contracts.js';
 import { DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT } from '../layout/measure.js';
 
+export interface ResolvedCommentPalette {
+  readonly fg: string;
+  readonly sigil: string;
+  readonly bg: string;
+  readonly bgHover: string;
+  readonly bar: string;
+  readonly marker: string;
+}
+
+const COMMENT_TOKENS_DARK = Object.freeze({
+  fg: 'oklch(0.62 0.032 165)',
+  sigil: 'oklch(0.48 0.028 165)',
+  bg: 'oklch(0.205 0.006 165)',
+  bgHover: 'oklch(0.24 0.012 165)',
+  bar: 'oklch(0.40 0.035 165)',
+  marker: 'oklch(0.66 0.09 165)',
+});
+
+const COMMENT_TOKENS_LIGHT = Object.freeze({
+  fg: 'oklch(0.46 0.038 165)',
+  sigil: 'oklch(0.60 0.028 165)',
+  bg: 'oklch(0.962 0.006 165)',
+  bgHover: 'oklch(0.935 0.012 165)',
+  bar: 'oklch(0.70 0.042 165)',
+  marker: 'oklch(0.52 0.10 165)',
+});
+
+export function resolveCommentPalette(
+  palette: ThemePaletteSnapshot,
+): ResolvedCommentPalette {
+  const defaults =
+    palette.mode === 'light' ? COMMENT_TOKENS_LIGHT : COMMENT_TOKENS_DARK;
+  return {
+    fg: palette.commentFg ?? defaults.fg,
+    sigil: palette.commentSigil ?? defaults.sigil,
+    bg: palette.commentBg ?? defaults.bg,
+    bgHover: palette.commentBgHover ?? defaults.bgHover,
+    bar: palette.commentBar ?? defaults.bar,
+    marker: palette.commentMarker ?? defaults.marker,
+  };
+}
+
 const freezeSpec = (spec: ColorSpec): ColorSpec => Object.freeze({ ...spec });
 
 const builtinHueSpecs: Record<BuiltinHueName, ColorSpec> = {
@@ -177,6 +219,18 @@ export function createThemePalette(
     fontSans: "system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
     fontSizePx: DEFAULT_FONT_SIZE,
     lineHeightPx: DEFAULT_LINE_HEIGHT,
+    commentFg: dark ? COMMENT_TOKENS_DARK.fg : COMMENT_TOKENS_LIGHT.fg,
+    commentSigil: dark
+      ? COMMENT_TOKENS_DARK.sigil
+      : COMMENT_TOKENS_LIGHT.sigil,
+    commentBg: dark ? COMMENT_TOKENS_DARK.bg : COMMENT_TOKENS_LIGHT.bg,
+    commentBgHover: dark
+      ? COMMENT_TOKENS_DARK.bgHover
+      : COMMENT_TOKENS_LIGHT.bgHover,
+    commentBar: dark ? COMMENT_TOKENS_DARK.bar : COMMENT_TOKENS_LIGHT.bar,
+    commentMarker: dark
+      ? COMMENT_TOKENS_DARK.marker
+      : COMMENT_TOKENS_LIGHT.marker,
     resolveHue,
   };
 

@@ -46,6 +46,7 @@ const W_PARENT = _W_PARENT;
 const W_SPAN_END = _W_SPAN_END;
 const W_SPAN_START = _W_SPAN_START;
 import {
+  normalizeTriviaEntry,
   Overlay,
   PagedSlotMap,
   type PatchNode,
@@ -149,6 +150,17 @@ export class DocReader {
 
   get overlay(): Overlay {
     return this._overlay;
+  }
+
+  get baseTrivia(): ReadonlyMap<NodeId, TriviaEntry> | undefined {
+    return this._baseTrivia;
+  }
+
+  get hasAnyTrivia(): boolean {
+    return (
+      (this._baseTrivia?.size ?? 0) > 0 ||
+      this._overlay.triviaPatchCount > 0
+    );
   }
 
   /** @internal */
@@ -533,19 +545,67 @@ export class DocReader {
   }
 
   triviaOf(id: NodeId): TriviaEntry | undefined {
+    if (!this.exists(id)) return undefined;
     const patch = this._patch(id);
     if (patch !== undefined) {
       if (patch.deleted === true) return undefined;
       if (patch.clearTrivia === true) return undefined;
       if (patch.trivia !== undefined) return patch.trivia;
     }
-    return this._baseTrivia?.get(id);
+    return normalizeTriviaEntry(this._baseTrivia?.get(id));
   }
 
   hasTriviaOverride(id: NodeId): boolean {
     const patch = this._patch(id);
     if (patch === undefined || patch.deleted === true) return false;
     return patch.trivia !== undefined || patch.clearTrivia === true;
+  }
+
+  hasBaseTrivia(id: NodeId): boolean {
+    return normalizeTriviaEntry(this._baseTrivia?.get(id)) !== undefined;
+  }
+
+  hasTrivia(id: NodeId): boolean {
+    return this.triviaOf(id) !== undefined;
+  }
+
+  hasOuterTriviaOverride(id: NodeId): boolean {
+    if (!this.hasTriviaOverride(id)) return false;
+    const effective = normalizeTriviaEntry(this.triviaOf(id));
+    const base = normalizeTriviaEntry(this._baseTrivia?.get(id));
+    return (
+      (effective?.leading ?? undefined) !== (base?.leading ?? undefined) ||
+      (effective?.trailing ?? undefined) !== (base?.trailing ?? undefined)
+    );
+  }
+
+  hasDanglingTriviaOverride(id: NodeId): boolean {
+    if (!this.hasTriviaOverride(id)) return false;
+    const effective = normalizeTriviaEntry(this.triviaOf(id));
+    const base = normalizeTriviaEntry(this._baseTrivia?.get(id));
+    return (effective?.dangling ?? undefined) !== (base?.dangling ?? undefined);
+  }
+
+  *triviaEntries(): IterableIterator<readonly [NodeId, TriviaEntry]> {
+    const seen = new Set<NodeId>();
+    if (this._baseTrivia !== undefined) {
+      for (const id of this._baseTrivia.keys()) {
+        if (!this.exists(id)) continue;
+        const trivia = this.triviaOf(id);
+        if (trivia === undefined) continue;
+        seen.add(id);
+        yield [id, trivia] as const;
+      }
+    }
+    for (const [id, patch] of this._overlay.patches) {
+      if (seen.has(id)) continue;
+      if (patch.trivia === undefined && patch.clearTrivia !== true) continue;
+      if (!this.exists(id)) continue;
+      const trivia = this.triviaOf(id);
+      if (trivia === undefined) continue;
+      seen.add(id);
+      yield [id, trivia] as const;
+    }
   }
 
   isDirty(id: NodeId): boolean {

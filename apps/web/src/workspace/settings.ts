@@ -6,6 +6,7 @@ export interface WorkbenchSettings {
   readonly defaultIndent: '2' | '4' | 'tab';
   readonly autoSaveEnabled: boolean;
   readonly showTableSummaryRow: boolean;
+  readonly showComments: boolean;
   readonly maxInlinePreviewRows: number;
 }
 
@@ -19,6 +20,7 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   defaultIndent: '2',
   autoSaveEnabled: true,
   showTableSummaryRow: true,
+  showComments: true,
   maxInlinePreviewRows: 50,
 };
 
@@ -80,6 +82,10 @@ function parseSettings(value: unknown): WorkbenchSettings {
       typeof value.showTableSummaryRow === 'boolean'
         ? value.showTableSummaryRow
         : DEFAULT_WORKBENCH_SETTINGS.showTableSummaryRow,
+    showComments:
+      typeof value.showComments === 'boolean'
+        ? value.showComments
+        : DEFAULT_WORKBENCH_SETTINGS.showComments,
     maxInlinePreviewRows: isPositiveInteger(value.maxInlinePreviewRows)
       ? value.maxInlinePreviewRows
       : DEFAULT_WORKBENCH_SETTINGS.maxInlinePreviewRows,
@@ -119,6 +125,7 @@ export function saveWorkbenchSettings(settings: WorkbenchSettings): void {
     defaultIndent: settings.defaultIndent,
     autoSaveEnabled: settings.autoSaveEnabled,
     showTableSummaryRow: settings.showTableSummaryRow,
+    showComments: settings.showComments,
     maxInlinePreviewRows: settings.maxInlinePreviewRows,
   };
   try {

@@ -8,10 +8,12 @@ import {
 } from '@typetree/core';
 import type {
   BuiltinHueName,
+  TableCellCommentSummary,
   TableColumnDef,
 } from '@typetree/layout-renderer';
 import {
   MAX_AUTO_TABLE_COLS,
+  buildJsonCommentDescriptor,
   hasDuplicateKeyFlag,
   isJsonArray,
   isJsonError,
@@ -179,6 +181,7 @@ export interface ProjectedTableOptions {
   readonly diagnosticMap?: ReadonlyMap<NodeId, CellDiagnostic>;
   readonly pinnedColumns?: readonly string[];
   readonly frozenLeftCols?: number;
+  readonly showComments?: boolean;
 }
 
 export interface ProjectedTableCell {
@@ -231,6 +234,13 @@ export interface ProjectedTableModel {
     rowId: NodeId,
     colKey: string,
   ) => ProjectedTableCell;
+  readonly getCellComment?: (
+    rowId: NodeId,
+    colKey: string,
+  ) => TableCellCommentSummary | undefined;
+  readonly getRowComment?: (
+    rowId: NodeId,
+  ) => TableCellCommentSummary | undefined;
 }
 
 function isViewStateStore(value: unknown): value is JsonViewStateStore {
@@ -358,6 +368,7 @@ export function buildProjectedTableModel(
 
   // Per-row key -> first value node mapping.
   const rowCellMap = new Map<NodeId, Map<string, NodeId>>();
+  const rowCellKeyMap = new Map<NodeId, Map<string, NodeId>>();
   const populateRowCells = (
     rowId: NodeId,
   ): Map<string, NodeId> | undefined => {
@@ -365,6 +376,7 @@ export function buildProjectedTableModel(
     if (cached !== undefined) return cached;
     if (!isJsonObject(reader, rowId)) return undefined;
     const cells = new Map<string, NodeId>();
+    const cellKeys = new Map<string, NodeId>();
     let keyId = reader.firstChild(rowId);
     while (keyId !== NONE_ID) {
       const valueId = reader.nextSibling(keyId);
@@ -372,10 +384,12 @@ export function buildProjectedTableModel(
       const key = readJsonKey(reader, keyId);
       if (!cells.has(key)) {
         cells.set(key, valueId);
+        cellKeys.set(key, keyId);
       }
       keyId = reader.nextSibling(valueId);
     }
     rowCellMap.set(rowId, cells);
+    rowCellKeyMap.set(rowId, cellKeys);
     return cells;
   };
 
@@ -387,6 +401,17 @@ export function buildProjectedTableModel(
     if (cells !== undefined) return cells.get(colKey);
     if (eagerRowMap) return undefined;
     return populateRowCells(rowId)?.get(colKey);
+  };
+
+  const resolveCellKeyId = (
+    rowId: NodeId,
+    colKey: string,
+  ): NodeId | undefined => {
+    const keys = rowCellKeyMap.get(rowId);
+    if (keys !== undefined) return keys.get(colKey);
+    if (eagerRowMap) return undefined;
+    populateRowCells(rowId);
+    return rowCellKeyMap.get(rowId)?.get(colKey);
   };
 
   if (eagerRowMap) {
@@ -853,6 +878,126 @@ export function buildProjectedTableModel(
     };
   };
 
+  const getCellComment = (
+    rowId: NodeId,
+    colKey: string,
+  ): TableCellCommentSummary | undefined => {
+    if (rowId === NONE_ID || !reader.exists(rowId)) return undefined;
+    if (colKey === TABLE_EXTRA_COL) return undefined;
+
+    if (isMap && colKey === TABLE_MAP_KEY_COL) {
+      const keyId = rowKeyIdMap.get(rowId);
+      if (keyId === undefined) return undefined;
+      const trivia = reader.triviaOf(keyId);
+      if (trivia === undefined) return undefined;
+      const leading = buildJsonCommentDescriptor(trivia.leading, keyId);
+      const trailing = buildJsonCommentDescriptor(trivia.trailing, keyId);
+      if (leading === undefined && trailing === undefined) return undefined;
+      return {
+        ...(leading !== undefined
+          ? { leading, leadingTargetNodeId: keyId }
+          : {}),
+        ...(trailing !== undefined
+          ? { trailing, trailingTargetNodeId: keyId }
+          : {}),
+      };
+    }
+
+    if (isJsonObject(reader, rowId)) {
+      const valueId = resolveCellNode(rowId, colKey);
+      const keyId = resolveCellKeyId(rowId, colKey);
+      if (valueId !== undefined && keyId !== undefined) {
+        const keyTrivia = reader.triviaOf(keyId);
+        const valTrivia = reader.triviaOf(valueId);
+        const leading = buildJsonCommentDescriptor(
+          keyTrivia?.leading ?? valTrivia?.leading,
+          keyId,
+        );
+        const trailing = buildJsonCommentDescriptor(
+          valTrivia?.trailing ?? keyTrivia?.trailing,
+          valueId,
+        );
+        if (leading === undefined && trailing === undefined) return undefined;
+        return {
+          ...(leading !== undefined
+            ? { leading, leadingTargetNodeId: keyId }
+            : {}),
+          ...(trailing !== undefined
+            ? { trailing, trailingTargetNodeId: valueId }
+            : {}),
+        };
+      }
+    }
+
+    const cellNodeId = getCellNodeId(rowId, colKey);
+    if (
+      cellNodeId === undefined ||
+      cellNodeId === NONE_ID ||
+      !reader.exists(cellNodeId)
+    ) {
+      return undefined;
+    }
+    const trivia = reader.triviaOf(cellNodeId);
+    if (trivia === undefined) return undefined;
+    const leading = buildJsonCommentDescriptor(trivia.leading, cellNodeId);
+    const trailing = buildJsonCommentDescriptor(trivia.trailing, cellNodeId);
+    if (leading === undefined && trailing === undefined) return undefined;
+    return {
+      ...(leading !== undefined
+        ? { leading, leadingTargetNodeId: cellNodeId }
+        : {}),
+      ...(trailing !== undefined
+        ? { trailing, trailingTargetNodeId: cellNodeId }
+        : {}),
+    };
+  };
+
+  const getRowComment = (
+    rowId: NodeId,
+  ): TableCellCommentSummary | undefined => {
+    if (rowId === NONE_ID || !reader.exists(rowId)) return undefined;
+    if (isMap) {
+      const keyId = rowKeyIdMap.get(rowId);
+      const keyTrivia =
+        keyId !== undefined ? reader.triviaOf(keyId) : undefined;
+      const valTrivia = reader.triviaOf(rowId);
+      const targetKey = keyId ?? rowId;
+      const leading = buildJsonCommentDescriptor(
+        keyTrivia?.leading,
+        targetKey,
+      );
+      const trailing = buildJsonCommentDescriptor(
+        valTrivia?.trailing,
+        rowId,
+      );
+      if (leading === undefined && trailing === undefined) return undefined;
+      return {
+        ...(leading !== undefined
+          ? { leading, leadingTargetNodeId: targetKey }
+          : {}),
+        ...(trailing !== undefined
+          ? { trailing, trailingTargetNodeId: rowId }
+          : {}),
+      };
+    }
+    const trivia = reader.triviaOf(rowId);
+    if (trivia === undefined) return undefined;
+    const leading = buildJsonCommentDescriptor(trivia.leading, rowId);
+    const trailing = buildJsonCommentDescriptor(trivia.trailing, rowId);
+    if (leading === undefined && trailing === undefined) return undefined;
+    return {
+      ...(leading !== undefined
+        ? { leading, leadingTargetNodeId: rowId }
+        : {}),
+      ...(trailing !== undefined
+        ? { trailing, trailingTargetNodeId: rowId }
+        : {}),
+    };
+  };
+
+  const includeComments =
+    options?.showComments !== false && reader.hasAnyTrivia;
+
   // Leading pinned columns are what the sticky solver can freeze.
   let leadingPinned = 0;
   for (const col of columns) {
@@ -910,5 +1055,6 @@ export function buildProjectedTableModel(
     getCellHue,
     getCellDiagnostic,
     resolveCell,
+    ...(includeComments ? { getCellComment, getRowComment } : {}),
   };
 }

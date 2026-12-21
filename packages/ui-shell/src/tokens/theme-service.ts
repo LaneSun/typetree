@@ -174,6 +174,12 @@ function createPaletteSnapshot(
     fontSans: 'system-ui, -apple-system, sans-serif',
     fontSizePx: 12,
     lineHeightPx: 18,
+    commentFg: dark ? 'oklch(0.62 0.032 165)' : 'oklch(0.46 0.038 165)',
+    commentSigil: dark ? 'oklch(0.48 0.028 165)' : 'oklch(0.60 0.028 165)',
+    commentBg: dark ? 'oklch(0.205 0.006 165)' : 'oklch(0.962 0.006 165)',
+    commentBgHover: dark ? 'oklch(0.24 0.012 165)' : 'oklch(0.935 0.012 165)',
+    commentBar: dark ? 'oklch(0.40 0.035 165)' : 'oklch(0.70 0.042 165)',
+    commentMarker: dark ? 'oklch(0.66 0.09 165)' : 'oklch(0.52 0.10 165)',
     resolveHue,
   };
 

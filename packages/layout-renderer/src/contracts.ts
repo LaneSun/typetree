@@ -72,7 +72,8 @@ export type FrameSurface =
   | 'code'
   | 'badge'
   | 'placeholder'
-  | 'error';
+  | 'error'
+  | 'comment';
 
 export type FrameDecorKind =
   | 'none'
@@ -84,7 +85,69 @@ export type FrameDecorKind =
   | 'quotes'
   | 'arrow'
   | 'tag-pill'
-  | 'fold-chevron';
+  | 'fold-chevron'
+  | 'comment-bar'
+  | 'comment-dog-ear';
+
+export type CommentPlacement = 'leading' | 'trailing' | 'dangling';
+export type CommentSyntaxStyle = 'line' | 'block';
+export type CommentVisualMode = 'strip' | 'inline' | 'dog-ear' | 'row-bar';
+
+export interface NodeCommentDescriptor {
+  readonly text: string;
+  readonly raw?: string;
+  readonly prefix: string;
+  readonly suffix?: string;
+  readonly style?: CommentSyntaxStyle;
+  readonly editable?: boolean;
+  readonly ownerNodeId?: NodeId;
+  readonly expanded?: boolean;
+}
+
+export interface TableCellCommentSummary {
+  readonly leading?: NodeCommentDescriptor;
+  readonly trailing?: NodeCommentDescriptor;
+  readonly leadingTargetNodeId?: NodeId;
+  readonly trailingTargetNodeId?: NodeId;
+}
+
+export interface CommentTargetKey {
+  readonly ownerNodeId: NodeId;
+  readonly placement: CommentPlacement;
+}
+
+export interface LayoutCommentBox {
+  readonly ownerNodeId: NodeId;
+  readonly placement: CommentPlacement;
+  readonly containerId: NodeId;
+  readonly rect: Rect;
+  readonly textRect: Rect;
+  readonly visualMode: CommentVisualMode;
+  readonly descriptor: NodeCommentDescriptor;
+  readonly displayText: string;
+  readonly lineCount: number;
+  readonly totalLineCount: number;
+  readonly isTruncated: boolean;
+  readonly expandHintText?: string;
+}
+
+export interface NearestNodeHitOptions {
+  readonly mode?: 'drag' | 'seam';
+  readonly maxSeamDistanceWorld?: number;
+  readonly stickyState?: StickyFrameState;
+}
+
+export interface ColReorderGuide {
+  readonly tableId: NodeId;
+  readonly colKey: string;
+  readonly title: string;
+  readonly sourceRect: Rect;
+  readonly ghostRect: Rect;
+  readonly dropLineX: number;
+  readonly dropLineY1: number;
+  readonly dropLineY2: number;
+  readonly showDropLine: boolean;
+}
 
 export type ContainerKind =
   | 'kv-grid'
@@ -156,6 +219,11 @@ export interface DataTableMeta {
     rowId: NodeId,
     colKey: string,
   ) => 'error' | 'warning' | undefined;
+  readonly getCellComment?: (
+    rowId: NodeId,
+    colKey: string,
+  ) => TableCellCommentSummary | undefined;
+  readonly getRowComment?: (rowId: NodeId) => TableCellCommentSummary | undefined;
 }
 
 export interface PrimitiveDescriptor {
@@ -188,6 +256,9 @@ export interface PrimitiveDescriptor {
   readonly booleanPill?: boolean;
   readonly stickyTitle?: string;
   readonly stickySummary?: string;
+  readonly leadingComment?: NodeCommentDescriptor;
+  readonly trailingComment?: NodeCommentDescriptor;
+  readonly danglingComment?: NodeCommentDescriptor;
 }
 
 export type NodeDescriber = (
@@ -253,6 +324,7 @@ export interface SceneFrameRect {
   readonly showArrow?: boolean;
   readonly badgeAnchorY?: number;
   readonly hasWidget?: boolean;
+  readonly commentPlacement?: CommentPlacement;
 }
 
 export interface SceneDecor {
@@ -268,6 +340,8 @@ export interface SceneDecor {
   readonly collapsed?: boolean;
   readonly isHovered?: boolean;
   readonly hideClosingQuote?: boolean;
+  readonly commentPlacement?: CommentPlacement;
+  readonly hasDiagnostic?: boolean;
 }
 
 export interface SceneTextRun {
@@ -289,6 +363,11 @@ export interface SceneTextRun {
   readonly badgeText?: string;
   readonly collapsedPreview?: string;
   readonly isCollapsedChip?: boolean;
+  readonly isComment?: boolean;
+  readonly commentPlacement?: CommentPlacement;
+  readonly commentPrefix?: string;
+  readonly commentSuffix?: string;
+  readonly commentExpandHint?: string;
 }
 
 export interface SceneWidgetSlot {
@@ -423,7 +502,17 @@ export type HitTarget =
       readonly rect: Rect;
     }
   | { readonly kind: 'table-summary'; readonly tableId: NodeId; readonly colKey: string; readonly rect: Rect }
-  | { readonly kind: 'sticky-ancestor'; readonly nodeId: NodeId; readonly rect: Rect };
+  | { readonly kind: 'sticky-ancestor'; readonly nodeId: NodeId; readonly rect: Rect }
+  | {
+      readonly kind: 'comment';
+      readonly ownerNodeId: NodeId;
+      readonly placement: CommentPlacement;
+      readonly rect: Rect;
+      readonly textRect: Rect;
+      readonly visualMode: CommentVisualMode;
+      readonly isTruncated: boolean;
+      readonly editable: boolean;
+    };
 
 export interface LayoutNodeBox {
   readonly nodeId: NodeId;
@@ -442,6 +531,18 @@ export interface LayoutReader {
   getCellRect(tableId: NodeId, rowId: NodeId, colKey: string): Rect | undefined;
   getTextRect?(nodeId: NodeId, camera?: FrameCamera): Rect | undefined;
   hitTest(worldX: number, worldY: number, camera: FrameCamera): HitTarget;
+  hitTestNearestNode?(
+    worldX: number,
+    worldY: number,
+    camera: FrameCamera,
+    options?: NearestNodeHitOptions,
+  ): Extract<HitTarget, { readonly kind: 'node' }> | null;
+  getCommentBox?(
+    ownerNodeId: NodeId,
+    placement: CommentPlacement,
+  ): LayoutCommentBox | undefined;
+  getCommentBoxesForNode?(ownerNodeId: NodeId): readonly LayoutCommentBox[];
+  getOuterRect?(nodeId: NodeId): Rect | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +590,8 @@ export interface RenderHoverState {
   readonly hoveredFoldNodeId?: NodeId | null;
   readonly editingNodeId?: NodeId | null;
   readonly editingCellKey?: EditingCellKey | null;
+  readonly hoveredComment?: CommentTargetKey | null;
+  readonly editingComment?: CommentTargetKey | null;
 }
 
 export interface OverlayState {
@@ -500,6 +603,8 @@ export interface OverlayState {
   readonly activeSearchHighlight: Rect | null;
   readonly colResizeGuide?: ColResizeGuide | null;
   readonly hoveredFoldNodeId?: NodeId | null;
+  readonly colReorderGuide?: ColReorderGuide | null;
+  readonly hoveredComment?: CommentTargetKey | null;
 }
 
 export interface InlineCompletionItem {
@@ -538,6 +643,8 @@ export interface InlineEditRequest {
   readonly forceMultiline?: boolean;
   readonly textRect?: Rect;
   readonly onInvalidBlur?: (error: string) => void;
+  readonly styleVariant?: 'default' | 'comment';
+  readonly prefixText?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -564,6 +671,12 @@ export interface ThemePaletteSnapshot {
   readonly fontSans: string;
   readonly fontSizePx: number;
   readonly lineHeightPx: number;
+  readonly commentFg?: string;
+  readonly commentSigil?: string;
+  readonly commentBg?: string;
+  readonly commentBgHover?: string;
+  readonly commentBar?: string;
+  readonly commentMarker?: string;
   resolveHue(hue: HueRef): ResolvedHueColors;
 }
 
@@ -612,6 +725,12 @@ export interface ViewportControllerCallbacks {
   onTableSummaryClick?(tableId: NodeId, colKey: string, rect: Rect): void;
   onArmedClick?(target: HitTarget): void;
   onStickyAncestorClick?(nodeId: NodeId, rect: Rect): void;
+  onTableColumnReorder?(tableId: NodeId, colKey: string, fromIndex: number, toIndex: number): void;
+  onTableColumnResizeCancel?(tableId: NodeId, colKey: string): void;
+  onColumnScaleCancel?(nodeIds: readonly NodeId[]): void;
+  onHoverCommentChange?(target: CommentTargetKey | null): void;
+  onCommentClick?(target: Extract<HitTarget, { readonly kind: 'comment' }>, opts: { readonly armed: boolean; readonly altKey: boolean }): void;
+  onCommentDoubleClick?(target: Extract<HitTarget, { readonly kind: 'comment' }>): void;
 }
 
 export const RendererServiceKey = createServiceKey<IRenderer>('typetree.renderer');

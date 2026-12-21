@@ -26,6 +26,18 @@
       | 'null'
       | 'object'
       | 'array';
+    readonly comments?: {
+      readonly leadingTargetId: number;
+      readonly trailingTargetId: number;
+      readonly danglingTargetId: number;
+      readonly leadingText: string;
+      readonly trailingText: string;
+      readonly danglingText: string;
+      readonly hasLeading: boolean;
+      readonly hasTrailing: boolean;
+      readonly hasDangling: boolean;
+      readonly isContainer: boolean;
+    };
   }
 
   export interface SchemaOptionItem {
@@ -35,7 +47,11 @@
 </script>
 
 <script lang="ts">
-  import { FocusStack } from '@typetree/core';
+  import {
+    FocusStack,
+    type NodeId,
+    type TriviaSlot,
+  } from '@typetree/core';
   import type {
     EvaluatedJsonType,
     SchemaVariantInfo,
@@ -65,6 +81,7 @@
     onInsertMissingKey: (key: string) => void;
     onSwitchVariant: (variant: SchemaVariantInfo) => void;
     onLoadSchema?: () => void;
+    onSetComment?: (nodeId: NodeId, slot: TriviaSlot, text: string) => void;
   }
 
   let {
@@ -83,11 +100,13 @@
     onInsertMissingKey,
     onSwitchVariant,
     onLoadSchema,
+    onSetComment,
   }: Props = $props();
 
   const isEn = $derived(
     (locale ?? 'zh-CN').toLowerCase().startsWith('en'),
   );
+  const nodeComments = $derived(node?.comments ?? null);
 
   let schemaPopoverOpen = $state(false);
   let schemaTriggerEl = $state<HTMLButtonElement | null>(null);
@@ -97,6 +116,14 @@
 
   let copiedField = $state<'path' | 'pointer' | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let commentFormOpen = $state(false);
+  let inlineOpen = $state(false);
+  let danglingOpen = $state(false);
+  let leadingDraft = $state('');
+  let trailingDraft = $state('');
+  let danglingDraft = $state('');
+  let lastCommentNodeId = -1;
 
   const activeSchema = $derived.by(() => {
     if (activeSchemaUri === null) return null;
@@ -279,6 +306,84 @@
     onSwitchVariant(variant);
   }
 
+  function commitLeadingComment(): void {
+    const current = node;
+    if (current === null || current.comments === undefined) return;
+    if (leadingDraft.trim().length === 0) {
+      commentFormOpen = false;
+    }
+    if (leadingDraft === current.comments.leadingText) return;
+    onSetComment?.(current.nodeId, 'leading', leadingDraft);
+  }
+
+  function commitInlineComment(): void {
+    const current = node;
+    if (current === null || current.comments === undefined) return;
+    if (trailingDraft.trim().length === 0) {
+      inlineOpen = false;
+    }
+    if (trailingDraft === current.comments.trailingText) return;
+    onSetComment?.(current.nodeId, 'trailing', trailingDraft);
+  }
+
+  function commitDanglingComment(): void {
+    const current = node;
+    if (current === null || current.comments === undefined) return;
+    if (danglingDraft.trim().length === 0) {
+      danglingOpen = false;
+    }
+    if (danglingDraft === current.comments.danglingText) return;
+    onSetComment?.(current.nodeId, 'dangling', danglingDraft);
+  }
+
+  function handleCommentTextareaKeyDown(
+    ev: KeyboardEvent,
+    commit: () => void,
+  ): void {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+      ev.preventDefault();
+      commit();
+    }
+  }
+
+  function handleInlineCommentKeyDown(ev: KeyboardEvent): void {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      commitInlineComment();
+    }
+  }
+
+  function clearCommentSlot(slot: TriviaSlot): void {
+    const current = node;
+    if (current === null) return;
+    if (slot === 'leading') {
+      leadingDraft = '';
+      commentFormOpen = false;
+    } else if (slot === 'trailing') {
+      trailingDraft = '';
+      inlineOpen = false;
+    } else {
+      danglingDraft = '';
+      danglingOpen = false;
+    }
+    onSetComment?.(current.nodeId, slot, '');
+  }
+
+  $effect(() => {
+    const current = node;
+    const comments = current?.comments;
+    const nodeId = current?.nodeId ?? -1;
+    if (nodeId !== lastCommentNodeId) {
+      lastCommentNodeId = nodeId;
+      commentFormOpen = false;
+      inlineOpen = false;
+      danglingOpen = false;
+    }
+    leadingDraft = comments?.leadingText ?? '';
+    trailingDraft = comments?.trailingText ?? '';
+    danglingDraft = comments?.danglingText ?? '';
+  });
+
   $effect(() => {
     return () => {
       const handle = popoverHandle;
@@ -452,6 +557,138 @@
         {/if}
       </div>
     </section>
+
+    {#if nodeComments !== null}
+      <!-- Comment Section -->
+      <section class="tt-section tt-comment-section">
+        {#if !nodeComments.hasLeading && !nodeComments.hasTrailing && !nodeComments.hasDangling && !commentFormOpen && !inlineOpen && !danglingOpen}
+          <button
+            type="button"
+            class="tt-comment-add"
+            onclick={() => {
+              commentFormOpen = true;
+            }}
+          >
+            <span>{isEn ? '+ Add comment' : '+ 添加注释'}</span>
+            <span class="tt-comment-hint">Ctrl+/</span>
+          </button>
+        {:else}
+          <div class="tt-section-head">
+            <span class="tt-section-title">{isEn ? 'Comment' : '注释'}</span>
+            <span class="tt-comment-actions">
+              {#if !nodeComments.hasLeading && !commentFormOpen}
+                <button
+                  type="button"
+                  class="tt-comment-mini"
+                  onclick={() => {
+                    commentFormOpen = true;
+                    leadingDraft = '';
+                  }}
+                >{isEn ? '+ Leading' : '+ 前导'}</button>
+              {/if}
+              {#if !nodeComments.hasTrailing && !inlineOpen}
+                <button
+                  type="button"
+                  class="tt-comment-mini"
+                  onclick={() => {
+                    inlineOpen = true;
+                    trailingDraft = '';
+                  }}
+                >{isEn ? '+ Inline' : '+ 行内'}</button>
+              {/if}
+              {#if nodeComments.isContainer && !nodeComments.hasDangling && !danglingOpen}
+                <button
+                  type="button"
+                  class="tt-comment-mini"
+                  onclick={() => {
+                    danglingOpen = true;
+                    danglingDraft = '';
+                  }}
+                >{isEn ? '+ Inner' : '+ 内部'}</button>
+              {/if}
+            </span>
+          </div>
+
+          {#if nodeComments.hasLeading || commentFormOpen}
+            <div class="tt-comment-slot">
+              <div class="tt-comment-slot-head">
+                <span class="tt-comment-slot-label">{isEn ? 'Leading' : '前导'}</span>
+                {#if nodeComments.hasLeading}
+                  <button
+                    type="button"
+                    class="tt-comment-clear"
+                    title={isEn ? 'Remove leading comment' : '删除前导注释'}
+                    aria-label={isEn ? 'Remove leading comment' : '删除前导注释'}
+                    onmousedown={(ev) => ev.preventDefault()}
+                    onclick={() => clearCommentSlot('leading')}
+                  >×</button>
+                {/if}
+              </div>
+              <textarea
+                class="tt-comment-textarea"
+                rows={leadingDraft.includes('\n') ? 3 : 1}
+                bind:value={leadingDraft}
+                onblur={commitLeadingComment}
+                onkeydown={(ev) => handleCommentTextareaKeyDown(ev, commitLeadingComment)}
+                placeholder={isEn ? 'Add a comment…' : '添加注释…'}
+              ></textarea>
+            </div>
+          {/if}
+
+          {#if nodeComments.hasTrailing || inlineOpen}
+            <div class="tt-comment-slot">
+              <div class="tt-comment-slot-head">
+                <span class="tt-comment-slot-label">{isEn ? 'Inline' : '行内'}</span>
+                {#if nodeComments.hasTrailing}
+                  <button
+                    type="button"
+                    class="tt-comment-clear"
+                    title={isEn ? 'Remove inline comment' : '删除行内注释'}
+                    aria-label={isEn ? 'Remove inline comment' : '删除行内注释'}
+                    onmousedown={(ev) => ev.preventDefault()}
+                    onclick={() => clearCommentSlot('trailing')}
+                  >×</button>
+                {/if}
+              </div>
+              <input
+                type="text"
+                class="tt-comment-input"
+                bind:value={trailingDraft}
+                onblur={commitInlineComment}
+                onkeydown={handleInlineCommentKeyDown}
+                placeholder={isEn ? 'Add an inline comment…' : '添加行内注释…'}
+              />
+            </div>
+          {/if}
+
+          {#if nodeComments.isContainer && (nodeComments.hasDangling || danglingOpen)}
+            <div class="tt-comment-slot">
+              <div class="tt-comment-slot-head">
+                <span class="tt-comment-slot-label">{isEn ? 'Inner / Dangling' : '内部 / 尾部'}</span>
+                {#if nodeComments.hasDangling}
+                  <button
+                    type="button"
+                    class="tt-comment-clear"
+                    title={isEn ? 'Remove inner comment' : '删除内部注释'}
+                    aria-label={isEn ? 'Remove inner comment' : '删除内部注释'}
+                    onmousedown={(ev) => ev.preventDefault()}
+                    onclick={() => clearCommentSlot('dangling')}
+                  >×</button>
+                {/if}
+              </div>
+              <textarea
+                class="tt-comment-textarea"
+                rows={danglingDraft.includes('\n') ? 3 : 1}
+                bind:value={danglingDraft}
+                onblur={commitDanglingComment}
+                onkeydown={(ev) => handleCommentTextareaKeyDown(ev, commitDanglingComment)}
+                placeholder={isEn ? 'Add an inner comment…' : '添加内部注释…'}
+              ></textarea>
+            </div>
+          {/if}
+        {/if}
+      </section>
+    {/if}
 
     {#if node.canSwitchType}
       <!-- Quick Type Switcher Section -->
@@ -1387,5 +1624,183 @@
     line-height: 14px;
     overflow-wrap: break-word;
     word-break: normal;
+  }
+
+  /* Comment section */
+  .tt-comment-section {
+    gap: 4px;
+  }
+
+  .tt-comment-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .tt-comment-add {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    height: 20px;
+    min-height: 20px;
+    margin: 0;
+    padding: 0 5px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: 0px;
+    background: var(--tt-comment-bg);
+    color: var(--tt-comment-fg);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    line-height: 18px;
+    font-style: normal;
+    text-align: left;
+    white-space: nowrap;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .tt-comment-add:hover {
+    border-color: var(--tt-comment-bar);
+    background: var(--tt-comment-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-comment-add:focus-visible,
+  .tt-comment-mini:focus-visible,
+  .tt-comment-clear:focus-visible,
+  .tt-comment-textarea:focus-visible,
+  .tt-comment-input:focus-visible {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
+  }
+
+  .tt-comment-hint {
+    color: var(--tt-comment-sigil);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 9px;
+    line-height: 16px;
+    font-style: normal;
+  }
+
+  .tt-comment-mini {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 20px;
+    margin: 0;
+    padding: 0 5px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-radius: 0px;
+    background: var(--tt-bg-sunken);
+    color: var(--tt-comment-fg);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    line-height: 18px;
+    font-style: normal;
+    white-space: nowrap;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .tt-comment-mini:hover {
+    border-color: var(--tt-comment-bar);
+    background: var(--tt-comment-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-comment-slot {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .tt-comment-slot-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .tt-comment-slot-label {
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 9px;
+    line-height: 12px;
+    font-style: normal;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .tt-comment-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+    border: 1px solid transparent;
+    border-radius: 0px;
+    background: transparent;
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    line-height: 14px;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .tt-comment-clear:hover {
+    border-color: var(--tt-border);
+    background: var(--tt-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-comment-textarea,
+  .tt-comment-input {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+    padding: 2px 5px;
+    box-sizing: border-box;
+    border: 1px solid var(--tt-border);
+    border-left: 2px solid var(--tt-comment-bar);
+    border-radius: 0px;
+    background: var(--tt-comment-bg);
+    color: var(--tt-comment-fg);
+    font-family: var(--tt-font-mono, ui-monospace, monospace);
+    font-size: 11px;
+    line-height: 15px;
+    font-style: normal;
+    overflow-wrap: break-word;
+    word-break: normal;
+    outline: none;
+    resize: vertical;
+  }
+
+  .tt-comment-input {
+    height: 20px;
+    padding: 0 5px;
+    resize: none;
+  }
+
+  .tt-comment-textarea:focus,
+  .tt-comment-input:focus {
+    border-color: var(--tt-comment-bar);
+    background: var(--tt-comment-bg-hover);
+    color: var(--tt-fg-bright);
+  }
+
+  .tt-comment-textarea::placeholder,
+  .tt-comment-input::placeholder {
+    color: var(--tt-fg-muted);
   }
 </style>

@@ -11,6 +11,7 @@ import {
   type FocusKeyEvent,
   type NodeId,
   type SemanticSelection,
+  type TriviaSlot,
 } from '@typetree/core';
 import type { Disposer } from '@typetree/kernel';
 import {
@@ -28,7 +29,9 @@ import {
   paintOverlayCursor,
   paintOverlayRange,
   paintSearchHighlights,
+  type ColReorderGuide,
   type ColResizeGuide,
+  type CommentTargetKey,
   type FrameCamera,
   type HandleKind,
   type HitTarget,
@@ -37,6 +40,7 @@ import {
   type OverlayState,
   type Rect,
   type StickyFrameState,
+  type TableCellCommentSummary,
   type ThemePaletteSnapshot,
 } from '@typetree/layout-renderer';
 import {
@@ -64,12 +68,14 @@ import {
   isJsonArray,
   isJsonObject,
   isJsonError,
+  jsonCommentSyntax,
   navigateSelection,
   navigateWithFoldAction,
   parseLooseScalar,
   parseScalarInput,
   projectSelectionForViewMode,
   readJsonKey,
+  resolveJsonCommentTargets,
   selectAllProgressive,
   selectWidgetForSchemaType,
   serializeClipboardPayload,
@@ -440,9 +446,13 @@ export function mountJsonWorkbenchViewport(
   let scalerBadge: string | undefined;
   let lastRangeVisual: OverlayRangeVisual | null = null;
   let colResizeGuide: ColResizeGuide | null = null;
+  let colReorderGuide: ColReorderGuide | null = null;
+  let hoveredComment: CommentTargetKey | null = null;
+  let editingComment: CommentTargetKey | null = null;
   let activeInlineCellCtx: TableCellContext | null = null;
   let activeEditingIsGhost = false;
   let hoveredFoldNodeId: NodeId | null = null;
+  let appliedShowComments = initialSettings.showComments;
   let layoutDirty = true;
   let lastStickyState: StickyFrameState = createEmptyStickyFrameState();
 
@@ -766,6 +776,15 @@ export function mountJsonWorkbenchViewport(
       toggleCollapsed(nodeId) {
         return wb.viewState.toggleCollapsed(nodeId);
       },
+      isCommentExpanded(nodeId, placement) {
+        return wb.viewState.isCommentExpanded?.(nodeId, placement) ?? false;
+      },
+      setCommentExpanded(nodeId, placement, expanded) {
+        wb.viewState.setCommentExpanded?.(nodeId, placement, expanded);
+      },
+      toggleCommentExpanded(nodeId, placement) {
+        return wb.viewState.toggleCommentExpanded?.(nodeId, placement) ?? false;
+      },
       foldAll(r, minDepth) {
         wb.viewState.foldAll(r, minDepth);
       },
@@ -807,6 +826,7 @@ export function mountJsonWorkbenchViewport(
       },
       schemaColumnsResolver: (r, nid) => wb.inferSchemaColumns(r, nid),
       showTableSummaryRow: settings.showTableSummaryRow,
+      showComments: settings.showComments,
       rootViewMode: wb.viewMode.peek() === 'table' ? 'table' : 'auto',
       isDuplicateKey: (nid) => wb.isDuplicateKey(nid),
     });
@@ -897,6 +917,8 @@ export function mountJsonWorkbenchViewport(
           activeSearchHighlight: null,
           colResizeGuide: null,
           hoveredFoldNodeId: null,
+          colReorderGuide: null,
+          hoveredComment: null,
         };
         lastRangeVisual = null;
         lastStickyState = packet.sticky ?? createEmptyStickyFrameState();
@@ -911,6 +933,8 @@ export function mountJsonWorkbenchViewport(
         hoveredFoldNodeId,
         editingNodeId,
         editingCellKey,
+        hoveredComment,
+        editingComment,
       });
       lastStickyState = packet.sticky ?? createEmptyStickyFrameState();
       const selection = store.selection.peek();
@@ -930,17 +954,58 @@ export function mountJsonWorkbenchViewport(
       const searchHighlights: Rect[] = [];
       let activeSearchHighlight: Rect | null = null;
       if (wb.searchOpen.peek()) {
-        const matchIds = wb.searchMatchIds.peek();
-        const activeMatchNodeId = wb.searchActiveNodeId.peek();
-        if (matchIds.size > 0) {
+        const matches = wb.searchMatches.peek();
+        const activeIndex = wb.searchActiveIndex.peek();
+        const clampedActive =
+          matches.length > 0
+            ? Math.min(Math.max(activeIndex, 0), matches.length - 1)
+            : -1;
+        if (matches.length > 0) {
           let inspected = 0;
-          for (const nid of matchIds) {
+          const seenRects = new Set<string>();
+          for (let i = 0; i < matches.length; i += 1) {
             if (inspected >= 500 || searchHighlights.length >= 500) break;
+            const match = matches[i];
+            if (match === undefined) continue;
             inspected += 1;
-            const rect = resolveNodeRect(nid);
+            let rect: Rect | undefined;
+            if (
+              match.matchKind === 'comment' &&
+              match.commentSlot !== undefined
+            ) {
+              const commentBox = arena.getCommentBox(
+                match.nodeId,
+                match.commentSlot,
+              );
+              if (i === clampedActive && commentBox?.isTruncated === true) {
+                if (
+                  wb.viewState.isCommentExpanded?.(
+                    match.nodeId,
+                    match.commentSlot,
+                  ) !== true
+                ) {
+                  wb.viewState.setCommentExpanded?.(
+                    match.nodeId,
+                    match.commentSlot,
+                    true,
+                  );
+                  layoutDirty = true;
+                  clock.markDirty();
+                }
+              }
+              rect = commentBox?.rect ?? resolveNodeRect(match.nodeId);
+            } else {
+              rect = resolveNodeRect(match.nodeId);
+            }
             if (rect === undefined) continue;
+            const rectKey = `${rect.x}:${rect.y}:${rect.width}:${rect.height}`;
+            if (seenRects.has(rectKey)) {
+              if (i === clampedActive) activeSearchHighlight = rect;
+              continue;
+            }
+            seenRects.add(rectKey);
             searchHighlights.push(rect);
-            if (nid === activeMatchNodeId) activeSearchHighlight = rect;
+            if (i === clampedActive) activeSearchHighlight = rect;
           }
         }
       }
@@ -954,6 +1019,8 @@ export function mountJsonWorkbenchViewport(
         activeSearchHighlight,
         colResizeGuide,
         hoveredFoldNodeId,
+        colReorderGuide,
+        hoveredComment,
       };
 
       return { packet, overlay, palette, reader };
@@ -1143,6 +1210,9 @@ export function mountJsonWorkbenchViewport(
       );
     },
   });
+
+  const unregCommentEditorOpener =
+    wb.registerCommentEditorOpener(openCommentEditor);
 
   function openEditorForNode(
     nodeId: NodeId,
@@ -1427,6 +1497,150 @@ export function mountJsonWorkbenchViewport(
       activeInlineCellCtx = tableCellCtx ?? null;
       activeEditingIsGhost = false;
     }
+    clock.markDirty();
+  }
+
+  function openCommentEditor(nodeId: NodeId, slot: TriviaSlot): void {
+    if (!wb.hasOpenDocument.peek()) return;
+    const store = wb.store.peek();
+    const reader = store.reader;
+    if (nodeId === NONE_ID || !reader.exists(nodeId)) return;
+    if (!wb.settings.peek().showComments) {
+      wb.toggleShowComments();
+      appliedShowComments = true;
+      layoutDirty = true;
+    }
+    ensureLayout();
+    closeHoverCard();
+    const targets = resolveJsonCommentTargets(reader, nodeId);
+    const canonicalTargetId =
+      slot === 'leading'
+        ? targets.leadingTargetId
+        : slot === 'trailing'
+          ? targets.trailingTargetId
+          : targets.danglingTargetId;
+    const directRaw = reader.triviaOf(nodeId)?.[slot];
+    const targetId =
+      directRaw !== undefined ? nodeId : canonicalTargetId;
+    const useDirect = directRaw !== undefined && targetId !== canonicalTargetId;
+    if (
+      targetId === NONE_ID ||
+      targetId === undefined ||
+      !reader.exists(targetId)
+    ) {
+      return;
+    }
+    const existingRaw = reader.triviaOf(targetId)?.[slot];
+    const initialText =
+      existingRaw !== undefined ? jsonCommentSyntax.decode(existingRaw) : '';
+    const prefixText =
+      existingRaw !== undefined && existingRaw.trim().startsWith('/*')
+        ? '/* '
+        : '// ';
+    const existingBox = arena.getCommentBox(targetId, slot);
+    let rect: Rect;
+    let textRect: Rect;
+    if (existingBox !== undefined) {
+      rect = existingBox.rect;
+      textRect = existingBox.textRect;
+    } else {
+      const selection = store.selection.peek();
+      let boxRect =
+        arena.getBox(targetId)?.rect ??
+        arena.getBox(nodeId)?.rect ??
+        resolveNodeRect(targetId) ??
+        resolveNodeRect(nodeId);
+      if (
+        selection?.type === 'cells' &&
+        (nodeId === selection.focus.cellNodeId ||
+          nodeId === selection.focus.rowId ||
+          targetId === selection.focus.cellNodeId ||
+          targetId === selection.focus.rowId)
+      ) {
+        const cellRect = arena.getCellRect(
+          selection.containerId,
+          selection.focus.rowId,
+          selection.focus.colKey,
+        );
+        if (cellRect !== undefined) boxRect = cellRect;
+      }
+      if (boxRect === undefined) return;
+      if (slot === 'leading') {
+        rect = {
+          x: boxRect.x,
+          y: Math.max(4, boxRect.y - 18),
+          width: Math.max(240, boxRect.width),
+          height: 18,
+        };
+      } else if (slot === 'trailing') {
+        rect = {
+          x: boxRect.x + boxRect.width + 8,
+          y: boxRect.y,
+          width: 240,
+          height: 18,
+        };
+      } else {
+        rect = {
+          x: boxRect.x,
+          y: boxRect.y + boxRect.height - 18,
+          width: Math.max(240, boxRect.width),
+          height: 18,
+        };
+      }
+      textRect = rect;
+    }
+    if (inlineEditor.isOpen) {
+      inlineEditor.cancel('programmatic');
+      activeInlineCellCtx = null;
+      activeEditingIsGhost = false;
+    }
+    editingComment = { ownerNodeId: targetId, placement: slot };
+    closeHoverCard();
+    clock.markDirty();
+    const openedStore = store;
+    const openedTabId = wb.activeTabId.peek();
+    inlineEditor.open(
+      {
+        nodeId: targetId,
+        rect,
+        textRect,
+        initialText,
+        multiline: initialText.includes('\n'),
+        mono: true,
+        hue: 'neutral',
+        styleVariant: 'comment',
+        prefixText,
+        onCommit: (nextText: string) => {
+          editingComment = null;
+          if (
+            wb.store.peek() !== openedStore ||
+            wb.activeTabId.peek() !== openedTabId
+          ) {
+            clock.markDirty();
+            return;
+          }
+          wb.setNodeComment(
+            targetId,
+            slot,
+            nextText,
+            useDirect ? { direct: true } : undefined,
+          );
+          layoutDirty = true;
+          clock.markDirty();
+        },
+        onCancel: () => {
+          editingComment = null;
+          clock.markDirty();
+        },
+        portalRoot: getInlinePortalRoot(),
+      },
+      {
+        camera: clock.getRenderCamera(),
+        palette: getEffectivePalette(),
+        textRect,
+        dpr: getDevicePixelRatio(),
+      },
+    );
     clock.markDirty();
   }
 
@@ -1734,6 +1948,10 @@ export function mountJsonWorkbenchViewport(
     handle.close('programmatic');
   }
 
+  const dismissHoverCard = (): void => {
+    closeHoverCard();
+  };
+
   function openCanvasHoverCard(clientX: number, clientY: number): void {
     if (
       disposed ||
@@ -1753,6 +1971,61 @@ export function mountJsonWorkbenchViewport(
     const hit = arena.hitTest(worldX, worldY, renderCam);
     let targetNodeId: NodeId | null = null;
     let footerTooltip: string | null = null;
+    const hoverComments: Array<{
+      readonly ownerNodeId: NodeId;
+      readonly placement: TriviaSlot;
+      readonly label: string;
+      readonly text: string;
+    }> = [];
+    const seenHoverComments = new Set<string>();
+    const placementLabel = (placement: TriviaSlot): string =>
+      placement === 'leading'
+        ? 'LEADING'
+        : placement === 'trailing'
+          ? 'INLINE'
+          : 'DANGLING';
+    const addHoverComment = (
+      ownerNodeId: NodeId,
+      placement: TriviaSlot,
+      label: string,
+      text: string,
+    ): void => {
+      if (ownerNodeId === NONE_ID || text.length === 0) return;
+      const key = `${ownerNodeId}:${placement}`;
+      if (seenHoverComments.has(key)) return;
+      seenHoverComments.add(key);
+      hoverComments.push({ ownerNodeId, placement, label, text });
+    };
+    const collectSummaryComments = (
+      summary: TableCellCommentSummary | undefined,
+      rowLabel: boolean,
+    ): void => {
+      if (summary === undefined) return;
+      if (summary.leading !== undefined) {
+        const owner =
+          summary.leading.ownerNodeId ?? summary.leadingTargetNodeId;
+        if (owner !== undefined) {
+          addHoverComment(
+            owner,
+            'leading',
+            rowLabel ? 'ROW' : 'LEADING',
+            summary.leading.text,
+          );
+        }
+      }
+      if (summary.trailing !== undefined) {
+        const owner =
+          summary.trailing.ownerNodeId ?? summary.trailingTargetNodeId;
+        if (owner !== undefined) {
+          addHoverComment(
+            owner,
+            'trailing',
+            rowLabel ? 'ROW' : 'INLINE',
+            summary.trailing.text,
+          );
+        }
+      }
+    };
     if (hit.kind === 'table-summary') {
       const region = arena.getTableRegion(hit.tableId);
       const meta = region?.meta ?? arena.getBox(hit.tableId)?.descriptor.tableMeta;
@@ -1779,8 +2052,41 @@ export function mountJsonWorkbenchViewport(
           footerTooltip = summaryCell.text;
         }
       }
+    } else if (hit.kind === 'comment') {
+      const raw = reader.triviaOf(hit.ownerNodeId)?.[hit.placement];
+      if (raw !== undefined) {
+        addHoverComment(
+          hit.ownerNodeId,
+          hit.placement,
+          placementLabel(hit.placement),
+          jsonCommentSyntax.decode(raw),
+        );
+      }
     } else if (hit.kind === 'node') {
       targetNodeId = hit.nodeId;
+      const targets = resolveJsonCommentTargets(reader, hit.nodeId);
+      const addNodeSlot = (
+        targetId: NodeId | undefined,
+        slot: TriviaSlot,
+      ): void => {
+        if (
+          targetId === undefined ||
+          targetId === NONE_ID ||
+          !reader.exists(targetId)
+        ) {
+          return;
+        }
+        const raw = reader.triviaOf(targetId)?.[slot];
+        if (raw === undefined || raw.trim().length === 0) return;
+        const decoded = jsonCommentSyntax.decode(raw);
+        if (decoded.length === 0) return;
+        addHoverComment(targetId, slot, placementLabel(slot), decoded);
+      };
+      if (wb.settings.peek().showComments) {
+        addNodeSlot(targets.leadingTargetId, 'leading');
+        addNodeSlot(targets.trailingTargetId, 'trailing');
+        addNodeSlot(targets.danglingTargetId, 'dangling');
+      }
     } else if (hit.kind === 'cell') {
       if (hit.cellNodeId !== undefined && hit.cellNodeId !== NONE_ID) {
         targetNodeId = hit.cellNodeId;
@@ -1791,6 +2097,14 @@ export function mountJsonWorkbenchViewport(
             ?.meta.getCellNodeId?.(hit.rowId, hit.colKey) ?? null;
         targetNodeId = resolved;
       }
+      const cellMeta =
+        arena.getTableRegion(hit.tableId)?.meta ??
+        arena.getBox(hit.tableId)?.descriptor.tableMeta;
+      collectSummaryComments(cellMeta?.getRowComment?.(hit.rowId), true);
+      collectSummaryComments(
+        cellMeta?.getCellComment?.(hit.rowId, hit.colKey),
+        false,
+      );
     }
     let diagnostic: UnifiedDiagnostic | null = null;
     if (targetNodeId !== null) {
@@ -1820,7 +2134,8 @@ export function mountJsonWorkbenchViewport(
     if (
       diagnostic === null &&
       !hasSchemaInfo &&
-      footerTooltip === null
+      footerTooltip === null &&
+      hoverComments.length === 0
     ) {
       closeHoverCard();
       return;
@@ -1955,6 +2270,69 @@ export function mountJsonWorkbenchViewport(
             panelEl.append(fixBtn);
           }
         }
+        if (hoverComments.length > 0) {
+          const commentBlock = doc.createElement('div');
+          commentBlock.className = 'tt-hover-comment';
+          commentBlock.style.borderLeft =
+            '2px solid var(--tt-comment-bar)';
+          commentBlock.style.paddingLeft = '6px';
+          commentBlock.style.fontStyle = 'normal';
+          commentBlock.style.whiteSpace = 'pre-wrap';
+          commentBlock.style.borderRadius = '0px';
+          for (const entry of hoverComments) {
+            const item = doc.createElement('div');
+            item.className = 'tt-hover-comment-item';
+            if (hoverComments.length > 1) {
+              const labelEl = doc.createElement('span');
+              labelEl.className = 'tt-hover-comment-label';
+              labelEl.textContent = entry.label;
+              item.append(labelEl);
+            }
+            const textEl = doc.createElement('span');
+            textEl.className = 'tt-hover-comment-text';
+            textEl.textContent = entry.text;
+            textEl.style.fontStyle = 'normal';
+            item.append(textEl);
+            const actionsEl = doc.createElement('span');
+            actionsEl.className = 'tt-hover-comment-actions';
+            const editBtn = doc.createElement('button');
+            editBtn.type = 'button';
+            editBtn.className = 'tt-hover-comment-btn';
+            editBtn.textContent = isEn ? 'Edit' : '编辑';
+            editBtn.title = isEn ? 'Edit comment' : '编辑注释';
+            editBtn.setAttribute(
+              'aria-label',
+              isEn ? 'Edit comment' : '编辑注释',
+            );
+            editBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              closeHoverCard();
+              openCommentEditor(entry.ownerNodeId, entry.placement);
+            });
+            const removeBtn = doc.createElement('button');
+            removeBtn.type = 'button';
+            removeBtn.className = 'tt-hover-comment-btn';
+            removeBtn.textContent = '×';
+            removeBtn.title = isEn ? 'Remove comment' : '删除注释';
+            removeBtn.setAttribute(
+              'aria-label',
+              isEn ? 'Remove comment' : '删除注释',
+            );
+            removeBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              closeHoverCard();
+              wb.setNodeComment(entry.ownerNodeId, entry.placement, '', {
+                direct: true,
+              });
+              layoutDirty = true;
+              clock.markDirty();
+            });
+            actionsEl.append(editBtn, removeBtn);
+            item.append(actionsEl);
+            commentBlock.append(item);
+          }
+          panelEl.append(commentBlock);
+        }
         if (hasSchemaInfo) {
           const schemaEl = doc.createElement('div');
           schemaEl.className = 'tt-canvas-hover-schema';
@@ -2009,6 +2387,10 @@ export function mountJsonWorkbenchViewport(
       clearTimeout(hoverLeaveTimer);
       hoverLeaveTimer = null;
     }
+    if (pointer.mode !== 'idle') {
+      dismissHoverCard();
+      return;
+    }
     if (
       disposed ||
       inlineEditor.isOpen ||
@@ -2039,6 +2421,10 @@ export function mountJsonWorkbenchViewport(
     const py = ev.clientY;
     hoverCardTimer = setTimeout(() => {
       hoverCardTimer = null;
+      if (pointer.mode !== 'idle') {
+        dismissHoverCard();
+        return;
+      }
       if (!canvasPointerInside) return;
       openCanvasHoverCard(px, py);
     }, 240);
@@ -2237,6 +2623,7 @@ export function mountJsonWorkbenchViewport(
     getReader: () => wb.store.peek().reader,
     getSelection: () => wb.store.peek().selection.peek(),
     getRangeVisual: () => lastRangeVisual,
+    getStickyState: () => lastStickyState,
     isEditing: () => inlineEditor.isOpen,
     callbacks: {
       onSelectionChange: (sel: SemanticSelection | null) => {
@@ -2291,6 +2678,26 @@ export function mountJsonWorkbenchViewport(
         clock.markDirty();
       },
       onContextMenu: (clientX: number, clientY: number, target: HitTarget) => {
+        if (target.kind === 'comment') {
+          const resolved = wb.resolveEditorContextMenu(
+            target.ownerNodeId,
+            undefined,
+            {
+              ownerNodeId: target.ownerNodeId,
+              placement: target.placement,
+              isTruncated: target.isTruncated,
+            },
+          );
+          if (resolved.entries.length > 0) {
+            wb.ui.openContextMenu({
+              x: clientX,
+              y: clientY,
+              entries: resolved.entries,
+              context: resolved.context,
+            });
+          }
+          return;
+        }
         if (target.kind === 'extra-badge') {
           openExtraPropertiesPopover(
             target.tableId,
@@ -2511,11 +2918,63 @@ export function mountJsonWorkbenchViewport(
         colResizeGuide = guide;
         clock.markDirty();
       },
+      onColReorderGuideChange: (guide: ColReorderGuide | null) => {
+        colReorderGuide = guide;
+        clock.markDirty();
+      },
+      onTableColumnReorder: (
+        tableId: NodeId,
+        colKey: string,
+        _fromIndex: number,
+        toIndex: number,
+      ) => {
+        wb.reorderTableColumn(tableId, colKey, toIndex);
+        layoutDirty = true;
+        clock.markDirty();
+      },
+      onTableColumnResizeCancel: (tableId: NodeId, colKey: string) => {
+        colWidthPreviews.delete(`${tableId}:${colKey}`);
+        layoutDirty = true;
+        clock.markDirty();
+      },
+      onColumnScaleCancel: (nodeIds: readonly NodeId[]) => {
+        for (const id of nodeIds) columnPreviews.delete(id);
+        layoutDirty = true;
+        clock.markDirty();
+      },
+      onHoverCommentChange: (target: CommentTargetKey | null) => {
+        hoveredComment = target;
+        clock.markDirty();
+      },
+      onCommentClick: (
+        target: Extract<HitTarget, { readonly kind: 'comment' }>,
+        { armed }: { readonly armed: boolean },
+      ) => {
+        if (target.isTruncated) {
+          wb.toggleCommentExpanded(
+            target.ownerNodeId,
+            target.placement,
+          );
+          layoutDirty = true;
+          clock.markDirty();
+        } else if (armed && target.editable) {
+          openCommentEditor(target.ownerNodeId, target.placement);
+        }
+      },
+      onCommentDoubleClick: (
+        target: Extract<HitTarget, { readonly kind: 'comment' }>,
+      ) => {
+        if (target.editable) {
+          openCommentEditor(target.ownerNodeId, target.placement);
+        }
+      },
       onOverlayChange: (snap) => {
         hoveredHandle = snap.hoveredHandle;
         activeHandle = snap.activeHandle;
         scalerBadge = snap.scalerBadge;
         colResizeGuide = snap.colResizeGuide ?? null;
+        colReorderGuide = snap.colReorderGuide ?? null;
+        hoveredComment = snap.hoveredComment ?? null;
         if (snap.hoveredFoldNodeId !== undefined) {
           hoveredFoldNodeId = snap.hoveredFoldNodeId;
         }
@@ -2780,6 +3239,7 @@ export function mountJsonWorkbenchViewport(
 
       // Priority Escape unwind stack
       if (key === 'Escape') {
+        if (pointer.cancelActiveDrag()) return true;
         if (extraPopoverHandle !== null) {
           closeExtraPopover();
           return true;
@@ -2843,6 +3303,74 @@ export function mountJsonWorkbenchViewport(
         layoutDirty = true;
         clock.flushNow();
         revealRestoredSelection(24);
+        return true;
+      }
+      if (
+        mod &&
+        !ev.altKey &&
+        ev.shiftKey &&
+        (key === '/' || key === '?')
+      ) {
+        let targetId: NodeId | null = null;
+        if (sel?.type === 'nodes') targetId = sel.focusId;
+        else if (sel?.type === 'cells') {
+          targetId =
+            resolveCellNodeId(
+              sel.containerId,
+              sel.focus.rowId,
+              sel.focus.colKey,
+              sel.focus.cellNodeId,
+            ) ?? sel.focus.rowId;
+        } else if (sel?.type === 'text') targetId = sel.nodeId;
+        else if (sel?.type === 'slot') targetId = sel.parentId;
+        if (
+          targetId !== null &&
+          targetId !== NONE_ID &&
+          store.reader.exists(targetId)
+        ) {
+          openCommentEditor(targetId, 'trailing');
+        }
+        return true;
+      }
+      if (mod && !ev.altKey && !ev.shiftKey && key === '/') {
+        let targetId: NodeId | null = null;
+        if (sel?.type === 'nodes') targetId = sel.focusId;
+        else if (sel?.type === 'cells') {
+          targetId =
+            resolveCellNodeId(
+              sel.containerId,
+              sel.focus.rowId,
+              sel.focus.colKey,
+              sel.focus.cellNodeId,
+            ) ?? sel.focus.rowId;
+        } else if (sel?.type === 'text') targetId = sel.nodeId;
+        else if (sel?.type === 'slot') targetId = sel.parentId;
+        if (
+          targetId !== null &&
+          targetId !== NONE_ID &&
+          store.reader.exists(targetId)
+        ) {
+          const targets = resolveJsonCommentTargets(store.reader, targetId);
+          const leadingRaw =
+            targets.leadingTargetId !== NONE_ID &&
+            targets.leadingTargetId !== undefined &&
+            store.reader.exists(targets.leadingTargetId)
+              ? store.reader.triviaOf(targets.leadingTargetId)?.leading
+              : undefined;
+          const trailingRaw =
+            targets.trailingTargetId !== NONE_ID &&
+            targets.trailingTargetId !== undefined &&
+            store.reader.exists(targets.trailingTargetId)
+              ? store.reader.triviaOf(targets.trailingTargetId)?.trailing
+              : undefined;
+          const slot: TriviaSlot =
+            trailingRaw !== undefined &&
+            trailingRaw.trim().length > 0 &&
+            (leadingRaw === undefined || leadingRaw.trim().length === 0)
+              ? 'trailing'
+              : 'leading';
+          openCommentEditor(targetId, slot);
+        }
         return true;
       }
       if (mod && lowerKey === 'a') {
@@ -3524,7 +4052,12 @@ export function mountJsonWorkbenchViewport(
     wb.viewMode();
     wb.diagnosticMap();
     wb.drillRootId();
-    wb.settings();
+    const settingsNow = wb.settings();
+    if (settingsNow.showComments !== appliedShowComments) {
+      appliedShowComments = settingsNow.showComments;
+      layoutDirty = true;
+      clock.markDirty();
+    }
     const splitRatio = wb.splitPaneRatio();
     let pendingTabCam:
       | { readonly x: number; readonly y: number; readonly zoom: number }
@@ -3774,6 +4307,7 @@ export function mountJsonWorkbenchViewport(
     pendingExtraPopover?.dispose();
     unsubMetrics();
     unregViewportActions();
+    unregCommentEditorOpener();
     unsubTabClosed();
     scrollbars.dispose();
     canvasHost.removeEventListener('focusin', onCanvasFocusChange);
