@@ -882,6 +882,7 @@ export interface JsonTableConfig {
   readonly sort?: JsonTableSort;
   readonly filter?: JsonTableFilter;
   readonly maxPreviewRows?: number;
+  readonly flattenNestedPaths?: boolean;
 }
 
 export interface JsonNodeViewState {

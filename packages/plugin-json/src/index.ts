@@ -18,8 +18,13 @@ import {
 import { jsonCodecPlugin } from './codec/index.js';
 import {
   ALL_JSON_LENSES,
+  TABLE_COMMENT_COL,
+  TABLE_INDEX_COL,
   TABLE_MAP_KEY_COL,
+  TABLE_TYPE_COL,
+  TABLE_VALUE_COL,
   attachViewStateToStore,
+  conciseJsonTypeLabel,
   createJsonViewStateStore,
   exportTableToJson,
   exportTableToMarkdown,
@@ -101,29 +106,69 @@ function createJsonTableMeta(ctx: TableExportContext): DataTableMeta {
     return found;
   };
 
+  const rowIndexById = new Map<NodeId, number>();
+  for (let i = 0; i < ctx.rowIds.length; i += 1) {
+    rowIndexById.set(ctx.rowIds[i]!, i);
+  }
+
+  const lookupMappingKey = (objId: NodeId, key: string): NodeId | undefined => {
+    let keyId = reader.firstChild(objId);
+    while (keyId !== NONE_ID) {
+      const valueId = reader.nextSibling(keyId);
+      if (valueId === NONE_ID) break;
+      if (readJsonKey(reader, keyId) === key) return valueId;
+      keyId = reader.nextSibling(valueId);
+    }
+    return undefined;
+  };
+
   const getCellNodeId = (
     rowId: NodeId,
     colKey: string,
   ): NodeId | undefined => {
     if (colKey === TABLE_MAP_KEY_COL) return findParentKeyNode(rowId);
+    if (colKey === TABLE_VALUE_COL) return rowId;
+    if (
+      colKey === TABLE_INDEX_COL ||
+      colKey === TABLE_TYPE_COL ||
+      colKey === TABLE_COMMENT_COL
+    ) {
+      return undefined;
+    }
     const rowKind = reader.kind(rowId);
     if (rowKind === NodeKind.Mapping) {
-      let keyId = reader.firstChild(rowId);
-      while (keyId !== NONE_ID) {
-        const valueId = reader.nextSibling(keyId);
-        if (valueId === NONE_ID) break;
-        if (readJsonKey(reader, keyId) === colKey) return valueId;
-        keyId = reader.nextSibling(valueId);
+      const direct = lookupMappingKey(rowId, colKey);
+      if (direct !== undefined) return direct;
+      if (colKey.includes('.')) {
+        let cur: NodeId = rowId;
+        for (const seg of colKey.split('.')) {
+          if (reader.kind(cur) !== NodeKind.Mapping) return undefined;
+          const next = lookupMappingKey(cur, seg);
+          if (next === undefined) return undefined;
+          cur = next;
+        }
+        return cur;
       }
       return undefined;
     }
     if (rowKind === NodeKind.Sequence) {
       const index = Number(colKey);
       if (Number.isInteger(index) && index >= 0) {
-        return reader.childAt(rowId, index);
+        const child = reader.childAt(rowId, index);
+        return child === NONE_ID ? undefined : child;
       }
     }
     return undefined;
+  };
+
+  const getCellText = (rowId: NodeId, colKey: string): string => {
+    if (colKey === TABLE_INDEX_COL) {
+      return String(rowIndexById.get(rowId) ?? '');
+    }
+    if (colKey === TABLE_TYPE_COL) {
+      return conciseJsonTypeLabel(reader, rowId);
+    }
+    return '';
   };
 
   return {
@@ -134,6 +179,7 @@ function createJsonTableMeta(ctx: TableExportContext): DataTableMeta {
     rowIds: ctx.rowIds,
     totalRows: ctx.rowIds.length,
     getCellNodeId,
+    getCellText,
   };
 }
 

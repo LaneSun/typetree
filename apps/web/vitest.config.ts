@@ -23,6 +23,10 @@ export default defineConfig({
         repoRoot,
         'packages/layout-renderer/src/index.ts',
       ),
+      '@typetree/structural-workbench': resolve(
+        repoRoot,
+        'packages/structural-workbench/src/index.ts',
+      ),
       '@typetree/ui-shell/controls': resolve(
         repoRoot,
         'packages/ui-shell/src/controls.ts',

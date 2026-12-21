@@ -326,6 +326,7 @@ export interface SceneFrameRect {
   readonly booleanPill?: boolean;
   readonly diagnosticSeverity?: 'error' | 'warning';
   readonly customPainterId?: string;
+  readonly domSlotId?: string;
   readonly isCollapsedChip?: boolean;
   readonly isHovered?: boolean;
   readonly badgeText?: string;
@@ -534,6 +535,8 @@ export interface LayoutNodeBox {
   readonly columns?: number;
   readonly scalableRight?: boolean;
   readonly editable?: boolean;
+  readonly customPainterId?: string;
+  readonly domSlotId?: string;
   readonly descriptor: PrimitiveDescriptor;
 }
 

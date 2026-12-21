@@ -1,6 +1,14 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
+import type { Component } from 'svelte';
 import { Context } from '@typetree/kernel';
-import { FacetRegistry, FocusStack, effect } from '@typetree/core';
+import {
+  FacetRegistry,
+  FocusStack,
+  effect,
+  signal,
+  type ReadonlySignal,
+} from '@typetree/core';
 import {
   FacetRegistryKey,
   LEGACY_SIDEBAR_CONTAINER_ID,
@@ -1130,6 +1138,90 @@ describe('dispose', () => {
       host.dispose();
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. mountSvelteView unified reactive view mounting (Wave 2B Decision 4A)
+// ---------------------------------------------------------------------------
+
+describe('mountSvelteView', () => {
+  it('is exported from @typetree/ui-shell and mounts a component-scoped reactive host', async () => {
+    const indexSource = readFileSync(
+      new URL('../src/index.ts', import.meta.url),
+      'utf8',
+    );
+    expect(indexSource).toContain(
+      "export * from './workbench/mount-svelte-view.svelte.js';",
+    );
+
+    const hostSource = readFileSync(
+      new URL('../src/workbench/MountedSvelteViewHost.svelte', import.meta.url),
+      'utf8',
+    );
+    // Reactive props are derived directly from alien-signals via fromSignal
+    // readers cached per signal inside the mounted host component.
+    expect(hostSource).toContain('new WeakMap');
+    expect(hostSource).toContain('fromSignal');
+    expect(hostSource).toContain('$derived.by');
+    expect(hostSource).toContain('readProps(read)');
+    expect(hostSource).toMatch(/<View\s+\{\.\.\.resolvedProps\}\s*\/>/);
+
+    const mountSource = readFileSync(
+      new URL('../src/workbench/mount-svelte-view.svelte.ts', import.meta.url),
+      'utf8',
+    );
+    expect(mountSource).toContain('unmount(instance)');
+    expect(mountSource).toContain("from './MountedSvelteViewHost.svelte'");
+
+    const mountMock = vi.fn(() => ({ instanceId: 'mounted-host' }));
+    const unmountMock = vi.fn(() => Promise.resolve());
+    vi.doMock('svelte', () => ({
+      mount: mountMock,
+      unmount: unmountMock,
+    }));
+    vi.doMock('../src/workbench/MountedSvelteViewHost.svelte', () => ({
+      default: function MockMountedSvelteViewHost() {},
+    }));
+
+    try {
+      const { mountSvelteView } = await import(
+        '../src/workbench/mount-svelte-view.svelte.js'
+      );
+      const SampleComponent = function SampleComponent() {} as unknown as Component<{
+        readonly label: string;
+      }>;
+      const labelSignal = signal('alpha');
+      const readProps = vi.fn(
+        (read: <T>(sig: ReadonlySignal<T>) => T) => ({
+          label: `${read(labelSignal)}!`,
+        }),
+      );
+      const mountView = mountSvelteView(SampleComponent, readProps);
+      const target = {} as HTMLElement;
+
+      const dispose = mountView(target);
+      expect(mountMock).toHaveBeenCalledTimes(1);
+      const mountCall = mountMock.mock.calls[0]?.[1] as {
+        readonly target: HTMLElement;
+        readonly props: {
+          readonly component: unknown;
+          readonly readProps: unknown;
+        };
+      };
+      expect(mountCall.target).toBe(target);
+      expect(mountCall.props.component).toBe(SampleComponent);
+      expect(mountCall.props.readProps).toBe(readProps);
+
+      dispose();
+      expect(unmountMock).toHaveBeenCalledTimes(1);
+      expect(unmountMock).toHaveBeenCalledWith({ instanceId: 'mounted-host' });
+      dispose();
+      expect(unmountMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.doUnmock('svelte');
+      vi.doUnmock('../src/workbench/MountedSvelteViewHost.svelte');
     }
   });
 });

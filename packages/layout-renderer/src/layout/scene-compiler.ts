@@ -124,6 +124,9 @@ export function compileSceneIR(
 
     const descriptor = box.descriptor;
     const isCollapsed = extras?.isCollapsed === true;
+    const domSlotId = isCollapsed
+      ? undefined
+      : (extras?.domSlotId ?? descriptor.domSlotId);
     const isHovered =
       hover?.hoveredFoldNodeId !== undefined &&
       hover.hoveredFoldNodeId !== null &&
@@ -134,13 +137,10 @@ export function compileSceneIR(
       hover.editingNodeId === box.nodeId;
 
     // 1. Widget Slot
-    if (
-      descriptor.domSlotId !== undefined &&
-      extras?.isCollapsed !== true
-    ) {
+    if (domSlotId !== undefined) {
       widgetSlots.push({
         nodeId: box.nodeId,
-        domSlotId: descriptor.domSlotId,
+        domSlotId,
         rect: box.rect,
       });
     }
@@ -217,6 +217,7 @@ export function compileSceneIR(
     } else if (
       descriptor.surface !== 'none' ||
       descriptor.customPainterId !== undefined ||
+      domSlotId !== undefined ||
       descriptor.diagnosticSeverity !== undefined ||
       extras?.isEmptyContainer === true ||
       (descriptor.badgeText !== undefined && descriptor.badgeText.length > 0)
@@ -233,7 +234,7 @@ export function compileSceneIR(
         ...(descriptor.customPainterId !== undefined
           ? { customPainterId: descriptor.customPainterId }
           : {}),
-        ...(descriptor.domSlotId !== undefined ? { hasWidget: true } : {}),
+        ...(domSlotId !== undefined ? { hasWidget: true, domSlotId } : {}),
         ...(descriptor.badgeText !== undefined &&
         descriptor.badgeText.length > 0
           ? { badgeText: descriptor.badgeText }

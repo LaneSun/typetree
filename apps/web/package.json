@@ -22,6 +22,7 @@
     "@typetree/plugin-json-stats": "workspace:*",
     "@typetree/plugin-manager": "workspace:*",
     "@typetree/plugin-sdk": "workspace:*",
+    "@typetree/structural-workbench": "workspace:*",
     "@typetree/ui-shell": "workspace:*",
     "@typetree/worker-engine": "workspace:*",
     "monaco-editor": "^0.58.0",

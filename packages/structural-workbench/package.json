@@ -1,0 +1,25 @@
+{
+  "name": "@typetree/structural-workbench",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --noEmit",
+    "test": "vitest run --root ../.. --config vitest.config.ts packages/structural-workbench/test"
+  },
+  "dependencies": {
+    "@typetree/kernel": "workspace:*",
+    "@typetree/core": "workspace:*",
+    "@typetree/layout-renderer": "workspace:*",
+    "@typetree/plugin-sdk": "workspace:*"
+  }
+}

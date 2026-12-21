@@ -173,7 +173,7 @@ function normalizeSyncOptions(
   return raw as FlatDomPoolSyncOptions;
 }
 
-function buildScreenOcclusions(
+export function buildScreenOcclusions(
   camera: FrameCamera,
   zoom: number,
   occlusionRects: readonly StickyOcclusionRect[] | undefined,
@@ -193,7 +193,7 @@ function buildScreenOcclusions(
   return result;
 }
 
-function occlusionsForLayer(
+export function occlusionsForLayer(
   all: readonly ScreenOcclusion[],
   layer: SceneRenderLayer,
 ): readonly ScreenOcclusion[] {
@@ -206,7 +206,7 @@ function occlusionsForLayer(
   return filtered;
 }
 
-function computeOcclusionClip(
+export function computeOcclusionClip(
   x0: number,
   y0: number,
   width: number,

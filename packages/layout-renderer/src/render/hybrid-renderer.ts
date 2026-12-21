@@ -24,7 +24,12 @@ import {
   paintStickyCanvas,
   type PainterErrorCallback,
 } from './bg-canvas.js';
-import { FlatDomPool } from './dom-pool.js';
+import {
+  FlatDomPool,
+  buildScreenOcclusions,
+  computeOcclusionClip,
+  occlusionsForLayer,
+} from './dom-pool.js';
 import {
   computeFontBaselineOffset,
   snapCameraToDevicePixels,
@@ -76,9 +81,40 @@ export interface HybridRendererLayers {
   readonly overlayCanvas: HTMLCanvasElement;
   readonly stickyCanvas: HTMLCanvasElement;
   readonly stickyDomLayer: HTMLElement;
+  readonly domSlotLayer?: HTMLElement;
+}
+
+interface ActiveDomSlot {
+  readonly key: string;
+  readonly slotId: string;
+  readonly poolKey: string;
+  readonly nodeId: NodeId;
+  readonly descriptor: DomSlotDescriptor;
+  readonly el: HTMLDivElement;
 }
 
 const STICKY_DOM_POOL_MAX = 120;
+const MAX_IDLE_DOM_SLOTS_PER_POOL = 64;
+
+function formatCssNumber(value: number): string {
+  return String(Number(value.toFixed(3)));
+}
+
+function isVisibleOnScreen(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): boolean {
+  return (
+    x + width > 0 &&
+    x < viewportWidth &&
+    y + height > 0 &&
+    y < viewportHeight
+  );
+}
 
 function isStickyPrimitiveLayer(
   layer: SceneRenderLayer | undefined,
@@ -145,6 +181,9 @@ export class HybridRenderer implements IRenderer {
   private stickyCtx: CanvasRenderingContext2D | null = null;
   private domPool: FlatDomPool | null = null;
   private stickyDomPool: FlatDomPool | null = null;
+  private domSlotLayer: HTMLElement | null = null;
+  private readonly activeDomSlots = new Map<string, ActiveDomSlot>();
+  private readonly domSlotElementPools = new Map<string, HTMLDivElement[]>();
 
   private width = 0;
   private height = 0;
@@ -250,6 +289,9 @@ export class HybridRenderer implements IRenderer {
       stickyCanvas,
       stickyDomLayer,
     };
+    if (this.domSlots !== undefined) {
+      this.ensureDomSlotLayer();
+    }
     this.physWidth = 0;
     this.physHeight = 0;
     this.subOffsetX = 0;
@@ -339,6 +381,7 @@ export class HybridRenderer implements IRenderer {
     for (const el of [
       layers.bgCanvas,
       layers.domLayer,
+      ...(layers.domSlotLayer !== undefined ? [layers.domSlotLayer] : []),
       layers.overlayCanvas,
       layers.stickyCanvas,
       layers.stickyDomLayer,
@@ -451,7 +494,10 @@ export class HybridRenderer implements IRenderer {
     // Layer 2 — Pooled body DOM layer with sticky occlusion clipping.
     const syncResult = this.domPool.sync(
       renderCamera,
-      { textRuns: bodyTextRuns, widgetSlots: packet.widgetSlots },
+      {
+        textRuns: bodyTextRuns,
+        widgetSlots: this.widgetSlotsForPool(packet, reader),
+      },
       palette,
       this.domSlots,
       reader,
@@ -469,6 +515,7 @@ export class HybridRenderer implements IRenderer {
         this.dpr,
       );
     }
+    this.syncDomSlots(renderCamera, packet, reader);
 
     // Layer 4/5 — Sticky canvas and sticky DOM pool.
     const stickySyncResult =
@@ -795,6 +842,276 @@ export class HybridRenderer implements IRenderer {
     }
   }
 
+  private ensureDomSlotLayer(): HTMLElement | null {
+    if (this.domSlotLayer !== null) return this.domSlotLayer;
+    const layers = this.layers;
+    if (layers === null) return null;
+    const doc = layers.host.ownerDocument ?? document;
+    const el = doc.createElement('div');
+    el.className = 'tt-dom-slot-layer';
+    el.style.position = 'absolute';
+    el.style.inset = '0';
+    el.style.overflow = 'clip';
+    el.style.pointerEvents = 'none';
+    el.style.zIndex = String(Z_LAYERS.bodyDom);
+    el.style.left = this.subOffsetX === 0 ? '0' : `${this.subOffsetX.toFixed(4)}px`;
+    el.style.top = this.subOffsetY === 0 ? '0' : `${this.subOffsetY.toFixed(4)}px`;
+    layers.host.appendChild(el);
+    this.domSlotLayer = el;
+    this.layers = { ...layers, domSlotLayer: el };
+    return el;
+  }
+
+  private reportDomSlotError(slotId: string, error: unknown): void {
+    this.onPainterError?.(slotId, error, false);
+  }
+
+  private clearElementChildren(el: HTMLElement): void {
+    if (typeof el.replaceChildren === 'function') {
+      el.replaceChildren();
+    } else {
+      el.textContent = '';
+    }
+  }
+
+  private applyDomSlotGeometry(
+    el: HTMLElement,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    dpr: number,
+  ): void {
+    const x0 = snapFillPx(sx, dpr);
+    const y0 = snapFillPx(sy, dpr);
+    const x1 = snapFillPx(sx + sw, dpr);
+    const y1 = snapFillPx(sy + sh, dpr);
+    const w = Math.max(0, x1 - x0);
+    const h = Math.max(0, y1 - y0);
+    el.style.position = 'absolute';
+    el.style.left = `${formatCssNumber(x0)}px`;
+    el.style.top = `${formatCssNumber(y0)}px`;
+    el.style.width = `${formatCssNumber(w)}px`;
+    el.style.height = `${formatCssNumber(h)}px`;
+    el.style.display = '';
+    el.style.visibility = '';
+    el.style.clipPath = '';
+    el.style.pointerEvents = 'auto';
+  }
+
+  private acquireDomSlotElement(poolKey: string): HTMLDivElement | null {
+    const layer = this.ensureDomSlotLayer();
+    if (layer === null) return null;
+    const pool = this.domSlotElementPools.get(poolKey);
+    if (pool !== undefined) {
+      const pooled = pool.pop();
+      if (pool.length === 0) this.domSlotElementPools.delete(poolKey);
+      if (pooled !== undefined) {
+        pooled.className = 'tt-dom-slot';
+        pooled.style.display = '';
+        pooled.style.visibility = '';
+        pooled.style.clipPath = '';
+        if (pooled.parentNode !== layer) layer.appendChild(pooled);
+        return pooled;
+      }
+    }
+    const doc = layer.ownerDocument ?? document;
+    const el = doc.createElement('div');
+    el.className = 'tt-dom-slot';
+    el.style.position = 'absolute';
+    el.style.top = '0';
+    el.style.left = '0';
+    el.style.display = '';
+    el.style.pointerEvents = 'auto';
+    layer.appendChild(el);
+    return el;
+  }
+
+  private releaseActiveDomSlot(key: string, entry: ActiveDomSlot): void {
+    if (this.activeDomSlots.get(key) === entry) {
+      this.activeDomSlots.delete(key);
+    }
+    try {
+      entry.descriptor.unmount(entry.el);
+    } catch (err) {
+      this.reportDomSlotError(entry.slotId, err);
+    }
+    this.clearElementChildren(entry.el);
+    entry.el.style.display = 'none';
+    entry.el.style.pointerEvents = 'none';
+    entry.el.style.visibility = '';
+    entry.el.style.clipPath = '';
+    const parent = entry.el.parentNode;
+    if (parent !== null) {
+      try {
+        parent.removeChild(entry.el);
+      } catch {
+        // Ignore already-detached slot elements during recycling.
+      }
+    }
+    let pool = this.domSlotElementPools.get(entry.poolKey);
+    if (pool === undefined) {
+      pool = [];
+      this.domSlotElementPools.set(entry.poolKey, pool);
+    }
+    if (pool.length < MAX_IDLE_DOM_SLOTS_PER_POOL) {
+      pool.push(entry.el);
+    }
+  }
+
+  private destroyDomSlotLayer(): void {
+    const layer = this.domSlotLayer;
+    this.domSlotLayer = null;
+    if (layer !== null) {
+      const parent = layer.parentNode;
+      if (parent !== null) {
+        try {
+          parent.removeChild(layer);
+        } catch {
+          // Ignore already-detached slot layer.
+        }
+      }
+    }
+    if (this.layers !== null && this.layers.domSlotLayer !== undefined) {
+      const { domSlotLayer: _removed, ...rest } = this.layers;
+      this.layers = rest;
+    }
+  }
+
+  private clearDomSlotElementPools(): void {
+    for (const pool of this.domSlotElementPools.values()) {
+      for (const el of pool) {
+        const parent = el.parentNode;
+        if (parent !== null) {
+          try {
+            parent.removeChild(el);
+          } catch {
+            // Ignore already-detached pooled elements.
+          }
+        }
+        this.clearElementChildren(el);
+      }
+    }
+    this.domSlotElementPools.clear();
+  }
+
+  private releaseAllDomSlots(): void {
+    for (const [key, entry] of Array.from(this.activeDomSlots.entries())) {
+      this.releaseActiveDomSlot(key, entry);
+    }
+    this.activeDomSlots.clear();
+    this.clearDomSlotElementPools();
+  }
+
+  private syncDomSlots(
+    camera: FrameCamera,
+    packet: SceneIRPacket,
+    reader: DocReader | undefined,
+  ): void {
+    const slotDescriptors = this.domSlots;
+    const seen = new Set<string>();
+    if (
+      slotDescriptors !== undefined &&
+      reader !== undefined &&
+      this.layers !== null
+    ) {
+      const zoom =
+        camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+      const vw = camera.viewportWidth;
+      const vh = camera.viewportHeight;
+      const allOcclusions = buildScreenOcclusions(
+        camera,
+        zoom,
+        packet.sticky?.occlusionRects,
+      );
+      const bodyOcclusions = occlusionsForLayer(allOcclusions, 'body');
+      for (const frame of packet.frames) {
+        const slotId = frame.domSlotId;
+        if (slotId === undefined) continue;
+        const slot = slotDescriptors.get(slotId);
+        if (slot === undefined) continue;
+        const sx = (frame.rect.x - camera.x) * zoom;
+        const sy = (frame.rect.y - camera.y) * zoom;
+        const sw = frame.rect.width * zoom;
+        const sh = frame.rect.height * zoom;
+        if (!isVisibleOnScreen(sx, sy, sw, sh, vw, vh)) continue;
+        const clip = computeOcclusionClip(sx, sy, sw, sh, bodyOcclusions);
+        const key = `${slotId}:${String(frame.nodeId)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const layer = this.ensureDomSlotLayer();
+        if (layer === null) continue;
+        let live = this.activeDomSlots.get(key);
+        if (live !== undefined && live.descriptor !== slot) {
+          this.releaseActiveDomSlot(key, live);
+          live = undefined;
+        }
+        if (live !== undefined) {
+          this.applyDomSlotGeometry(live.el, sx, sy, sw, sh, this.dpr);
+          live.el.style.visibility = clip.hidden ? 'hidden' : '';
+          live.el.style.clipPath = clip.clipPath;
+          live.el.style.pointerEvents = clip.hidden ? 'none' : 'auto';
+          try {
+            live.descriptor.update(live.el, frame.nodeId, reader);
+          } catch (err) {
+            this.reportDomSlotError(slotId, err);
+          }
+          continue;
+        }
+        const el = this.acquireDomSlotElement(slot.poolKey);
+        if (el === null) continue;
+        this.applyDomSlotGeometry(el, sx, sy, sw, sh, this.dpr);
+        el.style.visibility = clip.hidden ? 'hidden' : '';
+        el.style.clipPath = clip.clipPath;
+        el.style.pointerEvents = clip.hidden ? 'none' : 'auto';
+        const entry: ActiveDomSlot = {
+          key,
+          slotId,
+          poolKey: slot.poolKey,
+          nodeId: frame.nodeId,
+          descriptor: slot,
+          el,
+        };
+        this.activeDomSlots.set(key, entry);
+        try {
+          slot.mount(el, frame.nodeId, reader);
+        } catch (err) {
+          this.reportDomSlotError(slotId, err);
+        }
+      }
+    }
+    for (const [key, entry] of Array.from(this.activeDomSlots.entries())) {
+      if (!seen.has(key)) {
+        this.releaseActiveDomSlot(key, entry);
+      }
+    }
+  }
+
+  private widgetSlotsForPool(
+    packet: SceneIRPacket,
+    reader: DocReader | undefined,
+  ): SceneIRPacket['widgetSlots'] {
+    const slots = this.domSlots;
+    if (
+      slots === undefined ||
+      reader === undefined ||
+      packet.frames.length === 0 ||
+      packet.widgetSlots.length === 0
+    ) {
+      return packet.widgetSlots;
+    }
+    const handledByFrame = new Set<string>();
+    for (const frame of packet.frames) {
+      if (frame.domSlotId !== undefined && slots.has(frame.domSlotId)) {
+        handledByFrame.add(`${String(frame.nodeId)}:${frame.domSlotId}`);
+      }
+    }
+    if (handledByFrame.size === 0) return packet.widgetSlots;
+    return packet.widgetSlots.filter(
+      (slot) => !handledByFrame.has(`${String(slot.nodeId)}:${slot.domSlotId}`),
+    );
+  }
+
   detach(): void {
     const layers = this.layers;
     this.hoveredFoldNodeId = null;
@@ -804,6 +1121,19 @@ export class HybridRenderer implements IRenderer {
     this.subOffsetX = 0;
     this.subOffsetY = 0;
     this.lastPaletteFontSig = '';
+
+    this.releaseAllDomSlots();
+    if (this.domSlotLayer !== null) {
+      const parent = this.domSlotLayer.parentNode;
+      if (parent !== null) {
+        try {
+          parent.removeChild(this.domSlotLayer);
+        } catch {
+          // Ignore already-detached slot layer.
+        }
+      }
+      this.domSlotLayer = null;
+    }
 
     if (this.domPool !== null) {
       this.domPool.dispose();
@@ -817,6 +1147,9 @@ export class HybridRenderer implements IRenderer {
     if (layers !== null) {
       removeElementSafely(layers.host, layers.bgCanvas);
       removeElementSafely(layers.host, layers.domLayer);
+      if (layers.domSlotLayer !== undefined) {
+        removeElementSafely(layers.host, layers.domSlotLayer);
+      }
       removeElementSafely(layers.host, layers.overlayCanvas);
       removeElementSafely(layers.host, layers.stickyCanvas);
       removeElementSafely(layers.host, layers.stickyDomLayer);
@@ -827,6 +1160,10 @@ export class HybridRenderer implements IRenderer {
     this.overlayCtx = null;
     this.stickyCtx = null;
     this.lastOverflowCount = 0;
+  }
+
+  dispose(): void {
+    this.detach();
   }
 
   setPalette(palette: ThemePaletteSnapshot): void {
@@ -846,7 +1183,10 @@ export class HybridRenderer implements IRenderer {
       );
       const syncResult = this.domPool.sync(
         prev.renderCamera,
-        { textRuns: bodyTextRuns, widgetSlots: prev.packet.widgetSlots },
+        {
+          textRuns: bodyTextRuns,
+          widgetSlots: this.widgetSlotsForPool(prev.packet, prev.reader),
+        },
         palette,
         this.domSlots,
         prev.reader,
@@ -899,7 +1239,13 @@ export class HybridRenderer implements IRenderer {
   }
 
   setDomSlots(slots: ReadonlyMap<string, DomSlotDescriptor> | undefined): void {
+    this.releaseAllDomSlots();
     this.domSlots = slots;
+    if (slots === undefined) {
+      this.destroyDomSlotLayer();
+    } else if (this.layers !== null) {
+      this.ensureDomSlotLayer();
+    }
   }
 
   setOnPainterError(cb: PainterErrorCallback | undefined): void {

@@ -41,7 +41,14 @@ import {
   type TableExporterContribution,
 } from './exporter.js';
 import { PluginHostKey, type PluginHostCapabilities } from './host.js';
-import { LensFacet, type LensPlugin } from './lens.js';
+import {
+  CustomPainterFacet,
+  DomSlotFacet,
+  LensFacet,
+  type LensPlugin,
+  type PluginCustomPainter,
+  type PluginDomSlot,
+} from './lens.js';
 import { SchemaFacet, SchemaServiceKey, type SchemaProvider } from './schema.js';
 import { TransformFacet, type TransformPlugin } from './transform.js';
 import {
@@ -251,6 +258,8 @@ export interface ExtensionSdkHelpers {
   readonly SchemaServiceKey: typeof SchemaServiceKey;
   readonly WorkbenchServiceKey: typeof WorkbenchServiceKey;
   readonly LensFacet: typeof LensFacet;
+  readonly CustomPainterFacet: typeof CustomPainterFacet;
+  readonly DomSlotFacet: typeof DomSlotFacet;
   readonly CodecFacet: typeof CodecFacet;
   readonly SchemaFacet: typeof SchemaFacet;
   readonly TransformFacet: typeof TransformFacet;
@@ -294,6 +303,8 @@ export const extensionSdkHelpers: ExtensionSdkHelpers = Object.freeze({
   SchemaServiceKey,
   WorkbenchServiceKey,
   LensFacet,
+  CustomPainterFacet,
+  DomSlotFacet,
   CodecFacet,
   SchemaFacet,
   TransformFacet,
@@ -329,6 +340,11 @@ export interface ExtensionAPI {
     lens: LensPlugin<TView>,
     options?: { kinds?: readonly NodeKind[]; prec?: Prec },
   ): Disposer;
+  registerCustomPainter(
+    painter: PluginCustomPainter,
+    prec?: Prec,
+  ): Disposer;
+  registerDomSlot(slot: PluginDomSlot, prec?: Prec): Disposer;
   registerCodec(codec: CodecPlugin, prec?: Prec): Disposer;
   registerEditorLanguage(
     language: EditorLanguageContribution,
@@ -603,6 +619,23 @@ function createExtensionApi(childCtx: Context): {
         ...(kinds !== undefined ? { kinds } : {}),
         ...(prec !== undefined ? { prec } : {}),
       });
+    },
+    registerCustomPainter(
+      painter: PluginCustomPainter,
+      prec?: Prec,
+    ): Disposer {
+      return registerFacet(
+        CustomPainterFacet,
+        painter,
+        prec !== undefined ? { prec } : undefined,
+      );
+    },
+    registerDomSlot(slot: PluginDomSlot, prec?: Prec): Disposer {
+      return registerFacet(
+        DomSlotFacet,
+        slot,
+        prec !== undefined ? { prec } : undefined,
+      );
     },
     registerCodec(codec: CodecPlugin, prec?: Prec): Disposer {
       return registerFacet(

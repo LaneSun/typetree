@@ -35,6 +35,7 @@ import {
   TABLE_EXTRA_COL,
   TABLE_MAP_KEY_COL,
   buildJsonDataTableMeta,
+  detectAnyTabularKind,
   detectTabularKind,
   shouldRecommendTable,
 } from './tabular-lens.js';
@@ -243,6 +244,30 @@ function computeCollapsedTableSummary(
   const totalRows = isMap ? Math.floor(childCount / 2) : childCount;
   const config = options?.viewState?.getTableConfig(nodeId);
   const schemaColumns = options?.schemaColumnsResolver?.(reader, nodeId);
+  const detectedKind = detectAnyTabularKind(reader, nodeId);
+  if (detectedKind === 'flat-object') {
+    return summarizeCollapsedTable(totalRows, ['Key', 'Type', 'Value']);
+  }
+  if (detectedKind === 'primitive-array') {
+    return summarizeCollapsedTable(totalRows, ['#', 'Type', 'Value']);
+  }
+  if (detectedKind === 'matrix-2d-array') {
+    let maxCols = 0;
+    let sampled = 0;
+    let rowId = reader.firstChild(nodeId);
+    while (rowId !== NONE_ID && sampled < 16) {
+      if (isJsonArray(reader, rowId)) {
+        maxCols = Math.max(maxCols, reader.childCount(rowId));
+      }
+      sampled += 1;
+      rowId = reader.nextSibling(rowId);
+    }
+    const colTitles = ['#'];
+    for (let i = 0; i < Math.min(MAX_AUTO_TABLE_COLS, maxCols); i += 1) {
+      colTitles.push(`[${i}]`);
+    }
+    return summarizeCollapsedTable(totalRows, colTitles);
+  }
 
   const candidateKeys: string[] = [];
   const seenCandidates = new Set<string>();

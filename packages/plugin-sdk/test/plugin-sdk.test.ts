@@ -3,6 +3,8 @@ import {
   CodecFacet,
   CodecServiceKey,
   CommandFacet,
+  CustomPainterFacet,
+  DomSlotFacet,
   EditorLanguageFacet,
   Context,
   DISPOSE_SYMBOL,
@@ -43,7 +45,10 @@ import {
   type ExtensionSidebarPanel,
   type ExtensionStatusBarItem,
   type KeymapBinding,
+  type LensDescriptorPatch,
   type LensPlugin,
+  type PluginCustomPainter,
+  type PluginDomSlot,
   type PluginProfiler,
   type ProfilePhase,
   type SchemaProvider,
@@ -337,6 +342,75 @@ describe('plugin-sdk re-exports', () => {
     expect(mounted.capabilities.editorLanguages).toBe(0);
     expect(mounted.capabilities.exporters).toBe(0);
     mounted.dispose();
+  });
+
+  it('registers CustomPainterFacet and DomSlotFacet globally and auto-disposes with the plugin scope', () => {
+    const { rootCtx, facets } = createHost();
+    const painter: PluginCustomPainter = {
+      id: 'sdk.painter',
+      cachePolicy: 'offscreen-bitmap',
+      measure: () => ({ width: 48, height: 20 }),
+      paint: () => {},
+      hitTest: () => null,
+    };
+    const slot: PluginDomSlot = {
+      poolKey: 'sdk.slot',
+      fastScrollFallback: 'live',
+      measure: () => ({ width: 96, height: 28 }),
+      mount: () => {},
+      update: () => {},
+      unmount: () => {},
+    };
+    const lens: LensPlugin<LensDescriptorPatch> = {
+      id: 'sdk.lens',
+      labelKey: 'sdk.lens.label',
+      canRender: () => true,
+      render: () => ({
+        surface: 'fill',
+        decor: 'none',
+        hue: 'blue',
+        text: 'painter',
+        badgeText: 'P',
+        customPainterId: painter.id,
+        domSlotId: slot.poolKey,
+        editable: true,
+      }),
+    };
+
+    let disposePainter: (() => void) | undefined;
+    let disposeSlot: (() => void) | undefined;
+    const extension = defineExtension({
+      id: 'global.render.ext',
+      activate(api) {
+        disposePainter = api.registerCustomPainter(painter, Prec.Format);
+        disposeSlot = api.registerDomSlot(slot);
+        api.registerLens(lens);
+      },
+    });
+
+    const mounted = extension.mount(rootCtx);
+    expect(facets.queryGlobal(CustomPainterFacet)).toEqual([painter]);
+    expect(facets.queryGlobal(DomSlotFacet)).toEqual([slot]);
+    expect(CustomPainterFacet.global).toBe(true);
+    expect(DomSlotFacet.global).toBe(true);
+    expect(CustomPainterFacet).toBe(extensionSdkHelpers.CustomPainterFacet);
+    expect(DomSlotFacet).toBe(extensionSdkHelpers.DomSlotFacet);
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([lens]);
+
+    disposePainter?.();
+    disposeSlot?.();
+    expect(facets.queryGlobal(CustomPainterFacet)).toEqual([]);
+    expect(facets.queryGlobal(DomSlotFacet)).toEqual([]);
+    mounted.dispose();
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
+
+    const remount = extension.mount(rootCtx);
+    expect(facets.queryGlobal(CustomPainterFacet)).toEqual([painter]);
+    expect(facets.queryGlobal(DomSlotFacet)).toEqual([slot]);
+    remount.dispose();
+    expect(facets.queryGlobal(CustomPainterFacet)).toEqual([]);
+    expect(facets.queryGlobal(DomSlotFacet)).toEqual([]);
+    expect(facets.query(LensFacet, NodeKind.Scalar)).toEqual([]);
   });
 });
 

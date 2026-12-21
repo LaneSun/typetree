@@ -13,6 +13,7 @@
     { "path": "../../packages/plugin-sdk" },
     { "path": "../../packages/node-host" },
     { "path": "../../packages/layout-renderer" },
+    { "path": "../../packages/structural-workbench" },
     { "path": "../../packages/plugin-json" }
   ]
 }

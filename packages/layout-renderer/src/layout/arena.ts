@@ -92,6 +92,8 @@ export interface LayoutOptions {
   readonly maxHeight?: number;
 }
 
+export type LayoutArenaOptions = LayoutOptions;
+
 export interface ContainerGridLine {
   readonly x1: number;
   readonly y1: number;
@@ -134,6 +136,9 @@ export interface LayoutNodeExtras {
   readonly isEmptyContainer?: boolean;
   readonly decorInsets: DecorInsets;
   readonly customPainter?: CustomPainter;
+  readonly customPainterId?: string;
+  readonly domSlot?: DomSlotDescriptor;
+  readonly domSlotId?: string;
   readonly matrixMeta?: MatrixLayoutMeta;
   readonly kvMeta?: KvLayoutMeta;
   readonly stackMeta?: StackLayoutMeta;
@@ -293,6 +298,7 @@ interface MeasureNode {
   readonly collapsedPreview?: string;
   readonly isCycle?: boolean;
   readonly customPainter?: CustomPainter;
+  readonly domSlot?: DomSlotDescriptor;
   readonly childIds?: readonly NodeId[];
   readonly measuredChildren?: readonly MeasureNode[];
   readonly kvResult?: KvGridResult;
@@ -305,6 +311,18 @@ interface MeasureNode {
 
 const EMPTY_NODE_IDS: readonly NodeId[] = [];
 const EMPTY_GRID_LINES: readonly ContainerGridLine[] = [];
+
+function sanitizeMeasuredExtent(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return 0;
+  }
+  return value;
+}
+
+function clampPositiveInt(value: number): number {
+  if (!Number.isFinite(value)) return 1;
+  return Math.max(1, Math.ceil(value));
+}
 
 function toChildInputs(children: readonly MeasureNode[]): LayoutChildInput[] {
   return children.map((child) => ({
@@ -335,9 +353,23 @@ export class LayoutArena implements LayoutReader {
   private _commentBoxesByContainer = new Map<NodeId, LayoutCommentBox[]>();
   private _allCommentBoxes: readonly LayoutCommentBox[] = EMPTY_COMMENT_BOXES;
   private _outerExtraRects = new Map<NodeId, Rect[]>();
+  private _customPainters: ReadonlyMap<string, CustomPainter> | undefined;
+  private _domSlots: ReadonlyMap<string, DomSlotDescriptor> | undefined;
 
   constructor(measurer?: TextMeasurer) {
     this._measurer = measurer ?? new TextMeasurer();
+  }
+
+  setCustomPainters(
+    painters: ReadonlyMap<string, CustomPainter> | undefined,
+  ): void {
+    this._customPainters = painters;
+  }
+
+  setDomSlots(
+    slots: ReadonlyMap<string, DomSlotDescriptor> | undefined,
+  ): void {
+    this._domSlots = slots;
   }
 
   setStickyConfig(config: StickySolverConfig | undefined): void {
@@ -444,8 +476,8 @@ export class LayoutArena implements LayoutReader {
 
     const maxWidthOption = options?.maxWidth;
     const maxHeightOption = options?.maxHeight;
-    const customPainters = options?.customPainters;
-    const domSlots = options?.domSlots;
+    const customPainters = options?.customPainters ?? this._customPainters;
+    const domSlots = options?.domSlots ?? this._domSlots;
     const store = options?.store;
     const rawPadding = options?.padding ?? 8;
     const padding = Math.max(0, rawPadding);
@@ -1211,15 +1243,19 @@ export class LayoutArena implements LayoutReader {
               ? Math.max(1, maxW - decorInsets.left - decorInsets.right)
               : Number.POSITIVE_INFINITY;
           const raw = slot.measure(reader, nodeId, innerMaxW);
+          const rawW = sanitizeMeasuredExtent(raw?.width);
+          const rawH = sanitizeMeasuredExtent(raw?.height);
           const size: Size = {
-            width:
-              Math.max(0, raw.width) + decorInsets.left + decorInsets.right,
-            height:
-              Math.max(measurer.lineHeight, raw.height) +
-              decorInsets.top +
-              decorInsets.bottom,
+            width: clampPositiveInt(
+              rawW + decorInsets.left + decorInsets.right,
+            ),
+            height: clampPositiveInt(
+              Math.max(measurer.lineHeight, rawH) +
+                decorInsets.top +
+                decorInsets.bottom,
+            ),
           };
-          return { ...base, size, layout: 'dom-slot' };
+          return { ...base, size, layout: 'dom-slot', domSlot: slot };
         }
 
         // 2. Custom painter
@@ -1237,13 +1273,17 @@ export class LayoutArena implements LayoutReader {
               ? Math.max(1, maxH - decorInsets.top - decorInsets.bottom)
               : Number.POSITIVE_INFINITY;
           const raw = painter.measure(reader, nodeId, innerMaxW, innerMaxH);
+          const rawW = sanitizeMeasuredExtent(raw?.width);
+          const rawH = sanitizeMeasuredExtent(raw?.height);
           const size: Size = {
-            width:
-              Math.max(0, raw.width) + decorInsets.left + decorInsets.right,
-            height:
-              Math.max(measurer.lineHeight, raw.height) +
-              decorInsets.top +
-              decorInsets.bottom,
+            width: clampPositiveInt(
+              rawW + decorInsets.left + decorInsets.right,
+            ),
+            height: clampPositiveInt(
+              Math.max(measurer.lineHeight, rawH) +
+                decorInsets.top +
+                decorInsets.bottom,
+            ),
           };
           return {
             ...base,
@@ -1847,6 +1887,12 @@ export class LayoutArena implements LayoutReader {
         ...(descriptor.editable !== undefined
           ? { editable: descriptor.editable }
           : {}),
+        ...(descriptor.customPainterId !== undefined
+          ? { customPainterId: descriptor.customPainterId }
+          : {}),
+        ...(descriptor.domSlotId !== undefined
+          ? { domSlotId: descriptor.domSlotId }
+          : {}),
         descriptor,
       };
       orderedBoxes.push(box);
@@ -1856,6 +1902,13 @@ export class LayoutArena implements LayoutReader {
         decorInsets: m.decorInsets,
         ...(m.customPainter !== undefined
           ? { customPainter: m.customPainter }
+          : {}),
+        ...(descriptor.customPainterId !== undefined
+          ? { customPainterId: descriptor.customPainterId }
+          : {}),
+        ...(m.domSlot !== undefined ? { domSlot: m.domSlot } : {}),
+        ...(descriptor.domSlotId !== undefined
+          ? { domSlotId: descriptor.domSlotId }
           : {}),
         ...(dogEar ? { commentDogEar: true } : {}),
         ...(m.isEmptyContainer === true ? { isEmptyContainer: true } : {}),

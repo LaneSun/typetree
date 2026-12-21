@@ -28,15 +28,30 @@ import {
   type JsonViewStateStore,
 } from '../contracts.js';
 
+import { detectTabularKind } from './tabular-lens.js';
+
 export const TABLE_MAP_KEY_COL = '$key' as const;
 export const TABLE_EXTRA_COL = '_extra' as const;
+export const TABLE_INDEX_COL = '$index' as const;
+export const TABLE_TYPE_COL = '$type' as const;
+export const TABLE_VALUE_COL = '$value' as const;
+export const TABLE_COMMENT_COL = '$comment' as const;
 
-export type TabularKind = 'object-array' | 'homogeneous-map';
+export type TabularKind =
+  | 'object-array'
+  | 'homogeneous-map'
+  | 'matrix-2d-array'
+  | 'flat-object'
+  | 'primitive-array';
 export type CellDiagnostic = 'error' | 'warning';
 
 const AUTO_DISCOVERY_ROW_LIMIT = 512;
 const ALIGN_SAMPLE_LIMIT = 64;
 const EAGER_CELL_MAP_ROW_LIMIT = 200;
+const MATRIX_DISCOVERY_ROW_LIMIT = 512;
+const FLATTEN_MAX_DEPTH = 3;
+const FLATTEN_MAX_COLS = 48;
+const MATRIX_SAMPLE_LIMIT = 16;
 
 export function resolveJsonCellHue(
   reader: DocReader,
@@ -112,6 +127,34 @@ export function formatCompactCellValue(
   return reader.rawText(nodeId);
 }
 
+export function conciseJsonTypeLabel(
+  reader: DocReader,
+  nodeId: NodeId,
+): string {
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return 'null';
+  if (isJsonError(reader, nodeId)) return 'error';
+  if (reader.kind(nodeId) === NodeKind.Scalar) {
+    switch (reader.subKind(nodeId)) {
+      case ScalarSubKind.Null:
+        return 'null';
+      case ScalarSubKind.BoolTrue:
+      case ScalarSubKind.BoolFalse:
+        return 'boolean';
+      case ScalarSubKind.Number:
+        return 'number';
+      case ScalarSubKind.BigInt:
+        return 'bigint';
+      case ScalarSubKind.String:
+      default:
+        return 'string';
+    }
+  }
+  if (isJsonObject(reader, nodeId)) return 'object';
+  if (isJsonArray(reader, nodeId)) return 'array';
+  if (reader.kind(nodeId) === NodeKind.Error) return 'error';
+  return 'null';
+}
+
 function valueToSearchString(reader: DocReader, nodeId: NodeId): string {
   if (nodeId === NONE_ID || !reader.exists(nodeId)) return '';
   const kind = reader.kind(nodeId);
@@ -183,6 +226,8 @@ export interface ProjectedTableOptions {
   readonly pinnedColumns?: readonly string[];
   readonly frozenLeftCols?: number;
   readonly showComments?: boolean;
+  readonly flattenNestedPaths?: boolean;
+  readonly forceProjectionKind?: TabularKind;
 }
 
 export interface ProjectedTableCell {
@@ -219,6 +264,7 @@ export interface ProjectedTableModel {
   readonly sortDir?: 'asc' | 'desc';
   readonly maxPreviewRows?: number;
   readonly rowKeyIdMap: ReadonlyMap<NodeId, NodeId>;
+  readonly rowIndexMap: ReadonlyMap<NodeId, number>;
   readonly getRowKeyText: (rowId: NodeId) => string | undefined;
   readonly getExtraCount: (rowId: NodeId) => number;
   readonly getCellNodeId: (
@@ -259,6 +305,7 @@ function createEmptyProjectedTableModel(
   config?: JsonTableConfig,
 ): ProjectedTableModel {
   const emptyRowKeyMap = new Map<NodeId, NodeId>();
+  const emptyRowIndexMap = new Map<NodeId, number>();
   const emptyExtraCount = (): number => 0;
   const emptyCellNode = (): NodeId | undefined => undefined;
   const isGhost = (): boolean => false;
@@ -284,6 +331,7 @@ function createEmptyProjectedTableModel(
     hasExtraData: false,
     hasMapKeyColumn: false,
     rowKeyIdMap: emptyRowKeyMap,
+    rowIndexMap: emptyRowIndexMap,
     getRowKeyText: () => undefined,
     getExtraCount: emptyExtraCount,
     getCellNodeId: emptyCellNode,
@@ -333,10 +381,83 @@ export function buildProjectedTableModel(
   }
 
   const isMap = isJsonObject(reader, tableId);
-  const kind: TabularKind = isMap ? 'homogeneous-map' : 'object-array';
+  const schemaColumns = options?.schemaColumns ?? [];
+  const hasExplicitSchemaCols = schemaColumns.length > 0;
+
+  let kind: TabularKind;
+  if (options?.forceProjectionKind !== undefined) {
+    kind = options.forceProjectionKind;
+  } else if (isMap) {
+    const pairs = mappingPairsOf(reader, tableId);
+    if (detectTabularKind(reader, tableId) === 'homogeneous-map') {
+      kind = 'homogeneous-map';
+    } else if (hasExplicitSchemaCols) {
+      kind = 'homogeneous-map';
+    } else if (
+      pairs.length > 0 &&
+      pairs.every(
+        (pair) =>
+          isJsonObject(reader, pair.valueId) &&
+          reader.childCount(pair.valueId) >= 4,
+      )
+    ) {
+      kind = 'homogeneous-map';
+    } else if (pairs.length > 0) {
+      kind = 'flat-object';
+    } else {
+      kind = 'homogeneous-map';
+    }
+  } else {
+    const sampled: NodeId[] = [];
+    for (const child of reader.childrenOf(tableId)) {
+      sampled.push(child);
+      if (sampled.length >= MATRIX_SAMPLE_LIMIT) break;
+    }
+    if (detectTabularKind(reader, tableId) === 'object-array') {
+      kind = 'object-array';
+    } else if (
+      sampled.length > 0 &&
+      (hasExplicitSchemaCols ||
+        sampled.every((childId) => isJsonObject(reader, childId)))
+    ) {
+      kind = 'object-array';
+    } else {
+      let arrayCount = 0;
+      let hasNonEmptyArray = false;
+      for (const childId of sampled) {
+        if (isJsonArray(reader, childId)) {
+          arrayCount++;
+          if (reader.childCount(childId) > 0) hasNonEmptyArray = true;
+        }
+      }
+      if (
+        sampled.length > 0 &&
+        arrayCount >= 1 &&
+        hasNonEmptyArray &&
+        arrayCount / sampled.length >= 0.7
+      ) {
+        kind = 'matrix-2d-array';
+      } else if (sampled.length > 0) {
+        kind = 'primitive-array';
+      } else {
+        kind = 'object-array';
+      }
+    }
+  }
+
+  const isHomogeneousMap = kind === 'homogeneous-map';
+  const isFlatObject = kind === 'flat-object';
+  const isPrimitiveArray = kind === 'primitive-array';
+  const isMatrix2D = kind === 'matrix-2d-array';
+  const isObjectArray = kind === 'object-array';
+  const isStructured = isHomogeneousMap || isObjectArray;
+  const flattenNestedPaths =
+    options?.flattenNestedPaths === true ||
+    config?.flattenNestedPaths === true;
 
   const rawRowIds: NodeId[] = [];
   const rowKeyIdMap = new Map<NodeId, NodeId>();
+  const rowIndexMap = new Map<NodeId, number>();
 
   if (isMap) {
     for (const pair of mappingPairsOf(reader, tableId)) {
@@ -344,10 +465,53 @@ export function buildProjectedTableModel(
       rowKeyIdMap.set(pair.valueId, pair.keyId);
     }
   } else {
+    let index = 0;
     for (const childId of reader.childrenOf(tableId)) {
       rawRowIds.push(childId);
+      rowIndexMap.set(childId, index);
+      index++;
     }
   }
+
+  const flatCommentTextCache = new Map<NodeId, string>();
+  const getFlatObjectCommentText = (rowId: NodeId): string => {
+    if (!isFlatObject) return '';
+    const cached = flatCommentTextCache.get(rowId);
+    if (cached !== undefined) return cached;
+    const keyId = rowKeyIdMap.get(rowId);
+    const keyTrivia = keyId !== undefined ? reader.triviaOf(keyId) : undefined;
+    const valTrivia = reader.triviaOf(rowId);
+    const leadingRaw = keyTrivia?.leading ?? valTrivia?.leading;
+    const trailingRaw = valTrivia?.trailing ?? keyTrivia?.trailing;
+    const parts: string[] = [];
+    if (leadingRaw !== undefined) {
+      const descriptor = buildJsonCommentDescriptor(
+        leadingRaw,
+        keyId ?? rowId,
+      );
+      if (descriptor !== undefined && descriptor.text.trim().length > 0) {
+        parts.push(descriptor.text);
+      }
+    }
+    if (trailingRaw !== undefined) {
+      const descriptor = buildJsonCommentDescriptor(trailingRaw, rowId);
+      if (descriptor !== undefined && descriptor.text.trim().length > 0) {
+        parts.push(descriptor.text);
+      }
+    }
+    const text = parts.join('\n');
+    flatCommentTextCache.set(rowId, text);
+    return text;
+  };
+
+  const typeLabelCache = new Map<NodeId, string>();
+  const getTypeLabel = (rowId: NodeId): string => {
+    const cached = typeLabelCache.get(rowId);
+    if (cached !== undefined) return cached;
+    const label = conciseJsonTypeLabel(reader, rowId);
+    typeLabelCache.set(rowId, label);
+    return label;
+  };
 
   const rowKeyTextCache = new Map<NodeId, string>();
   const getRowKeyText = (rowId: NodeId): string | undefined => {
@@ -369,12 +533,13 @@ export function buildProjectedTableModel(
     hasActiveFilter ||
     hasActiveSort;
 
-  // Per-row key -> first value node mapping.
+  // Per-row key -> first value node mapping (structured table rows only).
   const rowCellMap = new Map<NodeId, Map<string, NodeId>>();
   const rowCellKeyMap = new Map<NodeId, Map<string, NodeId>>();
   const populateRowCells = (
     rowId: NodeId,
   ): Map<string, NodeId> | undefined => {
+    if (!isStructured) return undefined;
     const cached = rowCellMap.get(rowId);
     if (cached !== undefined) return cached;
     if (!isJsonObject(reader, rowId)) return undefined;
@@ -396,107 +561,264 @@ export function buildProjectedTableModel(
     return cells;
   };
 
+  const resolveNestedPathValue = (
+    startNodeId: NodeId,
+    segments: readonly string[],
+  ): NodeId | undefined => {
+    let current = startNodeId;
+    for (const segment of segments) {
+      if (!isJsonObject(reader, current)) return undefined;
+      let found: NodeId | undefined;
+      let keyId = reader.firstChild(current);
+      while (keyId !== NONE_ID) {
+        const valueId = reader.nextSibling(keyId);
+        if (valueId === NONE_ID) break;
+        if (readJsonKey(reader, keyId) === segment) {
+          found = valueId;
+          break;
+        }
+        keyId = reader.nextSibling(valueId);
+      }
+      if (found === undefined) return undefined;
+      current = found;
+    }
+    return current;
+  };
+
+  const resolveNestedPathKey = (
+    startNodeId: NodeId,
+    segments: readonly string[],
+  ): NodeId | undefined => {
+    let current = startNodeId;
+    let lastKeyId: NodeId | undefined;
+    for (const segment of segments) {
+      if (!isJsonObject(reader, current)) return undefined;
+      let foundValue: NodeId | undefined;
+      let foundKey: NodeId | undefined;
+      let keyId = reader.firstChild(current);
+      while (keyId !== NONE_ID) {
+        const valueId = reader.nextSibling(keyId);
+        if (valueId === NONE_ID) break;
+        if (readJsonKey(reader, keyId) === segment) {
+          foundKey = keyId;
+          foundValue = valueId;
+          break;
+        }
+        keyId = reader.nextSibling(valueId);
+      }
+      if (foundValue === undefined || foundKey === undefined) return undefined;
+      current = foundValue;
+      lastKeyId = foundKey;
+    }
+    return lastKeyId;
+  };
+
   const resolveCellNode = (
     rowId: NodeId,
     colKey: string,
   ): NodeId | undefined => {
-    const cells = rowCellMap.get(rowId);
-    if (cells !== undefined) return cells.get(colKey);
-    if (eagerRowMap) return undefined;
-    return populateRowCells(rowId)?.get(colKey);
+    if (isFlatObject || isPrimitiveArray) {
+      return colKey === TABLE_VALUE_COL ? rowId : undefined;
+    }
+    if (isMatrix2D) {
+      if (!/^(?:0|[1-9]\d*)$/.test(colKey)) return undefined;
+      if (rowId === NONE_ID || !reader.exists(rowId)) return undefined;
+      if (!isJsonArray(reader, rowId)) return undefined;
+      const idx = Number(colKey);
+      if (idx >= reader.childCount(rowId)) return undefined;
+      const child = reader.childAt(rowId, idx);
+      return child === NONE_ID ? undefined : child;
+    }
+    if (!isStructured) return undefined;
+    let cells = rowCellMap.get(rowId);
+    if (cells === undefined) {
+      cells = populateRowCells(rowId);
+    }
+    const direct = cells?.get(colKey);
+    if (direct !== undefined) return direct;
+    if (flattenNestedPaths && colKey.includes('.')) {
+      return resolveNestedPathValue(rowId, colKey.split('.'));
+    }
+    return undefined;
   };
 
   const resolveCellKeyId = (
     rowId: NodeId,
     colKey: string,
   ): NodeId | undefined => {
-    const keys = rowCellKeyMap.get(rowId);
-    if (keys !== undefined) return keys.get(colKey);
-    if (eagerRowMap) return undefined;
-    populateRowCells(rowId);
-    return rowCellKeyMap.get(rowId)?.get(colKey);
+    if (!isStructured) return undefined;
+    let keys = rowCellKeyMap.get(rowId);
+    if (keys === undefined) {
+      if (!isJsonObject(reader, rowId)) return undefined;
+      populateRowCells(rowId);
+      keys = rowCellKeyMap.get(rowId);
+    }
+    const direct = keys?.get(colKey);
+    if (direct !== undefined) return direct;
+    if (flattenNestedPaths && colKey.includes('.')) {
+      return resolveNestedPathKey(rowId, colKey.split('.'));
+    }
+    return undefined;
   };
 
-  if (eagerRowMap) {
+  if (isStructured && eagerRowMap) {
     for (const rowId of rawRowIds) {
       populateRowCells(rowId);
     }
   }
 
   // Candidate data keys: schema columns first, then auto-discovered keys.
-  const schemaColumns = options?.schemaColumns ?? [];
   const candidateKeys: string[] = [];
   const seenCandidates = new Set<string>();
+  const columnLimit =
+    isStructured && flattenNestedPaths ? FLATTEN_MAX_COLS : MAX_AUTO_TABLE_COLS;
   const addCandidate = (key: string): void => {
     if (seenCandidates.has(key)) return;
     seenCandidates.add(key);
     candidateKeys.push(key);
   };
 
-  const hasExplicitSchemaCols = schemaColumns.length > 0;
-  for (const key of schemaColumns) {
-    if (isMap && key === TABLE_MAP_KEY_COL) continue;
-    addCandidate(key);
-  }
+  if (isStructured) {
+    for (const key of schemaColumns) {
+      if (isHomogeneousMap && key === TABLE_MAP_KEY_COL) continue;
+      addCandidate(key);
+    }
 
-  if (!hasExplicitSchemaCols) {
-    const discoveryRows = Math.min(
-      rawRowIds.length,
-      AUTO_DISCOVERY_ROW_LIMIT,
-    );
-    if (eagerRowMap) {
-      for (let i = 0; i < discoveryRows; i++) {
-        const rowId = rawRowIds[i]!;
-        const cells = rowCellMap.get(rowId);
-        if (cells === undefined) continue;
-        for (const key of cells.keys()) {
-          addCandidate(key);
+    if (!hasExplicitSchemaCols) {
+      const collectFlattenedCandidates = (
+        objectId: NodeId,
+        prefix: string,
+        depth: number,
+      ): void => {
+        if (candidateKeys.length >= columnLimit) return;
+        let keyId = reader.firstChild(objectId);
+        while (keyId !== NONE_ID) {
+          if (candidateKeys.length >= columnLimit) break;
+          const valueId = reader.nextSibling(keyId);
+          if (valueId === NONE_ID) break;
+          const key = readJsonKey(reader, keyId);
+          const path = prefix.length > 0 ? `${prefix}.${key}` : key;
+          const segments = depth + 1;
+          if (
+            isJsonObject(reader, valueId) &&
+            reader.childCount(valueId) > 0 &&
+            segments < FLATTEN_MAX_DEPTH
+          ) {
+            collectFlattenedCandidates(valueId, path, segments);
+          } else {
+            addCandidate(path);
+          }
+          keyId = reader.nextSibling(valueId);
         }
-      }
-    } else {
+      };
+
+      const discoveryRows = Math.min(
+        rawRowIds.length,
+        AUTO_DISCOVERY_ROW_LIMIT,
+      );
       for (let i = 0; i < discoveryRows; i++) {
         const rowId = rawRowIds[i]!;
         if (!isJsonObject(reader, rowId)) continue;
-        let keyId = reader.firstChild(rowId);
-        while (keyId !== NONE_ID) {
-          const valueId = reader.nextSibling(keyId);
-          if (valueId === NONE_ID) break;
-          addCandidate(readJsonKey(reader, keyId));
-          keyId = reader.nextSibling(valueId);
+        if (flattenNestedPaths) {
+          collectFlattenedCandidates(rowId, '', 0);
+        } else {
+          let keyId = reader.firstChild(rowId);
+          while (keyId !== NONE_ID) {
+            const valueId = reader.nextSibling(keyId);
+            if (valueId === NONE_ID) break;
+            addCandidate(readJsonKey(reader, keyId));
+            keyId = reader.nextSibling(valueId);
+          }
         }
       }
     }
   }
 
   const hiddenSet = new Set(config?.hiddenColumns ?? []);
-  const visibleDataKeys = candidateKeys
-    .slice(0, MAX_AUTO_TABLE_COLS)
-    .filter((key) => !hiddenSet.has(key));
-
   const promotedColumns = config?.promotedColumns ?? [];
-  for (const promoted of promotedColumns) {
-    if (hiddenSet.has(promoted)) continue;
-    if (!visibleDataKeys.includes(promoted)) {
-      visibleDataKeys.push(promoted);
+  let visibleDataKeys: string[];
+  let mapKeyVisible = false;
+  let indexColumnVisible = false;
+  let baseColumnKeys: string[];
+
+  if (isStructured) {
+    visibleDataKeys = candidateKeys
+      .slice(0, columnLimit)
+      .filter((key) => !hiddenSet.has(key));
+    for (const promoted of promotedColumns) {
+      if (hiddenSet.has(promoted)) continue;
+      if (!visibleDataKeys.includes(promoted)) {
+        visibleDataKeys.push(promoted);
+      }
     }
+    mapKeyVisible = isHomogeneousMap && !hiddenSet.has(TABLE_MAP_KEY_COL);
+    baseColumnKeys = [];
+    if (mapKeyVisible) baseColumnKeys.push(TABLE_MAP_KEY_COL);
+    for (const key of visibleDataKeys) {
+      if (isHomogeneousMap && key === TABLE_MAP_KEY_COL) continue;
+      if (!baseColumnKeys.includes(key)) baseColumnKeys.push(key);
+    }
+  } else if (isFlatObject) {
+    mapKeyVisible = !hiddenSet.has(TABLE_MAP_KEY_COL);
+    baseColumnKeys = [];
+    if (mapKeyVisible) baseColumnKeys.push(TABLE_MAP_KEY_COL);
+    if (!hiddenSet.has(TABLE_TYPE_COL)) baseColumnKeys.push(TABLE_TYPE_COL);
+    if (!hiddenSet.has(TABLE_VALUE_COL)) baseColumnKeys.push(TABLE_VALUE_COL);
+    const includeFlatCommentCol =
+      options?.showComments !== false &&
+      rawRowIds.some((rowId) => getFlatObjectCommentText(rowId).length > 0);
+    if (includeFlatCommentCol && !hiddenSet.has(TABLE_COMMENT_COL)) {
+      baseColumnKeys.push(TABLE_COMMENT_COL);
+    }
+    visibleDataKeys = baseColumnKeys.slice();
+  } else if (isPrimitiveArray) {
+    baseColumnKeys = [];
+    if (!hiddenSet.has(TABLE_INDEX_COL)) {
+      baseColumnKeys.push(TABLE_INDEX_COL);
+    }
+    if (!hiddenSet.has(TABLE_TYPE_COL)) baseColumnKeys.push(TABLE_TYPE_COL);
+    if (!hiddenSet.has(TABLE_VALUE_COL)) baseColumnKeys.push(TABLE_VALUE_COL);
+    indexColumnVisible = baseColumnKeys.includes(TABLE_INDEX_COL);
+    visibleDataKeys = baseColumnKeys.slice();
+  } else {
+    indexColumnVisible = !hiddenSet.has(TABLE_INDEX_COL);
+    baseColumnKeys = [];
+    if (indexColumnVisible) baseColumnKeys.push(TABLE_INDEX_COL);
+    let maxCols = 0;
+    const matrixRows = Math.min(
+      rawRowIds.length,
+      MATRIX_DISCOVERY_ROW_LIMIT,
+    );
+    for (let i = 0; i < matrixRows; i++) {
+      const rowId = rawRowIds[i]!;
+      if (!isJsonArray(reader, rowId)) continue;
+      const len = reader.childCount(rowId);
+      if (len > maxCols) maxCols = len;
+    }
+    maxCols = Math.min(MAX_AUTO_TABLE_COLS, maxCols);
+    for (let col = 0; col < maxCols; col++) {
+      const key = String(col);
+      if (!hiddenSet.has(key)) baseColumnKeys.push(key);
+    }
+    visibleDataKeys = baseColumnKeys.filter(
+      (key) => key !== TABLE_INDEX_COL,
+    );
   }
 
-  const mapKeyVisible = isMap && !hiddenSet.has(TABLE_MAP_KEY_COL);
-  const baseColumnKeys: string[] = [];
-  if (mapKeyVisible) baseColumnKeys.push(TABLE_MAP_KEY_COL);
-  for (const key of visibleDataKeys) {
-    if (isMap && key === TABLE_MAP_KEY_COL) continue;
-    if (!baseColumnKeys.includes(key)) baseColumnKeys.push(key);
-  }
+  const anchorColumnKey = mapKeyVisible
+    ? TABLE_MAP_KEY_COL
+    : indexColumnVisible
+      ? TABLE_INDEX_COL
+      : undefined;
 
   let orderedColumnKeys: string[];
   if (config?.columnOrder !== undefined) {
     const visibleSet = new Set(baseColumnKeys);
     const ordered: string[] = [];
     const seenOrdered = new Set<string>();
-    if (mapKeyVisible) {
-      ordered.push(TABLE_MAP_KEY_COL);
-      seenOrdered.add(TABLE_MAP_KEY_COL);
+    if (anchorColumnKey !== undefined && visibleSet.has(anchorColumnKey)) {
+      ordered.push(anchorColumnKey);
+      seenOrdered.add(anchorColumnKey);
     }
     for (const key of config.columnOrder) {
       if (visibleSet.has(key) && !seenOrdered.has(key)) {
@@ -526,7 +848,7 @@ export function buildProjectedTableModel(
   if (configPinned !== undefined) {
     for (const key of configPinned) pinnedColumnSet.add(key);
   }
-  if (mapKeyVisible) pinnedColumnSet.add(TABLE_MAP_KEY_COL);
+  if (anchorColumnKey !== undefined) pinnedColumnSet.add(anchorColumnKey);
 
   if (pinnedColumnSet.size > 0) {
     const pinnedFirst: string[] = [];
@@ -574,14 +896,67 @@ export function buildProjectedTableModel(
     const pinnedProp = pinnedColumnSet.has(colKey)
       ? { pinned: 'left' as const }
       : {};
+    let title = colKey;
+    let align: 'left' | 'right' = computeColumnAlign(colKey);
+    if (isSyntheticKey) {
+      title = 'Key';
+      align = 'left';
+    } else if (
+      (isPrimitiveArray || isMatrix2D) &&
+      colKey === TABLE_INDEX_COL
+    ) {
+      title = '#';
+      align = 'right';
+    } else if (
+      (isFlatObject || isPrimitiveArray) &&
+      colKey === TABLE_TYPE_COL
+    ) {
+      title = 'Type';
+      align = 'left';
+    } else if (isFlatObject) {
+      if (colKey === TABLE_VALUE_COL) {
+        title = 'Value';
+        align = 'left';
+      } else if (colKey === TABLE_COMMENT_COL) {
+        title = 'Comment';
+        align = 'left';
+      }
+    } else if (isPrimitiveArray && colKey === TABLE_VALUE_COL) {
+      title = 'Value';
+      align = computeColumnAlign(colKey);
+    } else if (isMatrix2D && /^(?:0|[1-9]\d*)$/.test(colKey)) {
+      title = `[${colKey}]`;
+      align = computeColumnAlign(colKey);
+    }
     columns.push({
       key: colKey,
-      title: isSyntheticKey ? 'Key' : colKey,
-      align: isSyntheticKey ? 'left' : computeColumnAlign(colKey),
+      title,
+      align,
       ...widthProp,
       ...pinnedProp,
     });
   }
+
+  const getCellFilterText = (rowId: NodeId, colKey: string): string => {
+    if (isFlatObject) {
+      if (colKey === TABLE_MAP_KEY_COL) return getRowKeyText(rowId) ?? '';
+      if (colKey === TABLE_TYPE_COL) return getTypeLabel(rowId);
+      if (colKey === TABLE_COMMENT_COL) return getFlatObjectCommentText(rowId);
+      if (colKey === TABLE_VALUE_COL) return valueToSearchString(reader, rowId);
+    } else if (isPrimitiveArray) {
+      if (colKey === TABLE_INDEX_COL) {
+        return String(rowIndexMap.get(rowId) ?? '');
+      }
+      if (colKey === TABLE_TYPE_COL) return getTypeLabel(rowId);
+      if (colKey === TABLE_VALUE_COL) return valueToSearchString(reader, rowId);
+    } else if (isMatrix2D && colKey === TABLE_INDEX_COL) {
+      return String(rowIndexMap.get(rowId) ?? '');
+    } else if (isHomogeneousMap && colKey === TABLE_MAP_KEY_COL) {
+      return getRowKeyText(rowId) ?? '';
+    }
+    const cellId = resolveCellNode(rowId, colKey);
+    return cellId === undefined ? '' : valueToSearchString(reader, cellId);
+  };
 
   // Non-mutating filtering.
   let viewRowOrder: NodeId[] = rawRowIds.slice();
@@ -596,18 +971,48 @@ export function buildProjectedTableModel(
     if (q.length > 0) {
       if (filter.colKey !== undefined) {
         const colKey = filter.colKey;
-        viewRowOrder = viewRowOrder.filter((rowId) => {
-          if (isMap && colKey === TABLE_MAP_KEY_COL) {
-            const keyText = getRowKeyText(rowId);
-            return keyText !== undefined && keyText.toLowerCase().includes(q);
-          }
-          const cellId = resolveCellNode(rowId, colKey);
-          if (cellId === undefined) return false;
-          return valueToSearchString(reader, cellId).toLowerCase().includes(q);
-        });
+        viewRowOrder = viewRowOrder.filter((rowId) =>
+          getCellFilterText(rowId, colKey).toLowerCase().includes(q),
+        );
       } else {
         viewRowOrder = viewRowOrder.filter((rowId) => {
-          if (isMap) {
+          if (isFlatObject) {
+            if ((getRowKeyText(rowId) ?? '').toLowerCase().includes(q)) {
+              return true;
+            }
+            if (getTypeLabel(rowId).toLowerCase().includes(q)) return true;
+            if (getFlatObjectCommentText(rowId).toLowerCase().includes(q)) {
+              return true;
+            }
+            return valueToSearchString(reader, rowId)
+              .toLowerCase()
+              .includes(q);
+          }
+          if (isPrimitiveArray) {
+            if (String(rowIndexMap.get(rowId) ?? '').includes(q)) return true;
+            if (getTypeLabel(rowId).toLowerCase().includes(q)) return true;
+            return valueToSearchString(reader, rowId)
+              .toLowerCase()
+              .includes(q);
+          }
+          if (isMatrix2D) {
+            if (String(rowIndexMap.get(rowId) ?? '').includes(q)) return true;
+            if (isJsonArray(reader, rowId)) {
+              for (const childId of reader.childrenOf(rowId)) {
+                if (
+                  valueToSearchString(reader, childId)
+                    .toLowerCase()
+                    .includes(q)
+                ) {
+                  return true;
+                }
+              }
+            }
+            return valueToSearchString(reader, rowId)
+              .toLowerCase()
+              .includes(q);
+          }
+          if (isHomogeneousMap) {
             const keyText = getRowKeyText(rowId) ?? '';
             if (keyText.toLowerCase().includes(q)) return true;
           }
@@ -647,6 +1052,26 @@ export function buildProjectedTableModel(
         const text = getRowKeyText(rowId);
         cell =
           text === undefined
+            ? { isNull: true, rank: -1 }
+            : { isNull: false, rank: 2, text };
+      } else if (
+        (isPrimitiveArray || isMatrix2D) &&
+        colKey === TABLE_INDEX_COL
+      ) {
+        const index = rowIndexMap.get(rowId);
+        cell =
+          index === undefined
+            ? { isNull: true, rank: -1 }
+            : { isNull: false, rank: 0, raw: String(index) };
+      } else if (
+        (isFlatObject || isPrimitiveArray) &&
+        colKey === TABLE_TYPE_COL
+      ) {
+        cell = { isNull: false, rank: 2, text: getTypeLabel(rowId) };
+      } else if (isFlatObject && colKey === TABLE_COMMENT_COL) {
+        const text = getFlatObjectCommentText(rowId);
+        cell =
+          text.length === 0
             ? { isNull: true, rank: -1 }
             : { isNull: false, rank: 2, text };
       } else {
@@ -735,8 +1160,19 @@ export function buildProjectedTableModel(
       )
       .map((col) => col.key),
   );
+  const visibleRowRootKeySet = new Set(visibleDataKeySet);
+  if (isStructured && flattenNestedPaths) {
+    for (const key of visibleDataKeySet) {
+      let dot = key.indexOf('.');
+      while (dot > 0) {
+        visibleRowRootKeySet.add(key.slice(0, dot));
+        dot = key.indexOf('.', dot + 1);
+      }
+    }
+  }
   const extraCountCache = new Map<NodeId, number>();
   const getExtraCount = (rowId: NodeId): number => {
+    if (!isStructured) return 0;
     const cached = extraCountCache.get(rowId);
     if (cached !== undefined) return cached;
     if (
@@ -753,7 +1189,7 @@ export function buildProjectedTableModel(
       const valueId = reader.nextSibling(keyId);
       if (valueId === NONE_ID) break;
       const key = readJsonKey(reader, keyId);
-      if (!visibleDataKeySet.has(key)) count++;
+      if (!visibleRowRootKeySet.has(key)) count++;
       keyId = reader.nextSibling(valueId);
     }
     extraCountCache.set(rowId, count);
@@ -762,20 +1198,22 @@ export function buildProjectedTableModel(
 
   const extraCounts = new Map<NodeId, number>();
   let hasExtra = false;
-  if (viewRowOrder.length <= EAGER_CELL_MAP_ROW_LIMIT) {
-    for (const rowId of viewRowOrder) {
-      const count = getExtraCount(rowId);
-      if (count > 0) extraCounts.set(rowId, count);
-    }
-    hasExtra = extraCounts.size > 0;
-  } else {
-    hasExtra = candidateKeys.some((key) => !visibleDataKeySet.has(key));
-    if (!hasExtra) {
-      const probeRows = Math.min(viewRowOrder.length, 64);
-      for (let i = 0; i < probeRows; i++) {
-        if (getExtraCount(viewRowOrder[i]!) > 0) {
-          hasExtra = true;
-          break;
+  if (isStructured) {
+    if (viewRowOrder.length <= EAGER_CELL_MAP_ROW_LIMIT) {
+      for (const rowId of viewRowOrder) {
+        const count = getExtraCount(rowId);
+        if (count > 0) extraCounts.set(rowId, count);
+      }
+      hasExtra = extraCounts.size > 0;
+    } else {
+      hasExtra = candidateKeys.some((key) => !visibleDataKeySet.has(key));
+      if (!hasExtra) {
+        const probeRows = Math.min(viewRowOrder.length, 64);
+        for (let i = 0; i < probeRows; i++) {
+          if (getExtraCount(viewRowOrder[i]!) > 0) {
+            hasExtra = true;
+            break;
+          }
         }
       }
     }
@@ -794,15 +1232,47 @@ export function buildProjectedTableModel(
     rowId: NodeId,
     colKey: string,
   ): NodeId | undefined => {
+    if (colKey === TABLE_EXTRA_COL) return undefined;
+    if (isFlatObject) {
+      if (colKey === TABLE_MAP_KEY_COL) return rowKeyIdMap.get(rowId);
+      if (colKey === TABLE_VALUE_COL) return rowId;
+      return undefined;
+    }
+    if (isPrimitiveArray) {
+      if (colKey === TABLE_VALUE_COL) return rowId;
+      return undefined;
+    }
+    if (isMatrix2D) {
+      if (colKey === TABLE_INDEX_COL) return undefined;
+      return resolveCellNode(rowId, colKey);
+    }
     if (isMap && colKey === TABLE_MAP_KEY_COL) {
       return rowKeyIdMap.get(rowId);
     }
-    if (colKey === TABLE_EXTRA_COL) return undefined;
     return resolveCellNode(rowId, colKey);
   };
 
   const isGhostCell = (rowId: NodeId, colKey: string): boolean => {
     if (colKey === TABLE_EXTRA_COL) return false;
+    if (isFlatObject) {
+      return (
+        colKey !== TABLE_MAP_KEY_COL &&
+        colKey !== TABLE_TYPE_COL &&
+        colKey !== TABLE_VALUE_COL &&
+        colKey !== TABLE_COMMENT_COL
+      );
+    }
+    if (isPrimitiveArray) {
+      return (
+        colKey !== TABLE_INDEX_COL &&
+        colKey !== TABLE_TYPE_COL &&
+        colKey !== TABLE_VALUE_COL
+      );
+    }
+    if (isMatrix2D) {
+      if (colKey === TABLE_INDEX_COL) return false;
+      return getCellNodeId(rowId, colKey) === undefined;
+    }
     if (isMap && colKey === TABLE_MAP_KEY_COL) return false;
     return resolveCellNode(rowId, colKey) === undefined;
   };
@@ -811,6 +1281,28 @@ export function buildProjectedTableModel(
     if (colKey === TABLE_EXTRA_COL) {
       const count = getExtraCount(rowId);
       return count > 0 ? `+${count}` : '';
+    }
+    if (isFlatObject) {
+      if (colKey === TABLE_MAP_KEY_COL) {
+        return getRowKeyText(rowId) ?? '';
+      }
+      if (colKey === TABLE_TYPE_COL) return getTypeLabel(rowId);
+      if (colKey === TABLE_VALUE_COL) {
+        return formatCompactCellValue(reader, rowId);
+      }
+      if (colKey === TABLE_COMMENT_COL) {
+        return getFlatObjectCommentText(rowId);
+      }
+    } else if (isPrimitiveArray) {
+      if (colKey === TABLE_INDEX_COL) {
+        return String(rowIndexMap.get(rowId) ?? '');
+      }
+      if (colKey === TABLE_TYPE_COL) return getTypeLabel(rowId);
+      if (colKey === TABLE_VALUE_COL) {
+        return formatCompactCellValue(reader, rowId);
+      }
+    } else if (isMatrix2D && colKey === TABLE_INDEX_COL) {
+      return String(rowIndexMap.get(rowId) ?? '');
     }
     if (isMap && colKey === TABLE_MAP_KEY_COL) {
       return getRowKeyText(rowId) ?? '';
@@ -825,6 +1317,25 @@ export function buildProjectedTableModel(
     colKey: string,
   ): BuiltinHueName => {
     if (colKey === TABLE_EXTRA_COL) return 'neutral';
+    if (isFlatObject) {
+      if (colKey === TABLE_MAP_KEY_COL) {
+        const keyId = rowKeyIdMap.get(rowId);
+        return keyId !== undefined
+          ? resolveJsonCellHue(reader, keyId)
+          : 'neutral';
+      }
+      if (colKey === TABLE_TYPE_COL || colKey === TABLE_VALUE_COL) {
+        return resolveJsonCellHue(reader, rowId);
+      }
+      if (colKey === TABLE_COMMENT_COL) return 'neutral';
+    } else if (isPrimitiveArray) {
+      if (colKey === TABLE_INDEX_COL) return 'neutral';
+      if (colKey === TABLE_TYPE_COL || colKey === TABLE_VALUE_COL) {
+        return resolveJsonCellHue(reader, rowId);
+      }
+    } else if (isMatrix2D && colKey === TABLE_INDEX_COL) {
+      return 'neutral';
+    }
     if (isMap && colKey === TABLE_MAP_KEY_COL) {
       const keyId = rowKeyIdMap.get(rowId);
       return keyId !== undefined ? resolveJsonCellHue(reader, keyId) : 'neutral';
@@ -1029,7 +1540,7 @@ export function buildProjectedTableModel(
     tableId,
     kind,
     isMap,
-    isHomogeneousMap: isMap,
+    isHomogeneousMap,
     ...(config !== undefined ? { config } : {}),
     schemaColumns,
     promotedColumns,
@@ -1051,6 +1562,7 @@ export function buildProjectedTableModel(
       ? { maxPreviewRows: config.maxPreviewRows }
       : {}),
     rowKeyIdMap,
+    rowIndexMap,
     getRowKeyText,
     getExtraCount,
     getCellNodeId,

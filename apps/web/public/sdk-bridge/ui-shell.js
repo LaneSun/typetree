@@ -87,6 +87,7 @@ export const {
   isIconName,
   isTextInputFocused,
   linearToSrgb,
+  mountSvelteView,
   oklchToSrgb,
   openColorPickerPopover,
   openComboboxPopover,

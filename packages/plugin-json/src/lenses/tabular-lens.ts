@@ -17,8 +17,12 @@ import {
   type JsonViewStateStore,
 } from '../contracts.js';
 import {
+  TABLE_COMMENT_COL,
   TABLE_EXTRA_COL,
+  TABLE_INDEX_COL,
   TABLE_MAP_KEY_COL,
+  TABLE_TYPE_COL,
+  TABLE_VALUE_COL,
   buildProjectedTableModel,
   formatCompactCellValue,
   resolveJsonCellHue,
@@ -28,8 +32,12 @@ import {
 import { computeTableFooterSummary } from './tabular-summary.js';
 
 export {
+  TABLE_COMMENT_COL,
   TABLE_EXTRA_COL,
+  TABLE_INDEX_COL,
   TABLE_MAP_KEY_COL,
+  TABLE_TYPE_COL,
+  TABLE_VALUE_COL,
   formatCompactCellValue,
   resolveJsonCellHue,
 } from './projected-table.js';
@@ -40,6 +48,7 @@ export interface JsonDataTableMeta extends DataTableMeta {
 }
 
 const SAMPLE_LIMIT = 8;
+const MATRIX_SAMPLE_LIMIT = 16;
 
 export function computeJaccardOverlap(
   a: ReadonlySet<string>,
@@ -143,6 +152,47 @@ export function shouldRecommendTable(
   nodeId: NodeId,
 ): boolean {
   return detectTabularKind(reader, nodeId) !== null;
+}
+
+export function detectAnyTabularKind(
+  reader: DocReader,
+  nodeId: NodeId,
+): TabularKind | null {
+  const structuredKind = detectTabularKind(reader, nodeId);
+  if (structuredKind !== null) return structuredKind;
+  if (nodeId === NONE_ID || !reader.exists(nodeId)) return null;
+
+  if (isJsonArray(reader, nodeId)) {
+    const sampled: NodeId[] = [];
+    for (const child of reader.childrenOf(nodeId)) {
+      sampled.push(child);
+      if (sampled.length >= MATRIX_SAMPLE_LIMIT) break;
+    }
+    if (sampled.length === 0) return null;
+    if (sampled.length >= 2) {
+      let arrayCount = 0;
+      let hasNonEmptyArray = false;
+      for (const childId of sampled) {
+        if (isJsonArray(reader, childId)) {
+          arrayCount++;
+          if (reader.childCount(childId) > 0) hasNonEmptyArray = true;
+        }
+      }
+      if (
+        hasNonEmptyArray &&
+        arrayCount / sampled.length >= 0.7
+      ) {
+        return 'matrix-2d-array';
+      }
+    }
+    return 'primitive-array';
+  }
+
+  if (isJsonObject(reader, nodeId) && reader.childCount(nodeId) >= 2) {
+    return 'flat-object';
+  }
+
+  return null;
 }
 
 export interface BuildJsonDataTableOptions {

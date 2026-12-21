@@ -78,6 +78,9 @@ importers:
       '@typetree/plugin-sdk':
         specifier: workspace:*
         version: link:../../packages/plugin-sdk
+      '@typetree/structural-workbench':
+        specifier: workspace:*
+        version: link:../../packages/structural-workbench
       '@typetree/ui-shell':
         specifier: workspace:*
         version: link:../../packages/ui-shell
@@ -232,6 +235,21 @@ importers:
       '@typetree/kernel':
         specifier: workspace:*
         version: link:../kernel
+
+  packages/structural-workbench:
+    dependencies:
+      '@typetree/core':
+        specifier: workspace:*
+        version: link:../core
+      '@typetree/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@typetree/layout-renderer':
+        specifier: workspace:*
+        version: link:../layout-renderer
+      '@typetree/plugin-sdk':
+        specifier: workspace:*
+        version: link:../plugin-sdk
 
   packages/ui-shell:
     dependencies:

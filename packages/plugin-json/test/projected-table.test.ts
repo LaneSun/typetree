@@ -18,8 +18,12 @@ import {
   type JsonTableConfig,
 } from '../src/contracts.js';
 import {
+  TABLE_COMMENT_COL,
   TABLE_EXTRA_COL,
+  TABLE_INDEX_COL,
   TABLE_MAP_KEY_COL,
+  TABLE_TYPE_COL,
+  TABLE_VALUE_COL,
   attachViewStateToStore,
   buildAddTableColumnTransaction,
   buildCommitTableSortTransaction,
@@ -35,8 +39,12 @@ import {
   buildWriteBackSortOrderTransaction,
   createJsonNodeDescriber,
   createJsonViewStateStore,
+  detectAnyTabularKind,
   detectColumnRenameConflicts,
+  detectTabularKind,
+  shouldRecommendTable,
 } from '../src/lenses/index.js';
+import { parseJsonc } from '../src/index.js';
 
 const encoder = new TextEncoder();
 
@@ -136,6 +144,23 @@ function createStoreFromValue(value: unknown, initialNodes = 128): DocStore {
     sourceBytes,
     keys,
   });
+}
+
+function parseReader(text: string): {
+  readonly store: DocStore;
+  readonly reader: DocStore['reader'];
+  readonly rootId: NodeId;
+} {
+  const bytes = encoder.encode(text);
+  const parsed = parseJsonc(bytes);
+  const store = new DocStore({
+    tape: parsed.tape,
+    rootId: parsed.rootId,
+    sourceBytes: bytes,
+    keys: parsed.keys,
+    initialTrivia: parsed.trivia,
+  });
+  return { store, reader: store.reader, rootId: store.reader.rootId };
 }
 
 function must<T>(value: T | null | undefined, label: string): T {
@@ -865,5 +890,414 @@ describe('tabular ops selection tracking and atomic view effects', () => {
       filter: { colKey: 'b', query: '2' },
     });
     dispose();
+  });
+});
+
+describe('detectAnyTabularKind and non-typical projections', () => {
+  it('detects all tabular kinds while keeping auto-recommend conservative', () => {
+    const flat = createStoreFromValue({ host: 'localhost', port: 5432 });
+    expect(detectAnyTabularKind(flat.reader, flat.reader.rootId)).toBe(
+      'flat-object',
+    );
+    expect(detectTabularKind(flat.reader, flat.reader.rootId)).toBeNull();
+    expect(shouldRecommendTable(flat.reader, flat.reader.rootId)).toBe(false);
+
+    const primitive = createStoreFromValue([1, 2, 3]);
+    expect(
+      detectAnyTabularKind(primitive.reader, primitive.reader.rootId),
+    ).toBe('primitive-array');
+    expect(detectTabularKind(primitive.reader, primitive.reader.rootId)).toBeNull();
+    expect(shouldRecommendTable(primitive.reader, primitive.reader.rootId)).toBe(
+      false,
+    );
+
+    const matrix = createStoreFromValue([
+      [1, 2],
+      [3, 4],
+    ]);
+    expect(detectAnyTabularKind(matrix.reader, matrix.reader.rootId)).toBe(
+      'matrix-2d-array',
+    );
+    expect(detectTabularKind(matrix.reader, matrix.reader.rootId)).toBeNull();
+    expect(shouldRecommendTable(matrix.reader, matrix.reader.rootId)).toBe(
+      false,
+    );
+
+    const objectArray = createStoreFromValue([
+      { id: 1, name: 'a' },
+      { id: 2, name: 'b' },
+    ]);
+    expect(
+      detectAnyTabularKind(objectArray.reader, objectArray.reader.rootId),
+    ).toBe('object-array');
+    expect(
+      detectTabularKind(objectArray.reader, objectArray.reader.rootId),
+    ).toBe('object-array');
+    expect(
+      shouldRecommendTable(objectArray.reader, objectArray.reader.rootId),
+    ).toBe(true);
+
+    const map = createStoreFromValue({
+      r1: { x: 1, y: 2 },
+      r2: { x: 3, y: 4 },
+    });
+    expect(detectAnyTabularKind(map.reader, map.reader.rootId)).toBe(
+      'homogeneous-map',
+    );
+    expect(detectTabularKind(map.reader, map.reader.rootId)).toBe(
+      'homogeneous-map',
+    );
+    expect(shouldRecommendTable(map.reader, map.reader.rootId)).toBe(true);
+  });
+
+  it('projects a flat object with Key/Type/Value/Comment and supports filter/sort', () => {
+    const { reader, rootId } = parseReader(
+      [
+        '{',
+        '  // database host',
+        '  "host": "localhost", // local only',
+        '  "port": 5432,',
+        '  "debug": true',
+        '}',
+      ].join('\n'),
+    );
+    const pairs = mappingPairsOf(reader, rootId);
+    const hostPair = must(pairs[0], 'host pair');
+    const portPair = must(pairs[1], 'port pair');
+    const debugPair = must(pairs[2], 'debug pair');
+    const hostRow = hostPair.valueId;
+
+    const model = buildProjectedTableModel(reader, rootId);
+    expect(model.kind).toBe('flat-object');
+    expect(model.isHomogeneousMap).toBe(false);
+    expect(model.columns.map((col) => col.key)).toEqual([
+      TABLE_MAP_KEY_COL,
+      TABLE_TYPE_COL,
+      TABLE_VALUE_COL,
+      TABLE_COMMENT_COL,
+    ]);
+    expect(model.columns[0]).toMatchObject({
+      key: TABLE_MAP_KEY_COL,
+      title: 'Key',
+      pinned: 'left',
+      align: 'left',
+    });
+    expect(model.columns[1]).toMatchObject({
+      key: TABLE_TYPE_COL,
+      title: 'Type',
+      align: 'left',
+    });
+    expect(model.columns[2]).toMatchObject({
+      key: TABLE_VALUE_COL,
+      title: 'Value',
+      align: 'left',
+    });
+    expect(model.columns[3]).toMatchObject({
+      key: TABLE_COMMENT_COL,
+      title: 'Comment',
+      align: 'left',
+    });
+
+    expect(model.getCellNodeId(hostRow, TABLE_MAP_KEY_COL)).toBe(hostPair.keyId);
+    expect(model.getCellNodeId(hostRow, TABLE_TYPE_COL)).toBeUndefined();
+    expect(model.getCellNodeId(hostRow, TABLE_VALUE_COL)).toBe(hostRow);
+    expect(model.getCellNodeId(hostRow, TABLE_COMMENT_COL)).toBeUndefined();
+    expect(model.getCellText(hostRow, TABLE_MAP_KEY_COL)).toBe('host');
+    expect(model.getCellText(hostRow, TABLE_TYPE_COL)).toBe('string');
+    expect(model.getCellText(hostRow, TABLE_VALUE_COL)).toBe('localhost');
+    expect(model.getCellText(hostRow, TABLE_COMMENT_COL)).toBe(
+      'database host\nlocal only',
+    );
+    expect(model.getCellHue(hostRow, TABLE_MAP_KEY_COL)).toBe('cyan');
+    expect(model.getCellHue(hostRow, TABLE_TYPE_COL)).toBe('amber');
+    expect(model.getCellHue(hostRow, TABLE_VALUE_COL)).toBe('amber');
+    expect(model.getCellHue(hostRow, TABLE_COMMENT_COL)).toBe('neutral');
+
+    expect(model.getCellText(portPair.valueId, TABLE_TYPE_COL)).toBe('number');
+    expect(model.getCellText(debugPair.valueId, TABLE_TYPE_COL)).toBe(
+      'boolean',
+    );
+
+    const sortedByKey = buildProjectedTableModel(reader, rootId, {
+      sort: { colKey: TABLE_MAP_KEY_COL, dir: 'asc' },
+    });
+    expect(sortedByKey.rowIds).toEqual([
+      debugPair.valueId,
+      hostPair.valueId,
+      portPair.valueId,
+    ]);
+
+    const sortedByValue = buildProjectedTableModel(reader, rootId, {
+      sort: { colKey: TABLE_VALUE_COL, dir: 'asc' },
+    });
+    expect(sortedByValue.rowIds).toEqual([
+      portPair.valueId,
+      debugPair.valueId,
+      hostPair.valueId,
+    ]);
+
+    const filterByKey = buildProjectedTableModel(reader, rootId, {
+      filter: { colKey: TABLE_MAP_KEY_COL, query: 'ho' },
+    });
+    expect(filterByKey.rowIds).toEqual([hostPair.valueId]);
+
+    const filterByType = buildProjectedTableModel(reader, rootId, {
+      filter: { colKey: TABLE_TYPE_COL, query: 'number' },
+    });
+    expect(filterByType.rowIds).toEqual([portPair.valueId]);
+
+    const filterByValue = buildProjectedTableModel(reader, rootId, {
+      filter: { colKey: TABLE_VALUE_COL, query: '5432' },
+    });
+    expect(filterByValue.rowIds).toEqual([portPair.valueId]);
+
+    const filterByComment = buildProjectedTableModel(reader, rootId, {
+      filter: { colKey: TABLE_COMMENT_COL, query: 'database' },
+    });
+    expect(filterByComment.rowIds).toEqual([hostPair.valueId]);
+
+    const hiddenComment = buildProjectedTableModel(reader, rootId, undefined, {
+      showComments: false,
+    });
+    expect(hiddenComment.columns.map((col) => col.key)).toEqual([
+      TABLE_MAP_KEY_COL,
+      TABLE_TYPE_COL,
+      TABLE_VALUE_COL,
+    ]);
+
+    const plain = createStoreFromValue({ host: 'localhost', port: 5432 });
+    const plainModel = buildProjectedTableModel(plain.reader, plain.reader.rootId);
+    expect(plainModel.columns.map((col) => col.key)).toEqual([
+      TABLE_MAP_KEY_COL,
+      TABLE_TYPE_COL,
+      TABLE_VALUE_COL,
+    ]);
+  });
+
+  it('projects a primitive array with #/Type/Value, numeric alignment, filter and sort', () => {
+    const store = createStoreFromValue([10, 2, 30]);
+    const reader = store.reader;
+    const rootId = reader.rootId;
+    const rows = childIdsOf(reader, rootId);
+    const model = buildProjectedTableModel(reader, rootId);
+    expect(model.kind).toBe('primitive-array');
+    expect(model.isMap).toBe(false);
+    expect(model.columns.map((col) => col.key)).toEqual([
+      TABLE_INDEX_COL,
+      TABLE_TYPE_COL,
+      TABLE_VALUE_COL,
+    ]);
+    expect(model.columns[0]).toMatchObject({
+      key: TABLE_INDEX_COL,
+      title: '#',
+      pinned: 'left',
+      align: 'right',
+    });
+    expect(model.columns[1]).toMatchObject({
+      key: TABLE_TYPE_COL,
+      title: 'Type',
+      align: 'left',
+    });
+    expect(model.columns[2]).toMatchObject({
+      key: TABLE_VALUE_COL,
+      title: 'Value',
+      align: 'right',
+    });
+    expect(model.rowIndexMap.get(rows[2]!)).toBe(2);
+    expect(model.getCellNodeId(rows[0]!, TABLE_INDEX_COL)).toBeUndefined();
+    expect(model.getCellNodeId(rows[0]!, TABLE_TYPE_COL)).toBeUndefined();
+    expect(model.getCellNodeId(rows[0]!, TABLE_VALUE_COL)).toBe(rows[0]);
+    expect(model.getCellText(rows[0]!, TABLE_INDEX_COL)).toBe('0');
+    expect(model.getCellText(rows[0]!, TABLE_TYPE_COL)).toBe('number');
+    expect(model.getCellText(rows[0]!, TABLE_VALUE_COL)).toBe('10');
+    expect(model.getCellHue(rows[0]!, TABLE_INDEX_COL)).toBe('neutral');
+    expect(model.getCellHue(rows[0]!, TABLE_TYPE_COL)).toBe('green');
+    expect(model.getCellHue(rows[0]!, TABLE_VALUE_COL)).toBe('green');
+
+    const sortedByValue = buildProjectedTableModel(reader, rootId, {
+      sort: { colKey: TABLE_VALUE_COL, dir: 'asc' },
+    });
+    expect(sortedByValue.rowIds).toEqual([rows[1], rows[0], rows[2]]);
+
+    const sortedByIndex = buildProjectedTableModel(reader, rootId, {
+      sort: { colKey: TABLE_INDEX_COL, dir: 'desc' },
+    });
+    expect(sortedByIndex.rowIds).toEqual([rows[2], rows[1], rows[0]]);
+
+    const filteredByIndex = buildProjectedTableModel(reader, rootId, {
+      filter: { colKey: TABLE_INDEX_COL, query: '2' },
+    });
+    expect(filteredByIndex.rowIds).toEqual([rows[2]]);
+
+    const filteredByValue = buildProjectedTableModel(reader, rootId, {
+      filter: { colKey: TABLE_VALUE_COL, query: '30' },
+    });
+    expect(filteredByValue.rowIds).toEqual([rows[2]]);
+
+    const stringStore = createStoreFromValue(['b', 'a']);
+    const stringModel = buildProjectedTableModel(
+      stringStore.reader,
+      stringStore.reader.rootId,
+    );
+    expect(
+      stringModel.columns.find((col) => col.key === TABLE_VALUE_COL)?.align,
+    ).toBe('left');
+  });
+
+  it('projects a 2D matrix with #/[0]/[1]/..., numeric alignment and ragged ghost cells', () => {
+    const store = createStoreFromValue([
+      [1, 2, 3],
+      [4, 5],
+      [6, 7, 8],
+    ]);
+    const reader = store.reader;
+    const rootId = reader.rootId;
+    const rows = childIdsOf(reader, rootId);
+    const model = buildProjectedTableModel(reader, rootId);
+    expect(model.kind).toBe('matrix-2d-array');
+    expect(model.rowIndexMap.get(rows[2]!)).toBe(2);
+    expect(model.columns.map((col) => col.key)).toEqual([
+      TABLE_INDEX_COL,
+      '0',
+      '1',
+      '2',
+    ]);
+    expect(model.columns.map((col) => col.title)).toEqual([
+      '#',
+      '[0]',
+      '[1]',
+      '[2]',
+    ]);
+    expect(model.columns[0]).toMatchObject({
+      pinned: 'left',
+      align: 'right',
+    });
+    for (const col of model.columns.slice(1)) {
+      expect(col.align).toBe('right');
+    }
+
+    expect(model.getCellNodeId(rows[0]!, '0')).toBe(
+      reader.childAt(rows[0]!, 0),
+    );
+    expect(model.getCellNodeId(rows[1]!, '2')).toBeUndefined();
+    expect(model.isGhostCell(rows[1]!, '2')).toBe(true);
+    expect(model.getCellText(rows[1]!, '2')).toBe('—');
+    expect(model.getCellText(rows[0]!, '1')).toBe('2');
+    expect(model.getCellText(rows[2]!, TABLE_INDEX_COL)).toBe('2');
+
+    const sortedByIndex = buildProjectedTableModel(reader, rootId, {
+      sort: { colKey: TABLE_INDEX_COL, dir: 'desc' },
+    });
+    expect(sortedByIndex.rowIds).toEqual([rows[2], rows[1], rows[0]]);
+
+    const filtered = buildProjectedTableModel(reader, rootId, {
+      filter: { colKey: '1', query: '5' },
+    });
+    expect(filtered.rowIds).toEqual([rows[1]]);
+
+    const mixedStore = createStoreFromValue([
+      ['a', 1],
+      ['b', 2],
+    ]);
+    const mixedModel = buildProjectedTableModel(
+      mixedStore.reader,
+      mixedStore.reader.rootId,
+    );
+    expect(
+      mixedModel.columns.find((col) => col.key === '0')?.align,
+    ).toBe('left');
+    expect(
+      mixedModel.columns.find((col) => col.key === '1')?.align,
+    ).toBe('right');
+  });
+
+  it('flattens nested object paths on demand with depth and column caps', () => {
+    const store = createStoreFromValue([
+      { user: { name: 'Ada', meta: { score: 99 } } },
+      { user: { name: 'Bob', meta: { score: 7 } } },
+    ]);
+    const reader = store.reader;
+    const rootId = reader.rootId;
+    const rows = childIdsOf(reader, rootId);
+
+    const defaultModel = buildProjectedTableModel(reader, rootId);
+    expect(defaultModel.kind).toBe('object-array');
+    expect(defaultModel.columns.map((col) => col.key)).toEqual(['user']);
+    expect(defaultModel.getCellText(rows[0]!, 'user')).toBe('{2}');
+    expect(defaultModel.columns.some((col) => col.key.includes('.'))).toBe(
+      false,
+    );
+
+    const flatModel = buildProjectedTableModel(reader, rootId, undefined, {
+      flattenNestedPaths: true,
+    });
+    expect(flatModel.columns.map((col) => col.key)).toEqual([
+      'user.name',
+      'user.meta.score',
+    ]);
+    const adaUser = valueIdForKey(reader, rows[0]!, 'user');
+    const adaName = valueIdForKey(reader, adaUser, 'name');
+    expect(flatModel.getCellNodeId(rows[0]!, 'user.name')).toBe(adaName);
+    expect(flatModel.getCellText(rows[0]!, 'user.meta.score')).toBe('99');
+    expect(flatModel.getCellHue(rows[0]!, 'user.meta.score')).toBe('green');
+
+    const sorted = buildProjectedTableModel(reader, rootId, {
+      flattenNestedPaths: true,
+      sort: { colKey: 'user.meta.score', dir: 'asc' },
+    });
+    expect(sorted.rowIds).toEqual([rows[1], rows[0]]);
+
+    const filtered = buildProjectedTableModel(reader, rootId, {
+      flattenNestedPaths: true,
+      filter: { colKey: 'user.meta.score', query: '99' },
+    });
+    expect(filtered.rowIds).toEqual([rows[0]]);
+
+    const hidden = buildProjectedTableModel(reader, rootId, {
+      flattenNestedPaths: true,
+      hiddenColumns: ['user.name'],
+      columnOrder: ['user.meta.score', 'user.name'],
+    });
+    expect(hidden.columns.map((col) => col.key)).toEqual([
+      'user.meta.score',
+    ]);
+
+    const meta = buildJsonDataTableMeta(reader, rootId, {
+      config: { flattenNestedPaths: true },
+    });
+    expect(meta.columns.map((col) => col.key)).toEqual([
+      'user.name',
+      'user.meta.score',
+    ]);
+
+    const deepStore = createStoreFromValue([
+      { a: { b: { c: { d: 1 } } } },
+    ]);
+    const deepReader = deepStore.reader;
+    const deepRow = must(
+      childIdsOf(deepReader, deepReader.rootId)[0],
+      'deep row',
+    );
+    const deepModel = buildProjectedTableModel(
+      deepReader,
+      deepReader.rootId,
+      undefined,
+      { flattenNestedPaths: true },
+    );
+    expect(deepModel.columns.map((col) => col.key)).toEqual(['a.b.c']);
+    expect(deepModel.getCellText(deepRow, 'a.b.c')).toBe('{1}');
+
+    const wide: Record<string, number> = {};
+    for (let i = 0; i < 60; i++) wide[`k${i}`] = i;
+    const wideStore = createStoreFromValue([{ nested: wide }], 1024);
+    const wideModel = buildProjectedTableModel(
+      wideStore.reader,
+      wideStore.reader.rootId,
+      undefined,
+      { flattenNestedPaths: true },
+    );
+    expect(wideModel.columns).toHaveLength(48);
+    expect(wideModel.columns[0]?.key).toBe('nested.k0');
+    expect(wideModel.columns[47]?.key).toBe('nested.k47');
   });
 });

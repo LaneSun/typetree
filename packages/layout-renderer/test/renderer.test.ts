@@ -13,6 +13,7 @@ import type {
   OverlayCursorVisual,
   OverlayRangeVisual,
   OverlayState,
+  PrimitiveDescriptor,
   Rect,
   SceneFrameRect,
   SceneIRPacket,
@@ -20,6 +21,8 @@ import type {
   Size,
   ThemePaletteSnapshot,
 } from '../src/contracts.js';
+import { LayoutArena } from '../src/layout/arena.js';
+import { compileSceneIR } from '../src/layout/scene-compiler.js';
 import {
   BUILTIN_HUE_SPECS,
   DARK_THEME_PALETTE,
@@ -2270,5 +2273,392 @@ describe('HybridRenderer', () => {
     expect(() => {
       renderer.commitFrame(camera, createPacket(), createEmptyOverlay(), defaultPalette);
     }).not.toThrow();
+  });
+
+  it('setCustomPainters dynamically invokes painter.paint for matching frames and isolates errors via onPainterError', () => {
+    const { host } = createHost(400, 300);
+    const camera: FrameCamera = {
+      x: 10,
+      y: 20,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+    const painted: Array<{
+      readonly nodeId: number;
+      readonly rect: Rect;
+      readonly palette: unknown;
+    }> = [];
+    const painter: CustomPainter = {
+      id: 'dynamic-painter',
+      measure: () => ({ width: 100, height: 30 }),
+      paint: (_ctx, rect, _reader, nodeId, palette) => {
+        painted.push({ nodeId, rect, palette });
+      },
+    };
+    const errors: Array<{
+      readonly id: string;
+      readonly error: unknown;
+      readonly broken: boolean;
+    }> = [];
+    const failingPainter: CustomPainter = {
+      id: 'failing-painter',
+      measure: () => ({ width: 100, height: 30 }),
+      paint: () => {
+        throw new Error('painter exploded');
+      },
+    };
+    const afterFailurePaints: number[] = [];
+    const afterFailurePainter: CustomPainter = {
+      id: 'after-failure-painter',
+      measure: () => ({ width: 100, height: 30 }),
+      paint: (_ctx, _rect, _reader, nodeId) => {
+        afterFailurePaints.push(nodeId);
+      },
+    };
+    const renderer = new HybridRenderer({
+      onPainterError: (id, error, broken) => {
+        errors.push({ id, error, broken });
+      },
+    });
+    renderer.attach(asElement(host));
+    const packet = createPacket({
+      frames: [
+        {
+          nodeId: 7,
+          rect: { x: 40, y: 60, width: 100, height: 30 },
+          surface: 'bg',
+          hue: 'blue',
+          customPainterId: painter.id,
+        },
+        {
+          nodeId: 8,
+          rect: { x: 40, y: 100, width: 100, height: 30 },
+          surface: 'bg',
+          hue: 'blue',
+          customPainterId: failingPainter.id,
+        },
+        {
+          nodeId: 9,
+          rect: { x: 40, y: 140, width: 100, height: 30 },
+          surface: 'bg',
+          hue: 'blue',
+          customPainterId: afterFailurePainter.id,
+        },
+      ],
+    });
+
+    renderer.commitFrame(
+      camera,
+      packet,
+      createEmptyOverlay(),
+      defaultPalette,
+      emptyReader,
+    );
+    expect(painted).toHaveLength(0);
+
+    renderer.setCustomPainters(
+      new Map<string, CustomPainter>([
+        [painter.id, painter],
+        [failingPainter.id, failingPainter],
+        [afterFailurePainter.id, afterFailurePainter],
+      ]),
+    );
+    expect(painted).toHaveLength(0);
+
+    renderer.commitFrame(
+      camera,
+      packet,
+      createEmptyOverlay(),
+      defaultPalette,
+      emptyReader,
+    );
+    expect(painted).toHaveLength(1);
+    expect(painted[0]?.nodeId).toBe(7);
+    expect(painted[0]?.rect).toEqual({ x: 30, y: 40, width: 100, height: 30 });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.id).toBe(failingPainter.id);
+    expect(errors[0]?.error).toBeInstanceOf(Error);
+    expect(afterFailurePaints).toEqual([9]);
+
+    renderer.commitFrame(
+      camera,
+      packet,
+      createEmptyOverlay(),
+      defaultPalette,
+      emptyReader,
+    );
+    expect(painted).toHaveLength(2);
+    expect(afterFailurePaints).toEqual([9, 9]);
+    expect(errors).toHaveLength(2);
+    renderer.detach();
+  });
+
+  it('setDomSlots mounts, updates, recycles and unmounts Level C DOM slots from frames', () => {
+    const { host } = createHost(400, 300);
+    const events: string[] = [];
+    const descriptor: DomSlotDescriptor = {
+      poolKey: 'levelc-pool',
+      fastScrollFallback: 'live',
+      measure: () => ({ width: 120, height: 32 }),
+      mount: (el, nodeId) => {
+        events.push(`mount:${nodeId}`);
+        el.style.pointerEvents = 'auto';
+      },
+      update: (_el, nodeId) => {
+        events.push(`update:${nodeId}`);
+      },
+      unmount: () => {
+        events.push('unmount');
+      },
+    };
+    const domSlots = new Map<string, DomSlotDescriptor>([
+      ['levelc-slot', descriptor],
+    ]);
+    const renderer = new HybridRenderer();
+    renderer.attach(asElement(host));
+    renderer.setDomSlots(domSlots);
+
+    const layer = host.children.find(
+      (child) => child.className === 'tt-dom-slot-layer',
+    );
+    expect(layer).toBeDefined();
+    expect(layer?.style.position).toBe('absolute');
+    expect(layer?.style.inset).toBe('0');
+    expect(layer?.style.pointerEvents).toBe('none');
+
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 400,
+      viewportHeight: 300,
+    };
+    const makeFrame = (x: number, y: number): SceneFrameRect => ({
+      nodeId: 11,
+      rect: { x, y, width: 120, height: 32 },
+      surface: 'bg',
+      hue: 'blue',
+      domSlotId: 'levelc-slot',
+    });
+    const packetFor = (frame: SceneFrameRect): SceneIRPacket =>
+      createPacket({
+        frames: [frame],
+        widgetSlots: [
+          {
+            nodeId: frame.nodeId,
+            domSlotId: 'levelc-slot',
+            rect: frame.rect,
+          },
+        ],
+      });
+
+    renderer.commitFrame(
+      camera,
+      packetFor(makeFrame(20, 30)),
+      createEmptyOverlay(),
+      defaultPalette,
+      emptyReader,
+    );
+    expect(events).toEqual(['mount:11']);
+    expect(layer?.children).toHaveLength(1);
+    const slotEl = layer?.children[0];
+    expect(slotEl?.className).toBe('tt-dom-slot');
+    expect(slotEl?.style.left).toBe('20px');
+    expect(slotEl?.style.top).toBe('30px');
+    expect(slotEl?.style.width).toBe('120px');
+    expect(slotEl?.style.height).toBe('32px');
+    expect(slotEl?.style.pointerEvents).toBe('auto');
+
+    renderer.commitFrame(
+      camera,
+      packetFor(makeFrame(50, 60)),
+      createEmptyOverlay(),
+      defaultPalette,
+      emptyReader,
+    );
+    expect(events).toEqual(['mount:11', 'update:11']);
+    expect(layer?.children).toHaveLength(1);
+    expect(layer?.children[0]).toBe(slotEl);
+    expect(slotEl?.style.left).toBe('50px');
+    expect(slotEl?.style.top).toBe('60px');
+
+    // Leaving the viewport unmounts and returns the element to the pool.
+    renderer.commitFrame(
+      camera,
+      packetFor(makeFrame(5000, 5000)),
+      createEmptyOverlay(),
+      defaultPalette,
+      emptyReader,
+    );
+    expect(events).toEqual(['mount:11', 'update:11', 'unmount']);
+    expect(layer?.children).toHaveLength(0);
+
+    // Re-entering the viewport reuses the pooled element and remounts it.
+    renderer.commitFrame(
+      camera,
+      packetFor(makeFrame(70, 80)),
+      createEmptyOverlay(),
+      defaultPalette,
+      emptyReader,
+    );
+    expect(events).toEqual(['mount:11', 'update:11', 'unmount', 'mount:11']);
+    expect(layer?.children).toHaveLength(1);
+    expect(layer?.children[0]).toBe(slotEl);
+
+    // Replacing the descriptor map unmounts active slots cleanly.
+    renderer.setDomSlots(new Map(domSlots));
+    expect(events).toEqual([
+      'mount:11',
+      'update:11',
+      'unmount',
+      'mount:11',
+      'unmount',
+    ]);
+    expect(layer?.children).toHaveLength(0);
+
+    renderer.commitFrame(
+      camera,
+      packetFor(makeFrame(90, 100)),
+      createEmptyOverlay(),
+      defaultPalette,
+      emptyReader,
+    );
+    expect(events[events.length - 1]).toBe('mount:11');
+
+    renderer.detach();
+    expect(events[events.length - 1]).toBe('unmount');
+    expect(host.children).toHaveLength(0);
+  });
+});
+
+describe('LayoutArena Level B/C measurement and SceneFrameRect propagation', () => {
+  it('uses customPainter.measure and domSlot.measure for sizing and emits ids on frames', () => {
+    const reader = {
+      rootId: 1,
+      exists: (id: number) => id === 1,
+      childrenOf: () => [],
+      kind: () => 0,
+      traits: () => 0,
+      keyOf: () => undefined,
+      rawText: () => '',
+    } as unknown as DocReader;
+    const camera: FrameCamera = {
+      x: 0,
+      y: 0,
+      zoom: 1,
+      viewportWidth: 800,
+      viewportHeight: 600,
+    };
+
+    const painterMeasure = vi.fn(
+      (
+        _reader: DocReader,
+        _nodeId: number,
+        _maxWidth: number,
+        _maxHeight: number,
+      ) => ({ width: 120, height: 44 }),
+    );
+    const painter: CustomPainter = {
+      id: 'arena-painter',
+      measure: painterMeasure,
+      paint: () => {},
+    };
+    const painterArena = new LayoutArena();
+    painterArena.setCustomPainters(new Map([[painter.id, painter]]));
+    painterArena.compute(
+      reader,
+      (_reader, nodeId) => ({
+        nodeId,
+        surface: 'none',
+        decor: 'none',
+        hue: 'blue',
+        customPainterId: painter.id,
+      }),
+      { padding: 8 },
+    );
+    expect(painterMeasure).toHaveBeenCalledTimes(1);
+    const painterBox = painterArena.getBox(1);
+    expect(painterBox?.rect).toEqual({
+      x: 8,
+      y: 8,
+      width: 120,
+      height: 44,
+    });
+    expect(painterBox?.customPainterId).toBe(painter.id);
+    expect(painterArena.getExtras(1)?.customPainterId).toBe(painter.id);
+    const painterPacket = compileSceneIR(painterArena, camera, reader, 1);
+    const painterFrame = painterPacket.frames.find(
+      (frame) => frame.nodeId === 1,
+    );
+    expect(painterFrame?.customPainterId).toBe(painter.id);
+    expect(painterFrame?.rect).toEqual(painterBox?.rect);
+
+    const slotMeasure = vi.fn(
+      (_reader: DocReader, _nodeId: number, _maxWidth: number) => ({
+        width: 90,
+        height: 50,
+      }),
+    );
+    const slot: DomSlotDescriptor = {
+      poolKey: 'arena-slot-pool',
+      measure: slotMeasure,
+      mount: () => {},
+      update: () => {},
+      unmount: () => {},
+    };
+    const slotArena = new LayoutArena();
+    slotArena.compute(
+      reader,
+      (_reader, nodeId) => ({
+        nodeId,
+        surface: 'none',
+        decor: 'none',
+        hue: 'green',
+        domSlotId: 'arena-slot-id',
+      }),
+      { padding: 8, domSlots: new Map([['arena-slot-id', slot]]) },
+    );
+    expect(slotMeasure).toHaveBeenCalledTimes(1);
+    const slotBox = slotArena.getBox(1);
+    expect(slotBox?.rect).toEqual({ x: 8, y: 8, width: 90, height: 50 });
+    expect(slotBox?.domSlotId).toBe('arena-slot-id');
+    expect(slotArena.getExtras(1)?.domSlotId).toBe('arena-slot-id');
+    const slotPacket = compileSceneIR(slotArena, camera, reader, 2);
+    const slotFrame = slotPacket.frames.find((frame) => frame.nodeId === 1);
+    expect(slotFrame?.domSlotId).toBe('arena-slot-id');
+    expect(slotFrame?.rect).toEqual(slotBox?.rect);
+    expect(slotPacket.widgetSlots).toContainEqual({
+      nodeId: 1,
+      domSlotId: 'arena-slot-id',
+      rect: slotBox?.rect,
+    });
+
+    // Fractional or non-finite measurements clamp to positive integers.
+    const clampedSlot: DomSlotDescriptor = {
+      poolKey: 'clamped-pool',
+      measure: () => ({ width: 0.2, height: Number.NaN }),
+      mount: () => {},
+      update: () => {},
+      unmount: () => {},
+    };
+    const clampedArena = new LayoutArena();
+    clampedArena.compute(
+      reader,
+      (_reader, nodeId) => ({
+        nodeId,
+        surface: 'none',
+        decor: 'none',
+        hue: 'amber',
+        domSlotId: 'clamped-slot',
+      }),
+      { padding: 0, domSlots: new Map([['clamped-slot', clampedSlot]]) },
+    );
+    const clampedBox = clampedArena.getBox(1);
+    expect(clampedBox).toBeDefined();
+    expect(Number.isInteger(clampedBox?.rect.width)).toBe(true);
+    expect(Number.isInteger(clampedBox?.rect.height)).toBe(true);
+    expect(clampedBox?.rect.width).toBeGreaterThan(0);
+    expect(clampedBox?.rect.height).toBeGreaterThan(0);
   });
 });

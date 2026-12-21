@@ -71,6 +71,13 @@ export default defineConfig({
         replacement: resolve(repoRoot, 'packages/plugin-sdk/src/index.ts'),
       },
       {
+        find: /^@typetree\/structural-workbench$/,
+        replacement: resolve(
+          repoRoot,
+          'packages/structural-workbench/src/index.ts',
+        ),
+      },
+      {
         find: /^@typetree\/plugin-json$/,
         replacement: resolve(repoRoot, 'packages/plugin-json/src/index.ts'),
       },
