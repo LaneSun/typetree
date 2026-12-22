@@ -83,6 +83,11 @@ interface TextLeafNode {
   commentMoreEl: HTMLSpanElement | null;
   commentSuffixEl: HTMLSpanElement | null;
   commentContentEl: HTMLSpanElement | null;
+  lineEls: HTMLSpanElement[];
+  lastFirstLine: number;
+  lastLastLine: number;
+  lastLinePitch: string | null;
+  lastLineRunText: string | null;
 }
 
 interface WidgetNode {
@@ -1092,6 +1097,11 @@ export class FlatDomPool {
       commentMoreEl: null,
       commentSuffixEl: null,
       commentContentEl: null,
+      lineEls: [],
+      lastFirstLine: -1,
+      lastLastLine: -1,
+      lastLinePitch: null,
+      lastLineRunText: null,
     };
     this.container.appendChild(el);
     this.totalDomNodes += 1;
@@ -1237,6 +1247,11 @@ export class FlatDomPool {
       leaf.commentMoreEl = null;
       leaf.commentSuffixEl = null;
       leaf.commentContentEl = null;
+      leaf.lineEls.length = 0;
+      leaf.lastFirstLine = -1;
+      leaf.lastLastLine = -1;
+      leaf.lastLinePitch = null;
+      leaf.lastLineRunText = null;
       leaf.lastCommentShape = null;
       leaf.lastText = null;
       leaf.lastPreview = null;
@@ -1444,17 +1459,29 @@ export class FlatDomPool {
       return;
     }
 
+    const fontSize = Math.max(3, Math.round(palette.fontSizePx * zoom));
+    const baseLineHeight = Math.max(4, palette.lineHeightPx * zoom);
+    const preview = run.collapsedPreview;
+    const hasPreview = preview !== undefined && preview.length > 0;
+    const renderText =
+      run.wrappedLines !== undefined ? run.wrappedLines.join('\n') : run.text;
+    const multilineLines =
+      !hasPreview && (run.multiline || run.wrappedLines !== undefined)
+        ? (run.wrappedLines ?? run.text.split(/\r\n|\r|\n/))
+        : null;
+    const useFixedLineRows =
+      multilineLines !== null && multilineLines.length > 1;
+
     const desiredWhiteSpace =
-      run.wrappedLines !== undefined ? 'pre' : '';
+      run.wrappedLines !== undefined || useFixedLineRows ? 'pre' : '';
     if (leaf.el.style.whiteSpace !== desiredWhiteSpace) {
       leaf.el.style.whiteSpace = desiredWhiteSpace;
     }
 
-    const renderText =
-      run.wrappedLines !== undefined ? run.wrappedLines.join('\n') : run.text;
-
-    const preview = run.collapsedPreview;
-    if (preview !== undefined && preview.length > 0) {
+    if (hasPreview) {
+      if (leaf.lineEls.length > 0) {
+        this.clearMultilineRows(leaf);
+      }
       let summaryEl = leaf.summaryEl;
       if (summaryEl === null) {
         summaryEl = this.createElement('span');
@@ -1529,8 +1556,89 @@ export class FlatDomPool {
       }
       leaf.lastText = run.text;
       leaf.lastPreview = preview;
-    } else if (leaf.lastPreview !== null) {
+    } else if (useFixedLineRows) {
+      // Lock each visible line to exact `i * baseLineHeight` pitch so CJK,
+      // emoji, or mixed fallback fonts can never expand CSS line-boxes and
+      // accumulate vertical drift that clips trailing lines.
+      const vh = camera.viewportHeight;
+      const overscanLines = 2;
+      const firstLine =
+        vh > 0
+          ? Math.max(0, Math.floor(-y0 / baseLineHeight) - overscanLines)
+          : 0;
+      const lastLine =
+        vh > 0
+          ? Math.min(
+              multilineLines.length - 1,
+              Math.ceil((vh - y0) / baseLineHeight) + overscanLines,
+            )
+          : multilineLines.length - 1;
+      const visibleCount =
+        lastLine >= firstLine ? lastLine - firstLine + 1 : 0;
+      const linePitchStr = `${formatCssNumber(baseLineHeight)}px`;
+
+      if (
+        leaf.lastPreview !== null ||
+        leaf.lineEls.length !== visibleCount ||
+        leaf.lastFirstLine !== firstLine ||
+        leaf.lastLastLine !== lastLine ||
+        leaf.lastLinePitch !== linePitchStr ||
+        leaf.lastLineRunText !== renderText
+      ) {
+        if (leaf.lastPreview !== null || (leaf.lineEls.length === 0 && leaf.lastText !== null)) {
+          this.clearElementChildren(leaf.el);
+          leaf.el.textContent = '';
+          leaf.summaryEl = null;
+          leaf.previewEl = null;
+          leaf.lastPreview = null;
+          leaf.lastText = null;
+        }
+        while (leaf.lineEls.length > visibleCount) {
+          const extra = leaf.lineEls.pop();
+          if (extra !== undefined && extra.parentNode === leaf.el) {
+            leaf.el.removeChild(extra);
+          }
+        }
+        while (leaf.lineEls.length < visibleCount) {
+          const lineEl = this.createElement('span');
+          lineEl.className = 'tt-dom-line';
+          lineEl.style.position = 'absolute';
+          lineEl.style.left = '0';
+          lineEl.style.right = '0';
+          lineEl.style.whiteSpace = 'pre';
+          lineEl.style.overflow = 'visible';
+          lineEl.style.pointerEvents = 'none';
+          lineEl.style.boxSizing = 'border-box';
+          leaf.el.appendChild(lineEl);
+          leaf.lineEls.push(lineEl);
+        }
+        for (let k = 0; k < visibleCount; k++) {
+          const lineIdx = firstLine + k;
+          const lineEl = leaf.lineEls[k]!;
+          const topStr = `${formatCssNumber(lineIdx * baseLineHeight)}px`;
+          if (lineEl.style.top !== topStr) lineEl.style.top = topStr;
+          if (lineEl.style.height !== linePitchStr) {
+            lineEl.style.height = linePitchStr;
+          }
+          if (lineEl.style.lineHeight !== linePitchStr) {
+            lineEl.style.lineHeight = linePitchStr;
+          }
+          const lineText = multilineLines[lineIdx] ?? '';
+          if (lineEl.textContent !== lineText) {
+            lineEl.textContent = lineText;
+          }
+        }
+        leaf.lastFirstLine = firstLine;
+        leaf.lastLastLine = lastLine;
+        leaf.lastLinePitch = linePitchStr;
+        leaf.lastLineRunText = renderText;
+        leaf.lastText = null;
+      }
+    } else if (leaf.lastPreview !== null || leaf.lineEls.length > 0) {
+      this.clearMultilineRows(leaf);
       this.clearElementChildren(leaf.el);
+      leaf.summaryEl = null;
+      leaf.previewEl = null;
       leaf.el.textContent = renderText;
       leaf.lastText = renderText;
       leaf.lastPreview = null;
@@ -1552,8 +1660,6 @@ export class FlatDomPool {
       leaf.lastTextAlign = run.align;
     }
 
-    const fontSize = Math.max(3, Math.round(palette.fontSizePx * zoom));
-    const baseLineHeight = Math.max(4, Math.round(palette.lineHeightPx * zoom));
     const lineHeight = run.multiline
       ? baseLineHeight
       : h > 0
@@ -1603,7 +1709,21 @@ export class FlatDomPool {
     }
   }
 
+  private clearMultilineRows(leaf: TextLeafNode): void {
+    if (leaf.lineEls.length > 0) {
+      this.clearElementChildren(leaf.el);
+      leaf.lineEls.length = 0;
+    }
+    leaf.lastFirstLine = -1;
+    leaf.lastLastLine = -1;
+    leaf.lastLinePitch = null;
+    leaf.lastLineRunText = null;
+  }
+
   private hideTextLeaf(leaf: TextLeafNode): void {
+    if (leaf.lineEls.length > 0) {
+      this.clearMultilineRows(leaf);
+    }
     if (leaf.lastDisplay !== 'none') {
       leaf.el.style.display = 'none';
       leaf.lastDisplay = 'none';

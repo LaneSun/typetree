@@ -181,8 +181,21 @@
 }
 
 .tt-dom-leaf[data-multiline='true'] {
-  white-space: pre-wrap;
+  white-space: pre;
   text-overflow: clip;
+}
+
+.tt-dom-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  white-space: pre;
+  overflow: visible;
+  pointer-events: none;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 
 .tt-dom-slot {

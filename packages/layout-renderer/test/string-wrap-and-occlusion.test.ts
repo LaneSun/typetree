@@ -355,7 +355,7 @@ describe('Suite 1: tall-string viewport occlusion clipping', () => {
     pool.dispose();
   });
 
-  it('FlatDomPool.sync renders wrappedLines with lossless newline join and pre whitespace', () => {
+  it('FlatDomPool.sync renders wrappedLines as fixed-pitch .tt-dom-line rows with pre whitespace', () => {
     const doc = new FakeDocument();
     const containerEl = doc.createElement('div');
     const pool = new FlatDomPool(asElement(containerEl), {
@@ -364,7 +364,7 @@ describe('Suite 1: tall-string viewport occlusion clipping', () => {
     const palette = createThemePalette('dark');
     const wrappedRun: SceneTextRun = {
       nodeId: 2,
-      rect: { x: 20, y: 20, width: 200, height: 40 },
+      rect: { x: 20, y: 20, width: 200, height: palette.lineHeightPx * 2 },
       text: 'line one line two',
       wrappedLines: ['line one ', 'line two'],
       hue: 'blue',
@@ -381,9 +381,125 @@ describe('Suite 1: tall-string viewport occlusion clipping', () => {
     );
 
     const leafEl = must(containerEl.children[0], 'wrapped text leaf');
-    expect(leafEl.textContent).toBe('line one \nline two');
     expect(leafEl.style.whiteSpace).toBe('pre');
     expect(leafEl.style.visibility).toBe('');
+    expect(leafEl.children).toHaveLength(2);
+    expect(leafEl.children[0]!.className).toBe('tt-dom-line');
+    expect(leafEl.children[0]!.textContent).toBe('line one ');
+    expect(leafEl.children[0]!.style.top).toBe('0px');
+    expect(leafEl.children[0]!.style.height).toBe(`${palette.lineHeightPx}px`);
+    expect(leafEl.children[0]!.style.lineHeight).toBe(`${palette.lineHeightPx}px`);
+    expect(leafEl.children[0]!.style.whiteSpace).toBe('pre');
+    expect(leafEl.children[1]!.className).toBe('tt-dom-line');
+    expect(leafEl.children[1]!.textContent).toBe('line two');
+    expect(leafEl.children[1]!.style.top).toBe(`${palette.lineHeightPx}px`);
+    expect(leafEl.children[1]!.style.height).toBe(`${palette.lineHeightPx}px`);
+    pool.dispose();
+  });
+
+  it('locks multiline CJK rows to exact i * lineHeight pitch and preserves exact last-line alignment at fractional zoom', () => {
+    const doc = new FakeDocument();
+    const containerEl = doc.createElement('div');
+    const pool = new FlatDomPool(asElement(containerEl), {
+      maxActiveDom: 50,
+    });
+    const palette = {
+      ...createThemePalette('dark'),
+      lineHeightPx: 21,
+    };
+    const lines = Array.from(
+      { length: 60 },
+      (_, idx) => `第 ${idx + 1} 行：中文与 ASCII 混排测试 \`{{原词→译文}}\``,
+    );
+    const totalWorldH = lines.length * palette.lineHeightPx;
+    const zoom = 0.85;
+    const expectedPitch = palette.lineHeightPx * zoom; // 17.85px (unrounded)
+    const run: SceneTextRun = {
+      nodeId: 3,
+      rect: { x: 40, y: 0, width: 640, height: totalWorldH },
+      text: lines.join('\n'),
+      wrappedLines: lines,
+      hue: 'amber',
+      mono: true,
+      align: 'left',
+      multiline: true,
+    };
+
+    pool.sync(
+      makeCamera({ x: 0, y: 0, zoom, viewportWidth: 1000, viewportHeight: 2000 }),
+      { textRuns: [run], widgetSlots: [] },
+      palette,
+      { occlusionRects: [] },
+    );
+
+    const leafEl = must(containerEl.children[0], 'multiline CJK leaf');
+    expect(leafEl.children).toHaveLength(60);
+    const lastSpan = must(leafEl.children[59], 'last line span');
+    expect(lastSpan.textContent).toBe(lines[59]);
+    const lastTop = Number.parseFloat(lastSpan.style.top);
+    const lastH = Number.parseFloat(lastSpan.style.height);
+    expect(lastTop).toBeCloseTo(59 * expectedPitch, 2);
+    expect(lastH).toBeCloseTo(expectedPitch, 2);
+    // Exact bottom edge matches leaf box height with zero cumulative drift.
+    expect(lastTop + lastH).toBeCloseTo(totalWorldH * zoom, 1);
+    pool.dispose();
+  });
+
+  it('virtualizes huge multiline strings to visible viewport lines and recycles cleanly to single-line leaves', () => {
+    const doc = new FakeDocument();
+    const containerEl = doc.createElement('div');
+    const pool = new FlatDomPool(asElement(containerEl), {
+      maxActiveDom: 50,
+    });
+    const palette = {
+      ...createThemePalette('dark'),
+      lineHeightPx: 21,
+    };
+    const lines = Array.from({ length: 500 }, (_, idx) => `Row ${idx}: 中文内容`);
+    const hugeRun: SceneTextRun = {
+      nodeId: 4,
+      rect: { x: 20, y: 0, width: 500, height: lines.length * 21 },
+      text: lines.join('\n'),
+      hue: 'amber',
+      mono: true,
+      align: 'left',
+      multiline: true,
+    };
+
+    // Scroll so line 200 is near the top of a 600px tall viewport.
+    pool.sync(
+      makeCamera({ x: 0, y: 4200, zoom: 1, viewportWidth: 1000, viewportHeight: 600 }),
+      { textRuns: [hugeRun], widgetSlots: [] },
+      palette,
+      { occlusionRects: [] },
+    );
+
+    const leafEl = must(containerEl.children[0], 'virtualized multiline leaf');
+    expect(leafEl.children.length).toBeGreaterThan(25);
+    expect(leafEl.children.length).toBeLessThan(45);
+    expect(leafEl.children[0]!.textContent).toBe('Row 198: 中文内容');
+    expect(leafEl.children[0]!.style.top).toBe(`${198 * 21}px`);
+
+    // Recycle the same pooled leaf to a single-line run and ensure zero stale line spans remain.
+    const singleRun: SceneTextRun = {
+      nodeId: 4,
+      rect: { x: 20, y: 4220, width: 120, height: 21 },
+      text: 'single',
+      hue: 'cyan',
+      mono: true,
+      align: 'left',
+      multiline: false,
+    };
+    pool.sync(
+      makeCamera({ x: 0, y: 4200, zoom: 1, viewportWidth: 1000, viewportHeight: 600 }),
+      { textRuns: [singleRun], widgetSlots: [] },
+      palette,
+      { occlusionRects: [] },
+    );
+
+    expect(leafEl.children).toHaveLength(0);
+    expect(leafEl.textContent).toBe('single');
+    expect(leafEl.style.whiteSpace).toBe('');
     pool.dispose();
   });
 });

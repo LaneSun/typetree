@@ -2158,7 +2158,7 @@ export function paintOverflowTextRuns(
             : 1;
       const family = run.mono ? palette.fontMono : palette.fontSans;
       const fontPx = Math.max(3, Math.round(palette.fontSizePx * zoom));
-      const baseLineH = Math.max(4, Math.round(palette.lineHeightPx * zoom));
+      const baseLineH = Math.max(4, palette.lineHeightPx * zoom);
       const font = fontPx + 'px ' + family;
       const lines = run.wrappedLines ?? run.text.split(/\r\n|\r|\n/);
       const lineH = run.multiline ? baseLineH : Math.max(1, fh);
