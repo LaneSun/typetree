@@ -2081,7 +2081,7 @@ export function paintOverflowTextRuns(
         const fontPx = Math.max(3, Math.round(worldFont * zoom));
         const lineH = Math.max(4, Math.round(worldLineH * zoom));
         const font = `${fontPx}px ${palette.fontMono}`;
-        const lines = run.text.split(/\r\n|\r|\n/);
+        const lines = run.wrappedLines ?? run.text.split(/\r\n|\r|\n/);
         const hasBody = run.text.length > 0;
         const prefixText = formatCommentPrefix(
           run.commentPrefix ?? '',
@@ -2160,7 +2160,7 @@ export function paintOverflowTextRuns(
       const fontPx = Math.max(3, Math.round(palette.fontSizePx * zoom));
       const baseLineH = Math.max(4, Math.round(palette.lineHeightPx * zoom));
       const font = fontPx + 'px ' + family;
-      const lines = run.text.split(/\r\n|\r|\n/);
+      const lines = run.wrappedLines ?? run.text.split(/\r\n|\r|\n/);
       const lineH = run.multiline ? baseLineH : Math.max(1, fh);
       const baselineOffset = computeFontBaselineOffset(
         ctx,

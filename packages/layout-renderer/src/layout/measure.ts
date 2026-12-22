@@ -156,6 +156,83 @@ function isCjkLineStartForbidden(cp: number): boolean {
   );
 }
 
+function isCjkLineEndForbidden(cp: number): boolean {
+  return (
+    cp === 0x3008 || // 〈
+    cp === 0x300a || // 《
+    cp === 0x300c || // 「
+    cp === 0x300e || // 『
+    cp === 0x3010 || // 【
+    cp === 0x3014 || // 〔
+    cp === 0xff08 || // （
+    cp === 0xff3b || // ［
+    cp === 0xff5b // ｛
+  );
+}
+
+function isSoftBreakDelimiter(cp: number): boolean {
+  return (
+    cp === 0x2f || // /
+    cp === 0x5c || // \
+    cp === 0x2d || // -
+    cp === 0x5f || // _
+    cp === 0x2c || // ,
+    cp === 0x3b || // ;
+    cp === 0x2e || // .
+    cp === 0x3a || // :
+    cp === 0x3f || // ?
+    cp === 0x26 || // &
+    cp === 0x3d // =
+  );
+}
+
+function chooseSoftBreakBoundary(
+  line: string,
+  boundaries: readonly number[],
+  startIdx: number,
+  maxFitIdx: number,
+): number {
+  if (maxFitIdx <= startIdx + 1) return maxFitIdx;
+  const span = maxFitIdx - startIdx;
+  const minDelimIdx = startIdx + Math.max(1, Math.ceil(span * 0.4));
+  let bestDelimIdx = -1;
+
+  for (let k = maxFitIdx; k > startIdx; k--) {
+    const prevStart = boundaries[k - 1]!;
+    const prevEnd = boundaries[k]!;
+    const prevCp = line.codePointAt(prevStart);
+    const nextCp = line.codePointAt(prevEnd);
+    if (prevCp === undefined || nextCp === undefined) continue;
+    // Prefer breaking right after whitespace (preserves every character losslessly).
+    if (prevCp === 0x20 || prevCp === 0x09) {
+      return k;
+    }
+    // Natural CJK / wide character boundary with kinsoku punctuation rules.
+    if (
+      (isWideCodePoint(prevCp) || isWideCodePoint(nextCp)) &&
+      !isCjkLineStartForbidden(nextCp) &&
+      !isCjkLineEndForbidden(prevCp)
+    ) {
+      return k;
+    }
+    if (bestDelimIdx < 0 && k >= minDelimIdx && isSoftBreakDelimiter(prevCp)) {
+      bestDelimIdx = k;
+    }
+  }
+  return bestDelimIdx >= 0 ? bestDelimIdx : maxFitIdx;
+}
+
+function collectCodePointBoundaries(line: string): number[] {
+  const boundaries: number[] = [0];
+  for (let i = 0; i < line.length; ) {
+    const cp = line.codePointAt(i);
+    const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+    i += step;
+    boundaries.push(i);
+  }
+  return boundaries;
+}
+
 function wrapCommentText(
   measurer: TextMeasurer,
   text: string,
@@ -424,6 +501,7 @@ export interface TextMetrics {
   readonly height: number;
   readonly lineCount: number;
   readonly lastLineWidth: number;
+  readonly wrappedLines?: readonly string[];
 }
 
 export type CustomMeasureFn = (text: string, mono: boolean, fontSize: number) => number;
@@ -648,7 +726,10 @@ export class TextMeasurer {
     let totalLines = 0;
     let maxLineW = 0;
     let lastLineW = 0;
-    const emit = (width: number): void => {
+    let didSoftWrap = false;
+    const wrappedLines: string[] = [];
+    const emit = (segment: string, width: number): void => {
+      wrappedLines.push(segment);
       totalLines++;
       lastLineW = width;
       if (width > maxLineW) maxLineW = width;
@@ -656,14 +737,15 @@ export class TextMeasurer {
 
     for (const line of lines) {
       if (line.length === 0) {
-        emit(0);
+        emit('', 0);
         continue;
       }
       const fullWidth = this.measureLineWidth(line, mono);
-      if (fullWidth <= wrapLimit) {
-        emit(fullWidth);
+      if (fullWidth <= wrapLimit + 1e-9) {
+        emit(line, fullWidth);
         continue;
       }
+      didSoftWrap = true;
       if (this._measureFn !== undefined) {
         this._wrapLineCustom(line, mono, wrapLimit, emit);
       } else {
@@ -676,6 +758,7 @@ export class TextMeasurer {
       height: totalLines * this.lineHeight,
       lineCount: totalLines,
       lastLineWidth: lastLineW,
+      ...(didSoftWrap ? { wrappedLines } : {}),
     };
   }
 
@@ -719,57 +802,90 @@ export class TextMeasurer {
     line: string,
     mono: boolean,
     wrapLimit: number,
-    emit: (width: number) => void,
+    emit: (segment: string, width: number) => void,
   ): void {
     const unitWidth = mono ? this.charWidth : this.sansCharWidth;
-    let currentWidth = 0;
-    let i = 0;
-    while (i < line.length) {
-      const cp = line.codePointAt(i);
-      if (cp === undefined) break;
-      const step = cp > 0xffff ? 2 : 1;
-      const w = this._codePointWidth(cp, unitWidth);
-      if (w > 0 && currentWidth > 0 && currentWidth + w > wrapLimit) {
-        emit(currentWidth);
-        currentWidth = 0;
-      }
-      currentWidth += w;
-      i += step;
+    const boundaries = collectCodePointBoundaries(line);
+    const cumWidth: number[] = new Array<number>(boundaries.length);
+    cumWidth[0] = 0;
+    for (let idx = 0; idx < boundaries.length - 1; idx++) {
+      const cp = line.codePointAt(boundaries[idx]!);
+      const w = cp !== undefined ? this._codePointWidth(cp, unitWidth) : 0;
+      cumWidth[idx + 1] = cumWidth[idx]! + w;
     }
-    emit(currentWidth);
+
+    const lastIdx = boundaries.length - 1;
+    let startIdx = 0;
+    while (startIdx < lastIdx) {
+      const baseW = cumWidth[startIdx]!;
+      if (cumWidth[lastIdx]! - baseW <= wrapLimit + 1e-9) {
+        emit(line.slice(boundaries[startIdx]!), cumWidth[lastIdx]! - baseW);
+        break;
+      }
+      let lo = startIdx + 1;
+      let hi = lastIdx - 1;
+      let maxFitIdx = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const w = cumWidth[mid]! - baseW;
+        if (w <= wrapLimit + 1e-9) {
+          maxFitIdx = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      if (maxFitIdx < 0) {
+        // Single glyph exceeds wrapLimit; advance by 1 code point to guarantee progress.
+        const endIdx = startIdx + 1;
+        emit(
+          line.slice(boundaries[startIdx]!, boundaries[endIdx]!),
+          cumWidth[endIdx]! - baseW,
+        );
+        startIdx = endIdx;
+        continue;
+      }
+      const breakIdx = chooseSoftBreakBoundary(
+        line,
+        boundaries,
+        startIdx,
+        maxFitIdx,
+      );
+      emit(
+        line.slice(boundaries[startIdx]!, boundaries[breakIdx]!),
+        cumWidth[breakIdx]! - baseW,
+      );
+      startIdx = breakIdx;
+    }
   }
 
   private _wrapLineCustom(
     line: string,
     mono: boolean,
     wrapLimit: number,
-    emit: (width: number) => void,
+    emit: (segment: string, width: number) => void,
   ): void {
     const fn = this._measureFn;
     if (fn === undefined) return;
 
-    // Code-point boundary offsets so surrogate pairs are never split.
-    const boundaries: number[] = [0];
-    for (let i = 0; i < line.length; ) {
-      const cp = line.codePointAt(i);
-      const step = cp !== undefined && cp > 0xffff ? 2 : 1;
-      i += step;
-      boundaries.push(i);
-    }
+    const boundaries = collectCodePointBoundaries(line);
+    const measureSlice = (s: string): number =>
+      this.measureLineWidth(s, mono);
 
     let startIdx = 0;
     while (startIdx < boundaries.length - 1) {
       const pos = boundaries[startIdx]!;
 
       if (startIdx > 0) {
-        const remW = fn(line.slice(pos), mono, this.fontSize);
-        if (remW <= wrapLimit) {
-          emit(remW);
+        const remText = line.slice(pos);
+        const remW = measureSlice(remText);
+        if (remW <= wrapLimit + 1e-9) {
+          emit(remText, remW);
           break;
         }
         if (startIdx === boundaries.length - 2) {
           // Only one code point remains and it already exceeded wrapLimit.
-          emit(remW);
+          emit(remText, remW);
           break;
         }
       }
@@ -782,8 +898,8 @@ export class TextMeasurer {
       while (lo <= hi) {
         const mid = (lo + hi) >> 1;
         const end = boundaries[mid]!;
-        const w = fn(line.slice(pos, end), mono, this.fontSize);
-        if (w <= wrapLimit) {
+        const w = measureSlice(line.slice(pos, end));
+        if (w <= wrapLimit + 1e-9) {
           bestIdx = mid;
           bestWidth = w;
           lo = mid + 1;
@@ -794,13 +910,21 @@ export class TextMeasurer {
       }
 
       if (bestIdx >= 0) {
-        emit(bestWidth);
-        startIdx = bestIdx;
+        const breakIdx = chooseSoftBreakBoundary(
+          line,
+          boundaries,
+          startIdx,
+          bestIdx,
+        );
+        const seg = line.slice(pos, boundaries[breakIdx]!);
+        const segW = breakIdx === bestIdx ? bestWidth : measureSlice(seg);
+        emit(seg, segW);
+        startIdx = breakIdx;
       } else {
         const stepEnd = boundaries[startIdx + 1]!;
-        const stepWidth =
-          minStepWidth ?? fn(line.slice(pos, stepEnd), mono, this.fontSize);
-        emit(stepWidth);
+        const stepText = line.slice(pos, stepEnd);
+        const stepWidth = minStepWidth ?? measureSlice(stepText);
+        emit(stepText, stepWidth);
         startIdx = startIdx + 1;
       }
     }

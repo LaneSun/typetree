@@ -1028,7 +1028,15 @@ export class HybridRenderer implements IRenderer {
         const sw = frame.rect.width * zoom;
         const sh = frame.rect.height * zoom;
         if (!isVisibleOnScreen(sx, sy, sw, sh, vw, vh)) continue;
-        const clip = computeOcclusionClip(sx, sy, sw, sh, bodyOcclusions);
+        const clip = computeOcclusionClip(
+          sx,
+          sy,
+          sw,
+          sh,
+          bodyOcclusions,
+          vw,
+          vh,
+        );
         const key = `${slotId}:${String(frame.nodeId)}`;
         if (seen.has(key)) continue;
         seen.add(key);

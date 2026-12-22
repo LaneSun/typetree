@@ -804,6 +804,19 @@
             <span class="tt-hdr-comments-dot" aria-hidden="true"></span>
           {/if}
         </button>
+        <button
+          type="button"
+          class={`tt-wb-btn tt-wb-btn--icon${settings().stringWordWrap ? ' is-active' : ''}`}
+          title={isEn ? 'Toggle string word wrap (Alt+Z)' : '切换字符串自动换行 (Alt+Z)'}
+          aria-label={isEn ? 'Toggle string word wrap' : '切换字符串自动换行'}
+          aria-pressed={settings().stringWordWrap}
+          data-tt-word-wrap-toggle
+          onclick={() => wb.toggleStringWordWrap()}
+        >
+          <span class="tt-wb-btn-icon" aria-hidden="true">
+            {@html renderIconSvg('wrap-text', 12)}
+          </span>
+        </button>
       {/if}
 
       <button

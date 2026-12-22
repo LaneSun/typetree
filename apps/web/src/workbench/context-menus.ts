@@ -41,9 +41,10 @@ import type {
   ResolvedMenuItem,
   UiShellServiceWithState,
 } from '@typetree/ui-shell';
-import type {
-  RecentFileEntry,
-  WorkbenchSettings,
+import {
+  BODY_MAX_WIDTH_PRESETS,
+  type RecentFileEntry,
+  type WorkbenchSettings,
 } from '../workspace/index.js';
 import {
   isContainerJsonNode,
@@ -1650,6 +1651,46 @@ export function createMenuController(deps: MenuControllerDeps): MenuController {
         run: () => updateSettings({ locale: 'en-US' }),
       },
     ];
+    const bodyWidthSubmenu: readonly ExtensionMenuItemDescriptor[] = [
+      {
+        id: 'menu.view.body-width.viewport',
+        location: 'menubar/view',
+        group: '1_width',
+        order: 10,
+        icon: 'maximize',
+        label: loc('Follow Viewport', '跟随视口'),
+        checked: () => settingsSignal.peek().bodyMaxWidthPx === null,
+        run: () => updateSettings({ bodyMaxWidthPx: null }),
+      },
+      ...BODY_MAX_WIDTH_PRESETS.map(
+        (px, index): ExtensionMenuItemDescriptor => ({
+          id: `menu.view.body-width.${px}`,
+          location: 'menubar/view',
+          group: '2_presets',
+          order: (index + 1) * 10,
+          icon: 'sliders',
+          label: `${px} px`,
+          checked: () => settingsSignal.peek().bodyMaxWidthPx === px,
+          run: () => updateSettings({ bodyMaxWidthPx: px }),
+        }),
+      ),
+      {
+        id: 'menu.view.body-width.custom',
+        location: 'menubar/view',
+        group: '3_custom',
+        order: 10,
+        icon: 'sliders',
+        label: loc('Custom…', '自定义…'),
+        checked: () => {
+          const w = settingsSignal.peek().bodyMaxWidthPx;
+          return (
+            w !== null &&
+            !(BODY_MAX_WIDTH_PRESETS as readonly number[]).includes(w)
+          );
+        },
+        run: () => openSettingsModal(),
+      },
+    ];
     const descriptors: ExtensionMenuItemDescriptor[] = [
       // File
       {
@@ -2023,6 +2064,29 @@ export function createMenuController(deps: MenuControllerDeps): MenuController {
         label: loc('Bottom Panel', '底部面板'),
         checked: () => ui.bottomPanelOpen.peek(),
         run: () => ui.toggleBottomPanel(),
+      },
+      {
+        id: 'menu.view.word-wrap',
+        location: 'menubar/view',
+        group: '3_layout',
+        order: 10,
+        icon: 'wrap-text',
+        shortcut: normalizeShortcut('Alt+Z'),
+        label: loc('String Word Wrap', '字符串自动换行'),
+        checked: () => settingsSignal.peek().stringWordWrap,
+        run: () =>
+          updateSettings({
+            stringWordWrap: !settingsSignal.peek().stringWordWrap,
+          }),
+      },
+      {
+        id: 'menu.view.body-width',
+        location: 'menubar/view',
+        group: '3_layout',
+        order: 20,
+        icon: 'sliders',
+        label: loc('Body Display Width', '主体显示宽幅'),
+        submenu: bodyWidthSubmenu,
       },
       {
         id: 'menu.view.fold-all',

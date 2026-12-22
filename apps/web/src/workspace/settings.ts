@@ -7,8 +7,14 @@ export interface WorkbenchSettings {
   readonly autoSaveEnabled: boolean;
   readonly showTableSummaryRow: boolean;
   readonly showComments: boolean;
+  readonly stringWordWrap: boolean;
+  readonly bodyMaxWidthPx: number | null;
   readonly maxInlinePreviewRows: number;
 }
+
+export const BODY_MAX_WIDTH_MIN = 320 as const;
+export const BODY_MAX_WIDTH_MAX = 4000 as const;
+export const BODY_MAX_WIDTH_PRESETS = [640, 800, 960, 1200] as const;
 
 export const WORKBENCH_SETTINGS_STORAGE_KEY = 'typetree.settings.v1' as const;
 
@@ -21,8 +27,20 @@ export const DEFAULT_WORKBENCH_SETTINGS: WorkbenchSettings = {
   autoSaveEnabled: true,
   showTableSummaryRow: true,
   showComments: true,
+  stringWordWrap: false,
+  bodyMaxWidthPx: null,
   maxInlinePreviewRows: 50,
 };
+
+export function clampBodyMaxWidthPx(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.min(
+    BODY_MAX_WIDTH_MAX,
+    Math.max(BODY_MAX_WIDTH_MIN, Math.round(num)),
+  );
+}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -86,6 +104,14 @@ function parseSettings(value: unknown): WorkbenchSettings {
       typeof value.showComments === 'boolean'
         ? value.showComments
         : DEFAULT_WORKBENCH_SETTINGS.showComments,
+    stringWordWrap:
+      typeof value.stringWordWrap === 'boolean'
+        ? value.stringWordWrap
+        : DEFAULT_WORKBENCH_SETTINGS.stringWordWrap,
+    bodyMaxWidthPx:
+      value.bodyMaxWidthPx === null
+        ? null
+        : clampBodyMaxWidthPx(value.bodyMaxWidthPx),
     maxInlinePreviewRows: isPositiveInteger(value.maxInlinePreviewRows)
       ? value.maxInlinePreviewRows
       : DEFAULT_WORKBENCH_SETTINGS.maxInlinePreviewRows,
@@ -126,6 +152,8 @@ export function saveWorkbenchSettings(settings: WorkbenchSettings): void {
     autoSaveEnabled: settings.autoSaveEnabled,
     showTableSummaryRow: settings.showTableSummaryRow,
     showComments: settings.showComments,
+    stringWordWrap: settings.stringWordWrap,
+    bodyMaxWidthPx: clampBodyMaxWidthPx(settings.bodyMaxWidthPx),
     maxInlinePreviewRows: settings.maxInlinePreviewRows,
   };
   try {

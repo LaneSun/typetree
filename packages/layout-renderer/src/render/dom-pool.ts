@@ -212,16 +212,38 @@ export function computeOcclusionClip(
   width: number,
   height: number,
   occlusions: readonly ScreenOcclusion[],
+  viewportWidth?: number,
+  viewportHeight?: number,
 ): OcclusionClipResult {
   if (occlusions.length === 0 || width <= 0 || height <= 0) {
     return { hidden: false, clipPath: '' };
   }
   const x1 = x0 + width;
   const y1 = y0 + height;
-  let vx0 = x0;
-  let vy0 = y0;
-  let vx1 = x1;
-  let vy1 = y1;
+  const hasVw =
+    viewportWidth !== undefined &&
+    Number.isFinite(viewportWidth) &&
+    viewportWidth > 0;
+  const hasVh =
+    viewportHeight !== undefined &&
+    Number.isFinite(viewportHeight) &&
+    viewportHeight > 0;
+  // Clamp the candidate visible rect to the on-screen viewport before
+  // comparing occluders so scrolled-off-screen portions (e.g. a tall string
+  // whose top has scrolled far above y = 0) never win the split comparison
+  // over the on-screen region below a sticky header.
+  let vx0 = Math.max(x0, 0);
+  let vy0 = Math.max(y0, 0);
+  let vx1 = hasVw ? Math.min(x1, viewportWidth) : x1;
+  let vy1 = hasVh ? Math.min(y1, viewportHeight) : y1;
+  if (vx1 - vx0 <= 0.001 || vy1 - vy0 <= 0.001) {
+    return { hidden: false, clipPath: '' };
+  }
+
+  let trimTop = false;
+  let trimRight = false;
+  let trimBottom = false;
+  let trimLeft = false;
 
   // Iteratively clip full-width and full-height occluders against the
   // *remaining* visible rect so L-shaped junctions (e.g. a sticky header
@@ -252,11 +274,13 @@ export function computeOcclusionClip(
         if (oy0 <= vy0) {
           if (iy1 > vy0) {
             vy0 = iy1;
+            trimTop = true;
             changed = true;
           }
         } else if (oy1 >= vy1) {
           if (iy0 < vy1) {
             vy1 = iy0;
+            trimBottom = true;
             changed = true;
           }
         } else {
@@ -264,8 +288,10 @@ export function computeOcclusionClip(
           const bottomHalf = vy1 - oy1;
           if (topHalf >= bottomHalf) {
             vy1 = oy0;
+            trimBottom = true;
           } else {
             vy0 = oy1;
+            trimTop = true;
           }
           changed = true;
         }
@@ -273,11 +299,13 @@ export function computeOcclusionClip(
         if (ox0 <= vx0) {
           if (ix1 > vx0) {
             vx0 = ix1;
+            trimLeft = true;
             changed = true;
           }
         } else if (ox1 >= vx1) {
           if (ix0 < vx1) {
             vx1 = ix0;
+            trimRight = true;
             changed = true;
           }
         } else {
@@ -285,8 +313,10 @@ export function computeOcclusionClip(
           const rightHalf = vx1 - ox1;
           if (leftHalf >= rightHalf) {
             vx1 = ox0;
+            trimRight = true;
           } else {
             vx0 = ox1;
+            trimLeft = true;
           }
           changed = true;
         }
@@ -315,12 +345,13 @@ export function computeOcclusionClip(
     let bestY0 = vy0;
     let bestX1 = vx1;
     let bestY1 = vy1;
-    let hasBest = false;
+    let bestEdge: 'top' | 'bottom' | 'left' | 'right' | null = null;
     const consider = (
       nx0: number,
       ny0: number,
       nx1: number,
       ny1: number,
+      edge: 'top' | 'bottom' | 'left' | 'right',
     ): void => {
       const area = Math.max(0, nx1 - nx0) * Math.max(0, ny1 - ny0);
       if (area > bestArea) {
@@ -329,27 +360,40 @@ export function computeOcclusionClip(
         bestY0 = ny0;
         bestX1 = nx1;
         bestY1 = ny1;
-        hasBest = true;
+        bestEdge = edge;
       }
     };
-    if (oy0 <= vy0 && iy1 > vy0) consider(vx0, iy1, vx1, vy1);
-    if (oy1 >= vy1 && iy0 < vy1) consider(vx0, vy0, vx1, iy0);
-    if (ox0 <= vx0 && ix1 > vx0) consider(ix1, vy0, vx1, vy1);
-    if (ox1 >= vx1 && ix0 < vx1) consider(vx0, vy0, ix0, vy1);
-    if (hasBest) {
+    if (oy0 <= vy0 && iy1 > vy0) consider(vx0, iy1, vx1, vy1, 'top');
+    if (oy1 >= vy1 && iy0 < vy1) consider(vx0, vy0, vx1, iy0, 'bottom');
+    if (ox0 <= vx0 && ix1 > vx0) consider(ix1, vy0, vx1, vy1, 'left');
+    if (ox1 >= vx1 && ix0 < vx1) consider(vx0, vy0, ix0, vy1, 'right');
+    if (bestEdge !== null) {
       vx0 = bestX0;
       vy0 = bestY0;
       vx1 = bestX1;
       vy1 = bestY1;
+      if (bestEdge === 'top') trimTop = true;
+      else if (bestEdge === 'bottom') trimBottom = true;
+      else if (bestEdge === 'left') trimLeft = true;
+      else trimRight = true;
     } else {
       vy0 = iy1;
+      trimTop = true;
     }
   }
 
-  const clipTop = Math.max(0, vy0 - y0);
-  const clipRight = Math.max(0, x1 - vx1);
-  const clipBottom = Math.max(0, y1 - vy1);
-  const clipLeft = Math.max(0, vx0 - x0);
+  if (!trimTop && !trimRight && !trimBottom && !trimLeft) {
+    return { hidden: false, clipPath: '' };
+  }
+
+  if (vx1 - vx0 <= 0.001 || vy1 - vy0 <= 0.001) {
+    return { hidden: true, clipPath: '' };
+  }
+
+  const clipTop = trimTop ? Math.max(0, vy0 - y0) : 0;
+  const clipRight = trimRight ? Math.max(0, x1 - vx1) : 0;
+  const clipBottom = trimBottom ? Math.max(0, y1 - vy1) : 0;
+  const clipLeft = trimLeft ? Math.max(0, vx0 - x0) : 0;
 
   const visibleW = width - clipLeft - clipRight;
   const visibleH = height - clipTop - clipBottom;
@@ -664,6 +708,8 @@ export class FlatDomPool {
           zoom,
           safeDpr,
           widgetOcclusions,
+          vw,
+          vh,
         );
         try {
           existing.descriptor.update(
@@ -693,6 +739,8 @@ export class FlatDomPool {
         zoom,
         safeDpr,
         widgetOcclusions,
+        vw,
+        vh,
       );
       this.activeWidgets.set(slotKey, {
         node,
@@ -1060,6 +1108,8 @@ export class FlatDomPool {
     zoom: number,
     safeDpr: number,
     occlusions: readonly ScreenOcclusion[],
+    vw: number,
+    vh: number,
   ): void {
     const x0 = snapFillPx(sx, safeDpr);
     const y0 = snapFillPx(sy, safeDpr);
@@ -1100,7 +1150,7 @@ export class FlatDomPool {
       node.lastSlotFont = slotFont;
     }
 
-    const clip = computeOcclusionClip(x0, y0, w, h, occlusions);
+    const clip = computeOcclusionClip(x0, y0, w, h, occlusions, vw, vh);
     const visibility = clip.hidden ? 'hidden' : '';
     if (node.lastVisibility !== visibility) {
       node.el.style.visibility = visibility;
@@ -1373,7 +1423,15 @@ export class FlatDomPool {
       leaf.lastTextAlign = run.align;
       leaf.lastOpacity = '1';
 
-      const clip = computeOcclusionClip(x0, y0, w, h, occlusions);
+      const clip = computeOcclusionClip(
+        x0,
+        y0,
+        w,
+        h,
+        occlusions,
+        camera.viewportWidth,
+        camera.viewportHeight,
+      );
       const visibility = clip.hidden ? 'hidden' : '';
       if (leaf.lastVisibility !== visibility) {
         leaf.el.style.visibility = visibility;
@@ -1386,9 +1444,14 @@ export class FlatDomPool {
       return;
     }
 
-    if (leaf.el.style.whiteSpace !== '') {
-      leaf.el.style.whiteSpace = '';
+    const desiredWhiteSpace =
+      run.wrappedLines !== undefined ? 'pre' : '';
+    if (leaf.el.style.whiteSpace !== desiredWhiteSpace) {
+      leaf.el.style.whiteSpace = desiredWhiteSpace;
     }
+
+    const renderText =
+      run.wrappedLines !== undefined ? run.wrappedLines.join('\n') : run.text;
 
     const preview = run.collapsedPreview;
     if (preview !== undefined && preview.length > 0) {
@@ -1468,12 +1531,12 @@ export class FlatDomPool {
       leaf.lastPreview = preview;
     } else if (leaf.lastPreview !== null) {
       this.clearElementChildren(leaf.el);
-      leaf.el.textContent = run.text;
-      leaf.lastText = run.text;
+      leaf.el.textContent = renderText;
+      leaf.lastText = renderText;
       leaf.lastPreview = null;
-    } else if (leaf.lastText !== run.text) {
-      leaf.el.textContent = run.text;
-      leaf.lastText = run.text;
+    } else if (leaf.lastText !== renderText) {
+      leaf.el.textContent = renderText;
+      leaf.lastText = renderText;
     }
 
     const color = run.isCollapsedChip
@@ -1515,7 +1578,15 @@ export class FlatDomPool {
       leaf.lastOpacity = opacity;
     }
 
-    const clip = computeOcclusionClip(x0, y0, w, h, occlusions);
+    const clip = computeOcclusionClip(
+      x0,
+      y0,
+      w,
+      h,
+      occlusions,
+      camera.viewportWidth,
+      camera.viewportHeight,
+    );
     const visibility = clip.hidden ? 'hidden' : '';
     if (leaf.lastVisibility !== visibility) {
       leaf.el.style.visibility = visibility;

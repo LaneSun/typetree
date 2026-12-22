@@ -8,6 +8,8 @@
     readonly autoSaveEnabled: boolean;
     readonly showTableSummaryRow: boolean;
     readonly showComments: boolean;
+    readonly stringWordWrap: boolean;
+    readonly bodyMaxWidthPx: number | null;
     readonly maxInlinePreviewRows: number;
   }
 </script>
@@ -16,6 +18,12 @@
   import { FocusLayer } from '@typetree/core';
   import type { FocusKeyEvent, FocusStack } from '@typetree/core';
   import { renderIconSvg } from '@typetree/ui-shell';
+  import {
+    BODY_MAX_WIDTH_MAX,
+    BODY_MAX_WIDTH_MIN,
+    BODY_MAX_WIDTH_PRESETS,
+    clampBodyMaxWidthPx,
+  } from '../workspace/settings.js';
 
   interface Props {
     open: boolean;
@@ -46,9 +54,31 @@
   const densities = ['compact', 'comfortable'] as const;
   const indents = ['2', '4', 'tab'] as const;
   const previewRows = [50, 200, 1000] as const;
+  let customWidthDraft = $state('');
+  $effect(() => {
+    customWidthDraft =
+      settings.bodyMaxWidthPx === null ? '' : String(settings.bodyMaxWidthPx);
+  });
 
   function patch(partial: Partial<SettingsModalValues>): void {
     onChange({ ...settings, ...partial });
+  }
+
+  function commitCustomWidthDraft(): void {
+    const trimmed = String(customWidthDraft ?? '').trim();
+    if (trimmed === '') {
+      patch({ bodyMaxWidthPx: null });
+      customWidthDraft = '';
+      return;
+    }
+    const clamped = clampBodyMaxWidthPx(trimmed);
+    if (clamped !== null) {
+      patch({ bodyMaxWidthPx: clamped });
+      customWidthDraft = String(clamped);
+      return;
+    }
+    customWidthDraft =
+      settings.bodyMaxWidthPx === null ? '' : String(settings.bodyMaxWidthPx);
   }
 
   function themeModeLabel(mode: SettingsModalValues['themeMode']): string {
@@ -257,6 +287,107 @@
                     {indent === 'tab' ? 'Tab' : `${indent}sp`}
                   </button>
                 {/each}
+              </div>
+            </div>
+
+            <div class="tt-field tt-field--wide">
+              <div class="tt-field-row">
+                <div class="tt-field-text">
+                  <span class="tt-field-label">
+                    {isEn ? 'String Word Wrap' : '字符串自动换行'}
+                  </span>
+                  <span class="tt-field-subtitle">
+                    {isEn
+                      ? 'Wrap long strings to the main body display width (Alt+Z)'
+                      : '按主体显示宽幅自动折行长字符串 (Alt+Z)'}
+                  </span>
+                </div>
+                <div
+                  class="tt-seg"
+                  role="group"
+                  aria-label={isEn ? 'String Word Wrap' : '字符串自动换行'}
+                  data-tt-setting="stringWordWrap"
+                >
+                  <button
+                    type="button"
+                    class={['tt-seg-btn', settings.stringWordWrap && 'is-active']}
+                    aria-pressed={settings.stringWordWrap}
+                    onclick={() => patch({ stringWordWrap: true })}
+                  >
+                    {isEn ? 'On' : '开启'}
+                  </button>
+                  <button
+                    type="button"
+                    class={['tt-seg-btn', !settings.stringWordWrap && 'is-active']}
+                    aria-pressed={!settings.stringWordWrap}
+                    onclick={() => patch({ stringWordWrap: false })}
+                  >
+                    {isEn ? 'Off' : '关闭'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="tt-field tt-field--wide">
+              <div class="tt-field-text">
+                <span class="tt-field-label">
+                  {isEn ? 'Body Display Width' : '主体显示宽幅'}
+                </span>
+                <span class="tt-field-subtitle">
+                  {isEn
+                    ? 'Follow viewport width or set a fixed max width (320–4000 px)'
+                    : '跟随视口宽度或设置固定最大宽幅（320–4000 px）'}
+                </span>
+              </div>
+              <div class="tt-width-controls">
+                <div
+                  class="tt-seg"
+                  role="group"
+                  aria-label={isEn ? 'Body Display Width' : '主体显示宽幅'}
+                >
+                  <button
+                    type="button"
+                    class={['tt-seg-btn', settings.bodyMaxWidthPx === null && 'is-active']}
+                    aria-pressed={settings.bodyMaxWidthPx === null}
+                    data-tt-body-width-preset="viewport"
+                    onclick={() => patch({ bodyMaxWidthPx: null })}
+                  >
+                    {isEn ? 'Follow Viewport' : '跟随视口'}
+                  </button>
+                  {#each BODY_MAX_WIDTH_PRESETS as px (px)}
+                    <button
+                      type="button"
+                      class={['tt-seg-btn', 'tt-seg-btn--mono', settings.bodyMaxWidthPx === px && 'is-active']}
+                      aria-pressed={settings.bodyMaxWidthPx === px}
+                      data-tt-body-width-preset={String(px)}
+                      onclick={() => patch({ bodyMaxWidthPx: px })}
+                    >
+                      {px}
+                    </button>
+                  {/each}
+                </div>
+                <div class="tt-width-input-wrap">
+                  <input
+                    type="text"
+                    inputmode="numeric"
+                    class="tt-width-input"
+                    placeholder={isEn ? 'Auto' : '自动'}
+                    aria-label={isEn
+                      ? `Custom body display width in pixels (${BODY_MAX_WIDTH_MIN}–${BODY_MAX_WIDTH_MAX})`
+                      : `自定义主体显示宽幅（像素，${BODY_MAX_WIDTH_MIN}–${BODY_MAX_WIDTH_MAX}）`}
+                    data-tt-body-width-input
+                    bind:value={customWidthDraft}
+                    onchange={commitCustomWidthDraft}
+                    onblur={commitCustomWidthDraft}
+                    onkeydown={(ev) => {
+                      if (ev.key === 'Enter') {
+                        ev.preventDefault();
+                        commitCustomWidthDraft();
+                      }
+                    }}
+                  />
+                  <span class="tt-width-unit">px</span>
+                </div>
               </div>
             </div>
           </div>
@@ -648,6 +779,60 @@
   .tt-seg-btn.is-active {
     background: var(--tt-selection-fill);
     color: var(--tt-fg-bright);
+  }
+
+  .tt-width-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .tt-width-input-wrap {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    border: 1px solid var(--tt-border-strong);
+    border-radius: 0px;
+    background: var(--tt-bg-sunken);
+    box-shadow: none;
+    box-sizing: border-box;
+    overflow: hidden;
+  }
+
+  .tt-width-input-wrap:focus-within {
+    outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
+    outline-offset: -1px;
+  }
+
+  .tt-width-input {
+    width: 58px;
+    height: 100%;
+    padding: 0 4px;
+    border: 0;
+    border-radius: 0px;
+    background: transparent;
+    color: var(--tt-fg);
+    font-family: var(--tt-font-mono);
+    font-size: 10px;
+    line-height: 1;
+    box-shadow: none;
+    box-sizing: border-box;
+    outline: none;
+  }
+
+  .tt-width-input::placeholder {
+    color: var(--tt-fg-muted);
+    opacity: 0.7;
+  }
+
+  .tt-width-unit {
+    padding: 0 5px 0 0;
+    color: var(--tt-fg-muted);
+    font-family: var(--tt-font-mono);
+    font-size: 10px;
+    line-height: 1;
   }
 
   .tt-switch {

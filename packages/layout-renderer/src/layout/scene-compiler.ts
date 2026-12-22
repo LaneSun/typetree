@@ -397,9 +397,13 @@ export function compileSceneIR(
               }
             : baseTextRect;
         if (rectsIntersect(runRect, cullRect) && !isEditingNode) {
+          const wrappedLines = !isCollapsed
+            ? extras?.textMetrics?.wrappedLines
+            : undefined;
           const multiline = isCollapsed
             ? false
-            : Boolean(descriptor.multiline) ||
+            : wrappedLines !== undefined ||
+              Boolean(descriptor.multiline) ||
               text.includes('\n') ||
               (extras?.textMetrics !== undefined &&
                 extras.textMetrics.lineCount > 1);
@@ -411,6 +415,7 @@ export function compileSceneIR(
             mono: descriptor.mono ?? true,
             align: descriptor.align ?? 'left',
             multiline,
+            ...(wrappedLines !== undefined ? { wrappedLines } : {}),
             ...(isCollapsed
               ? {
                   isCollapsedChip: true,

@@ -47,6 +47,7 @@ export interface RawPaneController {
     fontMono?: string,
   ): void;
   remeasureFonts(): void;
+  syncWordWrap(enabled: boolean): void;
   disposeTab(tabId: string): void;
   dispose(): void;
 }
@@ -233,7 +234,7 @@ export function createRawPaneController(
   });
 
   const rawWrapBtn = makeMiniIconBtn(
-    'list',
+    'wrap-text',
     () => {
       const next = !rawEditor.getWordWrap();
       rawEditor.setWordWrap(next);
@@ -241,6 +242,9 @@ export function createRawPaneController(
     },
     'wrap',
   );
+  const initialWordWrap = wb.settings.peek().stringWordWrap;
+  rawEditor.setWordWrap(initialWordWrap);
+  applyToggleBtnStyle(rawWrapBtn, initialWordWrap);
   const rawMinimapBtn = makeMiniIconBtn(
     'sidebar',
     () => {
@@ -527,6 +531,11 @@ export function createRawPaneController(
     rawEditor.setDiagnosticsMarkers('typetree-schema', markers);
   });
 
+  function syncWordWrap(enabled: boolean): void {
+    rawEditor.setWordWrap(enabled);
+    applyToggleBtnStyle(rawWrapBtn, enabled);
+  }
+
   function disposeTab(tabId: string): void {
     rawEditor.disposeTab(tabId);
   }
@@ -551,6 +560,7 @@ export function createRawPaneController(
     selectRawRange,
     syncThemeAndTypography,
     remeasureFonts,
+    syncWordWrap,
     disposeTab,
     dispose,
   };

@@ -85,7 +85,11 @@ import {
   SchemaFacet,
   WorkbenchServiceKey,
 } from '@typetree/plugin-sdk';
-import { computeRowHeightPx } from './workspace/settings.js';
+import {
+  BODY_MAX_WIDTH_MIN,
+  computeRowHeightPx,
+  type WorkbenchSettings,
+} from './workspace/settings.js';
 import { registerAllElements } from '@typetree/ui-shell';
 import {
   createMonacoSourcePane,
@@ -273,6 +277,9 @@ export function mountJsonWorkbenchViewport(
   let activeEditingIsGhost = false;
   let hoveredFoldNodeId: NodeId | null = null;
   let appliedShowComments = initialSettings.showComments;
+  let appliedStringWordWrap = initialSettings.stringWordWrap;
+  let appliedBodyMaxWidthPx = initialSettings.bodyMaxWidthPx;
+  let lastAppliedBodyMaxWidth: number | undefined = undefined;
   let layoutDirty = true;
   let lastStickyState: StickyFrameState = createEmptyStickyFrameState();
   let lastDiagMapRef: ReadonlyMap<NodeId, 'error' | 'warning'> | null = null;
@@ -281,6 +288,23 @@ export function mountJsonWorkbenchViewport(
   let schemaEpoch = 0;
   let lastStoreRef: DocStore | null = null;
   let storeEpoch = 0;
+
+  const computeEffectiveBodyMaxWidth = (
+    settings: Pick<WorkbenchSettings, 'stringWordWrap' | 'bodyMaxWidthPx'>,
+  ): number | undefined => {
+    if (settings.bodyMaxWidthPx !== null) {
+      return settings.bodyMaxWidthPx;
+    }
+    if (!settings.stringWordWrap) return undefined;
+    const hostW =
+      canvasHost.clientWidth ||
+      container.clientWidth ||
+      host.clientWidth ||
+      0;
+    if (hostW <= 0) return undefined;
+    // Subtract root left+right padding (20px) and vertical scrollbar clearance (12px).
+    return Math.max(BODY_MAX_WIDTH_MIN, Math.floor(hostW - 20 - 12));
+  };
 
   const resolveActiveRootId = (reader: DocReader): NodeId => {
     if (
@@ -520,6 +544,8 @@ export function mountJsonWorkbenchViewport(
       schemaEpoch++;
     }
     const settings = wb.settings.peek();
+    const effectiveBodyMaxWidth = computeEffectiveBodyMaxWidth(settings);
+    lastAppliedBodyMaxWidth = effectiveBodyMaxWidth;
     const hasWidgets = wb.activeSchemaHasWidgets();
     const viewState: JsonViewStateStore = {
       get version(): number {
@@ -698,6 +724,8 @@ export function mountJsonWorkbenchViewport(
       facetsVersion: wb.facets.version.peek(),
       showComments: settings.showComments,
       showTableSummaryRow: settings.showTableSummaryRow,
+      stringWordWrap: settings.stringWordWrap,
+      bodyMaxWidth: effectiveBodyMaxWidth ?? null,
       maxInlinePreviewRows: settings.maxInlinePreviewRows,
       activeSchemaUri: wb.activeSchemaUri.peek(),
       schemaEpoch,
@@ -716,6 +744,10 @@ export function mountJsonWorkbenchViewport(
       domSlots: activeDomSlots,
       customPainters: activeCustomPainters,
       padding: 10,
+      ...(effectiveBodyMaxWidth !== undefined
+        ? { maxWidth: effectiveBodyMaxWidth }
+        : {}),
+      wrapStrings: settings.stringWordWrap,
       layoutCacheKey,
     });
   };
@@ -1009,6 +1041,17 @@ export function mountJsonWorkbenchViewport(
   });
   clock.attach(canvasHost);
 
+  const syncViewportBodyWidth = (): void => {
+    const nextWidth = computeEffectiveBodyMaxWidth(wb.settings.peek());
+    if (nextWidth !== lastAppliedBodyMaxWidth) {
+      lastAppliedBodyMaxWidth = nextWidth;
+      layoutDirty = true;
+      if (clock !== undefined && wb.viewMode.peek() !== 'raw') {
+        clock.markDirty();
+      }
+    }
+  };
+
   const syncCanvasPaneRightInset = (): void => {
     if (viewportStage === null) return;
     if (wb.viewMode.peek() === 'split') {
@@ -1072,6 +1115,7 @@ export function mountJsonWorkbenchViewport(
     topOverlayResizeObserver = new ResizeObserver(() => {
       syncTopOverlayInset();
       syncCanvasPaneRightInset();
+      syncViewportBodyWidth();
     });
     topOverlayResizeObserver.observe(canvasHost);
     topOverlayResizeObserver.observe(rawPane);
@@ -1085,6 +1129,7 @@ export function mountJsonWorkbenchViewport(
   const onViewportWindowResize = (): void => {
     syncTopOverlayInset();
     syncCanvasPaneRightInset();
+    syncViewportBodyWidth();
   };
   doc.defaultView?.addEventListener('resize', onViewportWindowResize);
 
@@ -1267,8 +1312,14 @@ export function mountJsonWorkbenchViewport(
     const initialText = formatScalarForInlineEdit(reader, nodeId);
     const forceMultiline =
       options?.forceMultiline === true && !isKey && subKind === ScalarSubKind.String;
+    const isSoftWrapped =
+      !isKey &&
+      subKind === ScalarSubKind.String &&
+      tableCellCtx === undefined &&
+      (arena.getExtras(nodeId)?.textMetrics?.lineCount ?? 1) > 1;
     const multiline =
       forceMultiline ||
+      isSoftWrapped ||
       (!isKey && subKind === ScalarSubKind.String && initialText.includes('\n'));
     const hue = box?.descriptor.hue ?? (isKey ? 'cyan' : 'neutral');
     const isNumericValue =
@@ -3276,6 +3327,17 @@ export function mountJsonWorkbenchViewport(
       layoutDirty = true;
       clock.markDirty();
     }
+    if (settingsNow.stringWordWrap !== appliedStringWordWrap) {
+      appliedStringWordWrap = settingsNow.stringWordWrap;
+      rawPaneController.syncWordWrap(settingsNow.stringWordWrap);
+      layoutDirty = true;
+      clock.markDirty();
+    }
+    if (settingsNow.bodyMaxWidthPx !== appliedBodyMaxWidthPx) {
+      appliedBodyMaxWidthPx = settingsNow.bodyMaxWidthPx;
+      layoutDirty = true;
+      clock.markDirty();
+    }
     let pendingTabCam:
       | { readonly x: number; readonly y: number; readonly zoom: number }
       | null = null;
@@ -3376,6 +3438,7 @@ export function mountJsonWorkbenchViewport(
         : `0 0 ${(splitRatio * 100).toFixed(2)}%`;
     syncCanvasPaneRightInset();
     syncTopOverlayInset();
+    syncViewportBodyWidth();
     if (mode !== 'raw') {
       const width = canvasHost.clientWidth || 0;
       const height = canvasHost.clientHeight || 0;

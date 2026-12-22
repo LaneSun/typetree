@@ -420,6 +420,11 @@ const SHORTCUTS_EN: readonly ShortcutEntry[] = [
     description: 'Decrease or increase matrix columns',
     group: 'View & Fold',
   },
+  {
+    keys: 'Alt+Z',
+    description: 'Toggle string word wrap',
+    group: 'View & Fold',
+  },
 
   // Find & Replace
   {
@@ -660,6 +665,11 @@ const SHORTCUTS_ZH: readonly ShortcutEntry[] = [
   {
     keys: 'Ctrl/⌘ J',
     description: '切换底部面板',
+    group: '视图与折叠',
+  },
+  {
+    keys: 'Alt+Z',
+    description: '切换字符串自动换行',
     group: '视图与折叠',
   },
   {

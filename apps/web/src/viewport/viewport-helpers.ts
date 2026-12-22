@@ -257,6 +257,8 @@ export interface ViewportLayoutCacheKeyInput {
   readonly facetsVersion: number;
   readonly showComments: boolean;
   readonly showTableSummaryRow: boolean;
+  readonly stringWordWrap?: boolean;
+  readonly bodyMaxWidth?: number | null;
   readonly maxInlinePreviewRows: number;
   readonly activeSchemaUri: string | null;
   readonly schemaEpoch: number;
@@ -297,6 +299,8 @@ export function buildViewportLayoutCacheKey(
     input.facetsVersion,
     input.showComments,
     input.showTableSummaryRow,
+    input.stringWordWrap ?? false,
+    input.bodyMaxWidth ?? null,
     input.maxInlinePreviewRows,
     input.activeSchemaUri,
     input.schemaEpoch,

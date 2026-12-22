@@ -220,6 +220,7 @@ import {
   saveFileWithPicker,
   saveWorkbenchLayout,
   saveWorkbenchSettings,
+  clampBodyMaxWidthPx,
   type CodecFilterDescriptor,
   type PersistedTabSnapshot,
   type PersistedWorkbenchLayout,
@@ -3473,6 +3474,12 @@ export function createJsonWorkbenchState(
     });
   }
 
+  function toggleStringWordWrap(): void {
+    updateSettings({
+      stringWordWrap: !settingsSignal.peek().stringWordWrap,
+    });
+  }
+
   function registerCommentEditorOpener(
     fn: ((nodeId: NodeId, slot: TriviaSlot) => void) | null,
   ): Disposer {
@@ -4809,7 +4816,14 @@ export function createJsonWorkbenchState(
 
   function updateSettings(patch: Partial<WorkbenchSettings>): void {
     const previous = settingsSignal.peek();
-    applySettingsRecord({ ...previous, ...patch });
+    const sanitizedPatch =
+      patch.bodyMaxWidthPx !== undefined
+        ? {
+            ...patch,
+            bodyMaxWidthPx: clampBodyMaxWidthPx(patch.bodyMaxWidthPx),
+          }
+        : patch;
+    applySettingsRecord({ ...previous, ...sanitizedPatch });
   }
 
   function resetSettings(): void {
@@ -7294,6 +7308,15 @@ export function createJsonWorkbenchState(
       },
     },
     {
+      id: 'view.toggleWordWrap',
+      titleKey: 'view.toggleWordWrap',
+      category: 'View',
+      when: () => !isAnyOverlayOpen(),
+      execute: () => {
+        toggleStringWordWrap();
+      },
+    },
+    {
       id: 'workbench.tab.next',
       titleKey: 'workbench.cmd.tab.next',
       category: 'Navigation',
@@ -7384,6 +7407,7 @@ export function createJsonWorkbenchState(
     { key: 'Mod+0', commandId: 'workbench.view.zoomReset', allowInEditable: true, prec: Prec.Core },
     { key: 'Mod+/', commandId: 'json.editLeadingComment', allowInEditable: false, prec: Prec.Core },
     { key: 'Mod+Shift+/', commandId: 'json.editInlineComment', allowInEditable: false, prec: Prec.Core },
+    { key: 'Alt+Z', commandId: 'view.toggleWordWrap', allowInEditable: false, prec: Prec.Core },
     { key: 'Ctrl+Tab', commandId: 'workbench.tab.next', allowInEditable: true, prec: Prec.Core },
     { key: 'Ctrl+Shift+Tab', commandId: 'workbench.tab.prev', allowInEditable: true, prec: Prec.Core },
     ...Array.from({ length: 9 }, (_, index): KeymapBinding => ({
@@ -8216,6 +8240,7 @@ export function createJsonWorkbenchState(
     setNodeComment,
     toggleCommentExpanded,
     toggleShowComments,
+    toggleStringWordWrap,
     registerCommentEditorOpener,
     commitWidgetScalar,
     repairErrorNode: repairSyntaxError,

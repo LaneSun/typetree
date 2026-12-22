@@ -551,6 +551,7 @@ export interface JsonWorkbenchState {
   ): boolean;
   toggleCommentExpanded(ownerNodeId: NodeId, placement: TriviaSlot): boolean;
   toggleShowComments(): void;
+  toggleStringWordWrap(): void;
   registerCommentEditorOpener(
     fn: ((nodeId: NodeId, slot: TriviaSlot) => void) | null,
   ): Disposer;

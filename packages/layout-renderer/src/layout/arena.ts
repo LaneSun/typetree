@@ -113,6 +113,7 @@ function descriptorsEquivalent(
     a.columns !== b.columns ||
     a.text !== b.text ||
     a.multiline !== b.multiline ||
+    a.wrappable !== b.wrappable ||
     a.align !== b.align ||
     a.mono !== b.mono ||
     a.placeholderText !== b.placeholderText ||
@@ -150,6 +151,8 @@ function descriptorsEquivalent(
   );
 }
 
+export const MIN_WRAP_LEAF_WIDTH = 140;
+
 export interface LayoutOptions {
   readonly rootId?: NodeId; // default reader.rootId
   readonly store?: DocStore; // forwarded to describer(reader, nodeId, store)
@@ -159,6 +162,7 @@ export interface LayoutOptions {
   readonly padding?: number; // outer canvas padding around root, default 8
   readonly maxWidth?: number;
   readonly maxHeight?: number;
+  readonly wrapStrings?: boolean;
   readonly layoutCacheKey?: string;
 }
 
@@ -439,6 +443,7 @@ export class LayoutArena implements LayoutReader {
     readonly padding: number;
     readonly maxWidth: number | undefined;
     readonly maxHeight: number | undefined;
+    readonly wrapStrings: boolean | undefined;
     readonly customPainters: ReadonlyMap<string, CustomPainter> | undefined;
     readonly domSlots: ReadonlyMap<string, DomSlotDescriptor> | undefined;
     readonly rev: number;
@@ -484,6 +489,7 @@ export class LayoutArena implements LayoutReader {
     padding: number,
     maxWidthOption: number | undefined,
     maxHeightOption: number | undefined,
+    wrapStringsOption: boolean | undefined,
     customPainters: ReadonlyMap<string, CustomPainter> | undefined,
     domSlots: ReadonlyMap<string, DomSlotDescriptor> | undefined,
   ): boolean {
@@ -496,6 +502,7 @@ export class LayoutArena implements LayoutReader {
       meta.padding !== padding ||
       meta.maxWidth !== maxWidthOption ||
       meta.maxHeight !== maxHeightOption ||
+      meta.wrapStrings !== wrapStringsOption ||
       meta.measurerFontSize !== measurer.fontSize ||
       meta.measurerLineHeight !== measurer.lineHeight ||
       meta.customPainters !== customPainters ||
@@ -606,7 +613,8 @@ export class LayoutArena implements LayoutReader {
         nextDesc.decor !== prevDesc.decor ||
         nextDesc.customPainterId !== prevDesc.customPainterId ||
         nextDesc.domSlotId !== prevDesc.domSlotId ||
-        nextDesc.multiline !== prevDesc.multiline
+        nextDesc.multiline !== prevDesc.multiline ||
+        nextDesc.wrappable !== prevDesc.wrappable
       ) {
         return false;
       }
@@ -634,8 +642,10 @@ export class LayoutArena implements LayoutReader {
       const padRight =
         decorInsets.right > 0 ? decorInsets.right : CELL_PAD_X;
       const badgeExtraW = computeBadgeExtraW(nextDesc, measurer);
+      const allowLeafWrap =
+        wrapStringsOption !== false && nextDesc.wrappable !== false;
       const availW =
-        maxW !== undefined
+        allowLeafWrap && maxW !== undefined
           ? Math.max(1, maxW - padLeft - padRight - badgeExtraW)
           : undefined;
       const textMetrics = measurer.measure(text, mono, availW);
@@ -766,6 +776,7 @@ export class LayoutArena implements LayoutReader {
     const rootId = options?.rootId ?? reader.rootId;
     const maxWidthOption = options?.maxWidth;
     const maxHeightOption = options?.maxHeight;
+    const wrapStringsOption = options?.wrapStrings;
     const customPainters = options?.customPainters ?? this._customPainters;
     const domSlots = options?.domSlots ?? this._domSlots;
     const store = options?.store;
@@ -810,6 +821,7 @@ export class LayoutArena implements LayoutReader {
           padding,
           maxWidthOption,
           maxHeightOption,
+          wrapStringsOption,
           customPainters,
           domSlots,
         )
@@ -943,20 +955,33 @@ export class LayoutArena implements LayoutReader {
       return true;
     }
 
+    function resolveStripCommentWrapW(
+      contentWidth: number,
+      containerMaxW?: number,
+    ): number {
+      const base = Math.min(
+        COMMENT_LEADING_MAX_WIDTH,
+        Math.max(COMMENT_MIN_WRAP_WIDTH, contentWidth),
+      );
+      if (containerMaxW === undefined) return base;
+      return Math.max(
+        Math.min(containerMaxW, 120),
+        Math.min(base, containerMaxW),
+      );
+    }
+
     function layoutStackLikeWithComments(
       containerId: NodeId,
       children: readonly MeasureNode[],
       danglingDesc: NodeCommentDescriptor | undefined,
       variant: 'stack' | 'matrix1',
+      containerMaxW?: number,
     ): CommentLayout {
       let maxChildWidth = 0;
       for (const child of children) {
         if (child.size.width > maxChildWidth) maxChildWidth = child.size.width;
       }
-      const wrapW = Math.min(
-        COMMENT_LEADING_MAX_WIDTH,
-        Math.max(COMMENT_MIN_WRAP_WIDTH, maxChildWidth),
-      );
+      const wrapW = resolveStripCommentWrapW(maxChildWidth, containerMaxW);
       interface ChildInfo {
         readonly child: MeasureNode;
         readonly leadingM?: MeasuredComment;
@@ -1159,6 +1184,7 @@ export class LayoutArena implements LayoutReader {
       containerId: NodeId,
       children: readonly MeasureNode[],
       danglingDesc: NodeCommentDescriptor | undefined,
+      containerMaxW?: number,
     ): CommentLayout {
       const pairCount = Math.ceil(children.length / 2);
       interface KvPairInfo {
@@ -1213,12 +1239,9 @@ export class LayoutArena implements LayoutReader {
         });
       }
       const valueX = keyColWidth + MICRO_GUTTER;
-      const stripWrapW = Math.min(
-        COMMENT_LEADING_MAX_WIDTH,
-        Math.max(
-          COMMENT_MIN_WRAP_WIDTH,
-          keyColWidth + MICRO_GUTTER + valueColWidth,
-        ),
+      const stripWrapW = resolveStripCommentWrapW(
+        keyColWidth + MICRO_GUTTER + valueColWidth,
+        containerMaxW,
       );
       let maxStripW = 0;
       let minDualTotalWidth = 0;
@@ -1884,23 +1907,88 @@ export class LayoutArena implements LayoutReader {
             parentKind === NodeKind.Sequence ||
             (parentKind === NodeKind.Construct &&
               (reader.traits(nodeId) & TraitBit.Seq) !== 0);
-          const measuredChildren = childIds.map((childId, index) => {
-            let childParentSlot: DescribeParentSlot | undefined;
+          const slotForChild = (index: number): DescribeParentSlot | undefined => {
             if (parentIsMapping) {
               if (index % 2 === 1) {
                 const keyId = childIds[index - 1];
                 if (keyId !== undefined) {
-                  childParentSlot = {
+                  return {
                     kind: 'mapping-value',
                     key: reader.keyOf(keyId) ?? '',
                   };
                 }
               }
-            } else if (parentIsSequence) {
-              childParentSlot = { kind: 'sequence-item', index };
+              return undefined;
             }
-            return measureNode(childId, childMaxW, maxH, childParentSlot);
-          });
+            if (parentIsSequence) {
+              return { kind: 'sequence-item', index };
+            }
+            return undefined;
+          };
+
+          let measuredChildren: MeasureNode[];
+          if (descriptor.container === 'kv-grid') {
+            // Two-pass body-width propagation for KV-grid: measure keys first
+            // without wrapping to determine keyColWidth, then pass the exact
+            // remaining body width (childMaxW - keyColWidth - MICRO_GUTTER)
+            // to every value so nested wrapped strings align to the main body
+            // width rather than overflowing by ancestor key columns.
+            measuredChildren = new Array<MeasureNode>(childIds.length);
+            let keyColWidth = 0;
+            for (let i = 0; i < childIds.length; i += 2) {
+              const keyId = childIds[i];
+              if (keyId === undefined) continue;
+              const keyM = measureNode(keyId, undefined, maxH, slotForChild(i));
+              measuredChildren[i] = keyM;
+              if (keyM.size.width > keyColWidth) {
+                keyColWidth = keyM.size.width;
+              }
+            }
+            const valueMaxW =
+              childMaxW !== undefined
+                ? Math.max(
+                    Math.min(childMaxW, MIN_WRAP_LEAF_WIDTH),
+                    childMaxW - keyColWidth - MICRO_GUTTER,
+                  )
+                : undefined;
+            for (let i = 1; i < childIds.length; i += 2) {
+              const valId = childIds[i];
+              if (valId === undefined) continue;
+              measuredChildren[i] = measureNode(
+                valId,
+                valueMaxW,
+                maxH,
+                slotForChild(i),
+              );
+            }
+          } else if (descriptor.container === 'matrix-grid') {
+            const cols = Math.max(
+              1,
+              Math.floor(
+                Number.isFinite(descriptor.columns)
+                  ? (descriptor.columns ?? 1)
+                  : 1,
+              ),
+            );
+            const itemMaxW =
+              childMaxW !== undefined
+                ? cols > 1
+                  ? Math.max(
+                      Math.min(childMaxW, MIN_WRAP_LEAF_WIDTH),
+                      Math.floor(
+                        (childMaxW - (cols - 1) * MICRO_GUTTER) / cols,
+                      ),
+                    )
+                  : childMaxW
+                : undefined;
+            measuredChildren = childIds.map((childId, index) =>
+              measureNode(childId, itemMaxW, maxH, slotForChild(index)),
+            );
+          } else {
+            measuredChildren = childIds.map((childId, index) =>
+              measureNode(childId, childMaxW, maxH, slotForChild(index)),
+            );
+          }
 
           if (descriptor.container === 'kv-grid') {
             const hasDirectKvComments =
@@ -1922,6 +2010,7 @@ export class LayoutArena implements LayoutReader {
                 nodeId,
                 measuredChildren,
                 descriptor.danglingComment,
+                childMaxW,
               );
               const size: Size = {
                 width:
@@ -2051,6 +2140,7 @@ export class LayoutArena implements LayoutReader {
                 effectiveChildren,
                 descriptor.danglingComment,
                 'matrix1',
+                childMaxW,
               );
               const size: Size = {
                 width:
@@ -2175,6 +2265,7 @@ export class LayoutArena implements LayoutReader {
               measuredChildren,
               descriptor.danglingComment,
               'stack',
+              childMaxW,
             );
             const size: Size = {
               width: decorInsets.left + layout.width + decorInsets.right,
@@ -2221,9 +2312,12 @@ export class LayoutArena implements LayoutReader {
         const padRight =
           decorInsets.right > 0 ? decorInsets.right : CELL_PAD_X;
         const badgeExtraW = computeBadgeExtraW(descriptor, measurer);
+        const allowLeafWrap =
+          wrapStringsOption !== false && descriptor.wrappable !== false;
+        const effectiveMaxW = allowLeafWrap ? maxW : undefined;
         const availW =
-          maxW !== undefined
-            ? Math.max(1, maxW - padLeft - padRight - badgeExtraW)
+          effectiveMaxW !== undefined
+            ? Math.max(1, effectiveMaxW - padLeft - padRight - badgeExtraW)
             : undefined;
         const textMetrics = measurer.measure(text, mono, availW);
         let width = textMetrics.width + padLeft + padRight + badgeExtraW;
@@ -2245,7 +2339,7 @@ export class LayoutArena implements LayoutReader {
           text,
           textMetrics,
           isEmptyContainer: false,
-          measureMaxW: maxW,
+          measureMaxW: effectiveMaxW,
         };
       } finally {
         visiting.delete(nodeId);
@@ -2948,6 +3042,7 @@ export class LayoutArena implements LayoutReader {
       padding,
       maxWidth: maxWidthOption,
       maxHeight: maxHeightOption,
+      wrapStrings: wrapStringsOption,
       customPainters,
       domSlots,
       rev: reader.rev,

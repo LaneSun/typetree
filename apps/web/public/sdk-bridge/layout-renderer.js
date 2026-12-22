@@ -43,6 +43,7 @@ export const {
   MICRO_GUTTER,
   MIN_PLACEHOLDER_HEIGHT,
   MIN_PLACEHOLDER_WIDTH,
+  MIN_WRAP_LEAF_WIDTH,
   PointerController,
   RendererServiceKey,
   TABLE_AUTO_WIDTH_SAMPLE_ROWS,

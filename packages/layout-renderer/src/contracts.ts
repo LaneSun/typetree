@@ -238,6 +238,7 @@ export interface PrimitiveDescriptor {
   readonly columns?: number; // for matrix-grid
   readonly text?: string;
   readonly multiline?: boolean;
+  readonly wrappable?: boolean;
   readonly align?: TextAlign;
   readonly mono?: boolean;
   readonly placeholderText?: string; // e.g. '{}', '[]', '∅'
@@ -363,6 +364,7 @@ export interface SceneTextRun {
   readonly mono: boolean;
   readonly align: TextAlign;
   readonly multiline: boolean;
+  readonly wrappedLines?: readonly string[];
   readonly layer?: SceneRenderLayer;
   readonly isPlaceholder?: boolean;
   readonly isGhost?: boolean;

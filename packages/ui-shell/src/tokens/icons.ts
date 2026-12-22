@@ -110,6 +110,7 @@ export const ICON_PATHS = {
   'window-minimize': 'M5 12h14',
   'window-maximize': 'M16 4h4v4 M14 10l6-6 M8 20H4v-4 M4 20l6-6',
   'window-restore': 'M18 10h-4V6 M20 4l-6 6 M6 14h4v4 M10 14l-6 6',
+  'wrap-text': 'M3 6h18 M3 12h15a3 3 0 0 1 0 6h-4 M16 15l-3 3 3 3 M3 18h6',
 } as const satisfies Record<string, string>;
 
 export type IconName = keyof typeof ICON_PATHS;
