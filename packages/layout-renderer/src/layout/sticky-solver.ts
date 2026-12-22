@@ -31,6 +31,7 @@ export interface StickySolverConfig {
   readonly enableTableStickyFooter?: boolean;
   readonly enableTableFrozenLeft?: boolean;
   readonly footerBottomInset?: number;
+  readonly topInset?: number;
 }
 
 function rectsIntersect(a: Rect, b: Rect): boolean {
@@ -154,7 +155,17 @@ export function solveStickyLayout(
 
   const blockHeaders: StickyBlockHeader[] = [];
   const occlusionRects: StickyOcclusionRect[] = [];
-  let accumTop = 0;
+  const baseTopInset = Math.max(
+    0,
+    Number.isFinite(effectiveConfig?.topInset)
+      ? (effectiveConfig?.topInset ?? 0)
+      : 0,
+  );
+  // Only push sticky headers/keys down by the floating top overlay once the
+  // viewport is actually scrolled (viewTop > 0.5); at scrollTop <= 0 this
+  // prevents spurious root scope headers from covering top rows on click.
+  const activeTopInset = viewTop > 0.5 ? baseTopInset : 0;
+  let accumTop = activeTopInset;
 
   // -------------------------------------------------------------------------
   // Pass A — Ancestor Block Sticky Stack
@@ -210,12 +221,15 @@ export function solveStickyLayout(
           label.length > 0 &&
           box.rect.height > barH * 2;
 
-        if (qualifies && accumTop + barH <= maxStackH + 1e-9) {
+        if (
+          qualifies &&
+          accumTop - activeTopInset + barH <= maxStackH + 1e-9
+        ) {
           const slotY = Math.min(
             viewTop + accumTop,
             box.rect.y + box.rect.height - barH,
           );
-          if (slotY + barH > viewTop) {
+          if (slotY + barH > viewTop + activeTopInset) {
             const barX = Math.max(box.rect.x, viewLeft);
             const barRight = Math.min(
               box.rect.x + box.rect.width,
@@ -306,7 +320,7 @@ export function solveStickyLayout(
     containerRect: Rect,
     excludeNodeId?: NodeId,
   ): number => {
-    let maxBottom = viewTop;
+    let maxBottom = viewTop + activeTopInset;
     for (const header of blockHeaders) {
       if (excludeNodeId !== undefined && header.nodeId === excludeNodeId) {
         continue;
@@ -556,7 +570,7 @@ export function solveStickyLayout(
       const parentBox = arena.getBox(box.parentId);
       const parentRect = parentBox !== undefined ? parentBox.rect : box.rect;
       const ancestorInset = ancestorInsetForRect(parentRect);
-      const topInset = Math.max(kvTopInsetConfig, ancestorInset);
+      const topInset = Math.max(activeTopInset + kvTopInsetConfig, ancestorInset);
       const stickyY = computeVirtualStickyY(
         viewTop,
         extras.kvRowTop,
@@ -795,7 +809,7 @@ export function solveStickyLayout(
     targetWorldRect: Rect,
     tableId?: NodeId,
   ): ViewportSafeInsets => {
-    let top = blockTopInset;
+    let top = Math.max(baseTopInset, blockTopInset);
     let bottom = 0;
     let left = 0;
     const right = 0;

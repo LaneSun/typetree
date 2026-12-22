@@ -476,6 +476,7 @@ export async function openFilesFromHostPaths(
   host: PlatformHost,
   filePaths: readonly string[],
   binaryCodecExtensions?: ReadonlySet<string>,
+  onError?: (filePath: string, error: unknown) => void,
 ): Promise<readonly PickedFile[]> {
   const picked: PickedFile[] = [];
   for (const filePath of filePaths) {
@@ -500,8 +501,8 @@ export async function openFilesFromHostPaths(
         filePath,
         diskFingerprint,
       });
-    } catch {
-      // Skip unreadable files without failing the whole batch.
+    } catch (error) {
+      onError?.(filePath, error);
     }
   }
   return picked;

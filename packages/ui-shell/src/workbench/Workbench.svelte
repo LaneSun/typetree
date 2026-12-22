@@ -611,15 +611,21 @@
         />
       {/if}
 
-      {#if tableToolbar}
-        {@render tableToolbar()}
-      {/if}
-
-      <main
-        class="tt-wb-viewport"
-        bind:this={viewportEl}
-        aria-label="Viewport"
-      ></main>
+      <div class="tt-wb-viewport-stage">
+        <main
+          class="tt-wb-viewport"
+          bind:this={viewportEl}
+          aria-label="Viewport"
+        ></main>
+        {#if tableToolbar}
+          <div
+            class="tt-wb-viewport-overlay"
+            data-tt-viewport-top-overlay
+          >
+            {@render tableToolbar()}
+          </div>
+        {/if}
+      </div>
 
       {#if bottomPanel !== undefined}
         {@render bottomPanel()}
@@ -792,9 +798,18 @@
     overflow: hidden;
   }
 
-  .tt-wb-viewport {
+  .tt-wb-viewport-stage {
     position: relative;
     flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .tt-wb-viewport {
+    position: relative;
+    width: 100%;
+    height: 100%;
     min-width: 0;
     min-height: 0;
     overflow: hidden;
@@ -802,5 +817,20 @@
     background: var(--tt-bg);
     color: var(--tt-fg);
     box-shadow: none;
+  }
+
+  .tt-wb-viewport-overlay {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 25;
+    display: flex;
+    flex-direction: column;
+    pointer-events: none;
+  }
+
+  .tt-wb-viewport-overlay > :global(*) {
+    pointer-events: auto;
   }
 </style>

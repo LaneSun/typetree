@@ -45,6 +45,8 @@ export interface ScrollBounds {
   readonly viewportWidth: number;
   readonly viewportHeight: number;
   readonly zoom: number;
+  readonly minScrollY?: number;
+  readonly topInsetPx?: number;
 }
 
 export interface ViewportClockOptions {
@@ -101,6 +103,7 @@ export class ViewportLayoutController {
 
   private contentSize: Size = { width: 0, height: 0 };
   private hasContentSize = false;
+  private topInsetPx = 0;
 
   private dirty = false;
   private inFlush = false;
@@ -218,6 +221,24 @@ export class ViewportLayoutController {
     };
   }
 
+  getTopInsetPx(): number {
+    return this.topInsetPx;
+  }
+
+  setTopInsetPx(px: number): void {
+    const next =
+      typeof px === 'number' && Number.isFinite(px) && px > 0 ? px : 0;
+    if (Math.abs(next - this.topInsetPx) <= 0.25) return;
+    this.topInsetPx = next;
+    // Intentionally DO NOT call this.clampCamera() here so toggling a
+    // floating sticky toolbar NEVER causes the canvas to jump vertically.
+    this.markDirty();
+  }
+
+  private computeMinScrollY(zoom: number): number {
+    return this.topInsetPx > 0 && zoom > 0 ? -this.topInsetPx / zoom : 0;
+  }
+
   getScrollBounds(): ScrollBounds {
     const zoom = this.camera[2] ?? 1;
     const viewportWidth = this.camera[3] ?? 0;
@@ -238,11 +259,15 @@ export class ViewportLayoutController {
       : Math.max(viewHeight, scrollY + viewHeight);
     const maxScrollX = Math.max(0, contentWidth - viewWidth);
     const maxScrollY = Math.max(0, contentHeight - viewHeight);
+    const minScrollY = this.computeMinScrollY(zoom);
     return {
       scrollX,
       scrollY,
       maxScrollX,
       maxScrollY,
+      ...(this.topInsetPx > 0
+        ? { minScrollY, topInsetPx: this.topInsetPx }
+        : {}),
       viewWidth,
       viewHeight,
       worldViewWidth: viewWidth,
@@ -1009,6 +1034,7 @@ export class ViewportLayoutController {
   }
 
   private clampXY(x: number, y: number, zoom: number): { x: number; y: number } {
+    const minY = this.computeMinScrollY(zoom);
     if (this.hasContentSize) {
       const viewW = (this.camera[3] ?? 0) / zoom;
       const viewH = (this.camera[4] ?? 0) / zoom;
@@ -1026,10 +1052,10 @@ export class ViewportLayoutController {
       );
       return {
         x: Math.min(Math.max(0, x), maxX),
-        y: Math.min(Math.max(0, y), maxY),
+        y: Math.min(Math.max(minY, y), maxY),
       };
     }
-    return { x: Math.max(0, x), y: Math.max(0, y) };
+    return { x: Math.max(0, x), y: Math.max(minY, y) };
   }
 
   private readonly onWheel = (e: WheelEvent): void => {

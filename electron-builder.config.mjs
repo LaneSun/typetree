@@ -36,6 +36,18 @@ const config = {
       role: 'Editor',
       mimeType: 'application/json',
     },
+    {
+      ext: 'geojson',
+      name: 'GeoJSON Document',
+      role: 'Editor',
+      mimeType: 'application/geo+json',
+    },
+    {
+      ext: 'webmanifest',
+      name: 'Web App Manifest',
+      role: 'Editor',
+      mimeType: 'application/manifest+json',
+    },
   ],
   linux: {
     executableName: 'typetree',
@@ -46,12 +58,22 @@ const config = {
       'High-density structural data workbench (JSON/JSONC built-in, extensible via codec plugins)',
     description:
       'High-density structural data workbench with built-in JSON and JSONC support, virtualized Tree & DataTable lenses, JSON Schema validation, Monaco source editing, and extensible codec plugins.',
-    mimeTypes: ['application/json'],
+    mimeTypes: [
+      'application/json',
+      'application/jsonc',
+      'text/json',
+      'application/schema+json',
+      'application/geo+json',
+      'application/manifest+json',
+    ],
     desktop: {
       entry: {
         Name: 'TypeTree',
+        GenericName: 'Structured Data Workbench',
         Comment:
           'High-density structural data workbench (JSON/JSONC built-in, extensible via codec plugins)',
+        Keywords: 'json;jsonc;table;schema;editor;workbench;',
+        StartupNotify: 'true',
         StartupWMClass: 'TypeTree',
       },
     },

@@ -135,6 +135,12 @@ export function mountJsonWorkbenchViewport(
   ensureWidgetStyleSheet(doc);
   let disposed = false;
 
+  const viewportStage = host.parentElement;
+  const getTopOverlayEl = (): HTMLElement | null =>
+    viewportStage?.querySelector<HTMLElement>('[data-tt-viewport-top-overlay]') ??
+    null;
+  let canvasTopOverlayPx = 0;
+
   const getDevicePixelRatio = (): number => {
     const view = doc.defaultView;
     const raw = view?.devicePixelRatio ?? 1;
@@ -764,9 +770,16 @@ export function mountJsonWorkbenchViewport(
         clock !== undefined ? clock.getScrollBounds().maxScrollX : 0;
       const zoom =
         camera.zoom > 0 && Number.isFinite(camera.zoom) ? camera.zoom : 1;
+      const topInset =
+        canvasTopOverlayPx > 0 ? canvasTopOverlayPx / zoom : 0;
       const footerBottomInset = maxScrollX > 0.5 ? 10 / zoom : 0;
       arena.setStickyConfig(
-        footerBottomInset > 0 ? { footerBottomInset } : undefined,
+        topInset > 0 || footerBottomInset > 0
+          ? {
+              ...(topInset > 0 ? { topInset } : {}),
+              ...(footerBottomInset > 0 ? { footerBottomInset } : {}),
+            }
+          : undefined,
       );
       const store = wb.store.peek();
       const reader = store.reader;
@@ -989,6 +1002,90 @@ export function mountJsonWorkbenchViewport(
     },
   });
   clock.attach(canvasHost);
+
+  const syncCanvasPaneRightInset = (): void => {
+    if (viewportStage === null) return;
+    if (wb.viewMode.peek() === 'split') {
+      const paneWidth = rawPane.offsetWidth;
+      const insetCss =
+        paneWidth > 0
+          ? `${paneWidth + splitSash.offsetWidth}px`
+          : `calc(${(wb.splitPaneRatio.peek() * 100).toFixed(2)}% + 5px)`;
+      viewportStage.style.setProperty(
+        '--tt-canvas-pane-right-inset',
+        insetCss,
+      );
+    } else {
+      viewportStage.style.setProperty('--tt-canvas-pane-right-inset', '0px');
+    }
+  };
+
+  let observedTopOverlayEl: HTMLElement | null = null;
+  let topOverlayResizeObserver: ResizeObserver | null = null;
+
+  const syncTopOverlayInset = (): void => {
+    if (topOverlayResizeObserver !== null) {
+      const currentOverlayEl = getTopOverlayEl();
+      if (currentOverlayEl !== observedTopOverlayEl) {
+        if (observedTopOverlayEl !== null) {
+          topOverlayResizeObserver.unobserve?.(observedTopOverlayEl);
+        }
+        observedTopOverlayEl = currentOverlayEl;
+        if (currentOverlayEl !== null) {
+          topOverlayResizeObserver.observe(currentOverlayEl);
+        }
+      }
+    }
+    const overlayEl = getTopOverlayEl();
+    const nextPx =
+      overlayEl !== null
+        ? Math.max(0, Math.round(overlayEl.getBoundingClientRect().height))
+        : 0;
+    if (nextPx !== canvasTopOverlayPx) {
+      canvasTopOverlayPx = nextPx;
+      clock.setTopInsetPx(canvasTopOverlayPx);
+    }
+  };
+
+  if (typeof ResizeObserver !== 'undefined') {
+    topOverlayResizeObserver = new ResizeObserver(() => {
+      syncTopOverlayInset();
+      syncCanvasPaneRightInset();
+    });
+    topOverlayResizeObserver.observe(rawPane);
+    topOverlayResizeObserver.observe(container);
+    const initialOverlayEl = getTopOverlayEl();
+    if (initialOverlayEl !== null) {
+      observedTopOverlayEl = initialOverlayEl;
+      topOverlayResizeObserver.observe(initialOverlayEl);
+    }
+  }
+
+  let tableModeRecheckScheduled = false;
+  const applyTableModeTopInset = (): void => {
+    if (disposed) return;
+    syncTopOverlayInset();
+    if (canvasTopOverlayPx > 0 && clock.getCamera().y >= 0) {
+      const cam = clock.getCamera();
+      const zoom = cam.zoom || 1;
+      clock.scrollTo(cam.x, -canvasTopOverlayPx / zoom);
+    }
+  };
+  const scheduleTableModeTopInsetRecheck = (): void => {
+    if (tableModeRecheckScheduled) return;
+    tableModeRecheckScheduled = true;
+    const run = (): void => {
+      tableModeRecheckScheduled = false;
+      if (disposed) return;
+      if (wb.viewMode.peek() !== 'table') return;
+      applyTableModeTopInset();
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => run());
+    } else {
+      queueMicrotask(run);
+    }
+  };
 
   const stopFacetRenderEffect = runEffect(() => {
     wb.facets.version();
@@ -3171,6 +3268,7 @@ export function mountJsonWorkbenchViewport(
       lastViewportTabId = currentTabId;
       pendingTabCam = cameraByTab.get(currentTabId) ?? { x: 0, y: 0, zoom: 1 };
     }
+    const prevMode = lastProjectedMode;
     const mode = wb.viewMode.peek();
     if (mode === 'table') {
       wb.activeTableId();
@@ -3183,6 +3281,8 @@ export function mountJsonWorkbenchViewport(
       canvasHost.style.display = 'none';
       rawPane.style.display = 'none';
       splitSash.style.display = 'none';
+      syncCanvasPaneRightInset();
+      syncTopOverlayInset();
       return;
     }
     if (mode === 'raw') {
@@ -3197,6 +3297,8 @@ export function mountJsonWorkbenchViewport(
     rawPane.style.borderLeft =
       mode === 'raw' ? 'none' : '1px solid var(--tt-border)';
     layoutDirty = true;
+    syncCanvasPaneRightInset();
+    syncTopOverlayInset();
     if (mode !== 'raw') {
       if (pendingTabCam !== null) {
         // Compute new tab's full contentSize first so scrollTo never clamps to previous tab's height.
@@ -3232,6 +3334,10 @@ export function mountJsonWorkbenchViewport(
         }
       }
     }
+    if (mode === 'table' && (prevMode !== 'table' || tabSwitched)) {
+      applyTableModeTopInset();
+      scheduleTableModeTopInsetRecheck();
+    }
   });
 
   const stopSplitRatioEffect = runEffect(() => {
@@ -3241,6 +3347,8 @@ export function mountJsonWorkbenchViewport(
       mode === 'raw'
         ? '1 1 100%'
         : `0 0 ${(splitRatio * 100).toFixed(2)}%`;
+    syncCanvasPaneRightInset();
+    syncTopOverlayInset();
     if (mode !== 'raw') {
       const width = canvasHost.clientWidth || 0;
       const height = canvasHost.clientHeight || 0;
@@ -3329,6 +3437,10 @@ export function mountJsonWorkbenchViewport(
     stopSplitRatioEffect();
     stopOverlayEffect();
     stopPaletteSyncEffect();
+    topOverlayResizeObserver?.disconnect();
+    topOverlayResizeObserver = null;
+    observedTopOverlayEl = null;
+    viewportStage?.style.setProperty('--tt-canvas-pane-right-inset', '0px');
     popover.dispose();
     unsubMetrics();
     unregViewportActions();

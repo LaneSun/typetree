@@ -259,6 +259,49 @@ async function main() {
   const iconSvgSource = join(repoRoot, 'icon.svg');
   copyFileSync(iconPngSource, join(resourcesAppDir, 'icon.png'));
 
+  const offlinePluginsDir = join(resourcesAppDir, 'offline-plugins');
+  mkdirSync(offlinePluginsDir, { recursive: true });
+  const offlinePluginPackages = [
+    '@typetree/plugin-csv',
+    '@typetree/plugin-inspector-extras',
+    '@typetree/plugin-json-stats',
+  ];
+  const offlinePluginIndex = [];
+  for (const packageName of offlinePluginPackages) {
+    const dirName = packageName.replace(/^@typetree\//, '');
+    const packageDir = join(repoRoot, 'packages', dirName);
+    const metadata = JSON.parse(
+      readFileSync(join(packageDir, 'package.json'), 'utf8'),
+    );
+    const sourceEntry = join(packageDir, 'src/index.ts');
+    const distEntry = join(packageDir, 'dist/index.js');
+    const entryPoint = existsSync(sourceEntry) ? sourceEntry : distEntry;
+    const outfile = join(offlinePluginsDir, dirName, 'index.js');
+    mkdirSync(dirname(outfile), { recursive: true });
+    await esbuild.build({
+      entryPoints: [entryPoint],
+      outfile,
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      external: ['@typetree/*'],
+      sourcemap: false,
+      minify: false,
+    });
+    offlinePluginIndex.push({
+      id: packageName,
+      dirName,
+      entry: `${dirName}/index.js`,
+      package: metadata,
+      ...metadata,
+    });
+  }
+  writeFileSync(
+    join(offlinePluginsDir, 'index.json'),
+    `${JSON.stringify({ schemaVersion: 1, plugins: offlinePluginIndex }, null, 2)}\n`,
+    'utf8',
+  );
+
   // 6. Populate AppDir icons, desktop entry, and AppRun launcher.
   copyFileSync(iconPngSource, join(appDir, `${EXEC_NAME}.png`));
   symlinkSync(`${EXEC_NAME}.png`, join(appDir, '.DirIcon'));
@@ -277,12 +320,15 @@ async function main() {
     '[Desktop Entry]',
     'Type=Application',
     `Name=${APP_NAME}`,
-    'Comment=High-density structural data workbench for JSON, JSONC, and CSV',
+    'GenericName=Structured Data Workbench',
+    'Comment=High-density structural data workbench (JSON/JSONC built-in, extensible via codec plugins)',
     `Exec=${EXEC_NAME} %U`,
     `Icon=${EXEC_NAME}`,
     'Terminal=false',
     'Categories=Development;Utility;',
-    'MimeType=application/json;text/csv;text/tab-separated-values;',
+    'MimeType=application/json;application/jsonc;text/json;application/schema+json;application/geo+json;application/manifest+json;',
+    'Keywords=json;jsonc;table;schema;editor;workbench;',
+    'StartupNotify=true',
     'StartupWMClass=TypeTree',
     'X-AppImage-Name=TypeTree',
     `X-AppImage-Version=${VERSION}`,
@@ -301,6 +347,7 @@ set -euo pipefail
 HERE="$(dirname "$(readlink -f "\${0}")")"
 export LD_LIBRARY_PATH="\${HERE}:\${HERE}/usr/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}"
 export APPDIR="\${HERE}"
+export OWD="\${OWD:-\${PWD}}"
 
 EXTRA_ARGS=()
 if [[ -z "\${ELECTRON_OZONE_PLATFORM_HINT:-}" ]]; then

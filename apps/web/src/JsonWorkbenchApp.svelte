@@ -915,58 +915,63 @@
         </div>
       {/if}
       {#if hasOpenDocument() && activeTableInfo() !== null && viewMode() !== 'raw'}
-        <TableToolbar
-          tableId={activeTableInfo()!.tableId}
-          tableLabel={activeTableInfo()!.tableLabel}
-          visibleRows={activeTableInfo()!.visibleRows}
-          totalRows={activeTableInfo()!.totalRows}
-          filterQuery={activeTableInfo()!.filterQuery}
-          filterColKey={activeTableInfo()!.filterColKey}
-          sort={activeTableInfo()!.sort}
-          columns={activeTableInfo()!.columns}
-          showSummaryRow={activeTableInfo()!.showSummaryRow}
-          flattenNestedPaths={activeTableInfo()!.flattenNestedPaths ?? false}
-          onToggleFlattenNestedPaths={activeTableInfo()!.supportsFlatten
-            ? () => wb.toggleTableFlattenNestedPaths(activeTableInfo()!.tableId)
-            : undefined}
-          portal={wb.ui.portal}
-          menuRegistry={wb.ui.menuRegistry}
-          menuContext={getMenuContext}
-          focusStack={wb.focusStack}
-          locale={locale()}
-          exporters={tableExporterOptions}
-          onFilterChange={(q) => wb.setTableFilter(activeTableInfo()!.tableId, q)}
-          onFilterColumnChange={(colKey, q) =>
-            wb.setTableColumnFilter(
-              activeTableInfo()!.tableId,
-              colKey,
-              q,
-            )}
-          onAddColumn={(key) =>
-            wb.addTableColumn(activeTableInfo()!.tableId, key)}
-          onDeleteColumn={(key) =>
-            wb.deleteTableColumn(activeTableInfo()!.tableId, key)}
-          onAddRow={() => wb.insertTableRow(activeTableInfo()!.tableId)}
-          onInsertRowAbove={() =>
-            wb.insertTableRowAbove(activeTableInfo()!.tableId)}
-          onInsertRowBelow={() =>
-            wb.insertTableRowBelow(activeTableInfo()!.tableId)}
-          onDuplicateRows={() =>
-            wb.duplicateSelectedTableRows(activeTableInfo()!.tableId)}
-          onDeleteRows={() =>
-            wb.deleteSelectedTableRows(activeTableInfo()!.tableId)}
-          onToggleColumnHidden={(colKey) =>
-            wb.toggleTableColumnHidden(activeTableInfo()!.tableId, colKey)}
-          onMoveColumn={(colKey, dir) =>
-            wb.moveTableColumn(activeTableInfo()!.tableId, colKey, dir)}
-          onResetColumnWidths={() =>
-            wb.resetTableColumnWidths(activeTableInfo()!.tableId)}
-          onCommitSort={() => wb.commitTableSort(activeTableInfo()!.tableId)}
-          onClearSort={() => wb.clearTableSort(activeTableInfo()!.tableId)}
-          onToggleSummaryRow={() =>
-            wb.toggleTableSummaryRow(activeTableInfo()!.tableId)}
-          onExport={handleTableExport}
-        />
+        <div
+          class={`tt-table-toolbar-slot${viewMode() === 'split' ? ' is-split' : ''}`}
+          data-tt-table-toolbar-slot
+        >
+          <TableToolbar
+            tableId={activeTableInfo()!.tableId}
+            tableLabel={activeTableInfo()!.tableLabel}
+            visibleRows={activeTableInfo()!.visibleRows}
+            totalRows={activeTableInfo()!.totalRows}
+            filterQuery={activeTableInfo()!.filterQuery}
+            filterColKey={activeTableInfo()!.filterColKey}
+            sort={activeTableInfo()!.sort}
+            columns={activeTableInfo()!.columns}
+            showSummaryRow={activeTableInfo()!.showSummaryRow}
+            flattenNestedPaths={activeTableInfo()!.flattenNestedPaths ?? false}
+            onToggleFlattenNestedPaths={activeTableInfo()!.supportsFlatten
+              ? () => wb.toggleTableFlattenNestedPaths(activeTableInfo()!.tableId)
+              : undefined}
+            portal={wb.ui.portal}
+            menuRegistry={wb.ui.menuRegistry}
+            menuContext={getMenuContext}
+            focusStack={wb.focusStack}
+            locale={locale()}
+            exporters={tableExporterOptions}
+            onFilterChange={(q) => wb.setTableFilter(activeTableInfo()!.tableId, q)}
+            onFilterColumnChange={(colKey, q) =>
+              wb.setTableColumnFilter(
+                activeTableInfo()!.tableId,
+                colKey,
+                q,
+              )}
+            onAddColumn={(key) =>
+              wb.addTableColumn(activeTableInfo()!.tableId, key)}
+            onDeleteColumn={(key) =>
+              wb.deleteTableColumn(activeTableInfo()!.tableId, key)}
+            onAddRow={() => wb.insertTableRow(activeTableInfo()!.tableId)}
+            onInsertRowAbove={() =>
+              wb.insertTableRowAbove(activeTableInfo()!.tableId)}
+            onInsertRowBelow={() =>
+              wb.insertTableRowBelow(activeTableInfo()!.tableId)}
+            onDuplicateRows={() =>
+              wb.duplicateSelectedTableRows(activeTableInfo()!.tableId)}
+            onDeleteRows={() =>
+              wb.deleteSelectedTableRows(activeTableInfo()!.tableId)}
+            onToggleColumnHidden={(colKey) =>
+              wb.toggleTableColumnHidden(activeTableInfo()!.tableId, colKey)}
+            onMoveColumn={(colKey, dir) =>
+              wb.moveTableColumn(activeTableInfo()!.tableId, colKey, dir)}
+            onResetColumnWidths={() =>
+              wb.resetTableColumnWidths(activeTableInfo()!.tableId)}
+            onCommitSort={() => wb.commitTableSort(activeTableInfo()!.tableId)}
+            onClearSort={() => wb.clearTableSort(activeTableInfo()!.tableId)}
+            onToggleSummaryRow={() =>
+              wb.toggleTableSummaryRow(activeTableInfo()!.tableId)}
+            onExport={handleTableExport}
+          />
+        </div>
       {/if}
       {#if hasOpenDocument() && searchOpen()}
         <FindReplaceBar
@@ -1332,6 +1337,17 @@
   .tt-bc-action-btn:focus-visible {
     outline: 1px solid var(--tt-focus-ring, var(--tt-cursor-accent));
     outline-offset: -1px;
+  }
+
+  .tt-table-toolbar-slot {
+    width: calc(100% - var(--tt-canvas-pane-right-inset, 0px));
+    max-width: 100%;
+    box-sizing: border-box;
+    pointer-events: auto;
+  }
+
+  .tt-table-toolbar-slot.is-split {
+    border-right: 1px solid var(--tt-border-strong);
   }
 
   .tt-drop-overlay {

@@ -571,6 +571,32 @@ describe('PlatformHost abstraction', () => {
     });
   });
 
+  it('reports unreadable host paths via onError while still opening valid paths', async () => {
+    const host = createMockHost();
+    host.host.fs.readFile = vi.fn(async (path: string) => {
+      if (path.includes('missing')) {
+        throw new Error('ENOENT: no such file or directory');
+      }
+      return bytesOf(`ok:${path}`);
+    });
+    const errors: Array<{ readonly filePath: string; readonly error: unknown }> =
+      [];
+    const files = await openFilesFromHostPaths(
+      host.host,
+      ['/work/good.json', '/work/missing.json', '/work/also-missing.json'],
+      undefined,
+      (filePath, error) => {
+        errors.push({ filePath, error });
+      },
+    );
+    expect(files.map((file) => file.filePath)).toEqual(['/work/good.json']);
+    expect(errors.map((entry) => entry.filePath)).toEqual([
+      '/work/missing.json',
+      '/work/also-missing.json',
+    ]);
+    expect((errors[0]?.error as Error).message).toContain('ENOENT');
+  });
+
   it('captures file drops across nested editors, ignores non-file drags, skips directories, and resets overlay state', async () => {
     const webHost = createWebPlatformHost();
     const listeners = new Map<

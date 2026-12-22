@@ -18,7 +18,7 @@ import {
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   IPC_CHANNELS,
@@ -371,13 +371,78 @@ function isFilePath(filePath: string): boolean {
   }
 }
 
+const FLAGS_WITH_VALUE = new Set([
+  '--user-data-dir',
+  '--disk-cache-dir',
+  '--crash-dumps-dir',
+  '--log-file',
+  '--ozone-platform',
+  '--ozone-platform-hint',
+  '--remote-debugging-port',
+  '--inspect',
+  '--inspect-brk',
+  '--proxy-server',
+  '--lang',
+  '-r',
+  '--require',
+  '--import',
+]);
+
+export function resolveEffectiveCwd(
+  explicitCwd?: string,
+  env?: NodeJS.ProcessEnv,
+): string {
+  const activeEnv = env ?? process.env;
+  const owd =
+    typeof activeEnv.OWD === 'string' && activeEnv.OWD.trim().length > 0
+      ? activeEnv.OWD.trim()
+      : undefined;
+  const appDir =
+    typeof activeEnv.APPDIR === 'string' && activeEnv.APPDIR.trim().length > 0
+      ? resolve(activeEnv.APPDIR.trim())
+      : undefined;
+  if (typeof explicitCwd === 'string' && explicitCwd.trim().length > 0) {
+    const resolvedExplicit = resolve(explicitCwd.trim());
+    if (
+      appDir !== undefined &&
+      owd !== undefined &&
+      (resolvedExplicit === appDir ||
+        resolvedExplicit.startsWith(`${appDir}${sep}`))
+    ) {
+      return resolve(owd);
+    }
+    return resolvedExplicit;
+  }
+  if (owd !== undefined) {
+    return resolve(owd);
+  }
+  return process.cwd();
+}
+
+export function normalizeCliFileArg(
+  arg: string,
+  baseDir: string,
+): string | null {
+  if (arg.length === 0) return null;
+  if (/^file:\/\//i.test(arg)) {
+    try {
+      return resolve(fileURLToPath(arg));
+    } catch {
+      return null;
+    }
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(arg)) {
+    return null;
+  }
+  return resolve(baseDir, arg);
+}
+
 export function extractCliFilePaths(
   argv: readonly string[],
-  cwd: string = process.cwd(),
+  cwd?: string,
 ): string[] {
   if (!Array.isArray(argv) || argv.length === 0) return [];
-  const baseDir =
-    typeof cwd === 'string' && cwd.length > 0 ? resolve(cwd) : process.cwd();
+  const baseDir = resolveEffectiveCwd(cwd);
   const paths: string[] = [];
   const seen = new Set<string>();
   let afterSeparator = false;
@@ -390,12 +455,23 @@ export function extractCliFilePaths(
       afterSeparator = true;
       continue;
     }
-    if (!afterSeparator && arg.startsWith('-')) continue;
+    if (!afterSeparator && arg.startsWith('-')) {
+      if (
+        !arg.includes('=') &&
+        FLAGS_WITH_VALUE.has(arg) &&
+        index + 1 < argv.length &&
+        !argv[index + 1]!.startsWith('-')
+      ) {
+        index++;
+      }
+      continue;
+    }
 
-    const resolved = resolve(baseDir, arg);
+    const resolved = normalizeCliFileArg(arg, baseDir);
+    if (resolved === null) continue;
     if (!afterSeparator && firstPositional) {
       firstPositional = false;
-      const extension = extname(arg).toLowerCase();
+      const extension = extname(resolved).toLowerCase();
       let hasLaterFileArg = false;
       let laterSeparator = afterSeparator;
       for (let nextIndex = index + 1; nextIndex < argv.length; nextIndex++) {
@@ -405,7 +481,18 @@ export function extractCliFilePaths(
           laterSeparator = true;
           continue;
         }
-        if (!laterSeparator && next.startsWith('-')) continue;
+        if (!laterSeparator && next.startsWith('-')) {
+          if (
+            !next.includes('=') &&
+            FLAGS_WITH_VALUE.has(next) &&
+            nextIndex + 1 < argv.length &&
+            !argv[nextIndex + 1]!.startsWith('-')
+          ) {
+            nextIndex++;
+          }
+          continue;
+        }
+        if (normalizeCliFileArg(next, baseDir) === null) continue;
         hasLaterFileArg = true;
         break;
       }
@@ -413,6 +500,7 @@ export function extractCliFilePaths(
         arg === '.' ||
         arg === '..' ||
         isDirectoryPath(resolved) ||
+        resolved === process.execPath ||
         (extension === '' && !isFilePath(resolved)) ||
         (hasLaterFileArg &&
           (extension === '.js' ||
@@ -639,6 +727,14 @@ export function attachDesktopWindowLifecycle(
     rendererReady = false;
   };
   contents?.on?.('render-process-gone', handleRenderProcessGone);
+  const handleDidStartNavigation = (...args: unknown[]): void => {
+    const isInPlace = args[2];
+    const isMainFrame = args[3];
+    if (isInPlace !== true && isMainFrame !== false) {
+      rendererReady = false;
+    }
+  };
+  contents?.on?.('did-start-navigation', handleDidStartNavigation);
   const handleDestroyed = (): void => {
     rendererReady = false;
   };
@@ -654,6 +750,10 @@ export function attachDesktopWindowLifecycle(
       window.removeListener?.(eventName, emitWindowState);
     }
     contents?.removeListener?.('render-process-gone', handleRenderProcessGone);
+    contents?.removeListener?.(
+      'did-start-navigation',
+      handleDidStartNavigation,
+    );
     contents?.removeListener?.('destroyed', handleDestroyed);
     pendingOpenFiles.length = 0;
   };
@@ -2023,6 +2123,7 @@ export async function createMainWindow(
   options?: {
     readonly useAppProtocol?: boolean;
     readonly windowState?: DesktopWindowState;
+    readonly onBeforeLoad?: (window: ElectronBrowserWindow) => void;
   },
 ): Promise<ElectronBrowserWindow> {
   const packagedIconPath = join(MODULE_DIRECTORY, 'icon.png');
@@ -2069,6 +2170,8 @@ export async function createMainWindow(
     return { action: 'deny' };
   });
 
+  options?.onBeforeLoad?.(window);
+
   if (devUrl !== undefined && devUrl.length > 0) {
     await window.loadURL(devUrl);
   } else if (options?.useAppProtocol === true) {
@@ -2101,17 +2204,33 @@ async function loadElectronRuntime(): Promise<ElectronMainRuntime> {
   }
 }
 
-function extractProcessCliFilePaths(
+export function extractProcessCliFilePaths(
   argv: readonly string[],
-  cwd: string,
+  cwd?: string,
+  options?: {
+    readonly isDefaultApp?: boolean;
+    readonly entryPaths?: readonly string[];
+    readonly env?: NodeJS.ProcessEnv;
+  },
 ): string[] {
   const isDefaultApp =
-    (process as NodeJS.Process & { readonly defaultApp?: boolean }).defaultApp ===
-    true;
+    options?.isDefaultApp ??
+    (process as NodeJS.Process & { readonly defaultApp?: boolean })
+      .defaultApp === true;
   const args = isDefaultApp
     ? [argv[0] ?? '', ...argv.slice(2)]
     : [...argv];
-  return extractCliFilePaths(args, cwd);
+  const effectiveCwd = resolveEffectiveCwd(cwd, options?.env);
+  const entryPathSet = new Set<string>([
+    resolve(MODULE_DIRECTORY, 'main.mjs'),
+    resolve(MODULE_DIRECTORY, 'main.js'),
+  ]);
+  for (const entryPath of options?.entryPaths ?? []) {
+    entryPathSet.add(resolve(entryPath));
+  }
+  return extractCliFilePaths(args, effectiveCwd).filter(
+    (filePath) => !entryPathSet.has(resolve(filePath)),
+  );
 }
 
 export async function bootDesktopApp(): Promise<void> {
@@ -2178,7 +2297,10 @@ export async function bootDesktopApp(): Promise<void> {
     appEvent?.preventDefault?.();
     const filePath = args[0];
     if (typeof filePath === 'string' && filePath.length > 0) {
-      enqueueOpenPaths([filePath]);
+      const normalized = normalizeCliFileArg(filePath, resolveEffectiveCwd());
+      if (normalized !== null) {
+        enqueueOpenPaths([normalized]);
+      }
     }
   });
 
@@ -2201,13 +2323,15 @@ export async function bootDesktopApp(): Promise<void> {
       ? rawArgv.filter((entry): entry is string => typeof entry === 'string')
       : [];
     const workingDirectory =
-      typeof args[1] === 'string' && args[1].length > 0
-        ? args[1]
-        : process.cwd();
-    enqueueOpenPaths(extractProcessCliFilePaths(argv, workingDirectory));
+      typeof args[1] === 'string' && args[1].length > 0 ? args[1] : undefined;
+    enqueueOpenPaths(
+      extractProcessCliFilePaths(argv, resolveEffectiveCwd(workingDirectory)),
+    );
   });
 
-  enqueueOpenPaths(extractProcessCliFilePaths(process.argv, process.cwd()));
+  enqueueOpenPaths(
+    extractProcessCliFilePaths(process.argv, resolveEffectiveCwd()),
+  );
 
   await electron.app.whenReady();
 
@@ -2234,32 +2358,36 @@ export async function bootDesktopApp(): Promise<void> {
     const window = await createMainWindow(electron, devUrl, {
       useAppProtocol,
       windowState: savedState,
+      onBeforeLoad: (createdWindow) => {
+        const controller = attachDesktopWindowLifecycle(
+          electron,
+          createdWindow,
+        );
+        activeController = controller;
+        disposeWindowLifecycle = () => controller.dispose();
+        disposeWindowState = attachWindowStatePersistence(
+          createdWindow,
+          windowStatePath,
+          displays,
+          { initialState: savedState },
+        );
+
+        createdWindow.on?.('closed', () => {
+          if (activeController === controller) {
+            activeController = undefined;
+          }
+          disposeWindowState?.();
+          disposeWindowState = undefined;
+          disposeWindowLifecycle?.();
+          disposeWindowLifecycle = undefined;
+        });
+
+        if (pendingOpenPaths.length > 0) {
+          const queued = pendingOpenPaths.splice(0, pendingOpenPaths.length);
+          controller.enqueueOpenFiles(queued);
+        }
+      },
     });
-
-    const controller = attachDesktopWindowLifecycle(electron, window);
-    activeController = controller;
-    disposeWindowLifecycle = () => controller.dispose();
-    disposeWindowState = attachWindowStatePersistence(
-      window,
-      windowStatePath,
-      displays,
-      { initialState: savedState },
-    );
-
-    window.on?.('closed', () => {
-      if (activeController === controller) {
-        activeController = undefined;
-      }
-      disposeWindowState?.();
-      disposeWindowState = undefined;
-      disposeWindowLifecycle?.();
-      disposeWindowLifecycle = undefined;
-    });
-
-    if (pendingOpenPaths.length > 0) {
-      const queued = pendingOpenPaths.splice(0, pendingOpenPaths.length);
-      controller.enqueueOpenFiles(queued);
-    }
 
     return window;
   };

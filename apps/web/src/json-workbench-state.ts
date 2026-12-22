@@ -2193,11 +2193,31 @@ export function createJsonWorkbenchState(
       }
     }
     if (toOpen.length === 0) return;
+    const failures: Array<{
+      readonly filePath: string;
+      readonly message: string;
+    }> = [];
     const picked = await openFilesFromHostPaths(
       platformHost,
       toOpen,
       getActiveBinaryCodecExtensions(),
+      (filePath, error) => {
+        failures.push({
+          filePath,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      },
     );
+    if (!disposed) {
+      const isEn = i18n.locale.peek().toLowerCase().startsWith('en');
+      for (const failure of failures) {
+        const message = isEn
+          ? `Failed to open "${failure.filePath}": ${failure.message}`
+          : `无法打开 "${failure.filePath}"：${failure.message}`;
+        appendOutputLog('document', 'error', message);
+        ui.notify(message, { hue: 'red' });
+      }
+    }
     if (disposed || picked.length === 0) return;
     openDroppedFiles(picked);
   }

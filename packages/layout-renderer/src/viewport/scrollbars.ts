@@ -123,6 +123,7 @@ export class CanvasScrollbarOverlay {
   private _lastHorizontalMetrics: ScrollbarThumbMetrics;
   private _lastVVisible: string | null = null;
   private _lastVTop: string | null = null;
+  private _lastVTopOffset: number | null = null;
   private _lastVHeight: string | null = null;
   private _lastVTransform: string | null = null;
   private _lastHVisible: string | null = null;
@@ -246,25 +247,46 @@ export class CanvasScrollbarOverlay {
   sync(bounds?: ScrollBounds): void {
     if (this._disposed) return;
     const b = bounds ?? this._clock.getScrollBounds();
-    const hasVerticalOverflow = b.maxScrollY > 0.5;
+    const topInsetPx = Math.max(0, b.topInsetPx ?? 0);
+    const minScrollY = b.minScrollY ?? 0;
+    const effectiveContentHeight = b.contentHeight + Math.max(0, -minScrollY);
+    const hasVerticalOverflow =
+      b.maxScrollY > 0.5 || effectiveContentHeight > b.viewHeight + 0.5;
     const hasHorizontalOverflow = b.maxScrollX > 0.5;
     const verticalTrackLen = Math.max(
       0,
-      b.viewportHeight - (hasHorizontalOverflow ? this._trackPx : 0),
+      b.viewportHeight -
+        topInsetPx -
+        (hasHorizontalOverflow ? this._trackPx : 0),
     );
     const horizontalTrackLen = Math.max(
       0,
       b.viewportWidth - (hasVerticalOverflow ? this._trackPx : 0),
     );
 
-    const vMetrics = computeScrollbarMetrics(
-      b.scrollY,
-      b.maxScrollY,
+    if (this._lastVTopOffset !== topInsetPx) {
+      this._vTrack.style.top = `${topInsetPx}px`;
+      this._lastVTopOffset = topInsetPx;
+    }
+
+    const vScrollSpan = Math.max(0, b.maxScrollY - minScrollY);
+    const vScrollOffset = Math.max(0, b.scrollY - minScrollY);
+    const vMetricsRaw = computeScrollbarMetrics(
+      vScrollOffset,
+      vScrollSpan,
       b.viewHeight,
-      b.contentHeight,
+      b.contentHeight + Math.max(0, -minScrollY),
       verticalTrackLen,
       this._minThumbPx,
     );
+    const vMetrics: ScrollbarThumbMetrics = hasVerticalOverflow
+      ? vMetricsRaw
+      : {
+          visible: false,
+          trackLen: vMetricsRaw.trackLen,
+          thumbLen: 0,
+          thumbPos: 0,
+        };
     const hMetrics = computeScrollbarMetrics(
       b.scrollX,
       b.maxScrollX,
@@ -366,7 +388,12 @@ export class CanvasScrollbarOverlay {
     const hasH = bounds.maxScrollX > 0.5;
     const computed =
       axis === 'y'
-        ? Math.max(0, bounds.viewportHeight - (hasH ? this._trackPx : 0))
+        ? Math.max(
+            0,
+            bounds.viewportHeight -
+              Math.max(0, bounds.topInsetPx ?? 0) -
+              (hasH ? this._trackPx : 0),
+          )
         : Math.max(0, bounds.viewportWidth - (hasV ? this._trackPx : 0));
     let rectLen = 0;
     try {
@@ -385,13 +412,15 @@ export class CanvasScrollbarOverlay {
   private _stepTrackHold(hold: TrackHoldState): boolean {
     const bounds = this._clock.getScrollBounds();
     const maxScroll = hold.axis === 'y' ? bounds.maxScrollY : bounds.maxScrollX;
+    const minScroll =
+      hold.axis === 'y' ? (bounds.minScrollY ?? 0) : 0;
     const viewDim = hold.axis === 'y' ? bounds.viewHeight : bounds.viewWidth;
     const currentScroll =
       hold.axis === 'y' ? bounds.scrollY : bounds.scrollX;
     const pageStep = 0.85 * viewDim;
     const target = Math.min(
       maxScroll,
-      Math.max(0, currentScroll + hold.direction * pageStep),
+      Math.max(minScroll, currentScroll + hold.direction * pageStep),
     );
     if (Math.abs(target - currentScroll) <= 1e-6) return false;
     if (hold.axis === 'y') {
@@ -421,8 +450,10 @@ export class CanvasScrollbarOverlay {
       hold.axis === 'y' ? after.scrollY : after.scrollX;
     const afterMax =
       hold.axis === 'y' ? after.maxScrollY : after.maxScrollX;
+    const afterMin =
+      hold.axis === 'y' ? (after.minScrollY ?? 0) : 0;
     if (hold.direction > 0 && afterScroll >= afterMax - 0.5) return false;
-    if (hold.direction < 0 && afterScroll <= 0.5) return false;
+    if (hold.direction < 0 && afterScroll <= afterMin + 0.5) return false;
     return true;
   }
 
@@ -544,24 +575,30 @@ export class CanvasScrollbarOverlay {
       const deltaPx = client - drag.startClient;
       const bounds = this._clock.getScrollBounds();
       const trackLen = this._computeLiveTrackLen(axis, bounds, drag.track);
+      const minScrollY = axis === 'y' ? (bounds.minScrollY ?? 0) : 0;
       const maxScroll = axis === 'y' ? bounds.maxScrollY : bounds.maxScrollX;
+      const vScrollSpan = Math.max(0, maxScroll - minScrollY);
       const metrics = computeScrollbarMetrics(
-        axis === 'y' ? bounds.scrollY : bounds.scrollX,
-        maxScroll,
+        axis === 'y'
+          ? Math.max(0, bounds.scrollY - minScrollY)
+          : bounds.scrollX,
+        axis === 'y' ? vScrollSpan : maxScroll,
         axis === 'y' ? bounds.viewHeight : bounds.viewWidth,
-        axis === 'y' ? bounds.contentHeight : bounds.contentWidth,
+        axis === 'y'
+          ? bounds.contentHeight + Math.max(0, -minScrollY)
+          : bounds.contentWidth,
         trackLen,
         this._minThumbPx,
       );
       const travel = Math.max(0, metrics.trackLen - metrics.thumbLen);
       const nextScroll = computeScrollFromThumbDelta(
-        drag.startScroll,
+        axis === 'y' ? drag.startScroll - minScrollY : drag.startScroll,
         deltaPx,
-        maxScroll,
+        axis === 'y' ? vScrollSpan : maxScroll,
         travel,
       );
       if (axis === 'y') {
-        this._clock.scrollTo(bounds.scrollX, nextScroll);
+        this._clock.scrollTo(bounds.scrollX, minScrollY + nextScroll);
       } else {
         this._clock.scrollTo(nextScroll, bounds.scrollY);
       }
@@ -609,6 +646,8 @@ export class CanvasScrollbarOverlay {
       const local =
         axis === 'y' ? e.clientY - rect.top : e.clientX - rect.left;
       const maxScroll = axis === 'y' ? bounds.maxScrollY : bounds.maxScrollX;
+      const minScroll = axis === 'y' ? (bounds.minScrollY ?? 0) : 0;
+      const scrollSpan = Math.max(0, maxScroll - minScroll);
       if (e.shiftKey) {
         const travel = Math.max(0, metrics.trackLen - metrics.thumbLen);
         const desiredThumbPos =
@@ -616,7 +655,9 @@ export class CanvasScrollbarOverlay {
             ? Math.min(travel, Math.max(0, local - metrics.thumbLen / 2))
             : 0;
         const nextScroll =
-          travel > 0 ? (desiredThumbPos / travel) * maxScroll : 0;
+          travel > 0
+            ? minScroll + (desiredThumbPos / travel) * scrollSpan
+            : minScroll;
         if (axis === 'y') {
           this._clock.scrollTo(bounds.scrollX, nextScroll);
         } else {

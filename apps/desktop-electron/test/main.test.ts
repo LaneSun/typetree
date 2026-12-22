@@ -20,13 +20,17 @@ import type {
   ElectronWebContents,
 } from '../src/main.js';
 import {
+  IPC_CHANNELS,
   assetContentType,
   attachDesktopWindowLifecycle,
   createApplicationMenuTemplate,
   createMainWindow,
   extractCliFilePaths,
+  extractProcessCliFilePaths,
+  normalizeCliFileArg,
   registerHostIpcHandlers,
   registerPluginProtocol,
+  resolveEffectiveCwd,
   sanitizeWindowState,
 } from '../src/main.js';
 
@@ -276,6 +280,84 @@ describe('extractCliFilePaths', () => {
     expect(extractCliFilePaths(['/usr/bin/electron'], '/work')).toEqual([]);
     expect(extractCliFilePaths([], '/work')).toEqual([]);
   });
+
+  it('decodes file:// URIs and ignores non-file URI schemes', () => {
+    expect(normalizeCliFileArg('file:///tmp/my%20file.json', '/work')).toBe(
+      '/tmp/my file.json',
+    );
+    expect(normalizeCliFileArg('https://example.com', '/work')).toBeNull();
+    expect(
+      normalizeCliFileArg('typetree-app://app/index.html', '/work'),
+    ).toBeNull();
+    expect(
+      extractCliFilePaths(
+        [
+          'electron',
+          'file:///tmp/my%20file.json',
+          'https://example.com',
+          'typetree-app://app/index.html',
+        ],
+        '/work',
+      ),
+    ).toEqual(['/tmp/my file.json']);
+  });
+
+  it('skips space-separated flag values without dropping later file args', () => {
+    expect(
+      extractCliFilePaths(
+        [
+          'electron',
+          '--ozone-platform-hint',
+          'auto',
+          '--user-data-dir',
+          '/tmp/profile',
+          'sample.json',
+        ],
+        '/work',
+      ),
+    ).toEqual(['/work/sample.json']);
+  });
+
+  it('resolves relative paths against OWD when cwd is inside APPDIR', () => {
+    const env = {
+      APPDIR: '/tmp/.mount_TypeTree',
+      OWD: '/home/user/project',
+    };
+    expect(
+      resolveEffectiveCwd('/tmp/.mount_TypeTree/resources/app', env),
+    ).toBe('/home/user/project');
+    expect(resolveEffectiveCwd('/work', env)).toBe('/work');
+    expect(resolveEffectiveCwd(undefined, env)).toBe('/home/user/project');
+    expect(
+      extractProcessCliFilePaths(
+        ['electron', 'data.json'],
+        '/tmp/.mount_TypeTree/resources/app',
+        { env, isDefaultApp: false },
+      ),
+    ).toEqual(['/home/user/project/data.json']);
+  });
+
+  it('filters out Electron main entry paths even after flags', () => {
+    expect(
+      extractProcessCliFilePaths(
+        ['/usr/bin/electron', '--no-sandbox', '/opt/app/main.mjs'],
+        '/work',
+        { entryPaths: ['/opt/app/main.mjs'] },
+      ),
+    ).toEqual([]);
+    expect(
+      extractProcessCliFilePaths(
+        [
+          '/usr/bin/electron',
+          '--no-sandbox',
+          '/opt/app/main.js',
+          'doc.json',
+        ],
+        '/work',
+        { entryPaths: ['/opt/app/main.js'] },
+      ),
+    ).toEqual(['/work/doc.json']);
+  });
 });
 
 describe('sanitizeWindowState', () => {
@@ -380,6 +462,57 @@ describe('desktop lifecycle handshakes', () => {
     controller.dispose();
     expect(ipcMain.handlers.has('typetree:app:rendererReady')).toBe(false);
     expect(ipcMain.handlers.has('typetree:window:confirmClose')).toBe(false);
+  });
+
+  it('attaches lifecycle before loadURL so cold-start rendererReady flushes queued CLI paths', async () => {
+    const { electron, ipcMain } = createFakeElectron();
+    const createdWindow = new FakeWindow();
+    class MockBrowserWindow {
+      constructor() {
+        return createdWindow as unknown as MockBrowserWindow;
+      }
+      static fromWebContents(sender: ElectronWebContents) {
+        return sender === createdWindow.webContents ? createdWindow : null;
+      }
+      static getAllWindows() {
+        return [createdWindow];
+      }
+    }
+    const runtime = {
+      ...electron,
+      app: { getPath: () => '/tmp/user-data' },
+      BrowserWindow: MockBrowserWindow,
+      dialog: {},
+      shell: {},
+    } as unknown as ElectronMainRuntime;
+
+    createdWindow.loadURL = async () => {
+      ipcMain.invoke(
+        IPC_CHANNELS.appRendererReady,
+        createdWindow.webContents,
+      );
+    };
+
+    let controller: ReturnType<typeof attachDesktopWindowLifecycle> | undefined;
+    const win = await createMainWindow(
+      runtime,
+      'typetree-app://app/index.html',
+      {
+        onBeforeLoad: (window) => {
+          controller = attachDesktopWindowLifecycle(runtime, window);
+          controller.enqueueOpenFiles(['/work/cli.json']);
+        },
+      },
+    );
+
+    expect(win).toBe(createdWindow);
+    expect(createdWindow.webContents.sent).toEqual([
+      {
+        channel: IPC_CHANNELS.appOpenFiles,
+        args: [['/work/cli.json']],
+      },
+    ]);
+    controller?.dispose();
   });
 
   it('defers close for a ready renderer until confirmClose(true)', () => {

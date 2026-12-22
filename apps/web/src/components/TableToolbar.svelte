@@ -1059,7 +1059,7 @@
     min-width: 0;
     padding: 0 4px;
     box-sizing: border-box;
-    border-bottom: 1px solid var(--tt-border);
+    border-bottom: 1px solid var(--tt-border-strong);
     background: var(--tt-bg-elevated);
     color: var(--tt-fg);
     font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);

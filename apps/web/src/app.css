@@ -363,6 +363,8 @@ body,
   border-left: 2px solid var(--tt-hue-amber-fg);
   border-radius: 0px;
   background: var(--tt-hue-amber-bg);
+  background-color: var(--tt-bg-elevated);
+  background-image: linear-gradient(var(--tt-hue-amber-bg), var(--tt-hue-amber-bg));
   color: var(--tt-fg-bright);
   box-shadow: none;
   font-family: var(--tt-font-sans, system-ui, -apple-system, sans-serif);
@@ -374,6 +376,8 @@ body,
   border-bottom-color: var(--tt-hue-red-stroke);
   border-left-color: var(--tt-hue-red-fg);
   background: var(--tt-hue-red-bg);
+  background-color: var(--tt-bg-elevated);
+  background-image: linear-gradient(var(--tt-hue-red-bg), var(--tt-hue-red-bg));
 }
 
 .tt-ext-change-icon {
