@@ -161,9 +161,24 @@ export function solveStickyLayout(
       ? (effectiveConfig?.topInset ?? 0)
       : 0,
   );
-  // Only push sticky headers/keys down by the floating top overlay once the
-  // viewport is actually scrolled (viewTop > 0.5); at scrollTop <= 0 this
-  // prevents spurious root scope headers from covering top rows on click.
+  // Clip body-layer DOM text behind the opaque floating top overlay so
+  // scrolled-past rows can never bleed through a subpixel seam above sticky
+  // headers. Uses 'sticky-1d' rank so sticky headers/ancestors are unclipped.
+  if (baseTopInset > 0) {
+    occlusionRects.push({
+      rect: {
+        x: viewLeft,
+        y: viewTop,
+        width: viewW,
+        height: baseTopInset,
+      },
+      layer: 'sticky-1d',
+    });
+  }
+  // Only push ancestor block headers and KV-grid sticky keys down by the
+  // floating top overlay once the viewport is actually scrolled (viewTop > 0.5);
+  // at scrollTop <= 0 this prevents spurious root scope headers from covering
+  // top rows when a nested table toolbar appears on click.
   const activeTopInset = viewTop > 0.5 ? baseTopInset : 0;
   let accumTop = activeTopInset;
 
@@ -319,8 +334,9 @@ export function solveStickyLayout(
   const ancestorInsetForRect = (
     containerRect: Rect,
     excludeNodeId?: NodeId,
+    floorInset = activeTopInset,
   ): number => {
-    let maxBottom = viewTop + activeTopInset;
+    let maxBottom = viewTop + floorInset;
     for (const header of blockHeaders) {
       if (excludeNodeId !== undefined && header.nodeId === excludeNodeId) {
         continue;
@@ -337,7 +353,13 @@ export function solveStickyLayout(
     if (tableExtras?.isCollapsed === true) continue;
     if (!rectsIntersect(table.rect, viewportRect)) continue;
 
-    const tableTopInset = ancestorInsetForRect(table.rect, table.tableId);
+    // DataTable headers always clear baseTopInset (including during negative
+    // overscroll in Table mode as the header slides smoothly into the toolbar).
+    const tableTopInset = ancestorInsetForRect(
+      table.rect,
+      table.tableId,
+      baseTopInset,
+    );
     tableTopInsets.set(table.tableId, tableTopInset);
     tableRegionsById.set(table.tableId, table);
 
@@ -936,6 +958,7 @@ export function solveStickyLayout(
   return {
     blockHeaders,
     blockTopInset,
+    ...(baseTopInset > 0 ? { topOverlayInset: baseTopInset } : {}),
     tables,
     kvKeys,
     occlusionRects,

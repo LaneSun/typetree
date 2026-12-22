@@ -21,6 +21,19 @@ import type {
 } from '../src/contracts.js';
 import { LayoutArena, type LayoutOptions } from '../src/layout/arena.js';
 import { solveStickyLayout } from '../src/layout/sticky-solver.js';
+import { compileSceneIR } from '../src/layout/scene-compiler.js';
+import {
+  buildScreenOcclusions,
+  computeOcclusionClip,
+  occlusionsForLayer,
+} from '../src/render/dom-pool.js';
+import { paintStickyCanvas } from '../src/render/bg-canvas.js';
+import {
+  computeCanvasTopOverlayInsetPx,
+  computeSubpixelOriginOffset,
+  snapFillPx,
+  strokeWidthForCssPx,
+} from '../src/render/pixel-snap.js';
 import {
   ViewportLayoutController,
   type ComputedFrame,
@@ -492,5 +505,231 @@ describe('ViewportLayoutController — setTopInsetPx non-jumping overscroll', ()
       { insets: { top: 24 } },
     );
     expect(controller.getCamera().y).toBe(-24);
+  });
+
+  it('accepts fractional device-pixel topInsetPx deltas smaller than 0.25px', () => {
+    const controller = createClock();
+    controller.setTopInsetPx(23);
+    expect(controller.getTopInsetPx()).toBe(23);
+
+    controller.setTopInsetPx(22.8);
+    expect(controller.getTopInsetPx()).toBeCloseTo(22.8, 5);
+
+    const fractionalInset = 24 / 1.1;
+    controller.setTopInsetPx(fractionalInset);
+    expect(controller.getTopInsetPx()).toBeCloseTo(fractionalInset, 5);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. Fractional DPR seam alignment, top-overlay occlusion & sticky bleed
+// ---------------------------------------------------------------------------
+
+describe('Fractional DPR sticky overlay seam sealing', () => {
+  it('never leaves a 1px gap between DOM overlay bottom and snapped sticky canvas top across DPRs', () => {
+    const dprs = [1, 1.05, 1.087, 1.1, 1.125, 1.2, 1.25, 1.3333, 1.5, 1.75, 2];
+    const hostTops = [75, 78, 80, 81, 82, 83];
+    const overlayHeights = [23, 46, 51];
+
+    for (const dpr of dprs) {
+      for (const hostTop of hostTops) {
+        const subY = computeSubpixelOriginOffset(hostTop, dpr);
+        const canvasOriginDev = Math.round((hostTop + subY) * dpr);
+        for (const h of overlayHeights) {
+          const overlayBottom = hostTop + h;
+          const insetPx = computeCanvasTopOverlayInsetPx(
+            hostTop,
+            overlayBottom,
+            dpr,
+          );
+          const headerLocalDev = Math.round(snapFillPx(insetPx, dpr) * dpr);
+          const headerWindowDev = canvasOriginDev + headerLocalDev;
+          const domEdgeRoundBottomDev = Math.round(overlayBottom * dpr);
+          const domFloorBottomDev = Math.floor(overlayBottom * dpr);
+
+          expect(headerWindowDev).toBeLessThanOrEqual(domEdgeRoundBottomDev);
+          expect(headerWindowDev).toBeLessThanOrEqual(domFloorBottomDev);
+          // Never tuck more than 1 device pixel underneath the overlay.
+          expect(domEdgeRoundBottomDev - headerWindowDev).toBeLessThanOrEqual(
+            1,
+          );
+        }
+      }
+    }
+  });
+
+  it('emits topOverlayInset and clips body DOM text behind top overlay without clipping sticky headers', () => {
+    const doc = new TestDoc();
+    const fixture = createTableFixture(doc, 20);
+    const reader = doc.build();
+    const arena = computeArena(
+      reader,
+      [tableDescriptor(doc.rootId, fixture.meta)],
+      { padding: 10 },
+    );
+    const tableId = doc.rootId;
+    const camera = makeCamera({
+      x: 0,
+      y: 80,
+      viewportWidth: 400,
+      viewportHeight: 240,
+    });
+    const state = solveStickyLayout(arena, camera, { topInset: 22 });
+
+    expect(state.topOverlayInset).toBe(22);
+
+    const allOcc = buildScreenOcclusions(camera, 1, state.occlusionRects);
+    const bodyOcc = occlusionsForLayer(allOcc, 'body');
+    const sticky1dOcc = occlusionsForLayer(allOcc, 'sticky-1d');
+
+    // A scrolled-past body row sitting right in the 1px seam above the header
+    // (screen y=20..38) must be clipped below y=22 + headerHeight.
+    const bodyClip = computeOcclusionClip(20, 10, 120, 18, bodyOcc);
+    expect(bodyClip.hidden).toBe(true);
+
+    // Sticky header text at screen y=22..42 must NOT be clipped by the top
+    // overlay occlusion rect.
+    const headerClip = computeOcclusionClip(20, 22, 120, 20, sticky1dOcc);
+    expect(headerClip.hidden).toBe(false);
+    expect(headerClip.clipPath).toBe('');
+
+    // DataTable header stays smoothly pinned during negative overscroll
+    // (viewTop = -5, table.rect.y = 10, topInset = 24 -> screen y = 24).
+    const overscrollState = solveStickyLayout(
+      arena,
+      makeCamera({ x: 0, y: -5, viewportWidth: 400, viewportHeight: 240 }),
+      { topInset: 24 },
+    );
+    const geom = must(overscrollState.tables.get(tableId), 'overscroll table');
+    expect(geom.isHeaderSticky).toBe(true);
+    expect(geom.headerY).toBe(19);
+  });
+
+  it('bleeds pinned sticky header backdrop and vertical column divider into the opaque top overlay', () => {
+    const doc = new TestDoc();
+    const fixture = createTableFixture(doc, 20);
+    const reader = doc.build();
+    const arena = computeArena(
+      reader,
+      [tableDescriptor(doc.rootId, fixture.meta)],
+      { padding: 10 },
+    );
+    const dpr = 1.5;
+    const { lineWidth: strokeW } = strokeWidthForCssPx(1, dpr);
+    const topInset = 22;
+    arena.setStickyConfig({ topInset });
+    const camera = makeCamera({
+      x: 0,
+      y: 80,
+      viewportWidth: 400,
+      viewportHeight: 240,
+    });
+    const packet = compileSceneIR(arena, camera, reader, 1);
+
+    const fillRects: Array<{
+      readonly x: number;
+      readonly y: number;
+      readonly w: number;
+      readonly h: number;
+      readonly fillStyle: string;
+    }> = [];
+    const lineSegments: Array<{
+      readonly x1: number;
+      readonly y1: number;
+      readonly x2: number;
+      readonly y2: number;
+    }> = [];
+    let curMoveX = 0;
+    let curMoveY = 0;
+    const mockCtx = {
+      fillStyle: '',
+      strokeStyle: '',
+      lineWidth: 1,
+      globalAlpha: 1,
+      shadowBlur: 0,
+      shadowColor: 'transparent',
+      shadowOffsetX: 0,
+      shadowOffsetY: 0,
+      save() {},
+      restore() {},
+      clearRect() {},
+      beginPath() {},
+      closePath() {},
+      stroke() {},
+      fill() {},
+      rect() {},
+      clip() {},
+      setLineDash() {},
+      fillRect(x: number, y: number, w: number, h: number) {
+        fillRects.push({
+          x,
+          y,
+          w,
+          h,
+          fillStyle: String(this.fillStyle),
+        });
+      },
+      moveTo(x: number, y: number) {
+        curMoveX = x;
+        curMoveY = y;
+      },
+      lineTo(x: number, y: number) {
+        lineSegments.push({ x1: curMoveX, y1: curMoveY, x2: x, y2: y });
+        curMoveX = x;
+        curMoveY = y;
+      },
+    } as unknown as CanvasRenderingContext2D;
+
+    paintStickyCanvas(
+      mockCtx,
+      camera,
+      packet,
+      darkPalette,
+      undefined,
+      reader,
+      undefined,
+      dpr,
+    );
+
+    const expectedTopY = snapFillPx(topInset, dpr);
+    const expectedBleed = Math.min(expectedTopY, strokeW * 2);
+
+    // Header backdrop fill must start at expectedTopY - expectedBleed so any
+    // subpixel DOM border snap cannot expose a 1px gap above the sticky header.
+    const headerFill = fillRects.find(
+      (r) => r.fillStyle === darkPalette.bgElevated && r.w > 100,
+    );
+    expect(headerFill).toBeDefined();
+    expect(headerFill!.y).toBeCloseTo(expectedTopY - expectedBleed, 5);
+
+    // Vertical column dividers in the sticky header must also extend up by bleed.
+    const verticalDividers = lineSegments.filter(
+      (s) => Math.abs(s.x1 - s.x2) <= 1e-6 && s.y2 > s.y1,
+    );
+    expect(verticalDividers.length).toBeGreaterThan(0);
+    for (const seg of verticalDividers) {
+      expect(seg.y1).toBeCloseTo(expectedTopY - expectedBleed, 5);
+    }
+
+    // Without topInset, no bleed is applied (header starts at y = 0).
+    fillRects.length = 0;
+    lineSegments.length = 0;
+    arena.setStickyConfig(undefined);
+    const packetNoOverlay = compileSceneIR(arena, camera, reader, 1);
+    paintStickyCanvas(
+      mockCtx,
+      camera,
+      packetNoOverlay,
+      darkPalette,
+      undefined,
+      reader,
+      undefined,
+      dpr,
+    );
+    const headerFillNoOverlay = fillRects.find(
+      (r) => r.fillStyle === darkPalette.bgElevated && r.w > 100,
+    );
+    expect(headerFillNoOverlay).toBeDefined();
+    expect(headerFillNoOverlay!.y).toBe(0);
   });
 });

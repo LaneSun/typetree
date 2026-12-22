@@ -1256,6 +1256,24 @@ function paintDiagnosticBordersPass(
   paintBatch(errors, 'error');
 }
 
+function computeTopOverlayBleed(
+  snappedY: number,
+  topOverlayScreenY: number | null | undefined,
+  strokeW: number,
+): number {
+  if (
+    topOverlayScreenY === null ||
+    topOverlayScreenY === undefined ||
+    !(snappedY > 0)
+  ) {
+    return 0;
+  }
+  if (Math.abs(snappedY - topOverlayScreenY) > strokeW + 1e-4) {
+    return 0;
+  }
+  return Math.min(snappedY, strokeW * 2);
+}
+
 function paintGridLinePass(
   ctx: CanvasRenderingContext2D,
   camera: FrameCamera,
@@ -1266,6 +1284,7 @@ function paintGridLinePass(
   strokeW: number,
   strokeDevPx: number,
   halfStroke: number,
+  topOverlayScreenY?: number | null,
 ): void {
   const gridGroups = new Map<
     string,
@@ -1314,7 +1333,9 @@ function paintGridLinePass(
     for (const seg of segments) {
       if (Math.abs(seg.x1 - seg.x2) <= 1e-6) {
         const gx = snapFillPx(seg.x1, safeDpr) + halfStroke;
-        ctx.moveTo(gx, snapFillPx(seg.y1, safeDpr));
+        const sy1 = snapFillPx(seg.y1, safeDpr);
+        const bleed = computeTopOverlayBleed(sy1, topOverlayScreenY, strokeW);
+        ctx.moveTo(gx, sy1 - bleed);
         ctx.lineTo(gx, snapFillPx(seg.y2, safeDpr));
       } else if (Math.abs(seg.y1 - seg.y2) <= 1e-6) {
         const gy = snapFillPx(seg.y1, safeDpr) + halfStroke;
@@ -1443,6 +1464,8 @@ function fillStickyWorldRect(
   zoom: number,
   safeDpr: number,
   color: string,
+  topOverlayScreenY?: number | null,
+  strokeW = 0,
 ): void {
   const snapped = snapRectEdges(
     (rect.x - camera.x) * zoom,
@@ -1452,9 +1475,18 @@ function fillStickyWorldRect(
     safeDpr,
   );
   if (snapped.width <= 0 || snapped.height <= 0) return;
+  const topBleed =
+    strokeW > 0
+      ? computeTopOverlayBleed(snapped.y, topOverlayScreenY, strokeW)
+      : 0;
   ctx.globalAlpha = 1;
   ctx.fillStyle = color;
-  ctx.fillRect(snapped.x, snapped.y, snapped.width, snapped.height);
+  ctx.fillRect(
+    snapped.x,
+    snapped.y - topBleed,
+    snapped.width,
+    snapped.height + topBleed,
+  );
 }
 
 function paintStickyBorderRect(
@@ -1466,6 +1498,7 @@ function paintStickyBorderRect(
   color: string,
   strokeW: number,
   edges: { readonly top?: boolean; readonly right?: boolean; readonly bottom?: boolean; readonly left?: boolean },
+  topOverlayScreenY?: number | null,
 ): void {
   const snapped = snapRectEdges(
     (rect.x - camera.x) * zoom,
@@ -1475,6 +1508,7 @@ function paintStickyBorderRect(
     safeDpr,
   );
   if (snapped.width <= 0 || snapped.height <= 0) return;
+  const topBleed = computeTopOverlayBleed(snapped.y, topOverlayScreenY, strokeW);
   ctx.globalAlpha = 1;
   ctx.fillStyle = color;
   if (edges.top === true) {
@@ -1496,17 +1530,17 @@ function paintStickyBorderRect(
   if (edges.left === true) {
     ctx.fillRect(
       snapFillPx(snapped.x, safeDpr),
-      snapped.y,
+      snapped.y - topBleed,
       strokeW,
-      snapped.height,
+      snapped.height + topBleed,
     );
   }
   if (edges.right === true) {
     ctx.fillRect(
       snapFillPx(snapped.x + snapped.width - strokeW, safeDpr),
-      snapped.y,
+      snapped.y - topBleed,
       strokeW,
-      snapped.height,
+      snapped.height + topBleed,
     );
   }
 }
@@ -1554,6 +1588,7 @@ function paintStickyLayerPrimitives(
   strokeDevPx: number,
   halfStroke: number,
   hoveredFoldNodeId: number | null | undefined,
+  topOverlayScreenY?: number | null,
 ): void {
   for (const frame of packet.frames) {
     if ((frame.layer ?? 'body') !== layer) continue;
@@ -1583,6 +1618,7 @@ function paintStickyLayerPrimitives(
     strokeW,
     strokeDevPx,
     halfStroke,
+    topOverlayScreenY,
   );
   for (const decor of packet.decors) {
     if ((decor.layer ?? 'body') !== layer) continue;
@@ -1639,6 +1675,10 @@ export function paintStickyCanvas(
     }
 
     const sticky = packet.sticky;
+    const topOverlayScreenY =
+      sticky?.topOverlayInset !== undefined && sticky.topOverlayInset > 0
+        ? snapFillPx(sticky.topOverlayInset * zoom, safeDpr)
+        : null;
 
     // Pass 1 — sticky-1d occlusion backdrops and primitives.
     if (sticky !== undefined) {
@@ -1651,6 +1691,8 @@ export function paintStickyCanvas(
             zoom,
             safeDpr,
             palette.bgElevated,
+            topOverlayScreenY,
+            strokeW,
           );
         }
         if (geom.footerBandRect !== undefined) {
@@ -1690,6 +1732,7 @@ export function paintStickyCanvas(
       strokeDevPx,
       halfStroke,
       hoveredFoldNodeId,
+      topOverlayScreenY,
     );
     if (sticky !== undefined) {
       for (const geom of sticky.tables.values()) {
@@ -1777,6 +1820,8 @@ export function paintStickyCanvas(
             zoom,
             safeDpr,
             palette.bgElevated,
+            topOverlayScreenY,
+            strokeW,
           );
         }
         if (geom.bottomLeftCornerRect !== undefined) {
@@ -1806,6 +1851,7 @@ export function paintStickyCanvas(
       strokeDevPx,
       halfStroke,
       hoveredFoldNodeId,
+      topOverlayScreenY,
     );
     if (sticky !== undefined) {
       for (const geom of sticky.tables.values()) {
@@ -1819,6 +1865,7 @@ export function paintStickyCanvas(
             palette.borderStrong,
             strokeW,
             { right: true, bottom: true },
+            topOverlayScreenY,
           );
         }
         if (geom.bottomLeftCornerRect !== undefined) {
@@ -1857,6 +1904,8 @@ export function paintStickyCanvas(
           zoom,
           safeDpr,
           palette.bgElevated,
+          topOverlayScreenY,
+          strokeW,
         );
       }
     }

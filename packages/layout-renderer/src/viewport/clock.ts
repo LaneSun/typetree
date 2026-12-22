@@ -228,7 +228,7 @@ export class ViewportLayoutController {
   setTopInsetPx(px: number): void {
     const next =
       typeof px === 'number' && Number.isFinite(px) && px > 0 ? px : 0;
-    if (Math.abs(next - this.topInsetPx) <= 0.25) return;
+    if (Math.abs(next - this.topInsetPx) <= 1e-4) return;
     this.topInsetPx = next;
     // Intentionally DO NOT call this.clampCamera() here so toggling a
     // floating sticky toolbar NEVER causes the canvas to jump vertically.

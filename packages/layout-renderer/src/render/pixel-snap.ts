@@ -29,6 +29,33 @@ export function snapFillPx(v: number, dpr = 1): number {
   return Math.floor(v * safeDpr + 0.5 + 1e-7) / safeDpr;
 }
 
+export function computeSubpixelOriginOffset(
+  coordCss: number,
+  dpr = 1,
+): number {
+  const safeDpr = normalizeDpr(dpr);
+  if (!Number.isFinite(coordCss)) return 0;
+  const dev = coordCss * safeDpr;
+  if (Math.abs(dev - Math.round(dev)) <= 1e-4) return 0;
+  return (Math.ceil(dev - 1e-6) - dev) / safeDpr;
+}
+
+export function computeCanvasTopOverlayInsetPx(
+  hostTopCss: number,
+  overlayBottomCss: number,
+  dpr = 1,
+): number {
+  const safeDpr = normalizeDpr(dpr);
+  if (!Number.isFinite(hostTopCss) || !Number.isFinite(overlayBottomCss)) {
+    return 0;
+  }
+  const layerTopCss =
+    hostTopCss + computeSubpixelOriginOffset(hostTopCss, safeDpr);
+  const deltaCss = overlayBottomCss - layerTopCss;
+  if (!(deltaCss > 0)) return 0;
+  return Math.floor(deltaCss * safeDpr + 1e-6) / safeDpr;
+}
+
 export function strokeWidthForCssPx(
   cssPx = 1,
   dpr = 1,

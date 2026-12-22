@@ -23,6 +23,7 @@ import {
   ViewportLayoutController,
   attachCanvasScrollbars,
   compileSceneIR,
+  computeCanvasTopOverlayInsetPx,
   computeCursorVisual,
   computeRangeVisual,
   createEmptyStickyFrameState,
@@ -146,6 +147,8 @@ export function mountJsonWorkbenchViewport(
     const raw = view?.devicePixelRatio ?? 1;
     return Number.isFinite(raw) && raw > 0 ? raw : 1;
   };
+  let lastMeasuredOverlayDpr = getDevicePixelRatio();
+  let syncTopOverlayInsetRef: (() => void) | null = null;
 
   const container = doc.createElement('div');
   container.className = 'tt-json-viewport-split';
@@ -766,6 +769,9 @@ export function mountJsonWorkbenchViewport(
     getUnitRowStep: () => getEffectivePalette().lineHeightPx + 1,
     onComputeFrame: (camera: FrameCamera) => {
       ensureLayout();
+      if (getDevicePixelRatio() !== lastMeasuredOverlayDpr) {
+        syncTopOverlayInsetRef?.();
+      }
       const maxScrollX =
         clock !== undefined ? clock.getScrollBounds().maxScrollX : 0;
       const zoom =
@@ -1036,22 +1042,38 @@ export function mountJsonWorkbenchViewport(
         }
       }
     }
+    const dpr = getDevicePixelRatio();
+    lastMeasuredOverlayDpr = dpr;
     const overlayEl = getTopOverlayEl();
-    const nextPx =
-      overlayEl !== null
-        ? Math.max(0, Math.round(overlayEl.getBoundingClientRect().height))
-        : 0;
-    if (nextPx !== canvasTopOverlayPx) {
+    let nextPx = 0;
+    if (overlayEl !== null) {
+      const overlayRect = overlayEl.getBoundingClientRect();
+      const hostRect = canvasHost.getBoundingClientRect();
+      if (overlayRect.height > 0) {
+        const effectiveBottom =
+          overlayRect.bottom > overlayRect.top
+            ? overlayRect.bottom
+            : hostRect.top + overlayRect.height;
+        nextPx = computeCanvasTopOverlayInsetPx(
+          hostRect.top,
+          effectiveBottom,
+          dpr,
+        );
+      }
+    }
+    if (Math.abs(nextPx - canvasTopOverlayPx) > 1e-4) {
       canvasTopOverlayPx = nextPx;
       clock.setTopInsetPx(canvasTopOverlayPx);
     }
   };
+  syncTopOverlayInsetRef = syncTopOverlayInset;
 
   if (typeof ResizeObserver !== 'undefined') {
     topOverlayResizeObserver = new ResizeObserver(() => {
       syncTopOverlayInset();
       syncCanvasPaneRightInset();
     });
+    topOverlayResizeObserver.observe(canvasHost);
     topOverlayResizeObserver.observe(rawPane);
     topOverlayResizeObserver.observe(container);
     const initialOverlayEl = getTopOverlayEl();
@@ -1060,6 +1082,11 @@ export function mountJsonWorkbenchViewport(
       topOverlayResizeObserver.observe(initialOverlayEl);
     }
   }
+  const onViewportWindowResize = (): void => {
+    syncTopOverlayInset();
+    syncCanvasPaneRightInset();
+  };
+  doc.defaultView?.addEventListener('resize', onViewportWindowResize);
 
   let tableModeRecheckScheduled = false;
   const applyTableModeTopInset = (): void => {
@@ -3440,6 +3467,8 @@ export function mountJsonWorkbenchViewport(
     topOverlayResizeObserver?.disconnect();
     topOverlayResizeObserver = null;
     observedTopOverlayEl = null;
+    syncTopOverlayInsetRef = null;
+    doc.defaultView?.removeEventListener('resize', onViewportWindowResize);
     viewportStage?.style.setProperty('--tt-canvas-pane-right-inset', '0px');
     popover.dispose();
     unsubMetrics();

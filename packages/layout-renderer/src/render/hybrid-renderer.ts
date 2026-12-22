@@ -32,6 +32,7 @@ import {
 } from './dom-pool.js';
 import {
   computeFontBaselineOffset,
+  computeSubpixelOriginOffset,
   snapCameraToDevicePixels,
   snapFillPx,
   snapStrokePx,
@@ -358,16 +359,8 @@ export class HybridRenderer implements IRenderer {
     if (typeof layers.host.getBoundingClientRect !== 'function') return;
     const rect = layers.host.getBoundingClientRect();
     if (!Number.isFinite(rect.left) || !Number.isFinite(rect.top)) return;
-    const leftDev = rect.left * safeDpr;
-    const topDev = rect.top * safeDpr;
-    const nextX =
-      Math.abs(leftDev - Math.round(leftDev)) <= 1e-4
-        ? 0
-        : (Math.ceil(leftDev - 1e-6) - leftDev) / safeDpr;
-    const nextY =
-      Math.abs(topDev - Math.round(topDev)) <= 1e-4
-        ? 0
-        : (Math.ceil(topDev - 1e-6) - topDev) / safeDpr;
+    const nextX = computeSubpixelOriginOffset(rect.left, safeDpr);
+    const nextY = computeSubpixelOriginOffset(rect.top, safeDpr);
     if (
       Math.abs(nextX - this.subOffsetX) <= 1e-5 &&
       Math.abs(nextY - this.subOffsetY) <= 1e-5

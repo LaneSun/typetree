@@ -451,6 +451,7 @@ export interface StickyOcclusionRect {
 export interface StickyFrameState {
   readonly blockHeaders: readonly StickyBlockHeader[];
   readonly blockTopInset: number;
+  readonly topOverlayInset?: number;
   readonly tables: ReadonlyMap<NodeId, StickyTableGeometry>;
   readonly kvKeys: ReadonlyMap<NodeId, StickyKvKeyGeometry>;
   readonly occlusionRects: readonly StickyOcclusionRect[];
